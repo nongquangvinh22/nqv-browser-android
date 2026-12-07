@@ -180,7 +180,7 @@ open class MainActivity : android.app.Activity() {
             setHintTextColor(Color.rgb(145, 166, 190))
             setTextColor(textPrimary)
             textSize = 14f
-            singleLine = true
+            setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             background = null
