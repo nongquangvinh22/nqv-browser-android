@@ -1,0 +1,888 @@
+package vn.nongquangvinh.nqvbrowser
+
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowInsets
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.webkit.URLUtil
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ProgressBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+open class MainActivity : android.app.Activity() {
+    private val privateMode: Boolean get() = this is PrivateActivity
+    private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
+    private val filterEngine = AdBlockEngine()
+    private val tabs = mutableListOf<BrowserTab>()
+    private var activeTab: BrowserTab? = null
+    private val counterUpdatePending = AtomicBoolean(false)
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private lateinit var root: LinearLayout
+    private lateinit var webContainer: FrameLayout
+    private lateinit var addressInput: EditText
+    private lateinit var blockStatus: TextView
+    private lateinit var tabsStatus: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var privateStatus: TextView
+
+    private val accent = Color.rgb(91, 213, 255)
+    private val textPrimary = Color.rgb(242, 248, 255)
+    private val textSecondary = Color.rgb(177, 198, 221)
+    private val baseDark = Color.rgb(8, 18, 37)
+    private fun emptyBlockedResponse() = WebResourceResponse(
+        "text/plain", "UTF-8", 204, "No Content",
+        emptyMap(), ByteArrayInputStream(ByteArray(0))
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.rgb(7, 15, 31)
+        window.navigationBarColor = Color.rgb(7, 15, 31)
+        window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        FilterUpdater.loadCached(this, filterEngine)
+        buildInterface()
+        createTab(initialUrl = intent?.data?.toString())
+        if (!privateMode) {
+            FilterUpdater.refreshIfStale(this, filterEngine) { result ->
+                if (result.updated) showToast(result.message)
+            }
+        }
+        updateHeader()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.data?.toString()?.let { navigate(it) }
+    }
+
+    private fun buildInterface() {
+        root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(8, 18, 37), Color.rgb(12, 32, 57), Color.rgb(9, 20, 43))
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                view.setPadding(dp(14), bars.top + dp(8), dp(14), bars.bottom + dp(8))
+                insets
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            root.setPadding(dp(14), dp(16), dp(14), dp(8))
+        }
+        setContentView(root)
+        root.requestApplyInsets()
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val brand = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(3), 0, 0, 0)
+        }
+        brand.addView(TextView(this).apply {
+            text = "NQV BROWSER"
+            setTextColor(textPrimary)
+            textSize = 18f
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            letterSpacing = 0.08f
+        })
+        brand.addView(TextView(this).apply {
+            text = if (privateMode) "DUYỆT WEB RIÊNG TƯ" else "NHẸ • NHANH • AN TOÀN HƠN"
+            setTextColor(textSecondary)
+            textSize = 9.5f
+            letterSpacing = 0.11f
+        })
+        header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
+
+        privateStatus = pillText(if (privateMode) "Riêng tư" else "© NQV", 11f)
+        privateStatus.setTextColor(if (privateMode) Color.rgb(203, 182, 255) else textSecondary)
+        header.addView(privateStatus, LinearLayout.LayoutParams(dp(78), dp(34)).apply {
+            marginEnd = dp(7)
+        })
+
+        blockStatus = pillText("Chặn 0", 11f).apply {
+            setTextColor(Color.rgb(151, 240, 205))
+            setOnClickListener { toggleAdBlock() }
+        }
+        header.addView(blockStatus, LinearLayout.LayoutParams(dp(92), dp(34)).apply {
+            marginEnd = dp(7)
+        })
+
+        tabsStatus = pillText("▢ 1", 12f).apply {
+            setTextColor(textPrimary)
+            setOnClickListener { showTabsDialog() }
+        }
+        header.addView(tabsStatus, LinearLayout.LayoutParams(dp(52), dp(34)))
+        root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)))
+
+        val addressCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = glassBackground(23f, true)
+            setPadding(dp(12), 0, dp(7), 0)
+        }
+        val secureMark = TextView(this).apply {
+            text = "⌕"
+            textSize = 21f
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+        }
+        addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(26), dp(48)))
+
+        addressInput = EditText(this).apply {
+            hint = "Tìm kiếm hoặc nhập địa chỉ web"
+            setHintTextColor(Color.rgb(145, 166, 190))
+            setTextColor(textPrimary)
+            textSize = 14f
+            singleLine = true
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            background = null
+            setPadding(dp(5), 0, dp(5), 0)
+            setSelectAllOnFocus(true)
+            setOnEditorActionListener { _, actionId, event ->
+                val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
+                    navigate(text?.toString().orEmpty())
+                    true
+                } else false
+            }
+        }
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
+        addressCard.addView(actionText("Đi", true).apply {
+            setOnClickListener { navigate(addressInput.text?.toString().orEmpty()) }
+        }, LinearLayout.LayoutParams(dp(44), dp(36)))
+        root.addView(addressCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)).apply {
+            topMargin = dp(7)
+        })
+
+        webContainer = FrameLayout(this).apply {
+            background = glassBackground(22f, false)
+            clipToOutline = true
+        }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
+            visibility = View.GONE
+        }
+        root.addView(webContainer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ).apply {
+            topMargin = dp(12)
+            bottomMargin = dp(10)
+        })
+
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = glassBackground(22f, true)
+            setPadding(dp(3), dp(4), dp(3), dp(4))
+        }
+        bottom.addView(navAction("‹", "Quay lại") { activeTab?.webView?.let { if (it.canGoBack()) it.goBack() } })
+        bottom.addView(navAction("›", "Tiến tới") { activeTab?.webView?.let { if (it.canGoForward()) it.goForward() } })
+        bottom.addView(navAction("⌂", "Trang chủ") { activeTab?.let { showStartPage(it) } })
+        bottom.addView(navAction("↻", "Tải lại") { activeTab?.webView?.reload() })
+        bottom.addView(navAction("＋", "Tab mới") { createTab() })
+        bottom.addView(navAction("☆", "Dấu trang") { toggleBookmark() })
+        bottom.addView(navAction("•••", "Menu") { showMoreMenu(bottom) })
+        root.addView(bottom, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+
+        val copyright = TextView(this).apply {
+            text = "© Nông Quang Vinh"
+            textSize = 11f
+            setTextColor(Color.rgb(190, 211, 233))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, 0)
+        }
+        root.addView(copyright, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(18)))
+    }
+
+    private fun createTab(initialUrl: String? = null) {
+        val webView = WebView(this)
+        val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
+        tabs.add(tab)
+        webContainer.addView(webView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        if (progressBar.parent == null) {
+            webContainer.addView(progressBar, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP
+            ))
+        }
+        progressBar.bringToFront()
+        configureWebView(tab)
+        switchTo(tab)
+        if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
+    }
+
+    @Suppress("SetJavaScriptEnabled")
+    private fun configureWebView(tab: BrowserTab) {
+        val web = tab.webView
+        web.setBackgroundColor(Color.WHITE)
+        web.isVerticalScrollBarEnabled = false
+        web.isHorizontalScrollBarEnabled = false
+        web.overScrollMode = View.OVER_SCROLL_NEVER
+        web.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportZoom(true)
+            javaScriptCanOpenWindowsAutomatically = false
+            setSupportMultipleWindows(false)
+            mediaPlaybackRequiresUserGesture = true
+            allowFileAccess = false
+            allowContentAccess = false
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+            cacheMode = WebSettings.LOAD_DEFAULT
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            userAgentString = userAgentString.replace("; wv", "")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) safeBrowsingEnabled = true
+        }
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val uri = request.url
+                val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                if (scheme == "http" || scheme == "https" || scheme == "about") return false
+                if (scheme == "intent") {
+                    runCatching { startActivity(Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)) }
+                    return true
+                }
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                return true
+            }
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!prefs.getBoolean("adblock_enabled", true) || request.isForMainFrame) return null
+                val currentPage = tab.url
+                val type = guessResourceType(request)
+                val blocked = filterEngine.shouldBlock(request.url.toString(), currentPage, type, request.isForMainFrame)
+                if (blocked) {
+                    synchronized(tab) { tab.blockedCount += 1 }
+                    if (activeTab === tab && counterUpdatePending.compareAndSet(false, true)) {
+                        uiHandler.postDelayed({
+                            counterUpdatePending.set(false)
+                            if (activeTab === tab) updateHeader()
+                        }, 180)
+                    }
+                    return emptyBlockedResponse()
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                tab.url = url
+                tab.blockedCount = 0
+                if (activeTab === tab) {
+                    addressInput.setText(if (isInternalStart(url)) "" else url)
+                    updateHeader()
+                }
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                tab.url = url
+                tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) injectCosmeticRules(view)
+                if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
+                if (activeTab === tab) {
+                    addressInput.setText(if (isInternalStart(url)) "" else url)
+                    addressInput.setSelection(addressInput.text.length)
+                    updateHeader()
+                }
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame && activeTab === tab) {
+                    showToast("Không thể tải trang: \${error.description}")
+                }
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                if (activeTab === tab) {
+                    progressBar.progress = newProgress
+                    progressBar.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                }
+            }
+
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tab.title = title
+                    if (activeTab === tab) updateHeader()
+                }
+            }
+        }
+
+        web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            downloadFile(url, userAgent, contentDisposition, mimeType)
+        }
+    }
+
+    private fun guessResourceType(request: WebResourceRequest): AdBlockEngine.ResourceType {
+        val url = request.url.toString().lowercase(Locale.ROOT)
+        val accept = request.requestHeaders.entries.firstOrNull { it.key.equals("accept", true) }?.value.orEmpty()
+        return when {
+            accept.contains("image/", true) -> AdBlockEngine.ResourceType.IMAGE
+            accept.contains("text/css", true) || url.substringBefore('?').endsWith(".css") -> AdBlockEngine.ResourceType.STYLESHEET
+            accept.contains("font/", true) || url.substringBefore('?').let { it.endsWith(".woff") || it.endsWith(".woff2") || it.endsWith(".ttf") } -> AdBlockEngine.ResourceType.FONT
+            url.substringBefore('?').let { it.endsWith(".js") || it.endsWith(".mjs") } -> AdBlockEngine.ResourceType.SCRIPT
+            accept.contains("video/", true) || accept.contains("audio/", true) || url.substringBefore('?').let {
+                it.endsWith(".mp4") || it.endsWith(".m3u8") || it.endsWith(".mp3") || it.endsWith(".webm")
+            } -> AdBlockEngine.ResourceType.MEDIA
+            accept.contains("text/html", true) -> AdBlockEngine.ResourceType.SUBDOCUMENT
+            accept.contains("application/json", true) || accept.contains("text/plain", true) ||
+                accept.contains("*/*", true) -> AdBlockEngine.ResourceType.XHR
+            else -> AdBlockEngine.ResourceType.OTHER
+        }
+    }
+
+    private fun injectCosmeticRules(web: WebView) {
+        val css = """
+            (function(){
+              if (document.getElementById('__nqv_ad_style')) return;
+              const s=document.createElement('style'); s.id='__nqv_ad_style';
+              s.textContent=\`.adsbygoogle,[class~="advertisement"],[class*=" ad-banner"],
+              [id^="ad-container"],[id^="ad-slot"],[class*="sponsored-content"],
+              [data-ad-status],[data-ad-client],iframe[src*="doubleclick.net"],
+              iframe[src*="googlesyndication.com"]{display:none!important;visibility:hidden!important;}
+              \`;
+              (document.head||document.documentElement).appendChild(s);
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(css, null)
+    }
+
+    private fun switchTo(tab: BrowserTab) {
+        activeTab = tab
+        tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
+        addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
+        progressBar.visibility = View.GONE
+        updateHeader()
+    }
+
+    private fun showStartPage(tab: BrowserTab) {
+        tab.url = "https://start.nqv.local/"
+        tab.title = "NQV Browser"
+        tab.blockedCount = 0
+        val html = """
+            <!doctype html><html lang="vi"><head><meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <meta name="color-scheme" content="light"><title>NQV Browser</title>
+            <style>
+            *{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:Arial,sans-serif;color:#eaf6ff;
+            background:radial-gradient(circle at 18% 12%,#1f557c 0,transparent 34%),linear-gradient(145deg,#0b1730,#102b49 58%,#0a1831);
+            display:flex;align-items:center;justify-content:center;padding:26px}
+            .wrap{width:min(560px,100%);text-align:center}.logo{width:76px;height:76px;margin:0 auto 20px;border-radius:25px;
+            display:grid;place-items:center;background:linear-gradient(145deg,#76e5ff,#2a90c3);color:#09213a;font-size:31px;font-weight:800;
+            box-shadow:0 16px 40px #0005}.eyebrow{letter-spacing:3px;font-size:11px;color:#9eddf7;font-weight:700}
+            h1{font-size:34px;margin:9px 0 7px;letter-spacing:-1px}.sub{color:#bad0e2;font-size:14px;margin:0 0 27px}
+            form{display:flex;padding:7px;border:1px solid #ffffff38;border-radius:20px;background:#ffffff18;backdrop-filter:blur(18px);box-shadow:0 12px 36px #0003}
+            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:white;padding:12px 11px;font-size:15px}input::placeholder{color:#b5cadd}
+            button{border:0;border-radius:14px;background:#63d7ff;color:#08213a;padding:0 18px;font-weight:700;font-size:14px}
+            .quick{display:flex;justify-content:center;flex-wrap:wrap;gap:10px;margin-top:20px}.quick a{color:#e4f3ff;text-decoration:none;
+            border:1px solid #ffffff30;border-radius:14px;padding:10px 15px;background:#ffffff12;font-size:13px}
+            footer{margin-top:48px;color:#91abc4;font-size:11px}
+            </style></head><body><main class="wrap"><div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT CỦA BẠN</div>
+            <h1>Chào mừng trở lại</h1><p class="sub">Tìm kiếm nhanh, lướt web gọn nhẹ và riêng tư hơn.</p>
+            <form id="search"><input id="q" autocomplete="off" autofocus placeholder="Bạn muốn tìm điều gì?"><button type="submit">Tìm kiếm</button></form>
+            <nav class="quick"><a href="https://www.youtube.com">YouTube</a><a href="https://www.wikipedia.org">Wikipedia</a>
+            <a href="https://www.google.com">Google</a><a href="https://www.bing.com">Bing</a></nav>
+            <footer>© Nông Quang Vinh · NQV Browser</footer></main>
+            <script>document.getElementById('search').addEventListener('submit',function(e){e.preventDefault();var q=document.getElementById('q').value.trim();if(q){location.href='\${searchBaseUrl()}'+encodeURIComponent(q);}});</script>
+            </body></html>
+        """.trimIndent()
+        tab.webView.loadDataWithBaseURL("https://start.nqv.local/", html, "text/html", "UTF-8", null)
+        if (activeTab === tab) {
+            addressInput.setText("")
+            updateHeader()
+        }
+    }
+
+    private fun searchBaseUrl(): String = when (prefs.getString("search_engine", "Google")) {
+        "Bing" -> "https://www.bing.com/search?q="
+        "DuckDuckGo" -> "https://duckduckgo.com/?q="
+        "Cốc Cốc" -> "https://coccoc.com/search?query="
+        else -> "https://www.google.com/search?q="
+    }
+
+    private fun navigate(input: String) {
+        val value = input.trim()
+        if (value.isEmpty()) {
+            addressInput.clearFocus()
+            return
+        }
+        val target = resolveAddress(value)
+        val tab = activeTab ?: return
+        addressInput.setText(target)
+        addressInput.clearFocus()
+        (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(addressInput.windowToken, 0)
+        tab.webView.loadUrl(target)
+    }
+
+    private fun resolveAddress(value: String): String {
+        if (value.startsWith("http://", true) || value.startsWith("https://", true)) return value
+        if (value.startsWith("about:", true)) return value
+        if (!value.contains(' ') && value.contains('.') && !value.startsWith(".")) return "https://$value"
+        return searchBaseUrl() + URLEncoder.encode(value, "UTF-8")
+    }
+
+    private fun updateHeader() {
+        if (!::blockStatus.isInitialized) return
+        val enabled = prefs.getBoolean("adblock_enabled", true)
+        val count = activeTab?.blockedCount ?: 0
+        blockStatus.text = if (enabled) "Chặn $count" else "Chặn: Tắt"
+        blockStatus.setTextColor(if (enabled) Color.rgb(151, 240, 205) else Color.rgb(255, 203, 137))
+        tabsStatus.text = "▢ \${tabs.size}"
+        privateStatus.text = if (privateMode) "Riêng tư" else "© NQV"
+        privateStatus.setTextColor(if (privateMode) Color.rgb(203, 182, 255) else textSecondary)
+    }
+
+    private fun toggleAdBlock() {
+        val next = !prefs.getBoolean("adblock_enabled", true)
+        prefs.edit().putBoolean("adblock_enabled", next).apply()
+        updateHeader()
+        showToast(if (next) "Đã bật chặn quảng cáo và theo dõi." else "Đã tắt chặn quảng cáo.")
+        activeTab?.webView?.reload()
+    }
+
+    private fun toggleBookmark() {
+        val tab = activeTab ?: return
+        if (privateMode || isInternalStart(tab.url) || !tab.url.startsWith("http")) {
+            showToast(if (privateMode) "Phiên riêng tư không lưu dấu trang." else "Trang này chưa thể lưu dấu trang.")
+            return
+        }
+        val pages = readSavedPages("bookmarks")
+        val existing = pages.indexOfFirst { it.url == tab.url }
+        if (existing >= 0) {
+            pages.removeAt(existing)
+            showToast("Đã bỏ dấu trang.")
+        } else {
+            pages.add(0, SavedPage(tab.title, tab.url))
+            showToast("Đã lưu dấu trang.")
+        }
+        writeSavedPages("bookmarks", pages.take(500))
+        updateHeader()
+    }
+
+    private fun saveHistory(title: String, url: String) {
+        if (url.isBlank() || isInternalStart(url)) return
+        val pages = readSavedPages("history")
+        if (pages.firstOrNull()?.url != url) pages.add(0, SavedPage(title, url))
+        writeSavedPages("history", pages.distinctBy { it.url }.take(300))
+    }
+
+    private fun readSavedPages(key: String): MutableList<SavedPage> {
+        if (privateMode) return mutableListOf()
+        val result = mutableListOf<SavedPage>()
+        val json = runCatching { JSONArray(prefs.getString(key, "[]")) }.getOrNull() ?: return result
+        for (index in 0 until json.length()) {
+            val row = json.optJSONObject(index) ?: continue
+            val url = row.optString("url")
+            if (url.startsWith("http")) result.add(SavedPage(row.optString("title", url), url))
+        }
+        return result
+    }
+
+    private fun writeSavedPages(key: String, pages: List<SavedPage>) {
+        if (privateMode) return
+        val json = JSONArray()
+        pages.forEach { page ->
+            json.put(JSONObject().put("title", page.title).put("url", page.url))
+        }
+        prefs.edit().putString(key, json.toString()).apply()
+    }
+
+    private fun showMoreMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add("Tab mới")
+            menu.add("Tab riêng tư mới")
+            menu.add("Lịch sử duyệt web")
+            menu.add("Dấu trang")
+            menu.add("Tải xuống")
+            menu.add("Cài đặt")
+            menu.add("Giới thiệu")
+            menu.add(if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo")
+            menu.add("Cập nhật danh sách chặn")
+            setOnMenuItemClickListener { item ->
+                when (item.title.toString()) {
+                    "Tab mới" -> createTab()
+                    "Tab riêng tư mới" -> openPrivateMode()
+                    "Lịch sử duyệt web" -> showHistory()
+                    "Dấu trang" -> showBookmarks()
+                    "Tải xuống" -> showDownloads()
+                    "Cài đặt" -> showSettings()
+                    "Giới thiệu" -> showAbout()
+                    "Tắt chặn quảng cáo", "Bật chặn quảng cáo" -> toggleAdBlock()
+                    "Cập nhật danh sách chặn" -> refreshFilters()
+                }
+                true
+            }
+            show()
+        }
+    }
+
+    private fun showTabsDialog() {
+        if (tabs.isEmpty()) return
+        val labels = tabs.mapIndexed { index, tab ->
+            val mode = if (tab.privateMode) "[Riêng tư] " else ""
+            "\${index + 1}. $mode\${tab.title.ifBlank { "Tab mới" }}\n\${tab.url}"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Các tab đang mở (\${tabs.size})")
+            .setItems(labels) { _, which -> switchTo(tabs[which]) }
+            .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
+            .setNeutralButton("Đóng tab hiện tại") { _, _ -> closeActiveTab() }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
+    private fun closeActiveTab() {
+        val current = activeTab ?: return
+        tabs.remove(current)
+        webContainer.removeView(current.webView)
+        current.webView.stopLoading()
+        current.webView.loadUrl("about:blank")
+        current.webView.clearHistory()
+        current.webView.removeAllViews()
+        current.webView.destroy()
+        if (tabs.isEmpty()) createTab() else switchTo(tabs.last())
+    }
+
+    private fun showHistory() {
+        if (privateMode) {
+            showToast("Lịch sử không được lưu trong phiên riêng tư.")
+            return
+        }
+        val pages = readSavedPages("history")
+        if (pages.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Lịch sử").setMessage("Chưa có trang web nào.")
+                .setPositiveButton("Đóng", null).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Lịch sử duyệt web")
+            .setItems(pages.map { "\${it.title}\n\${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
+            .setPositiveButton("Xóa lịch sử") { _, _ ->
+                prefs.edit().remove("history").apply()
+                showToast("Đã xóa lịch sử duyệt web.")
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
+    private fun showBookmarks() {
+        if (privateMode) {
+            showToast("Dấu trang không khả dụng trong phiên riêng tư.")
+            return
+        }
+        val pages = readSavedPages("bookmarks")
+        if (pages.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("Dấu trang").setMessage("Bạn chưa lưu trang nào.")
+                .setPositiveButton("Đóng", null).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Dấu trang")
+            .setItems(pages.map { "\${it.title}\n\${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
+    private fun showDownloads() {
+        AlertDialog.Builder(this)
+            .setTitle("Tệp đã tải")
+            .setMessage("Tệp được lưu trong thư mục Download của thiết bị. Android quản lý tiến trình tải và thông báo.")
+            .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
+                runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
+    private fun showSettings() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        val engineLabel = TextView(this).apply {
+            text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
+            textSize = 11f
+            setTextColor(textSecondary)
+            setTypeface(null, Typeface.BOLD)
+        }
+        panel.addView(engineLabel)
+        val currentEngine = prefs.getString("search_engine", "Google") ?: "Google"
+        val engineButton = actionText("$currentEngine  ·  Thay đổi", false).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(13), 0, dp(13), 0)
+            setOnClickListener { chooseSearchEngine() }
+        }
+        panel.addView(engineButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
+            topMargin = dp(8); bottomMargin = dp(14)
+        })
+
+        val adSwitch = Switch(this).apply {
+            text = "Chặn quảng cáo và theo dõi"
+            setTextColor(textPrimary)
+            textSize = 15f
+            isChecked = prefs.getBoolean("adblock_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                updateHeader()
+                activeTab?.webView?.reload()
+            }
+        }
+        panel.addView(adSwitch, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)))
+        panel.addView(TextView(this).apply {
+            text = "Bộ lọc: \${filterEngine.ruleCount} quy tắc đang nạp\nTự cập nhật tối đa mỗi 24 giờ khi có kết nối."
+            textSize = 12f
+            setTextColor(textSecondary)
+        })
+        panel.addView(actionText("Cập nhật danh sách lọc ngay", false).apply {
+            setOnClickListener { refreshFilters() }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
+            topMargin = dp(10)
+        })
+        panel.addView(TextView(this).apply {
+            text = "Phiên bản 1.0.0\nAndroid 10 trở lên\n© Nông Quang Vinh"
+            textSize = 11f
+            setTextColor(Color.rgb(142, 164, 190))
+            setPadding(0, dp(14), 0, 0)
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Cài đặt NQV Browser")
+            .setView(panel)
+            .setPositiveButton("Xong", null)
+            .show()
+    }
+
+    private fun showAbout() {
+        val message = "Trình duyệt web tiếng Việt, gọn nhẹ và ưu tiên quyền riêng tư.\n\n" +
+            "Phiên bản 1.0.0\n" +
+            "Yêu cầu Android 10 trở lên\n\n" +
+            "© Nông Quang Vinh"
+        AlertDialog.Builder(this)
+            .setTitle("Giới thiệu NQV Browser")
+            .setMessage(message)
+            .setPositiveButton("Đóng", null)
+            .show()
+    }
+
+    private fun chooseSearchEngine() {
+        val engines = arrayOf("Google", "Bing", "DuckDuckGo", "Cốc Cốc")
+        val current = prefs.getString("search_engine", "Google") ?: "Google"
+        val selected = engines.indexOf(current).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Công cụ tìm kiếm")
+            .setSingleChoiceItems(engines, selected) { dialog, which ->
+                prefs.edit().putString("search_engine", engines[which]).apply()
+                dialog.dismiss()
+                showToast("Đã chọn \${engines[which]}.")
+            }
+            .setNegativeButton("Hủy", null)
+            .show()
+    }
+
+    private fun refreshFilters() {
+        showToast("Đang cập nhật danh sách lọc…")
+        FilterUpdater.refresh(this, filterEngine) { result ->
+            showToast(result.message + " Tổng: \${result.rules} quy tắc.")
+            updateHeader()
+            activeTab?.webView?.reload()
+        }
+    }
+
+    private fun openPrivateMode() {
+        if (privateMode) {
+            showToast("Bạn đang ở chế độ riêng tư.")
+            return
+        }
+        startActivity(Intent(this, PrivateActivity::class.java))
+    }
+
+    private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        runCatching {
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                setMimeType(mimeType)
+                addRequestHeader("User-Agent", userAgent)
+                CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }?.let {
+                    addRequestHeader("Cookie", it)
+                }
+                setTitle(URLUtil.guessFileName(url, contentDisposition, mimeType))
+                setDescription("Đang tải bằng NQV Browser")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(false)
+                setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS,
+                    URLUtil.guessFileName(url, contentDisposition, mimeType)
+                )
+            }
+            (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            showToast("Đã thêm tệp vào hàng đợi tải xuống.")
+        }.onFailure {
+            showToast("Không thể tải tệp: \${it.message ?: "lỗi không xác định"}")
+        }
+    }
+
+    private fun navAction(symbol: String, label: String, action: () -> Unit): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            addView(TextView(this@MainActivity).apply {
+                text = symbol
+                textSize = 23f
+                gravity = Gravity.CENTER
+                setTextColor(textPrimary)
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                textSize = 9f
+                gravity = Gravity.CENTER
+                setTextColor(textSecondary)
+            })
+            setOnClickListener { action() }
+        }.also {
+            it.layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f)
+        }
+    }
+
+    private fun pillText(value: String, size: Float): TextView = TextView(this).apply {
+        text = value
+        textSize = size
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        background = glassBackground(18f, false)
+        setPadding(dp(4), 0, dp(4), 0)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun actionText(value: String, emphasized: Boolean): TextView = TextView(this).apply {
+        text = value
+        textSize = 13f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setTextColor(if (emphasized) Color.rgb(6, 31, 50) else textPrimary)
+        background = if (emphasized) GradientDrawable(
+            GradientDrawable.Orientation.LEFT_RIGHT,
+            intArrayOf(Color.rgb(111, 228, 255), Color.rgb(88, 185, 245))
+        ).apply { cornerRadius = dp(16).toFloat() } else glassBackground(15f, false)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        if (brighter) intArrayOf(Color.argb(54, 255, 255, 255), Color.argb(24, 146, 207, 245))
+        else intArrayOf(Color.argb(38, 255, 255, 255), Color.argb(16, 161, 202, 238))
+    ).apply {
+        cornerRadius = dp(radius.toInt()).toFloat()
+        setStroke(dp(1), Color.argb(58, 221, 244, 255))
+    }
+
+    private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
+
+    private fun safeHost(url: String): String = runCatching { Uri.parse(url).host ?: "NQV Browser" }.getOrDefault("NQV Browser")
+
+    private fun showToast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        val web = activeTab?.webView
+        if (web?.canGoBack() == true) web.goBack() else if (privateMode) finish() else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        activeTab = null
+        if (privateMode) {
+            tabs.forEach { tab ->
+                runCatching {
+                    tab.webView.stopLoading()
+                    tab.webView.loadUrl("about:blank")
+                    tab.webView.clearHistory()
+                    tab.webView.clearCache(true)
+                    tab.webView.removeAllViews()
+                    tab.webView.destroy()
+                }
+            }
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            runCatching { CookieManager.getInstance().removeAllCookies(null); CookieManager.getInstance().flush() }
+            Handler(Looper.getMainLooper()).postDelayed({
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 350)
+        } else {
+            tabs.forEach { tab ->
+                runCatching {
+                    tab.webView.stopLoading()
+                    tab.webView.removeAllViews()
+                    tab.webView.destroy()
+                }
+            }
+        }
+        tabs.clear()
+        super.onDestroy()
+    }
+}
