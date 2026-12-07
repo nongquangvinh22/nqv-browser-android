@@ -255,7 +255,7 @@ class AdBlockEngine {
                 '*' -> regex.append(".*")
                 '^' -> regex.append("(?:[^A-Za-z0-9_\\-.%]|$)")
                 else -> {
-                    if (char in "\\\\.[]{}()+-?$|") regex.append('\\')
+                    if (char in "\\.[]{}()+-?$|") regex.append('\\')
                     regex.append(char)
                 }
             }
