@@ -345,7 +345,7 @@ open class MainActivity : android.app.Activity() {
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                 if (request.isForMainFrame && activeTab === tab) {
-                    showToast("Không thể tải trang: \${error.description}")
+                    showToast("Không thể tải trang: ${error.description}")
                 }
             }
         }
@@ -393,11 +393,11 @@ open class MainActivity : android.app.Activity() {
             (function(){
               if (document.getElementById('__nqv_ad_style')) return;
               const s=document.createElement('style'); s.id='__nqv_ad_style';
-              s.textContent=\`.adsbygoogle,[class~="advertisement"],[class*=" ad-banner"],
+              s.textContent=`.adsbygoogle,[class~="advertisement"],[class*=" ad-banner"],
               [id^="ad-container"],[id^="ad-slot"],[class*="sponsored-content"],
               [data-ad-status],[data-ad-client],iframe[src*="doubleclick.net"],
               iframe[src*="googlesyndication.com"]{display:none!important;visibility:hidden!important;}
-              \`;
+              `;
               (document.head||document.documentElement).appendChild(s);
             })();
         """.trimIndent()
@@ -440,7 +440,7 @@ open class MainActivity : android.app.Activity() {
             <nav class="quick"><a href="https://www.youtube.com">YouTube</a><a href="https://www.wikipedia.org">Wikipedia</a>
             <a href="https://www.google.com">Google</a><a href="https://www.bing.com">Bing</a></nav>
             <footer>© Nông Quang Vinh · NQV Browser</footer></main>
-            <script>document.getElementById('search').addEventListener('submit',function(e){e.preventDefault();var q=document.getElementById('q').value.trim();if(q){location.href='\${searchBaseUrl()}'+encodeURIComponent(q);}});</script>
+            <script>document.getElementById('search').addEventListener('submit',function(e){e.preventDefault();var q=document.getElementById('q').value.trim();if(q){location.href='${searchBaseUrl()}'+encodeURIComponent(q);}});</script>
             </body></html>
         """.trimIndent()
         tab.webView.loadDataWithBaseURL("https://start.nqv.local/", html, "text/html", "UTF-8", null)
@@ -485,7 +485,7 @@ open class MainActivity : android.app.Activity() {
         val count = activeTab?.blockedCount ?: 0
         blockStatus.text = if (enabled) "Chặn $count" else "Chặn: Tắt"
         blockStatus.setTextColor(if (enabled) Color.rgb(151, 240, 205) else Color.rgb(255, 203, 137))
-        tabsStatus.text = "▢ \${tabs.size}"
+        tabsStatus.text = "▢ ${tabs.size}"
         privateStatus.text = if (privateMode) "Riêng tư" else "© NQV"
         privateStatus.setTextColor(if (privateMode) Color.rgb(203, 182, 255) else textSecondary)
     }
@@ -578,10 +578,10 @@ open class MainActivity : android.app.Activity() {
         if (tabs.isEmpty()) return
         val labels = tabs.mapIndexed { index, tab ->
             val mode = if (tab.privateMode) "[Riêng tư] " else ""
-            "\${index + 1}. $mode\${tab.title.ifBlank { "Tab mới" }}\n\${tab.url}"
+            "${index + 1}. $mode${tab.title.ifBlank { "Tab mới" }}\n${tab.url}"
         }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("Các tab đang mở (\${tabs.size})")
+            .setTitle("Các tab đang mở (${tabs.size})")
             .setItems(labels) { _, which -> switchTo(tabs[which]) }
             .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
             .setNeutralButton("Đóng tab hiện tại") { _, _ -> closeActiveTab() }
@@ -614,7 +614,7 @@ open class MainActivity : android.app.Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Lịch sử duyệt web")
-            .setItems(pages.map { "\${it.title}\n\${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
+            .setItems(pages.map { "${it.title}\n${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
             .setPositiveButton("Xóa lịch sử") { _, _ ->
                 prefs.edit().remove("history").apply()
                 showToast("Đã xóa lịch sử duyệt web.")
@@ -636,7 +636,7 @@ open class MainActivity : android.app.Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Dấu trang")
-            .setItems(pages.map { "\${it.title}\n\${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
+            .setItems(pages.map { "${it.title}\n${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
             .setNegativeButton("Đóng", null)
             .show()
     }
@@ -687,7 +687,7 @@ open class MainActivity : android.app.Activity() {
         }
         panel.addView(adSwitch, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)))
         panel.addView(TextView(this).apply {
-            text = "Bộ lọc: \${filterEngine.ruleCount} quy tắc đang nạp\nTự cập nhật tối đa mỗi 24 giờ khi có kết nối."
+            text = "Bộ lọc: ${filterEngine.ruleCount} quy tắc đang nạp\nTự cập nhật tối đa mỗi 24 giờ khi có kết nối."
             textSize = 12f
             setTextColor(textSecondary)
         })
@@ -730,7 +730,7 @@ open class MainActivity : android.app.Activity() {
             .setSingleChoiceItems(engines, selected) { dialog, which ->
                 prefs.edit().putString("search_engine", engines[which]).apply()
                 dialog.dismiss()
-                showToast("Đã chọn \${engines[which]}.")
+                showToast("Đã chọn ${engines[which]}.")
             }
             .setNegativeButton("Hủy", null)
             .show()
@@ -739,7 +739,7 @@ open class MainActivity : android.app.Activity() {
     private fun refreshFilters() {
         showToast("Đang cập nhật danh sách lọc…")
         FilterUpdater.refresh(this, filterEngine) { result ->
-            showToast(result.message + " Tổng: \${result.rules} quy tắc.")
+            showToast(result.message + " Tổng: ${result.rules} quy tắc.")
             updateHeader()
             activeTab?.webView?.reload()
         }
@@ -774,7 +774,7 @@ open class MainActivity : android.app.Activity() {
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
             showToast("Đã thêm tệp vào hàng đợi tải xuống.")
         }.onFailure {
-            showToast("Không thể tải tệp: \${it.message ?: "lỗi không xác định"}")
+            showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
         }
     }
 
