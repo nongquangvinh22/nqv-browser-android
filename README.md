@@ -90,10 +90,18 @@ Chế độ riêng tư dùng tiến trình và profile WebView riêng. Tải t�
 
 Mã ứng dụng thuộc dự án NQV Browser. EasyList và EasyPrivacy được tải từ nhà cung cấp tương ứng khi người dùng cập nhật; cần tuân thủ giấy phép/điều khoản của từng danh sách lọc và website nguồn. Dự án không tuyên bố sở hữu các danh sách này.
 
-## Trạng thái xác minh trong gói mã nguồn
+## Trạng thái xác minh GitHub Actions
 
-Các kiểm tra đã thực hiện tại môi trường tạo mã: biên dịch độc lập `AdBlockEngine.kt`, chạy 6 ca kiểm thử logic của engine, kiểm tra cú pháp XML và kiểm tra cú pháp Kotlin ở mức parser. Chưa chạy được Gradle/Android Lint hoặc đóng gói APK trong môi trường này vì không có Android SDK/Gradle và kết nối tải dependency bị chặn. Không xem các mục CI trên là đã xanh cho tới khi workflow thực sự chạy trong repository.
+- **Workflow:** NQV Browser Android CI
+- **Run đã xác minh:** [#2 — thành công](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/47830659764)
+- **Commit:** `c21c24a547492ed38af056c0a4f81e4fe0e7f762`
+- **Kết quả:** `testDebugUnitTest`, `lintDebug`, `assembleDebug`, kiểm tra APK và upload artifact đều thành công.
+- **Artifact:** `NQV-Browser-debug-APK`
+- **APK:** 2,479,735 byte (xấp xỉ 2.36 MiB)
+- **SHA-256 APK:** `01279da1b61244c84985218f70a09d5414aa9f1d793961cdd0fe2c1af75283f5`
+
+Bản trên là APK Debug do GitHub Actions tạo và ký bằng debug key của runner. Artifact được lưu theo thời hạn của GitHub Actions; tải trong run liên kết ở trên.
+
+**Kiểm thử thiết bị:** CI xác nhận compile, unit test, lint và đóng gói. Chưa có kết quả kiểm thử thao tác thực tế trên Vivo X200 Pro; hiệu năng cuộn/tải trang và hành vi riêng tư cần được nghiệm thu thêm trên thiết bị Android thật.
 
 Phân loại third-party hiện dùng quy tắc miền đăng ký cấp hai cùng danh sách ngắn các hậu tố công khai nhiều nhãn thường gặp; chưa tích hợp toàn bộ Public Suffix List. Một số tên miền theo quốc gia có cấu trúc đặc biệt có thể cần bổ sung hậu tố để phân loại chính xác hơn.
-
-The third-party comparison uses a compact common-suffix approximation rather than embedding the full Public Suffix List. This keeps the initial build dependency-light; unusual country suffixes should be added to tests and the suffix set before broad release.
