@@ -1,56 +1,26 @@
-# Báo cáo kiểm tra NQV Browser 1.1.0
+# Báo cáo kiểm tra NQV Browser 1.2.0
 
-Ngày xác minh: 08/12/2026
+Ngày cập nhật: 08/12/2026
 
-## GitHub Actions
+## Thay đổi trong source
 
-- Repository: https://github.com/nongquangvinh22/nqv-browser-android
-- Workflow: NQV Browser Android CI
-- Run #31: https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48046112324
-- Commit đã build: 4c33ffbf47e9561a3fd5a9c4552affe7ee3b61f7
-- Kết luận run: **SUCCESS**
+- Giao diện chuyển sang nền sáng trung tính, thanh địa chỉ trắng, nút màu xanh dương và status/navigation bar sáng.
+- Nhãn trên thanh đầu hiển thị **Thường** hoặc **Ẩn danh**; chạm nhãn để chuyển profile.
+- Menu thường có **Mở cửa sổ ẩn danh**; menu ẩn danh có **Tab ẩn danh mới**, **Chuyển sang tab thường** và **Đóng phiên ẩn danh**.
+- Activity thường và ẩn danh giữ profile WebView ở hai tiến trình riêng; chuyển profile dùng REORDER_TO_FRONT để giữ phiên đang tồn tại.
+- Phiên ẩn danh không ghi lịch sử và không gọi CookieManager.flush; khi đóng phiên, app xóa WebStorage, cookie và cache.
+- NQVBApplication xóa data directory riêng tư khi tiến trình :private khởi động mới để dọn dữ liệu còn sót nếu tiến trình cũ bị hệ thống kết thúc.
 
-Các bước CI đều thành công:
-1. Checkout.
-2. JDK 17.
-3. Android SDK + Platform 35 + Build Tools 35.0.0.
-4. Gradle 8.9.
-5. clean testDebugUnitTest lintDebug assembleDebug.
-6. Kiểm tra APK không rỗng.
-7. Upload artifact APK.
-8. Upload báo cáo unit test/Lint.
+## Kiểm thử CI
 
-## APK
+Kết quả GitHub Actions 1.2.0 sẽ được điền sau khi workflow phát hành hoàn tất.
 
-- Artifact: NQV-Browser-debug-APK
-- File: app-debug.apk
-- Kích thước: **2,517,253 byte** (xấp xỉ 2.40 MiB)
-- SHA-256: `ea4915aa412dec62b6b64dae25bfc5d6dc32dbbf4289ea7d8b2ac4b9db91d78f`
-- Package: `vn.nongquangvinh.nqvbrowser`
-- Version: 1.1.0 (versionCode 2)
-- Min SDK: 29 (Android 10)
+## Lưu ý kiểm thử thiết bị
 
-APK được lấy từ artifact run #31, giải nén kiểm tra không lỗi và được nhận dạng là Android package có APK Signing Block. Đây là Debug build ký bằng debug key của GitHub runner, không phải Release ký bằng khóa phát hành cá nhân.
+Chưa xác minh thao tác trực tiếp trên Vivo X200 Pro. Cần kiểm tra chuyển đổi qua lại giữa profile, đăng nhập trong ẩn danh, đóng phiên rồi mở lại, và xác nhận cookie/lịch sử không đi sang profile thường.
 
-## Tính năng mới đã có trong source build
-
-- Tab grid/search/close/switch.
-- History row có maxLines/ellipsize và timestamp.
-- HTML audio/video monitor + mediaPlayback foreground service.
-- Block request journal theo tab, tối đa 500 record.
-- Bookmark SQLite dùng chung giữa process thường/riêng tư.
-- WebView cookie + third-party cookie và flush.
-- DownloadManager gửi cookie/Referer/User-Agent.
-- Tự ẩn toolbar khi mở website, overlay hiện lại.
-- NQV icon vector mới.
-- Giữ `© Nông Quang Vinh` ở màn hình chính, trang bắt đầu và About.
-
-## Chưa xác minh trên thiết bị thật
-
-Chưa có kiểm thử 1.1.0 trực tiếp trên Vivo X200 Pro. Cần xác nhận: YouTube phát khi chuyển app/tắt màn hình; website giữ đăng nhập sau khi đóng/mở; download link yêu cầu cookie; thao tác grid/history; nhật ký block; private bookmarks và fullscreen.
-
-Foreground service loại mediaPlayback giúp giữ tiến trình nhưng không thể ép website tiếp tục phát nếu website chủ động dừng khi trang bị ẩn hoặc nội dung DRM/iframe có chính sách riêng. Các hạn chế này được ghi rõ trong README và hướng dẫn.
+Dấu trang vẫn được lưu dùng chung khi người dùng chủ động chọn lưu; đây là hành vi đã được thiết kế ở 1.1.0 và không được xem là lịch sử duyệt.
 
 ## Bản quyền
 
-Mã nguồn duy trì **© Nông Quang Vinh** ở chân giao diện chính, trang bắt đầu và Menu → Giới thiệu.
+Mã nguồn duy trì **© Nông Quang Vinh** ở màn hình chính, trang bắt đầu và Menu → Giới thiệu.
