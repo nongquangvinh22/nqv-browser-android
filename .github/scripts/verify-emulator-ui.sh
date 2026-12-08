@@ -78,16 +78,31 @@ def ui_tree():
 def locate(needle, attempts=8):
     for _ in range(attempts):
         root = ui_tree()
+        candidates = []
         for node in root.iter("node"):
-            haystack = " ".join(
-                node.attrib.get(k, "") for k in ("content-desc", "text")
-            )
-            if needle.casefold() in haystack.casefold():
-                values = [int(v) for v in re.findall(
-                    r"-?\d+", node.attrib.get("bounds", "")
-                )]
-                if len(values) == 4:
-                    return (values[0] + values[2]) // 2, (values[1] + values[3]) // 2
+            parts = [
+                node.attrib.get("content-desc", "").strip(),
+                node.attrib.get("text", "").strip(),
+            ]
+            haystack = " ".join(part for part in parts if part)
+            if needle.casefold() not in haystack.casefold():
+                continue
+            values = [int(v) for v in re.findall(
+                r"-?\\d+", node.attrib.get("bounds", "")
+            )]
+            if len(values) != 4:
+                continue
+            x1, y1, x2, y2 = values
+            if x2 <= x1 or y2 <= y1:
+                continue
+            exact = any(part.casefold() == needle.casefold() for part in parts)
+            area = (x2 - x1) * (y2 - y1)
+            # Prefer an exact, small accessibility leaf instead of a parent
+            # WebView/container node whose aggregate text contains the phrase.
+            candidates.append((not exact, len(haystack), area, x1, y1, x2, y2))
+        if candidates:
+            _, _, _, x1, y1, x2, y2 = min(candidates)
+            return (x1 + x2) // 2, (y1 + y2) // 2
         time.sleep(0.6)
     raise RuntimeError("UI element not found: " + needle)
 
