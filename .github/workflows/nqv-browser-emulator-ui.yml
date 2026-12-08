@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nqv-browser-${{ github.ref }}
+  group: nqv-browser-emulator-ui-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
