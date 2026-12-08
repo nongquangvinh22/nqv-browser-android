@@ -99,12 +99,6 @@ class MediaPlaybackService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val stop = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, MediaPlaybackService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
         val builder = Notification.Builder(this, CHANNEL_ID)
         return builder
             .setSmallIcon(R.drawable.ic_nqv_notification)
@@ -116,7 +110,6 @@ class MediaPlaybackService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
-            .addAction(android.R.drawable.ic_media_pause, "Dừng dịch vụ", stop)
             .build()
     }
 
