@@ -88,7 +88,7 @@ def locate(needle, attempts=8):
             if needle.casefold() not in haystack.casefold():
                 continue
             values = [int(v) for v in re.findall(
-                r"-?\\d+", node.attrib.get("bounds", "")
+                r"-?\d+", node.attrib.get("bounds", "")
             )]
             if len(values) != 4:
                 continue
