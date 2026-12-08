@@ -288,6 +288,7 @@ open class MainActivity : android.app.Activity() {
             ))
         }
         progressBar.bringToFront()
+        fullscreenButton.bringToFront()
         configureWebView(tab)
         switchTo(tab)
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
@@ -456,6 +457,7 @@ open class MainActivity : android.app.Activity() {
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
+        fullscreenButton.bringToFront()
         setBrowserFullscreen(!isInternalStart(tab.url))
         startMediaMonitor(tab)
         updateHeader()
@@ -820,6 +822,7 @@ open class MainActivity : android.app.Activity() {
         scroll.addView(list, ScrollView.LayoutParams(
             ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT
         ))
+        lateinit var dialog: AlertDialog
         if (pages.isEmpty()) {
             list.addView(TextView(this).apply {
                 text = if (allowRemove) "Bạn chưa lưu dấu trang nào." else "Chưa có trang web nào trong lịch sử."
@@ -836,7 +839,10 @@ open class MainActivity : android.app.Activity() {
                     setPadding(dp(13), dp(10), dp(13), dp(10))
                     isClickable = true
                     isFocusable = true
-                    setOnClickListener { navigate(page.url) }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        navigate(page.url)
+                    }
                 }
                 val pageTitle = TextView(this).apply {
                     text = page.title.ifBlank { safeHost(page.url) }
@@ -869,6 +875,7 @@ open class MainActivity : android.app.Activity() {
                     card.addView(actionText("Bỏ dấu trang", false).apply {
                         setOnClickListener {
                             BookmarkStore.remove(this@MainActivity, page.url)
+                            dialog.dismiss()
                             showBookmarks()
                         }
                     }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)).apply {
@@ -893,7 +900,8 @@ open class MainActivity : android.app.Activity() {
                 showToast("Đã xóa lịch sử duyệt web.")
             }
         }
-        builder.show()
+        dialog = builder.create()
+        dialog.show()
     }
 
     private fun showDownloads() {
