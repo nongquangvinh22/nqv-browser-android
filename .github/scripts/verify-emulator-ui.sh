@@ -386,8 +386,10 @@ dismiss_dialog()
 # (7) A same-origin attachment must reach WebView DownloadListener; the debug-only
 # route is mapped to the immutable HTTPS fixture file by downloadFile(), and the
 # Android DownloadManager must save the actual response into the public Downloads folder.
+# The regular profile cookie was intentionally persisted above, so this later navigation
+# must show COOKIE_PRESENT rather than expecting a fresh cookie jar.
 enter_url(FIXTURE_URL)
-assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="13-download-page.png")
+assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="13-download-page.png")
 tap("Tải xuống tệp thử nghiệm")
 time.sleep(2)
 capture("13-download-after-tap.png")
