@@ -80,7 +80,7 @@ jobs:
                         haystack = " ".join(node.attrib.get(k, "") for k in attr_names)
                         if needle.casefold() in haystack.casefold():
                             bounds = node.attrib.get("bounds", "")
-                            values = [int(v) for v in __import__("re").findall(r"-?\\d+", bounds)]
+                            values = [int(v) for v in __import__("re").findall(r"-?\d+", bounds)]
                             if len(values) == 4:
                                 x = (values[0] + values[2]) // 2
                                 y = (values[1] + values[3]) // 2
