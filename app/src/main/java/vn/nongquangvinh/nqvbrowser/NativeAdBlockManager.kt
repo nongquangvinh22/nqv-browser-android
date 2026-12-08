@@ -19,7 +19,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
-/** Brave adblock-rust JNI engine. Optional GPL-3.0 scriptlet resources are not packaged or loaded. */
+/** Brave adblock-rust JNI engine, including the wrapper's full cosmetic/scriptlet/redirect resources. */
 object NativeAdBlockManager {
     private const val TAG = "NQV-AdblockRust"
     private const val PREFS = "nqv_browser"
@@ -36,6 +36,28 @@ object NativeAdBlockManager {
         Source("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
         Source("adguard-tracking", "AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt", false),
         Source("adguard-mobile", "AdGuard Mobile Ads", "https://filters.adtidy.org/extension/chromium/filters/11.txt", false)
+    )
+
+    // A minimal built-in network list remains active before the online subscriptions
+    // have been downloaded for the first time.
+    private val builtInRules = listOf(
+        "||doubleclick.net^",
+        "||googlesyndication.com^",
+        "||googleadservices.com^",
+        "||adservice.google.com^",
+        "||googletagservices.com^",
+        "||adnxs.com^",
+        "||taboola.com^",
+        "||outbrain.com^",
+        "||criteo.com^",
+        "||pubmatic.com^",
+        "||rubiconproject.com^",
+        "||openx.net^",
+        "||amazon-adsystem.com^",
+        "||scorecardresearch.com^",
+        "||quantserve.com^",
+        "||adform.net^",
+        "||ads-twitter.com^"
     )
 
     private val lock = Any()
@@ -55,12 +77,13 @@ object NativeAdBlockManager {
             runCatching {
                 val created = AdblockEngine.create()
                 val cached = readCachedLists(context.applicationContext)
-                val listsLoaded = created.loadFilterList(cached)
+                val initialRules = (builtInRules + cached).joinToString("\n")
+                val listsLoaded = created.loadFilterList(initialRules)
                 check(loadBundledResources(context.applicationContext, created)) {
                     "Không nạp được tài nguyên cosmetic/scriptlet của adblock-rust."
                 }
-                if (cached.isNotBlank() && listsLoaded) {
-                    cachedRuleCount = countRules(cached)
+                if (listsLoaded) {
+                    cachedRuleCount = countRules(initialRules)
                     loadedListCount = listOfCachedLists(context.applicationContext).size
                     ready = true
                 }
@@ -226,7 +249,8 @@ object NativeAdBlockManager {
         }
 
         if (sources.filter { it.required }.any { it.id !in combinedById }) return false
-        val combined = combinedById.values.joinToString("\n\n")
+        val downloadedRules = combinedById.values.joinToString("\n\n")
+        val combined = (builtInRules + downloadedRules).joinToString("\n")
         val next = runCatching { AdblockEngine.create() }.getOrElse {
             Log.e(TAG, "Không tạo được engine adblock-rust", it)
             return false
