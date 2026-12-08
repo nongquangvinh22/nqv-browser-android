@@ -13,7 +13,22 @@ Ngày cập nhật: 08/12/2026
 
 ## Kiểm thử CI
 
-Kết quả GitHub Actions 1.2.0 sẽ được điền sau khi workflow phát hành hoàn tất.
+- **GitHub Actions run #42:** https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48048783554
+- **Commit:** 556c60d2db8f5c9d9d1b01617d3569f389430df4
+- **Kết luận:** **SUCCESS**
+- **Các bước:** testDebugUnitTest, lintDebug, assembleDebug, kiểm tra APK và upload artifact đều thành công.
+
+## APK 1.2.0
+
+- Artifact: NQV-Browser-debug-APK
+- File: app-debug.apk
+- Kích thước: **2,520,537 byte** (xấp xỉ 2.40 MiB)
+- SHA-256: `2cbe3a83ed5b7bc47de1853a90f0fece25b0b2f47dc3f50dce64072781963944`
+- Package: `vn.nongquangvinh.nqvbrowser`
+- Version: 1.2.0 (versionCode 3)
+- Min SDK: 29 (Android 10)
+
+APK được lấy từ artifact run #42, giải nén không lỗi và được nhận dạng là Android APK có APK Signing Block. Đây là Debug build ký bằng debug key của GitHub runner.
 
 ## Lưu ý kiểm thử thiết bị
 
