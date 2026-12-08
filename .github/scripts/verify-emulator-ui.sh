@@ -681,15 +681,30 @@ capture("13-download-manager.png")
 dismiss_dialog()
 
 # (9) Scroll down hides the browser chrome; touching the page brings it back.
+# The WebView occupies the central content region (roughly y=300..1600 on this
+# 1080x2400 emulator). Starting at y=2050 hits the bottom navigation bar, not
+# the page, so the old gesture never generated a WebView scroll callback.
 enter_url(FIXTURE_URL)
-adb("shell", "input", "swipe", "540", "2050", "540", "420", "650")
+adb("logcat", "-c")
+adb("shell", "input", "swipe", "540", "1450", "540", "520", "700")
 time.sleep(2)
+fullscreen_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+(out / "14-fullscreen-scroll-log.txt").write_text(fullscreen_log, encoding="utf-8")
+if "SCROLL_DOWN" not in fullscreen_log or "CHROME_HIDDEN" not in fullscreen_log:
+    raise AssertionError(
+        "WebView did not emit a downward scroll + chrome-hide transition. Log: " +
+        fullscreen_log[-2500:]
+    )
 fullscreen_text = ui_text()
 if "Menu" in fullscreen_text or "Quay lại" in fullscreen_text:
     raise AssertionError("Browser chrome did not hide when scrolling down")
 capture("14-fullscreen-hidden.png")
 adb("shell", "input", "tap", "540", "1000")
 time.sleep(1)
+restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+(out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
+if "TOUCH_REVEAL" not in restored_log or "CHROME_SHOWN" not in restored_log:
+    raise AssertionError("Touching the page did not restore browser chrome: " + restored_log[-2500:])
 require_text("Menu")
 capture("15-fullscreen-restored.png")
 
