@@ -1427,9 +1427,10 @@ open class MainActivity : android.app.Activity() {
 
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
+                "Engine adblock-rust · MPL-2.0\nTài nguyên scriptlet/redirect · GPL-3.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
                 "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
+                    "Tài nguyên cosmetic/scriptlet/redirect · GPL-3.0\n" +
                     "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
