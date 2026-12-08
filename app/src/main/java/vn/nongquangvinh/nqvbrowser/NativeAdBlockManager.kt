@@ -24,9 +24,11 @@ object NativeAdBlockManager {
     private val sources = listOf(
         Source("EasyList", "https://easylist.to/easylist/easylist.txt"),
         Source("EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt"),
-        Source("uBlock Origin", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"),
+        Source("uBlock Origin · Filters", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"),
+        Source("uBlock Origin · Privacy", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt"),
         Source("AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt"),
-        Source("AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt")
+        Source("AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt"),
+        Source("AdGuard Mobile Ads", "https://filters.adtidy.org/extension/chromium/filters/11.txt")
     )
 
     private val initialized = AtomicBoolean(false)
@@ -107,6 +109,20 @@ object NativeAdBlockManager {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
         callback("Đã đưa ${sources.size} danh sách lọc vào hàng đợi cập nhật. Các quy tắc đã lưu vẫn dùng được khi ngoại tuyến.")
+    }
+
+    /**
+     * Called by the daily WorkManager task. The library downloads and installs the
+     * subscriptions itself; its last installed filter data remains on disk for offline use.
+     */
+    fun refreshFromWorker(context: Context): Boolean {
+        val filter = getOrNull(context) ?: return false
+        return runCatching {
+            downloadAll(filter)
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
+            true
+        }.getOrDefault(false)
     }
 
     private fun downloadAll(filter: AdFilter) {
