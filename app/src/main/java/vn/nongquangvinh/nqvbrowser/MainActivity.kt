@@ -728,7 +728,7 @@ open class MainActivity : android.app.Activity() {
             """.trimIndent()
             web.evaluateJavascript(syntheticAd, null)
             Handler(Looper.getMainLooper()).postDelayed({
-                if (!web.isDestroyed) {
+                if (!isFinishing && !isDestroyed) {
                     web.evaluateJavascript(
                         "window.__nqvYoutubeAdTestResult === true ? 'PASS' : 'FAIL'"
                     ) { result ->
