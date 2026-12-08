@@ -966,7 +966,7 @@ open class MainActivity : android.app.Activity() {
 
     private fun showAbout() {
         val message = "Trình duyệt web tiếng Việt, gọn nhẹ và ưu tiên quyền riêng tư.\n\n" +
-            "Phiên bản 1.0.0\n" +
+            "Phiên bản 1.1.0\n" +
             "Yêu cầu Android 10 trở lên\n\n" +
             "© Nông Quang Vinh"
         AlertDialog.Builder(this)
@@ -1034,11 +1034,11 @@ open class MainActivity : android.app.Activity() {
                 setAllowedOverRoaming(false)
                 setDestinationInExternalPublicDir(
                     Environment.DIRECTORY_DOWNLOADS,
-                    "NQV Browser/${System.currentTimeMillis()}-$fileName"
+                    "NQV-${System.currentTimeMillis()}-$fileName"
                 )
             }
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            showToast("Đã thêm tệp vào thư mục Download/NQV Browser.")
+            showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
             showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
         }
