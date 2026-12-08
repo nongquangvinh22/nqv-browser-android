@@ -379,10 +379,10 @@ capture("09-cookie-persisted.png")
 pre_log_ui = ui_text()
 adblock_diagnostics = adb("logcat", "-d", "-s", "NQV-AdblockRust:I", "NQV-AdblockRust:W", "NQV-AdblockRust:E", check=False)
 (out / "10-adblock-rust-diagnostics.txt").write_text(adblock_diagnostics, encoding="utf-8")
-if re.search(r"Đã chặn\\s+0\\s+QC", pre_log_ui):
+if re.search(r"Đã chặn\s+0\s+QC", pre_log_ui):
     raise AssertionError(
         "No ad request was blocked on the fresh fixture navigation: " + pre_log_ui[-1500:] +
-        "\\n--- adblock-rust diagnostics ---\\n" + adblock_diagnostics[-5000:]
+        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-5000:]
     )
 tap("Đã chặn")
 blocked_text = require_text("doubleclick.net", attempts=5)
