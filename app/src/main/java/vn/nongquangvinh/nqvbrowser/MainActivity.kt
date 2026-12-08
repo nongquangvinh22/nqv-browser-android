@@ -1681,9 +1681,12 @@ open class MainActivity : android.app.Activity() {
                     ) { result ->
                         if (isFinishing || isDestroyed) return@evaluateJavascript
                         if (result == "true") {
+                            val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
                             MediaPlaybackService.setActiveWebView(candidate.webView)
-                            MediaPlaybackService.start(this@MainActivity, candidate.title, candidate.url)
+                            if (isNewPlaybackOwner) {
+                                MediaPlaybackService.start(this@MainActivity, candidate.title, candidate.url)
+                            }
                             mediaServiceActive = true
                         } else if (mediaPlaybackTab === candidate) {
                             mediaPlaybackTab = null
