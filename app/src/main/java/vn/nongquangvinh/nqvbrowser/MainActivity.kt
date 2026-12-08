@@ -1919,14 +1919,21 @@ open class MainActivity : android.app.Activity() {
                         "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
                     ) { result ->
                         if (isFinishing || isDestroyed) return@evaluateJavascript
+                        android.util.Log.d(
+                            "NQV-MediaPlayback",
+                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${prefs.getBoolean("background_playback_enabled", false)}"
+                        )
                         if (result == "true") {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner) {
-                                MediaPlaybackService.start(this@MainActivity, candidate.title, candidate.url)
+                                mediaServiceActive = MediaPlaybackService.start(
+                                    this@MainActivity, candidate.title, candidate.url
+                                )
+                            } else {
+                                mediaServiceActive = true
                             }
-                            mediaServiceActive = true
                         } else if (mediaPlaybackTab === candidate) {
                             mediaPlaybackTab = null
                         }
