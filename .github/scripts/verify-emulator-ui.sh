@@ -557,9 +557,30 @@ dismiss_dialog()
 fixture_html = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
 if 'id="download-link"' not in fixture_html or 'href="/download-test.txt"' not in fixture_html:
     raise AssertionError("Download fixture anchor is missing or no longer targets /download-test.txt")
-# Remove only a prior copy of this uniquely named QA payload so a stale file
-# can never satisfy the completion assertion.
-adb("shell", "sh", "-c", "rm -f /sdcard/Download/*nqv-browser-download-test*")
+# Remove only prior copies of this uniquely named QA payload. Do not invoke
+# `sh -c` with an unquoted command: adb shell joins argv into a remote shell
+# command, which can shift `-f` into $0 and execute only `rm`. Instead list
+# the directory first (it may not exist on a fresh emulator), then remove
+# each exact filename as a direct adb shell command. Cleanup is best-effort;
+# the fresh-file + exact-payload assertion below remains mandatory.
+cleanup_listing = adb("shell", "ls", "-1", "/sdcard/Download", check=False)
+cleanup_report = ["Download directory before cleanup:", cleanup_listing or "<missing or empty>"]
+for stale_name in cleanup_listing.splitlines():
+    stale_name = stale_name.strip()
+    if "nqv-browser-download-test" not in stale_name.lower():
+        continue
+    if "/" in stale_name or stale_name in (".", ".."):
+        cleanup_report.append("Skipped unexpected filename: " + repr(stale_name))
+        continue
+    cleanup_result = adb(
+        "shell", "rm", "-f", "/sdcard/Download/" + stale_name, check=False
+    )
+    cleanup_report.append("rm -f " + stale_name + " => " + (cleanup_result.strip() or "exit 0"))
+cleanup_after = adb("shell", "ls", "-1", "/sdcard/Download", check=False)
+cleanup_report.extend(["Download directory after cleanup:", cleanup_after or "<missing or empty>"])
+(out / "13-download-cleanup.txt").write_text(
+    "\n".join(cleanup_report) + "\n", encoding="utf-8"
+)
 enter_url("https://nqv-fixture.test/download-test.txt")
 time.sleep(2)
 capture("13-download-direct-navigation.png")
