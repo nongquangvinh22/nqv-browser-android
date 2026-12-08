@@ -658,8 +658,8 @@ open class MainActivity : android.app.Activity() {
             alignmentMode = GridLayout.ALIGN_MARGINS
             setPadding(0, dp(8), 0, dp(8))
         }
-        scroll.addView(grid, ScrollView.LayoutParams(
-            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT
+        scroll.addView(grid, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
         panel.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
@@ -819,8 +819,8 @@ open class MainActivity : android.app.Activity() {
         }
         val scroll = ScrollView(this)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(list, ScrollView.LayoutParams(
-            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT
+        scroll.addView(list, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
         lateinit var dialog: AlertDialog
         if (pages.isEmpty()) {
