@@ -64,6 +64,7 @@ open class MainActivity : android.app.Activity() {
     private val chromeViews = mutableListOf<View>()
     private var mediaMonitor: Runnable? = null
     private var mediaServiceActive = false
+    private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
 
     private lateinit var root: LinearLayout
@@ -543,25 +544,91 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun injectCosmeticRules(web: WebView) {
-        val css = """
+    private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
+        val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        if (!host.endsWith("youtube.com") || !prefs.getBoolean("youtube_ad_skip_enabled", true)) return
+
+        val script = """
             (function(){
-              if (document.getElementById('__nqv_ad_style')) return;
-              const s=document.createElement('style'); s.id='__nqv_ad_style';
-              s.textContent=`.adsbygoogle,[class~="advertisement"],[class*=" ad-banner"],
-              [id^="ad-container"],[id^="ad-slot"],[class*="sponsored-content"],
-              [data-ad-status],[data-ad-client],iframe[src*="doubleclick.net"],
-              iframe[src*="googlesyndication.com"]{display:none!important;visibility:hidden!important;}
-              `;
-              (document.head||document.documentElement).appendChild(s);
+              try {
+                if (window.__nqvYoutubeAdAssistantStarted) return;
+                window.__nqvYoutubeAdAssistantStarted = true;
+                var previousAd = false;
+                var originalMuted = null;
+                var originalRate = 1;
+                var lastSeekAt = 0;
+
+                var css = document.getElementById('__nqv_youtube_ad_overlays');
+                if (!css) {
+                  css = document.createElement('style');
+                  css.id = '__nqv_youtube_ad_overlays';
+                  css.textContent = [
+                    '.video-ads',
+                    '.ytp-ad-overlay-container',
+                    '.ytp-ad-message-container',
+                    '.ytp-ad-player-overlay',
+                    '.ytp-ad-overlay-slot',
+                    'ytm-promoted-sparkles-web-renderer',
+                    'ytd-promoted-video-renderer',
+                    'ytd-banner-promo-renderer-background',
+                    'ytd-action-companion-ad-renderer',
+                    'ytd-in-feed-ad-layout-renderer',
+                    'ytm-promoted-video-renderer'
+                  ].join(',') + '{display:none!important;visibility:hidden!important;}';
+                  (document.head || document.documentElement).appendChild(css);
+                }
+
+                setInterval(function(){
+                  try {
+                    var player = document.querySelector('.html5-video-player');
+                    var video = document.querySelector('video');
+                    var adShowing = !!(player &&
+                      (player.classList.contains('ad-showing') ||
+                       player.classList.contains('ad-interrupting')));
+
+                    if (adShowing && video) {
+                      if (!previousAd) {
+                        originalMuted = video.muted;
+                        originalRate = video.playbackRate || 1;
+                      }
+                      video.muted = true;
+                      try { video.playbackRate = 16; } catch(e) {}
+                      var now = Date.now();
+                      if (isFinite(video.duration) && video.duration > 0 &&
+                          now - lastSeekAt > 900) {
+                        try {
+                          video.currentTime = Math.max(video.currentTime, video.duration - 0.2);
+                          lastSeekAt = now;
+                        } catch(e) {}
+                      }
+                    } else if (previousAd && video) {
+                      try { video.playbackRate = originalRate; } catch(e) {}
+                      if (originalMuted !== null) video.muted = originalMuted;
+                      originalMuted = null;
+                    }
+
+                    previousAd = adShowing;
+                    var buttons = document.querySelectorAll(
+                      '.ytp-ad-skip-button,.ytp-ad-skip-button-modern,' +
+                      '.ytp-skip-ad-button,.ytp-ad-skip-button-slot'
+                    );
+                    for (var i = 0; i < buttons.length; i++) {
+                      var button = buttons[i];
+                      if (button && !button.disabled && button.getClientRects().length) {
+                        button.click();
+                      }
+                    }
+                  } catch(e) {}
+                }, 350);
+              } catch(e) {}
             })();
         """.trimIndent()
-        web.evaluateJavascript(css, null)
+        web.evaluateJavascript(script, null)
     }
 
-    private fun switchTo(tab: BrowserTab) {
+    private fun switchTo(tab: BrowserTab) {    private fun switchTo(tab: BrowserTab) {
         activeTab = tab
-        if (!privateMode) MediaPlaybackService.setActiveWebView(tab.webView)
+        if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
@@ -1230,6 +1297,22 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(62)
         ))
 
+        val youtubeSkipSwitch = Switch(this).apply {
+            text = "Tự bỏ qua quảng cáo video YouTube"
+            setTextColor(textPrimary)
+            textSize = 14f
+            minHeight = dp(52)
+            isChecked = prefs.getBoolean("youtube_ad_skip_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("youtube_ad_skip_enabled", checked).apply()
+                activeTab?.let { injectYouTubeAdAssistant(it.webView, it.url) }
+                showToast(if (checked) "Đã bật hỗ trợ bỏ qua quảng cáo YouTube." else "Đã tắt hỗ trợ bỏ qua quảng cáo YouTube.")
+            }
+        }
+        panel.addView(youtubeSkipSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
+        ))
+
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
                 "Bộ lọc dự phòng: ${filterEngine.ruleCount} quy tắc."
@@ -1548,30 +1631,50 @@ open class MainActivity : android.app.Activity() {
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
         val monitor = object : Runnable {
             override fun run() {
-                if (isFinishing || isDestroyed || activeTab !== tab) return
+                if (isFinishing || isDestroyed || activeTab == null) return
 
                 val backgroundEnabled = prefs.getBoolean("background_playback_enabled", false)
-                if (privateMode || !backgroundEnabled || !tab.url.startsWith("http")) {
+                if (privateMode || !backgroundEnabled) {
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
-                    mediaHandler.postDelayed(this, 1400L)
+                    mediaPlaybackTab = null
+                    mediaHandler.postDelayed(this, 1500L)
                     return
                 }
 
-                MediaPlaybackService.setActiveWebView(tab.webView)
-                tab.webView.evaluateJavascript(
-                    "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
-                ) { result ->
-                    if (activeTab !== tab || isFinishing || isDestroyed) return@evaluateJavascript
-                    if (result == "true") {
-                        MediaPlaybackService.start(this@MainActivity, tab.title, tab.url)
-                        mediaServiceActive = true
-                    } else if (mediaServiceActive) {
-                        MediaPlaybackService.stop(this@MainActivity)
-                        mediaServiceActive = false
+                // Keep checking the tab that owns the playing media even after the user
+                // switches to another tab. Also inspect the current tab for new playback.
+                val candidates = listOfNotNull(mediaPlaybackTab, activeTab)
+                    .distinct()
+                    .filter { it.url.startsWith("http") }
+                    .take(2)
+
+                fun inspect(index: Int) {
+                    if (index >= candidates.size || isFinishing || isDestroyed) {
+                        mediaHandler.postDelayed(this, 900L)
+                        return
                     }
-                    mediaHandler.postDelayed(this, 900L)
+                    val candidate = candidates[index]
+                    candidate.webView.evaluateJavascript(
+                        "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
+                    ) { result ->
+                        if (isFinishing || isDestroyed) return@evaluateJavascript
+                        if (result == "true") {
+                            mediaPlaybackTab = candidate
+                            MediaPlaybackService.setActiveWebView(candidate.webView)
+                            MediaPlaybackService.start(this@MainActivity, candidate.title, candidate.url)
+                            mediaServiceActive = true
+                        } else if (mediaPlaybackTab === candidate) {
+                            mediaPlaybackTab = null
+                            if (candidates.size == 1 || index == candidates.lastIndex) {
+                                MediaPlaybackService.stop(this@MainActivity)
+                                mediaServiceActive = false
+                            }
+                        }
+                        inspect(index + 1)
+                    }
                 }
+                inspect(0)
             }
         }
         mediaMonitor = monitor
