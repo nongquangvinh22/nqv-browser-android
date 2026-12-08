@@ -596,13 +596,26 @@ download_name = next(
     if "nqv-browser-download-test" in line.lower() and line.split()
 )
 download_path = "/sdcard/Download/" + download_name
-adb("pull", download_path, "/tmp/nqv-browser-downloaded-file.txt")
-downloaded_bytes = Path("/tmp/nqv-browser-downloaded-file.txt").read_bytes()
-downloaded_content = downloaded_bytes.decode("utf-8")
 expected_payload = "NQV Browser 1.3.0 DownloadManager acceptance fixture"
+downloaded_bytes = b""
+downloaded_content = ""
+# DownloadManager may create the public destination before the transfer is
+# complete. Poll the actual bytes until the full expected payload is present.
+for _ in range(60):
+    subprocess.run(
+        ["adb", "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    local_download = Path("/tmp/nqv-browser-downloaded-file.txt")
+    if local_download.exists():
+        downloaded_bytes = local_download.read_bytes()
+        downloaded_content = downloaded_bytes.decode("utf-8", errors="replace")
+        if expected_payload in downloaded_content:
+            break
+    time.sleep(1)
 if not downloaded_bytes or expected_payload not in downloaded_content:
     raise AssertionError(
-        "Fresh download file exists but its bytes do not contain the exact acceptance payload: " +
+        "Fresh public download did not reach the complete expected payload within 60s: " +
         repr(downloaded_content[:500])
     )
 
