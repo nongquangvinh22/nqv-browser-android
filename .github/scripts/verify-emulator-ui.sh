@@ -383,9 +383,9 @@ capture("12-bookmarks.png")
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
-# (7) A same-origin attachment must reach WebView DownloadListener; the debug-only
-# route is mapped to the immutable HTTPS fixture file by downloadFile(), and the
-# Android DownloadManager must save the actual response into the public Downloads folder.
+# (7) A normal same-origin navigation to the debug-only fixture endpoint is intercepted
+# by shouldOverrideUrlLoading and routed to the same DownloadManager handler used by
+# regular WebView downloads. The request then fetches the immutable HTTPS fixture file.
 # The regular profile cookie was intentionally persisted above, so this later navigation
 # must show COOKIE_PRESENT rather than expecting a fresh cookie jar.
 enter_url(FIXTURE_URL)
@@ -415,6 +415,10 @@ if "nqv-browser-download-test" not in download_listing.lower():
         "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
         download_listing[-1500:] + "\\n" + download_log[-2500:]
     )
+download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", check=False)
+if "Enqueued id=" not in download_log:
+    raise AssertionError("DownloadManager file exists but no enqueue evidence was logged: " + download_log[-1200:])
+(out / "13-download-enqueue-log.txt").write_text(download_log, encoding="utf-8")
 (out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
 download_name = next(
     line.split()[-1] for line in download_listing.splitlines()
