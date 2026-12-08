@@ -6,8 +6,8 @@ Ngày xác minh: 08/12/2026
 
 - Repository: https://github.com/nongquangvinh22/nqv-browser-android
 - Workflow: NQV Browser Android CI
-- Run #24: https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48045177500
-- Commit đã build: 49d04d71b4da5e9217eabf0d008ae75f8f99598a
+- Run #29: https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48045735762
+- Commit đã build: efa2e780446f146d9855c5e4cc2212f7235b8b56
 - Kết luận run: **SUCCESS**
 
 Các bước CI đều thành công:
@@ -25,7 +25,7 @@ Các bước CI đều thành công:
 - Artifact: NQV-Browser-debug-APK
 - File: app-debug.apk
 - Kích thước: **2,517,253 byte** (xấp xỉ 2.40 MiB)
-- SHA-256: `58bc6a002685952533025a96eff58299db80ca69aa12673112d6e0141b02b8c7`
+- SHA-256: `d6295888180e583cba0eb4975e4d86ffb5036ada4835e2f882f6d01a3dfe4cac`
 - Package: `vn.nongquangvinh.nqvbrowser`
 - Version: 1.1.0 (versionCode 2)
 - Min SDK: 29 (Android 10)
