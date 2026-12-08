@@ -363,6 +363,12 @@ open class MainActivity : android.app.Activity() {
      * Deterministic, offline-only QA fixture. This route exists only in debuggable builds;
      * release builds never intercept this reserved hostname and keep normal HTTPS handling.
      */
+    private fun isDebugAcceptanceDownload(uri: Uri): Boolean =
+        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            uri.scheme?.equals("https", ignoreCase = true) == true &&
+            uri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+            uri.path == "/download-test.txt"
+
     private fun debugAcceptanceFixture(request: WebResourceRequest): WebResourceResponse? {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
             return null
@@ -371,26 +377,6 @@ open class MainActivity : android.app.Activity() {
         if (!uri.scheme.equals("https", ignoreCase = true) ||
             !uri.host.equals("nqv-fixture.test", ignoreCase = true)
         ) return null
-
-        if (uri.path == "/download-test.txt") {
-            // The WebView receives a same-origin attachment so its DownloadListener fires.
-            // downloadFile() maps this debug-only route to a real HTTPS file for DownloadManager.
-            return runCatching {
-                WebResourceResponse(
-                    "text/plain",
-                    "UTF-8",
-                    200,
-                    "OK",
-                    mapOf(
-                        "Cache-Control" to "no-store",
-                        "Content-Disposition" to "attachment; filename=\"nqv-browser-download-test.txt\""
-                    ),
-                    assets.open("nqv-download-test.txt")
-                )
-            }.onFailure {
-                android.util.Log.e("NQV-AcceptanceFixture", "Unable to open download test asset", it)
-            }.getOrNull()
-        }
 
         val assetPath = when (uri.path) {
             "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
@@ -467,6 +453,18 @@ open class MainActivity : android.app.Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
+                if (isDebugAcceptanceDownload(uri)) {
+                    // The Android WebView does not invoke DownloadListener for every intercepted
+                    // response. Route this debug-only QA link to the same DownloadManager handler
+                    // directly; ordinary downloads continue through setDownloadListener below.
+                    downloadFile(
+                        uri.toString(),
+                        view.settings.userAgentString,
+                        "attachment; filename=\"nqv-browser-download-test.txt\"",
+                        "text/plain"
+                    )
+                    return true
+                }
                 val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
                 if (scheme == "http" || scheme == "https" || scheme == "about") return false
                 if (scheme == "intent") {
@@ -1602,10 +1600,7 @@ open class MainActivity : android.app.Activity() {
         }
         runCatching {
             val requestedUri = Uri.parse(url)
-            val isDebugAcceptanceDownload =
-                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                    requestedUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
-                    requestedUri.path == "/download-test.txt"
+            val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
             // DownloadManager runs outside WebView and cannot see shouldInterceptRequest's
             // in-memory fixture response. For this one debug-only route, point it at the
             // immutable HTTPS fixture file in the repository; all real downloads keep
