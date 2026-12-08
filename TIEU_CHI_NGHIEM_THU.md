@@ -5,7 +5,7 @@
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
-Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ công thực tế. Build thành công không tự động chứng minh tất cả tính năng. Emulator CI ghi bằng chứng cho các luồng tự động; đăng nhập tài khoản thật và quảng cáo video thực vẫn cần đánh giá thủ công.
+Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ công thực tế. Build thành công không tự động chứng minh tất cả tính năng. Emulator CI dùng fixture HTTPS cục bộ chỉ trong Debug, xác minh trạng thái JS qua tiêu đề tab do WebView cập nhật; bản Release không chứa fixture này. Emulator CI ghi bằng chứng cho các luồng tự động; đăng nhập tài khoản thật và quảng cáo video thực vẫn cần đánh giá thủ công.
 
 | ID | Tiêu chí nghiệm thu | Bằng chứng từ emulator runner | Trạng thái |
 |---|---|---|---|
