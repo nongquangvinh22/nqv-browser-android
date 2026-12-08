@@ -677,7 +677,9 @@ open class MainActivity : android.app.Activity() {
         // A deterministic test-only hook is activated solely by this explicit URL query.
         // It simulates YouTube's ad DOM so CI can verify the real watchdog without relying
         // on Google serving an actual ad to an unauthenticated emulator.
-        if (Uri.parse(pageUrl).getQueryParameter("nqv_adblock_test") == "1") {
+        val debugBuild =
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (debugBuild && Uri.parse(pageUrl).getQueryParameter("nqv_adblock_test") == "1") {
             val syntheticAd = """
                 (function(){
                   try {
