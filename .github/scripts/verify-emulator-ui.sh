@@ -126,7 +126,7 @@ def dismiss_system_anr(max_attempts=8):
     if not present:
         return
     (out / "00-system-anr-before-recovery.txt").write_text(
-        visible + "\\n", encoding="utf-8"
+        visible + "\n", encoding="utf-8"
     )
     capture("00-system-anr-before-recovery.png")
 
@@ -154,7 +154,7 @@ def dismiss_system_anr(max_attempts=8):
                 ), None)
                 if wait_node is not None:
                     bounds = [int(v) for v in re.findall(
-                        r"-?\\d+", wait_node.attrib.get("bounds", "")
+                        r"-?\d+", wait_node.attrib.get("bounds", "")
                     )]
                     if len(bounds) == 4:
                         x = (bounds[0] + bounds[2]) // 2
@@ -520,7 +520,7 @@ if "nqv-browser-download-test" not in download_listing.lower():
     capture("13-download-failed-screen.png")
     raise AssertionError(
         "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
-        download_listing[-1500:] + "\\n" + download_log[-2500:]
+        download_listing[-1500:] + "\n" + download_log[-2500:]
     )
 download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:W", "NQV-DownloadManager:E", check=False)
 if "Enqueued id=" not in download_log and "Saved via MediaStore id=" not in download_log:
