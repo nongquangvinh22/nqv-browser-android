@@ -480,17 +480,40 @@ normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35,
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
-# (4) A cache-busted image request to doubleclick.net should appear in Rust's per-tab log.
-pre_log_ui = ui_text()
-adblock_diagnostics = adb("logcat", "-d", "-s", "NQV-AdblockRust:I", "NQV-AdblockRust:W", "NQV-AdblockRust:E", check=False)
-(out / "10-adblock-rust-diagnostics.txt").write_text(adblock_diagnostics, encoding="utf-8")
-if re.search(r"Đã chặn\s+0\s+QC", pre_log_ui):
+# (4) The fixture emits a cache-busted image request asynchronously from JavaScript.
+# Wait for WebView interception + Rust decision + main-thread counter refresh instead
+# of sampling the UI immediately after navigation (which races the subresource load).
+def adblock_log():
+    return adb("shell", "logcat", "-d", "-v", "time", check=False)
+
+deadline = time.time() + 15
+pre_log_ui = ""
+while time.time() < deadline:
+    pre_log_ui = ui_text()
+    if re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+        break
+    time.sleep(0.5)
+
+full_log = adblock_log()
+adblock_diagnostics = "\\n".join(
+    line for line in full_log.splitlines()
+    if "NQV-AdblockRust" in line or "NQV-Adblock" in line
+)
+(out / "10-adblock-rust-diagnostics.txt").write_text(
+    "Visible counter after bounded wait:\\n" + pre_log_ui +
+    "\\n\\nRust/WebView diagnostics:\\n" + adblock_diagnostics,
+    encoding="utf-8"
+)
+if not re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
     raise AssertionError(
-        "No ad request was blocked on the fresh fixture navigation: " + pre_log_ui[-1500:] +
-        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-5000:]
+        "No ad request was blocked after waiting 15s for the fresh fixture navigation. "
+        "The fixture's unique doubleclick.net image request must be intercepted and counted. "
+        "UI: " + pre_log_ui[-1500:] +
+        "\\n--- adblock-rust diagnostics ---\\n" + adblock_diagnostics[-8000:]
     )
+
 tap("Đã chặn")
-blocked_text = require_text("doubleclick.net", attempts=5)
+blocked_text = require_text("doubleclick.net", attempts=8)
 if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
     raise AssertionError("Blocked request log lacks resource type")
 if not re.search(r"\b\d{2}:\d{2}:\d{2}\b", blocked_text):
