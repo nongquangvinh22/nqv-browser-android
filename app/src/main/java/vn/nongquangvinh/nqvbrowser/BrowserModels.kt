@@ -8,7 +8,19 @@ internal data class BrowserTab(
     val privateMode: Boolean,
     var url: String = "https://start.nqv.local/",
     var title: String = "Tab mới",
-    var blockedCount: Int = 0
+    var blockedCount: Int = 0,
+    val blockedRequests: MutableList<BlockedRequest> = mutableListOf()
 )
 
-internal data class SavedPage(val title: String, val url: String)
+internal data class BlockedRequest(
+    val url: String,
+    val host: String,
+    val resourceType: String,
+    val blockedAt: Long = System.currentTimeMillis()
+)
+
+internal data class SavedPage(
+    val title: String,
+    val url: String,
+    val visitedAt: Long = 0L
+)
