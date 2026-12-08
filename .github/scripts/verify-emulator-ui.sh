@@ -116,6 +116,31 @@ visible = " ".join(
 for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing Cốc Cốc-style browser control: " + label)
+# Measure browser touch targets in density-independent pixels.
+density_text = adb("shell", "wm", "density")
+density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
+if not density_match:
+    raise AssertionError("Could not read display density: " + density_text)
+density = float(density_match.group(1))
+touch_rows = ["control\twidth_dp\theight_dp"]
+for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu", "Đã chặn"):
+    node = None
+    for item in tree.iter("node"):
+        value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
+        if label.casefold() in value.casefold():
+            node = item
+            break
+    if node is None:
+        raise AssertionError("Missing accessible touch target: " + label)
+    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+    if len(bounds) != 4:
+        raise AssertionError("Could not read bounds for " + label)
+    width_dp = (bounds[2] - bounds[0]) * 160.0 / density
+    height_dp = (bounds[3] - bounds[1]) * 160.0 / density
+    touch_rows.append(f"{label}\t{width_dp:.1f}\t{height_dp:.1f}")
+    if width_dp < 47.5 or height_dp < 47.5:
+        raise AssertionError(f"Touch target below 48dp: {label} {width_dp:.1f}x{height_dp:.1f}dp")
+(out / "touch-targets.tsv").write_text("\n".join(touch_rows) + "\n", encoding="utf-8")
 with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
     f.write(visible)
 
@@ -281,7 +306,8 @@ tap("Menu")
 tap("Mở cửa sổ ẩn danh")
 require_text("Ẩn danh", attempts=12)
 capture("16-incognito-window.png")
-enter_url(COOKIE_URL)
+private_bookmark_url = COOKIE_URL + "&private_bookmark_nqv=1"
+enter_url(private_bookmark_url)
 private_cookie = require_text("COOKIE_NEW")
 capture("17-private-cookie-isolated.png")
 (out / "17-private-cookie-ui.txt").write_text(private_cookie, encoding="utf-8")
@@ -306,6 +332,13 @@ tap("Đóng phiên ẩn danh")
 time.sleep(3)
 require_text("Thường", attempts=12)
 capture("18-private-session-closed.png")
+tap("Menu")
+tap("Lịch sử duyệt web")
+normal_history_after_private = ui_text()
+if "private_bookmark_nqv" in normal_history_after_private:
+    raise AssertionError("Private browsing history leaked into the regular history list")
+(out / "18-normal-history-after-private.txt").write_text(normal_history_after_private, encoding="utf-8")
+dismiss_dialog()
 
 # Verify the YouTube skip watchdog on youtube.com. The explicit query only
 # enables a synthetic ad-DOM self-test in debuggable builds; it does not claim
