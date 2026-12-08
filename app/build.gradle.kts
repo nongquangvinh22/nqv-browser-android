@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "vn.nongquangvinh.nqvbrowser"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "vn.nongquangvinh.nqvbrowser"
