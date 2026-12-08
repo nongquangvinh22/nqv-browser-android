@@ -27,8 +27,10 @@ class NQVBApplication : Application() {
             // constrained request may wait behind scheduler quotas on a fresh
             // install. Start the first sync immediately on the dedicated worker
             // executor; this never blocks Application.onCreate or the UI thread.
-            NativeAdBlockManager.refresh(this) { message ->
-                android.util.Log.i("NQV-Browser", "Initial filter sync: $message")
+            if (!NativeAdBlockManager.hasAllRequiredCached(this)) {
+                NativeAdBlockManager.refresh(this) { message ->
+                    android.util.Log.i("NQV-Browser", "Initial filter sync: $message")
+                }
             }
         }
     }
