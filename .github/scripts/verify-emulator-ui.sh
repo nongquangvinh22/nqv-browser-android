@@ -481,6 +481,9 @@ capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
 # (4) The fixture emits a cache-busted image request asynchronously from JavaScript.
+# Explicitly generate a second unique request after the fixture has fully loaded.
+tap("Kiểm tra chặn quảng cáo")
+time.sleep(0.5)
 # Wait for WebView interception + Rust decision + main-thread counter refresh instead
 # of sampling the UI immediately after navigation (which races the subresource load).
 def adblock_log():
