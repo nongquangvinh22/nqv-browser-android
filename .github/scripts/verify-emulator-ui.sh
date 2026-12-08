@@ -427,9 +427,13 @@ assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="13-
 # WebView viewport. A WebView accessibility dump can contain off-screen DOM
 # text, so text presence alone is not sufficient evidence that a tap can reach it.
 download_target = None
-for scroll_attempt in range(10):
-    adb("shell", "input", "swipe", "540", "1480", "540", "480", "650")
-    time.sleep(0.7)
+# Use short, overlapping scroll increments. A full-height fling can jump
+# completely past the download card between accessibility snapshots; the
+# earlier 1000px gesture did exactly that and ended at the page footer.
+# Each 220px movement gives the viewport a chance to intersect the link.
+for scroll_attempt in range(24):
+    adb("shell", "input", "swipe", "540", "1220", "540", "1000", "500")
+    time.sleep(0.45)
     root = ui_tree()
     candidates = []
     for node in root.iter("node"):
@@ -455,7 +459,7 @@ for scroll_attempt in range(10):
         break
 if download_target is None:
     capture("13-download-link-not-in-viewport.png")
-    raise AssertionError("Download fixture link never entered the visible WebView viewport after 10 scrolls")
+    raise AssertionError("Download fixture link never entered the visible WebView viewport after 24 short scrolls")
 capture("13-download-link-visible.png")
 adb("shell", "input", "tap", str(download_target[0]), str(download_target[1]))
 time.sleep(2)
