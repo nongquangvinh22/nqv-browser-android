@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "vn.nongquangvinh.nqvbrowser"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "vn.nongquangvinh.nqvbrowser"
@@ -30,22 +30,17 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
 
     kotlinOptions {
-        jvmTarget = "17"
+        jvmTarget = "21"
         freeCompilerArgs += listOf("-Xjvm-default=all")
     }
 
     testOptions {
         unitTests.isReturnDefaultValues = true
-    }
-
-    // Exclude the wrapper's optional GPL-3.0 uBlock scriptlet resource asset.
-    androidResources {
-        ignoreAssetsPattern += ":adblock/resources.json"
     }
 
     packaging {
