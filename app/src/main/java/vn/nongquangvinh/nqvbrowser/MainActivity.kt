@@ -72,6 +72,7 @@ open class MainActivity : android.app.Activity() {
     private lateinit var addressInput: EditText
     private lateinit var blockStatus: TextView
     private lateinit var tabsStatus: TextView
+    private lateinit var tabsButton: View
     private lateinit var progressBar: ProgressBar
     private lateinit var privateStatus: TextView
 
@@ -290,7 +291,7 @@ open class MainActivity : android.app.Activity() {
         bottom.addView(navAction(R.drawable.nqv_nav_home, "Trang chủ") {
             activeTab?.let { showStartPage(it) }
         })
-        val tabButton = LinearLayout(this).apply {
+        tabsButton = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             isClickable = true
@@ -318,7 +319,7 @@ open class MainActivity : android.app.Activity() {
         }.also {
             it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
         }
-        bottom.addView(tabButton)
+        bottom.addView(tabsButton)
         bottom.addView(navAction(R.drawable.nqv_nav_menu, "Menu") {
             showMoreMenu(bottom)
         })
@@ -481,8 +482,9 @@ open class MainActivity : android.app.Activity() {
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     if (!privateMode) NativeAdBlockManager.performScript(this@MainActivity, view, url)
                     injectCosmeticRules(view)
-                    injectYouTubeAdAssistant(view, url)
                 }
+                // YouTube's in-page skip helper is independent from general network blocking.
+                if (!isInternalStart(url)) injectYouTubeAdAssistant(view, url)
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
                 flushCookiesAsync()
                 if (activeTab === tab) {
@@ -541,11 +543,19 @@ open class MainActivity : android.app.Activity() {
 
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
         val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
-        if (!host.endsWith("youtube.com") || !prefs.getBoolean("youtube_ad_skip_enabled", true)) return
+        if (!host.endsWith("youtube.com")) return
+        if (!prefs.getBoolean("youtube_ad_skip_enabled", true)) {
+            web.evaluateJavascript(
+                "(function(){window.__nqvYoutubeAdAssistantEnabled=false;})()",
+                null
+            )
+            return
+        }
 
         val script = """
             (function(){
               try {
+                window.__nqvYoutubeAdAssistantEnabled = true;
                 if (window.__nqvYoutubeAdAssistantStarted) return;
                 window.__nqvYoutubeAdAssistantStarted = true;
                 var previousAd = false;
@@ -577,6 +587,16 @@ open class MainActivity : android.app.Activity() {
                   try {
                     var player = document.querySelector('.html5-video-player');
                     var video = document.querySelector('video');
+                    if (!window.__nqvYoutubeAdAssistantEnabled) {
+                      if (previousAd && video) {
+                        try { video.playbackRate = originalRate; } catch(e) {}
+                        if (originalMuted !== null) video.muted = originalMuted;
+                      }
+                      previousAd = false;
+                      originalMuted = null;
+                      return;
+                    }
+                    var video = document.querySelector('video');
                     var adShowing = !!(player &&
                       (player.classList.contains('ad-showing') ||
                        player.classList.contains('ad-interrupting')));
@@ -605,7 +625,8 @@ open class MainActivity : android.app.Activity() {
                     previousAd = adShowing;
                     var buttons = document.querySelectorAll(
                       '.ytp-ad-skip-button,.ytp-ad-skip-button-modern,' +
-                      '.ytp-skip-ad-button,.ytp-ad-skip-button-slot'
+                      '.ytp-skip-ad-button,.ytp-ad-skip-button-slot,' +
+                      'ytm-skip-ad-button-renderer button,.ytm-ad-skip-button'
                     );
                     for (var i = 0; i < buttons.length; i++) {
                       var button = buttons[i];
@@ -799,7 +820,8 @@ open class MainActivity : android.app.Activity() {
             "Chặn quảng cáo đang tắt. Chạm để xem nhật ký."
         }
         tabsStatus.text = tabs.size.toString()
-        tabsStatus.contentDescription = "Hiện có ${tabs.size} tab. Chạm để quản lý tab."
+        tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
+        tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
         privateStatus.text = if (privateMode) "Riêng tư" else "Thường"
         privateStatus.setTextColor(if (privateMode) accent else Color.rgb(86, 100, 91))
         privateStatus.background = roundedBackground(
