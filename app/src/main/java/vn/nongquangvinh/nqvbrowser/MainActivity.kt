@@ -596,7 +596,6 @@ open class MainActivity : android.app.Activity() {
                       originalMuted = null;
                       return;
                     }
-                    var video = document.querySelector('video');
                     var adShowing = !!(player &&
                       (player.classList.contains('ad-showing') ||
                        player.classList.contains('ad-interrupting')));
