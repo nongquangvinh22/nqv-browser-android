@@ -3,7 +3,6 @@ package vn.nongquangvinh.nqvbrowser
 import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
-import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
@@ -19,9 +18,9 @@ import java.util.concurrent.TimeUnit
 class NativeAdBlockRefreshWorker(
     appContext: Context,
     params: WorkerParameters
-) : CoroutineWorker(appContext, params) {
+) : Worker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    override fun doWork(): Result {
         return if (NativeAdBlockManager.refreshFromWorker(applicationContext)) {
             Result.success()
         } else {
