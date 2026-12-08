@@ -8,19 +8,40 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.webkit.WebView
+import java.lang.ref.WeakReference
 
 /**
- * Keeps the browser process at media-playback priority while a page is actively
- * playing audio/video. The WebView remains responsible for decoding and playback.
+ * Foreground media-playback service for HTML audio/video hosted in the browser WebView.
+ * WebView remains the decoder; this service keeps the browser process at media priority,
+ * exposes transport actions in the notification/MediaSession, and holds a partial wake lock
+ * only while background playback is active.
  */
 class MediaPlaybackService : Service() {
     companion object {
         const val ACTION_START = "vn.nongquangvinh.nqvbrowser.action.MEDIA_START"
+        const val ACTION_PLAY = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PLAY"
+        const val ACTION_PAUSE = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
         const val ACTION_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_STOP"
+
         private const val CHANNEL_ID = "nqv_media_playback"
         private const val NOTIFICATION_ID = 4107
+        private const val REQUEST_PLAY_PAUSE = 4108
+        private const val REQUEST_STOP = 4109
+
+        @Volatile
+        private var activeWebView: WeakReference<WebView>? = null
+
+        fun setActiveWebView(webView: WebView?) {
+            activeWebView = webView?.let { WeakReference(it) }
+        }
 
         fun start(context: Context, title: String, pageUrl: String) {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
@@ -32,48 +53,111 @@ class MediaPlaybackService : Service() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
                 else context.startService(intent)
             } catch (_: IllegalStateException) {
-                // Android can reject a late background start. A foreground poll retries.
+                // Android can reject a late background start. The foreground monitor retries.
             } catch (_: SecurityException) {
-                // Respect platform foreground-service policy.
+                // Respect platform foreground-service restrictions and user notification settings.
             }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, MediaPlaybackService::class.java))
+            val intent = Intent(context, MediaPlaybackService::class.java).setAction(ACTION_STOP)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+                else context.startService(intent)
+            } catch (_: Exception) {
+                context.stopService(Intent(context, MediaPlaybackService::class.java))
+            }
         }
     }
 
     private var mediaTitle = "Đang phát media"
     private var pageUrl = ""
+    private var isPlaying = true
+    private var mediaSession: MediaSession? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        createMediaSession()
+        val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NQVBrowser:MediaPlayback").apply {
+            setReferenceCounted(false)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                pauseWebMedia(resetPosition = true)
+                releaseWakeLock()
+                mediaSession?.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_PAUSE -> {
+                pauseWebMedia(resetPosition = false)
+                isPlaying = false
+                releaseWakeLock()
+                publishPlaybackState()
+                updateNotification()
+            }
+            ACTION_PLAY -> {
+                playWebMedia()
+                isPlaying = true
+                acquireWakeLock()
+                publishPlaybackState()
+                updateNotification()
+            }
             ACTION_START, null -> {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url").orEmpty()
-                val notification = buildNotification()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
+                isPlaying = true
+                acquireWakeLock()
+                mediaSession?.isActive = true
+                updateMediaMetadata()
+                publishPlaybackState()
+                startAsForeground(buildNotification())
             }
         }
         return START_STICKY
+    }
+
+    private fun createMediaSession() {
+        mediaSession = MediaSession(this, "NQV Browser media").apply {
+            setFlags(
+                MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    playWebMedia()
+                    isPlaying = true
+                    acquireWakeLock()
+                    publishPlaybackState()
+                    updateNotification()
+                }
+
+                override fun onPause() {
+                    pauseWebMedia(resetPosition = false)
+                    isPlaying = false
+                    releaseWakeLock()
+                    publishPlaybackState()
+                    updateNotification()
+                }
+
+                override fun onStop() {
+                    pauseWebMedia(resetPosition = true)
+                    isPlaying = false
+                    releaseWakeLock()
+                    publishPlaybackState()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            })
+            isActive = true
+        }
     }
 
     private fun createNotificationChannel() {
@@ -83,10 +167,22 @@ class MediaPlaybackService : Service() {
                 "Phát nhạc và video nền",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Thông báo khi trang trong NQV Browser đang phát media nền."
+                description = "Điều khiển nhạc/video đang phát trong NQV Browser."
                 setShowBadge(false)
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun startAsForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -99,18 +195,141 @@ class MediaPlaybackService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val builder = Notification.Builder(this, CHANNEL_ID)
-        return builder
+        val playPauseIntent = PendingIntent.getService(
+            this,
+            REQUEST_PLAY_PAUSE,
+            Intent(this, MediaPlaybackService::class.java).apply {
+                action = if (isPlaying) ACTION_PAUSE else ACTION_PLAY
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            REQUEST_STOP,
+            Intent(this, MediaPlaybackService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val playPauseAction = Notification.Action.Builder(
+            if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+            if (isPlaying) "Tạm dừng" else "Tiếp tục",
+            playPauseIntent
+        ).build()
+        val stopAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "Dừng",
+            stopIntent
+        ).build()
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        builder
             .setSmallIcon(R.drawable.ic_nqv_notification)
             .setContentTitle(mediaTitle.ifBlank { "NQV Browser" })
-            .setContentText("Đang phát trong nền · NQV Browser")
-            .setSubText(pageUrl)
+            .setContentText(if (isPlaying) "Đang phát nền · NQV Browser" else "Đã tạm dừng · NQV Browser")
+            .setSubText(Uri.parse(pageUrl).host.orEmpty())
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOngoing(true)
+            .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
-            .build()
+            .addAction(playPauseAction)
+            .addAction(stopAction)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(mediaSession?.sessionToken)
+                    .setShowActionsInCompactView(0, 1)
+            )
+        }
+        return builder.build()
+    }
+
+    private fun updateNotification() {
+        val notification = buildNotification()
+        if (isForeground) {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        } else {
+            startAsForeground(notification)
+        }
+    }
+
+    private var isForeground = false
+
+    private fun publishPlaybackState() {
+        val state = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
+        mediaSession?.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(actions)
+                .setState(state, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (isPlaying) 1f else 0f)
+                .build()
+        )
+        updateMediaMetadata()
+    }
+
+    private fun updateMediaMetadata() {
+        mediaSession?.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, mediaTitle)
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, mediaTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, "NQV Browser")
+                .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, Uri.parse(pageUrl).host.orEmpty())
+                .build()
+        )
+    }
+
+    private fun evaluateMedia(script: String) {
+        val webView = activeWebView?.get() ?: return
+        runCatching {
+            webView.post {
+                if (!webView.isAttachedToWindow && !webView.isShown) {
+                    // Hidden WebViews remain valid while an app is in the background.
+                }
+                webView.evaluateJavascript(script, null)
+            }
+        }
+    }
+
+    private fun playWebMedia() {
+        evaluateMedia(
+            "(function(){document.querySelectorAll('audio,video').forEach(function(m){try{var p=m.play();if(p&&p.catch)p.catch(function(){});}catch(e){}});})()"
+        )
+    }
+
+    private fun pauseWebMedia(resetPosition: Boolean) {
+        val reset = if (resetPosition) "try{m.currentTime=0;}catch(e){}" else ""
+        evaluateMedia(
+            "(function(){document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();$reset}catch(e){}});})()"
+        )
+    }
+
+    private fun acquireWakeLock() {
+        runCatching {
+            wakeLock?.let { if (!it.isHeld) it.acquire() }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        }
+    }
+
+    override fun onDestroy() {
+        releaseWakeLock()
+        mediaSession?.run {
+            isActive = false
+            release()
+        }
+        mediaSession = null
+        isForeground = false
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
