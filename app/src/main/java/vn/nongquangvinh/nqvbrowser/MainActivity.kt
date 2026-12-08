@@ -34,6 +34,7 @@ import android.webkit.URLUtil
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -72,12 +73,13 @@ open class MainActivity : android.app.Activity() {
     private lateinit var tabsStatus: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var privateStatus: TextView
-    private lateinit var fullscreenButton: TextView
 
-    private val accent = Color.rgb(26, 115, 232)
+    private val accent = Color.rgb(8, 135, 81)
     private val textPrimary = Color.rgb(32, 33, 36)
     private val textSecondary = Color.rgb(95, 99, 104)
-    private val baseDark = Color.rgb(248, 249, 250)
+    private val baseDark = Color.rgb(244, 247, 245)
+    private val browserVersion = "1.3.0"
+    private var browserChromeVisible = true
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
         emptyMap(), ByteArrayInputStream(ByteArray(0))
@@ -114,7 +116,7 @@ open class MainActivity : android.app.Activity() {
     private fun buildInterface() {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(248, 249, 250))
+            setBackgroundColor(Color.rgb(244, 247, 245))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
@@ -133,72 +135,79 @@ open class MainActivity : android.app.Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val brandIcon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_nqv_browser)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Logo NQV Browser"
+        }
+        header.addView(brandIcon, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+            marginEnd = dp(8)
+        })
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(3), 0, 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
         }
         brand.addView(TextView(this).apply {
             text = "NQV Browser"
             setTextColor(textPrimary)
-            textSize = 18f
+            textSize = 17f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            letterSpacing = 0f
         })
         brand.addView(TextView(this).apply {
-            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
+            text = if (privateMode) "CỬA SỔ RIÊNG TƯ" else "TRÌNH DUYỆT WEB"
             setTextColor(textSecondary)
-            textSize = 10f
-            letterSpacing = 0.04f
+            textSize = 9f
+            letterSpacing = 0.035f
         })
-        header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
+        header.addView(brand, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        privateStatus = pillText(if (privateMode) "Ẩn danh" else "Thường", 11f).apply {
-            contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
-                else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
+        privateStatus = pillText(if (privateMode) "Riêng tư" else "Thường", 11.5f).apply {
+            contentDescription = if (privateMode) "Đang ở chế độ riêng tư. Chạm để chuyển về thường."
+                else "Đang ở chế độ thường. Chạm để mở cửa sổ riêng tư."
             setOnClickListener { switchBrowsingMode() }
         }
-        header.addView(privateStatus, LinearLayout.LayoutParams(dp(78), dp(34)).apply {
-            marginEnd = dp(7)
+        header.addView(privateStatus, LinearLayout.LayoutParams(dp(76), dp(48)).apply {
+            marginEnd = dp(6)
         })
 
-        blockStatus = pillText("Chặn 0", 11f).apply {
-            setTextColor(Color.rgb(151, 240, 205))
+        blockStatus = pillText("AD 0", 10.5f).apply {
+            setTextColor(accent)
+            contentDescription = "Xem số yêu cầu quảng cáo đã chặn"
             setOnClickListener { showBlockedRequests() }
-            contentDescription = "Xem danh sách yêu cầu quảng cáo đã chặn"
         }
-        header.addView(blockStatus, LinearLayout.LayoutParams(dp(92), dp(34)).apply {
-            marginEnd = dp(7)
+        header.addView(blockStatus, LinearLayout.LayoutParams(dp(58), dp(48)).apply {
+            marginEnd = dp(6)
         })
 
-        tabsStatus = pillText("▢ 1", 12f).apply {
+        tabsStatus = pillText("▢ 1", 13f).apply {
             setTextColor(textPrimary)
+            contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
             setOnClickListener { showTabsDialog() }
         }
-        header.addView(tabsStatus, LinearLayout.LayoutParams(dp(52), dp(34)))
-        header.addView(actionText("⛶", false).apply {
-            setOnClickListener { setBrowserFullscreen(true) }
-            contentDescription = "Xem toàn màn hình"
-        }, LinearLayout.LayoutParams(dp(38), dp(34)).apply { marginStart = dp(6) })
-        root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)))
+        header.addView(tabsStatus, LinearLayout.LayoutParams(dp(58), dp(48)))
+        root.addView(header, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
+        ))
         chromeViews += header
 
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(23f, true)
-            setPadding(dp(12), 0, dp(7), 0)
+            background = glassBackground(17f, true)
+            setPadding(dp(10), 0, dp(6), 0)
         }
         val secureMark = TextView(this).apply {
             text = "⌕"
-            textSize = 21f
+            textSize = 22f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
+            contentDescription = "Địa chỉ trang web"
         }
-        addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(26), dp(48)))
+        addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(30), dp(48)))
 
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ web"
-            setHintTextColor(Color.rgb(145, 166, 190))
+            setHintTextColor(Color.rgb(128, 134, 139))
             setTextColor(textPrimary)
             textSize = 14f
             setSingleLine(true)
@@ -207,6 +216,7 @@ open class MainActivity : android.app.Activity() {
             background = null
             setPadding(dp(5), 0, dp(5), 0)
             setSelectAllOnFocus(true)
+            contentDescription = "Thanh địa chỉ và tìm kiếm"
             setOnEditorActionListener { _, actionId, event ->
                 val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -218,10 +228,11 @@ open class MainActivity : android.app.Activity() {
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
         addressCard.addView(actionText("Đi", true).apply {
             setOnClickListener { navigate(addressInput.text?.toString().orEmpty()) }
-        }, LinearLayout.LayoutParams(dp(44), dp(36)))
-        root.addView(addressCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)).apply {
-            topMargin = dp(7)
-        })
+            contentDescription = "Mở địa chỉ đã nhập"
+        }, LinearLayout.LayoutParams(dp(52), dp(48)))
+        root.addView(addressCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
+        ).apply { topMargin = dp(8) })
         chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
@@ -238,32 +249,30 @@ open class MainActivity : android.app.Activity() {
         root.addView(webContainer, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ).apply {
-            topMargin = dp(12)
-            bottomMargin = dp(10)
+            topMargin = dp(8)
+            bottomMargin = dp(6)
         })
-        fullscreenButton = actionText("Hiện thanh công cụ", false).apply {
-            visibility = View.GONE
-            setOnClickListener { setBrowserFullscreen(false) }
-            elevation = dp(8).toFloat()
-        }
-        webContainer.addView(fullscreenButton, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT, dp(38), Gravity.TOP or Gravity.END
-        ).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) })
 
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = glassBackground(0f, true)
-            setPadding(dp(3), dp(2), dp(3), dp(2))
+            setPadding(dp(4), dp(3), dp(4), dp(3))
         }
-        bottom.addView(navAction("‹", "Quay lại") { activeTab?.webView?.let { if (it.canGoBack()) it.goBack() } })
-        bottom.addView(navAction("›", "Tiến tới") { activeTab?.webView?.let { if (it.canGoForward()) it.goForward() } })
-        bottom.addView(navAction("⌂", "Trang chủ") { activeTab?.let { showStartPage(it) } })
-        bottom.addView(navAction("↻", "Tải lại") { activeTab?.webView?.reload() })
+        bottom.addView(navAction("‹", "Quay lại") {
+            activeTab?.webView?.let { if (it.canGoBack()) it.goBack() }
+        })
+        bottom.addView(navAction("›", "Tiến tới") {
+            activeTab?.webView?.let { if (it.canGoForward()) it.goForward() }
+        })
+        bottom.addView(navAction("⌂", "Trang chủ") {
+            activeTab?.let { showStartPage(it) }
+        })
         bottom.addView(navAction("＋", "Tab mới") { createTab() })
-        bottom.addView(navAction("☆", "Dấu trang") { toggleBookmark() })
         bottom.addView(navAction("•••", "Menu") { showMoreMenu(bottom) })
-        root.addView(bottom, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+        root.addView(bottom, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+        ))
         chromeViews += bottom
 
         val copyright = TextView(this).apply {
@@ -290,7 +299,6 @@ open class MainActivity : android.app.Activity() {
             ))
         }
         progressBar.bringToFront()
-        fullscreenButton.bringToFront()
         configureWebView(tab)
         switchTo(tab)
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
@@ -303,6 +311,22 @@ open class MainActivity : android.app.Activity() {
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
+        var previousScrollY = 0
+        web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            val delta = scrollY - previousScrollY
+            if (delta > dp(6) && scrollY > dp(110)) {
+                setBrowserFullscreen(true)
+            } else if (delta < -dp(6)) {
+                setBrowserFullscreen(false)
+            }
+            previousScrollY = scrollY
+        }
+        web.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !browserChromeVisible) {
+                setBrowserFullscreen(false)
+            }
+            false
+        }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
@@ -459,7 +483,6 @@ open class MainActivity : android.app.Activity() {
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
-        fullscreenButton.bringToFront()
         setBrowserFullscreen(!isInternalStart(tab.url))
         startMediaMonitor(tab)
         updateHeader()
@@ -477,28 +500,38 @@ open class MainActivity : android.app.Activity() {
             <meta name="color-scheme" content="light"><title>NQV Browser</title>
             <style>
             *{box-sizing:border-box}
-            body{margin:0;min-height:100vh;font-family:Arial,sans-serif;color:#202124;background:#f8f9fa;
-            display:flex;align-items:center;justify-content:center;padding:26px}
-            .wrap{width:min(560px,100%);text-align:center}
-            .logo{width:64px;height:64px;margin:0 auto 18px;border-radius:18px;display:grid;place-items:center;
-            background:#1a73e8;color:#fff;font-size:25px;font-weight:700;box-shadow:none}
-            .eyebrow{letter-spacing:1px;font-size:11px;color:#5f6368;font-weight:600}
-            h1{font-size:29px;margin:10px 0 7px;letter-spacing:-.5px;color:#202124}
-            .sub{color:#5f6368;font-size:14px;margin:0 0 24px}
-            form{display:flex;gap:6px;padding:5px;border:1px solid #dadce0;border-radius:28px;background:#fff;
-            box-shadow:0 1px 3px #00000012}
-            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#202124;padding:12px 13px;font-size:15px}
-            input::placeholder{color:#80868b}
-            button{border:0;border-radius:22px;background:#1a73e8;color:#fff;padding:0 18px;font-weight:600;font-size:14px}
-            .quick{display:flex;justify-content:center;flex-wrap:wrap;gap:10px;margin-top:20px}
-            .quick a{color:#3c4043;text-decoration:none;border:1px solid #dadce0;border-radius:18px;
-            padding:10px 15px;background:#fff;font-size:13px}
-            footer{margin-top:44px;color:#70757a;font-size:11px}
-            </style></head><body><main class="wrap"><div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT CỦA BẠN</div>
-            <h1>Chào mừng trở lại</h1><p class="sub">Tìm kiếm nhanh, lướt web gọn nhẹ và riêng tư hơn.</p>
-            <form id="search"><input id="q" autocomplete="off" autofocus placeholder="Bạn muốn tìm điều gì?"><button type="submit">Tìm kiếm</button></form>
-            <nav class="quick"><a href="https://www.youtube.com">YouTube</a><a href="https://www.wikipedia.org">Wikipedia</a>
-            <a href="https://www.google.com">Google</a><a href="https://www.bing.com">Bing</a></nav>
+            body{margin:0;min-height:100vh;font-family:Roboto,Arial,sans-serif;color:#202124;background:#f3f7f4;
+            display:flex;align-items:center;justify-content:center;padding:28px 20px}
+            .wrap{width:min(620px,100%);text-align:center}
+            .logo{width:76px;height:76px;margin:0 auto 15px;border-radius:22px;display:flex;align-items:center;
+            justify-content:center;background:#078751;color:#fff;font-size:22px;font-weight:800;letter-spacing:-1px;
+            box-shadow:0 2px 7px #123a2518}
+            .eyebrow{letter-spacing:1.5px;font-size:10px;color:#47715c;font-weight:700}
+            h1{font-size:30px;margin:10px 0 7px;letter-spacing:-.6px;color:#202124;font-weight:700}
+            .sub{color:#5f6862;font-size:14px;line-height:1.5;margin:0 0 25px}
+            form{display:flex;align-items:center;gap:7px;padding:5px 6px 5px 14px;border:1px solid #d5dfd8;
+            border-radius:17px;background:#fff;box-shadow:0 2px 5px #1c35240d;min-height:60px}
+            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#202124;padding:12px 5px;font-size:15px}
+            input::placeholder{color:#858d87}
+            button{border:0;border-radius:13px;background:#078751;color:#fff;padding:0 18px;min-height:48px;
+            font-weight:700;font-size:14px}
+            .section-title{text-align:left;color:#58645d;font-size:12px;font-weight:700;margin:30px 0 11px}
+            .quick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+            .quick a{display:flex;align-items:center;justify-content:center;min-height:54px;color:#34443a;
+            text-decoration:none;border:1px solid #d8e2db;border-radius:14px;background:#fff;font-size:13px;font-weight:600}
+            .quick a:active{background:#eaf4ed}
+            .note{margin-top:24px;color:#7a857e;font-size:12px}
+            footer{margin-top:38px;color:#7a857e;font-size:11px}
+            @media(max-width:440px){.quick{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}}
+            </style></head><body><main class="wrap">
+            <div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT WEB</div>
+            <h1>NQV Browser</h1><p class="sub">Tìm kiếm nhanh và truy cập các trang web yêu thích.</p>
+            <form id="search"><input id="q" autocomplete="off" autofocus placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+            <button type="submit">Tìm kiếm</button></form>
+            <div class="section-title">TRUY CẬP NHANH</div>
+            <nav class="quick"><a href="https://www.google.com">Google</a><a href="https://www.youtube.com">YouTube</a>
+            <a href="https://www.wikipedia.org">Wikipedia</a><a href="https://coccoc.com">Cốc Cốc</a></nav>
+            <div class="note">Nhập địa chỉ trang web hoặc từ khóa vào ô tìm kiếm phía trên.</div>
             <footer>© Nông Quang Vinh · NQV Browser</footer></main>
             <script>document.getElementById('search').addEventListener('submit',function(e){e.preventDefault();var q=document.getElementById('q').value.trim();if(q){location.href='${searchBaseUrl()}'+encodeURIComponent(q);}});</script>
             </body></html>
@@ -546,6 +579,7 @@ open class MainActivity : android.app.Activity() {
         blockStatus.text = if (enabled) "Chặn $count" else "Chặn: Tắt"
         blockStatus.setTextColor(if (enabled) accent else Color.rgb(150, 95, 20))
         tabsStatus.text = "▢ ${tabs.size}"
+        tabsStatus.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
         privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
         privateStatus.setTextColor(if (privateMode) Color.WHITE else textSecondary)
         privateStatus.background = if (privateMode) GradientDrawable().apply {
@@ -627,6 +661,7 @@ open class MainActivity : android.app.Activity() {
             menu.add("Lịch sử duyệt web")
             menu.add("Dấu trang")
             menu.add("Tải xuống")
+            menu.add("Lưu hoặc bỏ dấu trang")
             menu.add("Cài đặt")
             menu.add("Giới thiệu")
             menu.add(if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo")
@@ -640,6 +675,7 @@ open class MainActivity : android.app.Activity() {
                     "Lịch sử duyệt web" -> showHistory()
                     "Dấu trang" -> showBookmarks()
                     "Tải xuống" -> showDownloads()
+                    "Lưu hoặc bỏ dấu trang" -> toggleBookmark()
                     "Cài đặt" -> showSettings()
                     "Giới thiệu" -> showAbout()
                     "Tắt chặn quảng cáo", "Bật chặn quảng cáo" -> toggleAdBlock()
@@ -654,7 +690,7 @@ open class MainActivity : android.app.Activity() {
     private fun showTabsDialog() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(8), dp(14), dp(4))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
         }
         val search = EditText(this).apply {
             hint = "Tìm tab theo tên hoặc địa chỉ"
@@ -662,13 +698,17 @@ open class MainActivity : android.app.Activity() {
             textSize = 14f
             setTextColor(textPrimary)
             setHintTextColor(textSecondary)
-            background = glassBackground(18f, false)
+            background = glassBackground(14f, true)
             setPadding(dp(14), 0, dp(14), 0)
+            contentDescription = "Tìm tab"
         }
         panel.addView(search, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(50)
         ))
-        val scroll = ScrollView(this)
+        val scroll = ScrollView(this).apply {
+            clipToPadding = false
+            isFillViewport = false
+        }
         val grid = GridLayout(this).apply {
             columnCount = 2
             useDefaultMargins = false
@@ -679,8 +719,8 @@ open class MainActivity : android.app.Activity() {
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
         ))
         panel.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
-        ))
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(440)
+        ).apply { topMargin = dp(6) })
 
         lateinit var dialog: AlertDialog
         fun render(query: String = "") {
@@ -690,13 +730,16 @@ open class MainActivity : android.app.Activity() {
                 needle.isEmpty() || it.title.lowercase(Locale.ROOT).contains(needle) ||
                     it.url.lowercase(Locale.ROOT).contains(needle)
             }
-            filtered.forEach { tab ->
+            filtered.forEachIndexed { index, tab ->
+                val displayTitle = tab.title.ifBlank { "Tab mới" }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(18f, tab === activeTab)
-                    setPadding(dp(11), dp(10), dp(11), dp(9))
+                    background = glassBackground(16f, tab === activeTab)
+                    setPadding(dp(12), dp(12), dp(12), dp(10))
+                    minimumHeight = dp(174)
                     isClickable = true
                     isFocusable = true
+                    contentDescription = "Chuyển đến tab $displayTitle, tab ${index + 1}"
                     setOnClickListener {
                         dialog.dismiss()
                         switchTo(tab)
@@ -710,17 +753,17 @@ open class MainActivity : android.app.Activity() {
                         else -> "TAB"
                     }
                     textSize = 9f
-                    letterSpacing = 0.08f
-                    setTextColor(if (tab.privateMode) Color.rgb(207, 183, 255) else accent)
+                    letterSpacing = 0.06f
+                    setTextColor(if (tab.privateMode) accent else textSecondary)
                 }
                 val title = TextView(this).apply {
-                    text = tab.title.ifBlank { "Tab mới" }
+                    text = displayTitle
                     textSize = 14f
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                     setTextColor(textPrimary)
-                    setPadding(0, dp(6), 0, dp(5))
+                    setPadding(0, dp(7), 0, dp(5))
                 }
                 val url = TextView(this).apply {
                     text = tab.url
@@ -734,34 +777,36 @@ open class MainActivity : android.app.Activity() {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 actions.addView(actionText("Mở", true).apply {
+                    contentDescription = "Mở tab $displayTitle"
                     setOnClickListener {
                         dialog.dismiss()
                         switchTo(tab)
                     }
-                }, LinearLayout.LayoutParams(0, dp(34), 1f))
+                }, LinearLayout.LayoutParams(0, dp(48), 1f))
                 actions.addView(actionText("×", false).apply {
-                    textSize = 19f
+                    textSize = 22f
+                    contentDescription = "Đóng tab $displayTitle"
                     setOnClickListener {
                         closeTab(tab)
                         render(search.text?.toString().orEmpty())
                     }
-                }, LinearLayout.LayoutParams(dp(38), dp(34)).apply {
-                    marginStart = dp(6)
+                }, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                    marginStart = dp(8)
                 })
                 card.addView(badge)
                 card.addView(title)
                 card.addView(url, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38)
                 ))
                 card.addView(actions, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
-                ).apply { topMargin = dp(8) })
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+                ).apply { topMargin = dp(9) })
 
                 val params = GridLayout.LayoutParams().apply {
                     width = 0
                     height = GridLayout.LayoutParams.WRAP_CONTENT
                     columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                    setMargins(dp(4), dp(4), dp(4), dp(4))
+                    setMargins(dp(5), dp(5), dp(5), dp(5))
                 }
                 grid.addView(card, params)
             }
@@ -770,13 +815,14 @@ open class MainActivity : android.app.Activity() {
                     text = "Không tìm thấy tab phù hợp."
                     textSize = 13f
                     setTextColor(textSecondary)
-                    setPadding(dp(12), dp(20), dp(12), dp(20))
+                    setPadding(dp(12), dp(24), dp(12), dp(24))
                 }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
             }
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = render(s?.toString().orEmpty())
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) =
+                render(s?.toString().orEmpty())
             override fun afterTextChanged(s: Editable?) = Unit
         })
         render()
@@ -787,6 +833,8 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null)
             .create()
         dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.minHeight = dp(48)
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.minHeight = dp(48)
     }
 
     private fun closeTab(tab: BrowserTab) {
@@ -977,7 +1025,7 @@ open class MainActivity : android.app.Activity() {
             topMargin = dp(10)
         })
         panel.addView(TextView(this).apply {
-            text = "Phiên bản 1.2.0\nAndroid 10 trở lên\n© Nông Quang Vinh"
+            text = "Phiên bản $browserVersion\nAndroid 10 trở lên\n© Nông Quang Vinh"
             textSize = 11f
             setTextColor(Color.rgb(142, 164, 190))
             setPadding(0, dp(14), 0, 0)
@@ -991,7 +1039,7 @@ open class MainActivity : android.app.Activity() {
 
     private fun showAbout() {
         val message = "Trình duyệt web tiếng Việt, gọn nhẹ và ưu tiên quyền riêng tư.\n\n" +
-            "Phiên bản 1.2.0\n" +
+            "Phiên bản $browserVersion\n" +
             "Yêu cầu Android 10 trở lên\n\n" +
             "© Nông Quang Vinh"
         AlertDialog.Builder(this)
@@ -1098,22 +1146,24 @@ open class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
+            minimumHeight = dp(56)
+            contentDescription = label
             setBackgroundResource(android.R.drawable.list_selector_background)
             addView(TextView(this@MainActivity).apply {
                 text = symbol
-                textSize = 23f
+                textSize = 22f
                 gravity = Gravity.CENTER
                 setTextColor(textPrimary)
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
             addView(TextView(this@MainActivity).apply {
                 text = label
-                textSize = 9f
+                textSize = 10f
                 gravity = Gravity.CENTER
                 setTextColor(textSecondary)
             })
             setOnClickListener { action() }
         }.also {
-            it.layoutParams = LinearLayout.LayoutParams(0, dp(50), 1f)
+            it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
         }
     }
 
@@ -1122,8 +1172,9 @@ open class MainActivity : android.app.Activity() {
         textSize = size
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = glassBackground(18f, false)
-        setPadding(dp(4), 0, dp(4), 0)
+        background = glassBackground(16f, false)
+        setPadding(dp(5), 0, dp(5), 0)
+        minimumHeight = dp(48)
         isClickable = true
         isFocusable = true
     }
@@ -1138,14 +1189,15 @@ open class MainActivity : android.app.Activity() {
             setColor(accent)
             cornerRadius = dp(14).toFloat()
         } else glassBackground(14f, false)
+        minimumHeight = dp(48)
         isClickable = true
         isFocusable = true
     }
 
     private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
-        setColor(if (brighter) Color.WHITE else Color.rgb(241, 243, 244))
+        setColor(if (brighter) Color.WHITE else Color.rgb(241, 245, 242))
         cornerRadius = dp(radius.toInt()).toFloat()
-        setStroke(dp(1), Color.rgb(218, 220, 224))
+        setStroke(dp(1), Color.rgb(216, 226, 219))
     }
 
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
@@ -1161,13 +1213,13 @@ open class MainActivity : android.app.Activity() {
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun setBrowserFullscreen(fullscreen: Boolean) {
-        if (!::fullscreenButton.isInitialized || isWebFullscreen == fullscreen) return
-        isWebFullscreen = fullscreen
-        chromeViews.forEach { it.visibility = if (fullscreen) View.GONE else View.VISIBLE }
-        fullscreenButton.visibility = if (fullscreen) View.VISIBLE else View.GONE
+        val shouldShowChrome = !fullscreen
+        if (browserChromeVisible == shouldShowChrome) return
+        browserChromeVisible = shouldShowChrome
+        chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
         (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
-            params.topMargin = if (fullscreen) 0 else dp(12)
-            params.bottomMargin = if (fullscreen) 0 else dp(10)
+            params.topMargin = if (shouldShowChrome) dp(8) else 0
+            params.bottomMargin = if (shouldShowChrome) dp(6) else 0
             webContainer.layoutParams = params
         }
         root.requestLayout()
