@@ -1,38 +1,39 @@
-# Third-party notices
+# Third-party notices — NQV Browser 1.3.0
 
-## AdblockAndroid
+## Brave adblock-rust JNI wrapper
 
-NQV Browser integrates **AdblockAndroid** by Edsuns:
+- Dependency: io.github.mlm-games:adblock:0.1.3
+- Wrapper source: https://github.com/mlm-games/adblock-rs-kt-wrapper
+- Upstream engine: https://github.com/brave/adblock-rust
+- Engine: Brave adblock-rust 0.13.x, called through Kotlin/JNI.
+- License: Mozilla Public License 2.0 (MPL-2.0); see LICENSES/MPL-2.0.txt.
+- Build uses JDK 21; the published AAR supplies prebuilt Android native libraries.
+- NQV excludes the wrapper's optional GPL-3.0 adblock/resources.json asset and loads an empty scriptlet-resource set. Network/cosmetic filter lists and NQV's own YouTube page helper are used instead.
 
-- Source: https://github.com/Edsuns/AdblockAndroid
-- Integration: `com.github.Edsuns.AdblockAndroid:ad-filter:1.0`
-- License: GNU Lesser General Public License v2.1 (LGPL-2.1)
-- The project's README states that its native C++ filter engine is based on Brave's ad-block project and adds Android WebView integration, cosmetic filtering, extended CSS rules, scriptlets, subscription management and background list installation.
-- The complete LGPL-2.1 text is included at [licenses/AdblockAndroid-LICENSE.txt](licenses/AdblockAndroid-LICENSE.txt).
-
-The dependency is consumed as a separate library; NQV Browser does not copy or rewrite the library's implementation. When distributing the app, retain this notice and the LGPL license. The library's corresponding source and any changes to it must remain available under the LGPL-2.1 terms. The library's own license, not the license of the NQV Browser application, governs that component.
+MPL-2.0 source form and notices: https://github.com/mlm-games/adblock-rs-kt-wrapper
 
 ## Filter subscriptions
 
-Filter subscriptions are downloaded over HTTPS and stored by AdblockAndroid for offline use:
+These text filter lists are downloaded from their publishers over HTTPS and cached privately on-device. They are not copied into the repository or bundled into the APK.
 
-- EasyList: https://easylist.to/easylist/easylist.txt
-- EasyPrivacy: https://easylist.to/easylist/easyprivacy.txt
-- uBlock Origin filters: https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt
-- AdGuard Base: https://filters.adtidy.org/extension/chromium/filters/2.txt
-- AdGuard Tracking Protection: https://filters.adtidy.org/extension/chromium/filters/3.txt
+| Subscription | URL | Publisher/source |
+|---|---|---|
+| EasyList | https://easylist.to/easylist/easylist.txt | https://github.com/easylist/easylist |
+| EasyPrivacy | https://easylist.to/easylist/easyprivacy.txt | https://github.com/easylist/easylist |
+| uBlock Origin filters | https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt | https://github.com/uBlockOrigin/uAssets |
+| uBlock Origin privacy | https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt | https://github.com/uBlockOrigin/uAssets |
+| AdGuard Base | https://filters.adtidy.org/extension/chromium/filters/2.txt | https://github.com/AdguardTeam/AdguardFilters |
+| AdGuard Tracking Protection | https://filters.adtidy.org/extension/chromium/filters/3.txt | https://github.com/AdguardTeam/AdguardFilters |
+| AdGuard Mobile Ads | https://filters.adtidy.org/extension/chromium/filters/11.txt | https://github.com/AdguardTeam/AdguardFilters |
 
-Filter lists are third-party data and may carry their own attribution and usage terms. Their update availability and effectiveness depend on the upstream maintainers.
+Each list remains subject to its upstream publisher's notices and licensing terms; consult the linked publisher source/policy before redistributing filter contents.
 
-## YouTube page assistant
+## Repositories reviewed, not copied
 
-The YouTube-specific DOM assistant in NQV Browser is an independent implementation intended to hide known ad overlay elements, activate visible skip controls, and reduce time spent on ad segments. It is not copied from VIn-Android or Prosto. YouTube may change its markup and delivery behavior; the browser does not guarantee that every ad will be skipped.
+- https://github.com/Supscott/Prosto — inspected for WebView/JNI architecture. The browser project is GPL-3.0; no GPL-3.0 application source was copied.
+- https://github.com/Vinrawa/VIn-Android — inspected for the general concept of YouTube page assistance; no GPL-3.0 source was copied.
+- https://github.com/brave/adblock-rust — upstream engine reference.
 
-## Projects reviewed but not copied
+## App attribution
 
-- [Prosto](https://github.com/Supscott/Prosto) was reviewed for browser architecture and tab-dock design. Its repository identifies its license as GPL-3.0. No Prosto application source was copied into NQV Browser.
-- [VIn-Android](https://github.com/Vinrawa/VIn-Android) was reviewed for the general idea of a YouTube page-level ad assistant. No source file was copied.
-
-## NQV Browser
-
-NQV Browser application code is maintained in this repository. **© Nông Quang Vinh**.
+NQV Browser application and branding: **© Nông Quang Vinh**.

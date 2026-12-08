@@ -14,14 +14,13 @@ class NQVBApplication : Application() {
             ""
         }
         if (processName.endsWith(":private")) {
-            // Android WebView requires a distinct data directory before the first WebView is created.
             WebView.setDataDirectorySuffix("nqv_private")
-            // A private process starts with a clean, isolated WebView profile every time.
             File(applicationInfo.dataDir, "app_webview_nqv_private").deleteRecursively()
-        } else {
-            // Initialize one native filter engine in the normal browser process.
             runCatching { NativeAdBlockManager.initialize(this) }
-                .onFailure { android.util.Log.e("NQV-Browser", "Native adblock initialization failed", it) }
+                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed in private profile", it) }
+        } else {
+            runCatching { NativeAdBlockManager.initialize(this) }
+                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed", it) }
             runCatching { NativeAdBlockRefreshWorker.schedule(this) }
                 .onFailure { android.util.Log.e("NQV-Browser", "Could not schedule daily filter refresh", it) }
         }

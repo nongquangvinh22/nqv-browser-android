@@ -55,7 +55,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 open class MainActivity : android.app.Activity() {
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
-    private val filterEngine = AdBlockEngine()
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab: BrowserTab? = null
     private val counterUpdatePending = AtomicBoolean(false)
@@ -98,11 +97,7 @@ open class MainActivity : android.app.Activity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
-        if (privateMode) {
-            FilterUpdater.loadCached(this, filterEngine)
-        } else {
-            NativeAdBlockManager.initialize(this)
-        }
+        NativeAdBlockManager.initialize(this)
         buildInterface()
         createTab(initialUrl = intent?.data?.toString())
         updateHeader()
@@ -168,7 +163,7 @@ open class MainActivity : android.app.Activity() {
         })
         header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        privateStatus = pillText(if (privateMode) "Riêng tư" else "Thường", 10.5f).apply {
+        privateStatus = pillText(if (privateMode) "Ẩn danh" else "Thường", 10.5f).apply {
             contentDescription = if (privateMode) {
                 "Đang ở chế độ riêng tư. Chạm để chuyển sang thường."
             } else {
@@ -384,9 +379,6 @@ open class MainActivity : android.app.Activity() {
             }
             false
         }
-        if (!privateMode) {
-            NativeAdBlockManager.setupWebView(this, web)
-        }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
@@ -426,49 +418,37 @@ open class MainActivity : android.app.Activity() {
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (!prefs.getBoolean("adblock_enabled", true) || request.isForMainFrame) return null
-
                 val resourceType = guessResourceType(request)
-                val nativeResult = if (!privateMode) {
-                    NativeAdBlockManager.shouldIntercept(this@MainActivity, view, request)
-                } else null
-                val blockedByNative = nativeResult?.shouldBlock == true
-                val blockedByLegacy = nativeResult == null && filterEngine.shouldBlock(
-                    request.url.toString(), tab.url, resourceType, request.isForMainFrame
-                )
-                val blocked = blockedByNative || blockedByLegacy
+                val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
+                if (!decision.matched) return null
 
-                if (blocked) {
-                    synchronized(tab) {
-                        tab.blockedCount += 1
-                        val blockedUrl = request.url.toString()
-                        tab.blockedRequests += BlockedRequest(
-                            url = blockedUrl,
-                            host = request.url.host.orEmpty(),
-                            resourceType = resourceType.name,
-                            blockedAt = System.currentTimeMillis(),
-                            rule = nativeResult?.rule
-                        )
-                        if (tab.blockedRequests.size > 500) tab.blockedRequests.removeAt(0)
-                    }
-                    if (activeTab === tab && counterUpdatePending.compareAndSet(false, true)) {
-                        uiHandler.postDelayed({
-                            counterUpdatePending.set(false)
-                            if (activeTab === tab) updateHeader()
-                        }, 180)
-                    }
-                    return nativeResult?.resourceResponse ?: emptyBlockedResponse()
+                synchronized(tab) {
+                    tab.blockedCount += 1
+                    val blockedUrl = request.url.toString()
+                    tab.blockedRequests += BlockedRequest(
+                        url = blockedUrl,
+                        host = request.url.host.orEmpty(),
+                        resourceType = resourceType.name,
+                        blockedAt = System.currentTimeMillis(),
+                        rule = if (decision.important) "adblock-rust · important" else "adblock-rust · filter match"
+                    )
+                    if (tab.blockedRequests.size > 500) tab.blockedRequests.removeAt(0)
                 }
-
-                // A null response lets WebView fetch the requested resource normally.
-                return nativeResult?.resourceResponse
+                if (activeTab === tab && counterUpdatePending.compareAndSet(false, true)) {
+                    uiHandler.postDelayed({
+                        counterUpdatePending.set(false)
+                        if (activeTab === tab) updateHeader()
+                    }, 180)
+                }
+                return emptyBlockedResponse()
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.url = url
                 tab.blockedCount = 0
                 synchronized(tab) { tab.blockedRequests.clear() }
-                if (!privateMode && prefs.getBoolean("adblock_enabled", true)) {
-                    NativeAdBlockManager.performScript(this@MainActivity, view, url)
+                if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
+                    injectNativeCosmeticRules(view, url)
                 }
                 if (activeTab === tab) {
                     addressInput.setText(if (isInternalStart(url)) "" else url)
@@ -480,7 +460,7 @@ open class MainActivity : android.app.Activity() {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
-                    if (!privateMode) NativeAdBlockManager.performScript(this@MainActivity, view, url)
+                    injectNativeCosmeticRules(view, url)
                     injectCosmeticRules(view)
                 }
                 // YouTube's in-page skip helper is independent from general network blocking.
@@ -573,6 +553,21 @@ open class MainActivity : android.app.Activity() {
             })();
         """.trimIndent()
         web.evaluateJavascript(script, null)
+    }
+
+    private fun injectNativeCosmeticRules(web: WebView, pageUrl: String) {
+        val resources = NativeAdBlockManager.cosmeticResources(this, pageUrl) ?: return
+        val css = resources.css()
+        if (css.isNotBlank()) {
+            val quotedCss = JSONObject.quote(css)
+            web.evaluateJavascript(
+                "(function(){try{var id='__nqv_adblock_rust_css';var s=document.getElementById(id);" +
+                    "if(!s){s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}" +
+                    "s.textContent=$quotedCss;}catch(e){}})()",
+                null
+            )
+        }
+        if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
     }
 
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
@@ -919,7 +914,7 @@ open class MainActivity : android.app.Activity() {
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-        privateStatus.text = if (privateMode) "Riêng tư" else "Thường"
+        privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
         privateStatus.setTextColor(if (privateMode) accent else Color.rgb(86, 100, 91))
         privateStatus.background = roundedBackground(
             Color.WHITE, Color.rgb(220, 229, 223), 18
@@ -931,7 +926,7 @@ open class MainActivity : android.app.Activity() {
     private fun toggleAdBlock() {
         val next = !prefs.getBoolean("adblock_enabled", true)
         prefs.edit().putBoolean("adblock_enabled", next).apply()
-        if (!privateMode) NativeAdBlockManager.setEnabled(this, next)
+        NativeAdBlockManager.setEnabled(this, next)
         updateHeader()
         showToast(if (next) "Đã bật chặn quảng cáo và theo dõi." else "Đã tắt chặn quảng cáo.")
         activeTab?.webView?.reload()
@@ -1374,7 +1369,7 @@ open class MainActivity : android.app.Activity() {
             isChecked = prefs.getBoolean("adblock_enabled", true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("adblock_enabled", checked).apply()
-                if (!privateMode) NativeAdBlockManager.setEnabled(this@MainActivity, checked)
+                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
                 updateHeader()
                 activeTab?.webView?.reload()
             }
@@ -1432,12 +1427,14 @@ open class MainActivity : android.app.Activity() {
 
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Bộ lọc dự phòng: ${filterEngine.ruleCount} quy tắc."
+                "Engine adblock-rust · MPL-2.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: Brave-based AdblockAndroid · LGPL-2.1\n" +
-                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin và AdGuard\n" +
-                    "Số quy tắc đã cài: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
-                    "Tự cập nhật khi có mạng; bộ lọc đã tải được lưu để dùng ngoại tuyến."
+                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
+                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
+                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
+                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
+                    "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\n" +
+                    "Tự cập nhật hằng ngày khi có mạng; cache dùng được ngoại tuyến."
             }
             textSize = 11.5f
             setTextColor(textSecondary)
@@ -1495,21 +1492,12 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun refreshFilters() {
-        if (privateMode) {
-            showToast("Đang cập nhật danh sách lọc dự phòng…")
-            FilterUpdater.refresh(this, filterEngine) { result ->
-                showToast(result.message + " Tổng: ${result.rules} quy tắc.")
-                updateHeader()
-                activeTab?.webView?.reload()
-            }
-        } else {
-            showToast("Đang cập nhật danh sách lọc…")
-            NativeAdBlockManager.refresh(this) { message ->
-                showToast(message)
-                updateHeader()
-                activeTab?.webView?.clearCache(false)
-                activeTab?.webView?.reload()
-            }
+        showToast("Đang cập nhật danh sách lọc adblock-rust…")
+        NativeAdBlockManager.refresh(this) { message ->
+            showToast(message)
+            updateHeader()
+            activeTab?.webView?.clearCache(false)
+            activeTab?.webView?.reload()
         }
     }
 

@@ -43,18 +43,19 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    // Exclude the wrapper's optional GPL-3.0 uBlock scriptlet resource asset.
+    androidResources {
+        ignoreAssetsPattern += ":adblock/resources.json"
+    }
+
     packaging {
         resources.excludes += setOf("META-INF/AL2.0")
     }
 }
 
 dependencies {
-    implementation("com.github.Edsuns.AdblockAndroid:ad-filter:v0.9.1") {
-        // Anko 0.10.4 is declared by the old library build but no ad-filter
-        // source file imports it; excluding these unused demo UI helpers avoids
-        // relying on the retired JCenter repository.
-        exclude(group = "org.jetbrains.anko")
-    }
+    // Brave adblock-rust 0.13.x via the MPL-2.0 Kotlin/JNI wrapper.
+    implementation("io.github.mlm-games:adblock:0.1.3")
     implementation("androidx.work:work-runtime:2.12.0")
     testImplementation("junit:junit:4.13.2")
 }

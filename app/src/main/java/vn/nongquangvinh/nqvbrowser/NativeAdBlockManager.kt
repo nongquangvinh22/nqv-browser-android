@@ -1,137 +1,250 @@
 package vn.nongquangvinh.nqvbrowser
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import io.github.edsuns.adfilter.AdFilter
-import io.github.edsuns.adfilter.Filter
-import io.github.edsuns.adfilter.FilterResult
-import java.util.concurrent.atomic.AtomicBoolean
+import org.mlm.adblock.AdblockEngine
+import org.mlm.adblock.BlockDecision
+import org.mlm.adblock.CosmeticResources
+import org.mlm.adblock.RequestTypeMapper
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
-/**
- * Native Brave-based content blocker exposed by Edsuns/AdblockAndroid.
- *
- * Filter data is downloaded and installed by the library's WorkManager workers,
- * then stored locally by its binary data store so installed rules remain usable offline.
- */
+/** Brave adblock-rust JNI engine. Optional GPL-3.0 scriptlet resources are not packaged or loaded. */
 object NativeAdBlockManager {
+    private const val TAG = "NQV-AdblockRust"
     private const val PREFS = "nqv_browser"
-    private const val KEY_LAST_UPDATE = "native_filter_update_at"
-    private const val UPDATE_INTERVAL_MS = 24L * 60L * 60L * 1000L
+    private const val KEY_LAST_UPDATE = "adblock_rust_last_update"
+    private const val CACHE_DIR = "nqv-adblock-rust"
 
-    private data class Source(val name: String, val url: String)
+    private data class Source(val id: String, val title: String, val url: String, val required: Boolean)
 
     private val sources = listOf(
-        Source("EasyList", "https://easylist.to/easylist/easylist.txt"),
-        Source("EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt"),
-        Source("uBlock Origin · Filters", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt"),
-        Source("uBlock Origin · Privacy", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt"),
-        Source("AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt"),
-        Source("AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt"),
-        Source("AdGuard Mobile Ads", "https://filters.adtidy.org/extension/chromium/filters/11.txt")
+        Source("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt", true),
+        Source("easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt", true),
+        Source("ubo-filters", "uBlock Origin · Filters", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt", true),
+        Source("ubo-privacy", "uBlock Origin · Privacy", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt", false),
+        Source("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
+        Source("adguard-tracking", "AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt", false),
+        Source("adguard-mobile", "AdGuard Mobile Ads", "https://filters.adtidy.org/extension/chromium/filters/11.txt", false)
     )
 
-    private val initialized = AtomicBoolean(false)
+    private val lock = Any()
+    private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NQV-Adblock-Refresh").apply { isDaemon = true }
+    }
 
-    @Volatile
-    private var instance: AdFilter? = null
+    @Volatile private var engine: AdblockEngine? = null
+    @Volatile private var ready = false
+    @Volatile private var cachedRuleCount = 0
+    @Volatile private var loadedListCount = 0
 
     fun initialize(context: Context) {
-        if (!initialized.compareAndSet(false, true)) return
-        val appContext = context.applicationContext
-        try {
-            val filter = AdFilter.create(appContext)
-            instance = filter
-            val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            filter.viewModel.isEnabled.postValue(prefs.getBoolean("adblock_enabled", true))
-
-            val existing = filter.viewModel.filters.value?.values.orEmpty()
-            var addedAny = false
-            for (source in sources) {
-                val subscription: Filter = existing.firstOrNull { it.url == source.url }
-                    ?: filter.viewModel.addFilter(source.name, source.url).also { addedAny = true }
-                if (!subscription.hasDownloaded() && !subscription.downloadState.isRunning) {
-                    filter.viewModel.download(subscription.id)
+        if (engine != null) return
+        synchronized(lock) {
+            if (engine != null) return
+            runCatching {
+                val created = AdblockEngine.create()
+                created.loadResources("[]")
+                val cached = readCachedLists(context.applicationContext)
+                if (cached.isNotBlank() && created.loadFilterList(cached)) {
+                    cachedRuleCount = countRules(cached)
+                    loadedListCount = listOfCachedLists(context.applicationContext).size
+                    ready = true
                 }
+                engine = created
+            }.onFailure {
+                Log.e(TAG, "Không thể khởi tạo adblock-rust", it)
+                ready = false
             }
-
-            val lastUpdate = prefs.getLong(KEY_LAST_UPDATE, 0L)
-            val stale = System.currentTimeMillis() - lastUpdate >= UPDATE_INTERVAL_MS
-            if (stale && !addedAny) {
-                downloadAll(filter)
-            }
-            if (stale || addedAny) {
-                prefs.edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
-            }
-        } catch (error: Throwable) {
-            initialized.set(false)
-            instance = null
-            android.util.Log.e("NQV-AdBlock", "Could not initialize native filter engine", error)
         }
     }
 
-    fun getOrNull(context: Context): AdFilter? {
-        if (instance == null) initialize(context.applicationContext)
-        return instance
+    fun isReady(context: Context): Boolean {
+        initialize(context.applicationContext)
+        return ready
     }
 
-    fun setupWebView(context: Context, webView: WebView) {
-        getOrNull(context)?.setupWebView(webView)
+    fun hasCachedRules(context: Context): Boolean =
+        listOfCachedLists(context.applicationContext).isNotEmpty()
+
+    fun ruleCount(context: Context): Int {
+        initialize(context.applicationContext)
+        return cachedRuleCount
     }
 
-    fun shouldIntercept(
-        context: Context,
-        webView: WebView,
-        request: WebResourceRequest
-    ): FilterResult? = getOrNull(context)?.shouldIntercept(webView, request)
+    fun loadedListCount(context: Context): Int {
+        initialize(context.applicationContext)
+        return loadedListCount
+    }
 
-    fun performScript(context: Context, webView: WebView?, url: String?) {
-        getOrNull(context)?.performScript(webView, url)
+    fun lastUpdatedText(context: Context): String {
+        val stamp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_UPDATE, 0L)
+        if (stamp <= 0L) return "Chưa cập nhật"
+        return java.text.SimpleDateFormat("dd/MM/yyyy · HH:mm", java.util.Locale.getDefault())
+            .format(java.util.Date(stamp))
+    }
+
+    fun checkRequest(context: Context, request: WebResourceRequest, sourcePageUrl: String): BlockDecision {
+        initialize(context.applicationContext)
+        val accept = request.requestHeaders.entries
+            .firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
+        val type = if (request.isForMainFrame) "document" else RequestTypeMapper.from(request.url, accept)
+        return checkUrl(context, request.url.toString(), sourcePageUrl, type)
+    }
+
+    /** Used by the debug emulator workflow to exercise a real EasyList rule through Rust. */
+    fun checkUrl(context: Context, url: String, sourceUrl: String, requestType: String): BlockDecision {
+        initialize(context.applicationContext)
+        synchronized(lock) {
+            val current = engine ?: return allowDecision()
+            if (!ready) return allowDecision()
+            return runCatching { current.checkNetworkRequest(url, sourceUrl, requestType) }
+                .getOrElse {
+                    Log.w(TAG, "Không thể kiểm tra request $url", it)
+                    allowDecision()
+                }
+        }
+    }
+
+    fun cosmeticResources(context: Context, pageUrl: String): CosmeticResources? {
+        initialize(context.applicationContext)
+        synchronized(lock) {
+            if (!ready) return null
+            return runCatching { engine?.cosmeticResources(pageUrl) }
+                .onFailure { Log.w(TAG, "Không thể tạo cosmetic rules cho $pageUrl", it) }
+                .getOrNull()
+        }
     }
 
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean("adblock_enabled", enabled).apply()
-        getOrNull(context)?.viewModel?.isEnabled?.postValue(enabled)
-    }
-
-    fun ruleCount(context: Context): Int {
-        return getOrNull(context)?.viewModel?.filters?.value?.values?.sumOf { it.filtersCount } ?: 0
     }
 
     fun refresh(context: Context, callback: (String) -> Unit) {
-        val filter = getOrNull(context)
-        if (filter == null) {
-            callback("Engine chặn quảng cáo native chưa khởi tạo được.")
-            return
+        val app = context.applicationContext
+        refreshExecutor.execute {
+            val ok = refreshFromWorker(app)
+            val message = if (ok) {
+                "Đã cập nhật $loadedListCount danh sách lọc, $cachedRuleCount quy tắc."
+            } else {
+                "Cập nhật chưa hoàn tất; cache hiện có vẫn được giữ lại."
+            }
+            Handler(Looper.getMainLooper()).post { callback(message) }
         }
-        downloadAll(filter)
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
-        callback("Đã đưa ${sources.size} danh sách lọc vào hàng đợi cập nhật. Các quy tắc đã lưu vẫn dùng được khi ngoại tuyến.")
     }
 
-    /**
-     * Called by the daily WorkManager task. The library downloads and installs the
-     * subscriptions itself; its last installed filter data remains on disk for offline use.
-     */
     fun refreshFromWorker(context: Context): Boolean {
-        val filter = getOrNull(context) ?: return false
-        return runCatching {
-            downloadAll(filter)
-            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
-            true
-        }.getOrDefault(false)
-    }
+        val app = context.applicationContext
+        initialize(app)
+        val folder = File(app.filesDir, CACHE_DIR)
+        if (!folder.exists() && !folder.mkdirs()) return false
 
-    private fun downloadAll(filter: AdFilter) {
-        val subscriptions = filter.viewModel.filters.value?.values.orEmpty()
+        val combinedById = linkedMapOf<String, String>()
+        val downloaded = mutableMapOf<String, String>()
         for (source in sources) {
-            val subscription = subscriptions.firstOrNull { it.url == source.url } ?: continue
-            if (!subscription.downloadState.isRunning) {
-                filter.viewModel.download(subscription.id)
+            val cache = File(folder, "${source.id}.txt")
+            val fresh = runCatching { downloadList(source.url) }
+                .onFailure { Log.w(TAG, "Tải ${source.title} thất bại; thử cache", it) }
+                .getOrNull()
+            val selected = if (fresh != null) {
+                downloaded[source.id] = fresh
+                fresh
+            } else {
+                cache.takeIf { it.isFile && it.length() > 0L }
+                    ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            }
+            if (selected.isNullOrBlank()) {
+                if (source.required) return false
+            } else {
+                combinedById[source.id] = selected
             }
         }
+
+        if (sources.filter { it.required }.any { it.id !in combinedById }) return false
+        val combined = combinedById.values.joinToString("\n\n")
+        val next = runCatching { AdblockEngine.create() }.getOrElse {
+            Log.e(TAG, "Không tạo được engine adblock-rust", it)
+            return false
+        }
+        runCatching { next.loadResources("[]") }
+        if (!runCatching { next.loadFilterList(combined) }.getOrDefault(false)) {
+            next.close()
+            Log.e(TAG, "adblock-rust từ chối filter lists")
+            return false
+        }
+
+        synchronized(lock) {
+            val previous = engine
+            engine = next
+            ready = true
+            cachedRuleCount = countRules(combined)
+            loadedListCount = combinedById.size
+            previous?.takeIf { it !== next }?.close()
+        }
+
+        for ((id, data) in downloaded) {
+            val temp = File(folder, "$id.txt.tmp")
+            val destination = File(folder, "$id.txt")
+            runCatching {
+                temp.writeText(data, Charsets.UTF_8)
+                if (!temp.renameTo(destination)) {
+                    destination.writeText(data, Charsets.UTF_8)
+                    temp.delete()
+                }
+            }.onFailure { Log.w(TAG, "Không lưu được cache $id", it) }
+        }
+
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
+        Log.i(TAG, "Nạp $loadedListCount lists / $cachedRuleCount rules")
+        return true
     }
+
+    private fun downloadList(url: String): String {
+        val connection = URL(url).openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = true
+            connection.connectTimeout = 20_000
+            connection.readTimeout = 45_000
+            connection.setRequestProperty("User-Agent", "NQV Browser/1.3.0 (Android; adblock-rust)")
+            connection.setRequestProperty("Accept", "text/plain,*/*;q=0.8")
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                error("HTTP ${connection.responseCode} for $url")
+            }
+            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            require(text.length > 100) { "Filter list unexpectedly short: $url" }
+            return text
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun listOfCachedLists(context: Context): List<String> {
+        val folder = File(context.filesDir, CACHE_DIR)
+        return sources.mapNotNull { source ->
+            File(folder, "${source.id}.txt").takeIf { it.isFile && it.length() > 0L }?.name
+        }
+    }
+
+    private fun readCachedLists(context: Context): String {
+        val folder = File(context.filesDir, CACHE_DIR)
+        return sources.mapNotNull { source ->
+            File(folder, "${source.id}.txt").takeIf { it.isFile && it.length() > 0L }
+                ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+        }.joinToString("\n\n")
+    }
+
+    private fun countRules(text: String): Int = text.lineSequence().count { line ->
+        val rule = line.trim()
+        rule.isNotEmpty() && !rule.startsWith("!") && !rule.startsWith("[")
+    }
+
+    private fun allowDecision() = BlockDecision(false, false, null, null, false)
 }

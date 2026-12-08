@@ -1,88 +1,64 @@
-# NQV Browser 1.2.0
+# NQV Browser 1.3.0
 
-**Trình duyệt Android tiếng Việt, gọn nhẹ, chặn quảng cáo và tracker, giao diện sáng theo phong cách trình duyệt di động.**
+**Trình duyệt Android tiếng Việt, giao diện sáng theo phong cách Cốc Cốc Mobile, quản lý tab, ẩn danh, chặn quảng cáo bằng Brave adblock-rust và hỗ trợ phát nền.**
 
-- **Package:** `vn.nongquangvinh.nqvbrowser`
-- **Phiên bản:** 1.2.0 (versionCode 3)
-- **Android tối thiểu:** Android 10 (API 29)
-- **Build:** Android WebView · Kotlin · Gradle 8.9 · Android Gradle Plugin 8.7.3
-- **Tác giả/bản quyền:** **© Nông Quang Vinh**
+- Package: vn.nongquangvinh.nqvbrowser
+- Phiên bản: **1.3.0** (versionCode 5)
+- Android tối thiểu: Android 10 (API 29)
+- Build: Kotlin · Android WebView · Gradle 8.9 · Android Gradle Plugin 8.7.3
+- Bản quyền ứng dụng: **© Nông Quang Vinh**
 
-## Điểm mới trong 1.2.0
+## Giao diện
 
-- **Giao diện trình duyệt tự nhiên:** nền sáng trung tính, thanh địa chỉ trắng, nút điều hướng và màu nhấn xanh dương; bỏ nền gradient/kính lỏng đậm.
-- **Chế độ ẩn danh:** mở từ menu; nhãn “Ẩn danh” màu tối dễ nhận biết; chạm nhãn hoặc chọn menu để chuyển qua lại giữa tab thường và tab ẩn danh.
-- **Cô lập phiên ẩn danh:** tiến trình `:private` và WebView data directory riêng; không ghi lịch sử; cookie không được flush từ phiên riêng tư; khi đóng phiên, cookie, cache và WebStorage được xóa. Profile cũ cũng được xóa khi tiến trình ẩn danh khởi động lại.
-- **Giữ phiên khi chuyển chế độ:** chuyển sang tab thường chỉ đưa cửa sổ thường lên trước, không tự đóng phiên ẩn danh; có lệnh **Đóng phiên ẩn danh** để đóng toàn bộ tab và xóa dữ liệu phiên.
+Nền sáng xanh-trắng dịu, thanh địa chỉ trắng, khiên xanh **“Đã chặn N QC”** đặt trước URL và thanh điều hướng dưới cùng gồm **Quay lại / Tiến tới / Trang chủ / Tab / Menu**. Trang bắt đầu có tìm kiếm, truy cập nhanh và ba mục **Tất cả / Âm nhạc / Tin tức**. Logo NQV là vector Android. Khi cuộn trang xuống, thanh trình duyệt được ẩn để nhường chỗ cho nội dung; chạm vào trang sẽ hiện lại thanh.
 
 ## Tính năng
 
-- Thanh địa chỉ kiêm tìm kiếm; chọn Google, Bing, DuckDuckGo hoặc Cốc Cốc.
-- Nhiều tab WebView; quản lý tab dạng lưới, tìm, chuyển và đóng tab.
-- Lịch sử duyệt web tối đa 300 mục; dấu trang tối đa 500 mục.
-- Tải tệp HTTP/HTTPS qua Android DownloadManager.
-- Chế độ ẩn danh chạy trong tiến trình/profile WebView riêng; lịch sử không ghi, cookie không dùng chung với profile thường và dữ liệu phiên được dọn khi đóng.
-- Chặn quảng cáo và tracker theo danh sách lọc; chạm bộ đếm để xem nhật ký request.
-- EasyList + EasyPrivacy được tải qua HTTPS và làm mới tối đa 24 giờ/lần khi có mạng.
-- Phát hiện audio/video HTML và foreground service loại mediaPlayback để hỗ trợ phát nền.
-- Toàn màn hình website: thanh công cụ tự ẩn, có nút nổi để hiện lại.
-- Giao diện tiếng Việt sáng, nền trung tính, thanh địa chỉ và nút theo phong cách trình duyệt di động; biểu tượng NQV.
-- **© Nông Quang Vinh** hiện ở chân giao diện chính, chân trang bắt đầu và mục Menu → Giới thiệu.
+- Nhiều tab; lưới hai cột có tiêu đề, favicon, URL, nút mở và nút đóng.
+- Lịch sử có tiêu đề, URL rút gọn và thời điểm truy cập.
+- Dấu trang lưu SQLite; người dùng có thể lưu bookmark có chủ đích trong cả tab thường và ẩn danh.
+- Tải tệp HTTP/HTTPS thông qua Android DownloadManager.
+- Profile ẩn danh ở tiến trình :private với WebView data directory riêng; lịch sử riêng không ghi vào lịch sử thường; cookie/cache/WebStorage riêng bị xóa khi đóng phiên.
+- Công tắc **Phát nền** trong Cài đặt; foreground media-playback service hiển thị thông báo điều khiển Play/Pause và Stop.
+- Khiên mở nhật ký các request bị chặn với host, URL, loại tài nguyên và thời điểm.
+- Engine **Brave adblock-rust 0.13.x** qua JNI, gói io.github.mlm-games:adblock:0.1.3 (MPL-2.0). Danh sách EasyList, EasyPrivacy, uBlock Origin và AdGuard được tải HTTPS, cache nội bộ và cập nhật nền mỗi ngày.
+- Helper YouTube riêng phát hiện DOM quảng cáo, ẩn lớp phủ phổ biến và thử bấm nút bỏ qua; đây là hỗ trợ trong trang, không phải bảo đảm loại bỏ mọi quảng cáo video.
+- Mục Giới thiệu hiển thị **1.3.0** và **© Nông Quang Vinh**.
 
-## Chuyển đổi giữa thường và ẩn danh
+## Ẩn danh và dữ liệu
 
-Trên thanh trên cùng, nhãn **Thường** cho biết đang ở profile thông thường. Chạm nhãn để mở cửa sổ ẩn danh. Khi ở ẩn danh, nhãn chuyển sang màu tối và ghi **Ẩn danh**; chạm nhãn để quay lại profile thường.
+Menu profile thường có **Mở cửa sổ ẩn danh**. Nhãn **Ẩn danh** trên thanh đầu trang thể hiện profile riêng; menu private có **Tab ẩn danh mới**, **Chuyển sang tab thường** và **Đóng phiên ẩn danh**. Cookie profile thường và private không dùng chung. Bookmark là thao tác lưu chủ động và được lưu chung, không có nghĩa cookie/lịch sử được chia sẻ.
 
-Menu thường có **Mở cửa sổ ẩn danh**. Menu ẩn danh có **Tab ẩn danh mới**, **Chuyển sang tab thường** và **Đóng phiên ẩn danh**. Chuyển chế độ không tự đóng cửa sổ ẩn danh; hai Activity được đưa lên trước riêng biệt, WebView profile không được hợp nhất.
+## Phát nền
 
-Tab ẩn danh chạy ở tiến trình `:private`, có data directory WebView riêng. Lịch sử không được ghi vào lịch sử thường. Cookie trong phiên được dùng để website đăng nhập hoạt động nhưng không được app flush từ phiên riêng tư; khi đóng phiên, app xóa cookie, cache và WebStorage. Nếu tiến trình riêng tư phải khởi động lại, dữ liệu profile cũ cũng được xóa trước khi tạo WebView mới.
+Bật **Menu → Cài đặt → Phát nền**, sau đó phát audio/video HTML. Khi phát hiện media đang chạy, foreground service đăng thông báo điều khiển và giữ tiến trình ở mức ưu tiên media. Website, DRM, WebView và chính sách hệ thống vẫn có thể hạn chế một số nội dung phát nền.
 
-**Lưu ý:** dấu trang được lưu khi người dùng chủ động chạm nút lưu vẫn dùng chung giữa hai profile. Đây là hành động lưu có chủ ý, không phải lịch sử duyệt.
+## Engine chặn quảng cáo và giấy phép
 
-## Phát nhạc/video nền
+NQV dùng io.github.mlm-games:adblock:0.1.3, wrapper Kotlin/JNI của Brave **adblock-rust 0.13.x**, giấy phép **MPL-2.0**. Các filter lists được tải động từ publisher: EasyList, EasyPrivacy, uBlock Origin filters/privacy, AdGuard Base/Tracking/Mobile. WorkManager xếp lịch cập nhật khi có mạng; các bản đã tải được cache để dùng ngoại tuyến.
 
-NQV Browser kiểm tra các phần tử HTML `audio`/`video` đang phát. Khi phát hiện, app khởi chạy foreground service loại `mediaPlayback`. Một số website tự dừng media khi trang bị ẩn, nội dung DRM/iframe hoặc cơ chế tiết kiệm pin có thể vẫn tạm dừng phát; foreground service không ghi đè được chính sách của website hoặc Android.
+NQV không sao chép mã nguồn GPL-3.0 từ Prosto hoặc VIn-Android. Asset tùy chọn adblock/resources.json của wrapper (có nội dung GPL-3.0) được loại khỏi APK và không được nạp; engine khởi tạo với resources rỗng. Helper YouTube trong ứng dụng là mã riêng của NQV.
 
-## Tải xuống
+Xem THIRD_PARTY_NOTICES.md và LICENSES/MPL-2.0.txt để biết nguồn, giấy phép và đường dẫn mã nguồn thư viện.
 
-Liên kết HTTP/HTTPS được chuyển sang DownloadManager, kèm User-Agent, cookie và Referer khi có. File được lưu vào thư mục **Download** với tên duy nhất. Liên kết `blob:` hoặc tải dựng bằng script riêng có thể không được DownloadManager xử lý trực tiếp.
+**Giới hạn:** không thể bảo đảm chặn 100% quảng cáo; quảng cáo first-party, video cùng host phân phối nội dung, quảng cáo do website dựng động hoặc rule ngoại lệ có thể vẫn xuất hiện. Bộ đếm là số request engine đã chặn, không phải số quảng cáo nhìn thấy. Bài test YouTube synthetic trên emulator chỉ kiểm tra helper với DOM quảng cáo giả lập, không chứng minh Google đã phân phát quảng cáo thật.
 
-## Build trên máy tính
+## Build
 
-Yêu cầu JDK 17, Android SDK Platform 35, Build Tools 35.0.0 và Gradle 8.9.
+Yêu cầu JDK 21, Android SDK Platform 35, Build Tools 35.0.0 và Gradle 8.9.
 
-```bash
-gradle --no-daemon clean testDebugUnitTest lintDebug assembleDebug
-```
+    gradle --no-daemon clean testDebugUnitTest lintDebug assembleDebug
 
-APK Debug đầu ra: `app/build/outputs/apk/debug/app-debug.apk`.
+APK Debug đầu ra: app/build/outputs/apk/debug/app-debug.apk.
 
 ## GitHub Actions
 
-Workflow **NQV Browser Android CI** chạy unit test, Android Lint, assemble APK, kiểm tra file APK khác rỗng và upload:
-- `NQV-Browser-debug-APK` — APK cài đặt được, lưu 30 ngày.
-- `NQV-Browser-build-reports` — báo cáo unit test/Lint, lưu 14 ngày.
+- **NQV Browser Android CI**: unit test, Android Lint, assembleDebug, kiểm tra APK và upload artifact.
+- **NQV Browser 1.3.0 Emulator UI Verification**: build, khởi chạy Android emulator có KVM, thao tác UI qua ADB, chụp ảnh thật bằng adb screencap, upload ảnh và APK.
+- Một run CI thành công riêng lẻ không chứng minh các tương tác trên emulator đã chạy. Chỉ đánh dấu nghiệm thu emulator khi job kết thúc **SUCCESS** và ảnh artifact được mở/kiểm tra.
 
-Mở tab Actions → chọn run xanh → Artifacts để tải. Thông tin run và checksum APK 1.2.0 sẽ được cập nhật sau khi CI hoàn tất.
+## Kiểm tra thiết bị thật
 
-## Kết quả GitHub Actions 1.2.0
+Sau khi nghiệm thu emulator, tiếp tục thử trên Vivo X200 Pro/OriginOS để kiểm tra chính sách pin nền, quyền thông báo, tải tệp và đăng nhập website. Emulator không thay thế kiểm tra trên thiết bị thật.
 
-- **Run #47:** [SUCCESS](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48049558691)
-- **Commit đã build:** `02e59511b3ed0f68fa5ce9a6cdaed4865896f831`
-- **APK Debug:** 2,520,537 byte (xấp xỉ 2.40 MiB)
-- **SHA-256:** `aa7f0516a3cfbff253d1c9cc4bd53ede8a0aeb518c5b0e30026cf65ebdba5693`
-- **Package:** `vn.nongquangvinh.nqvbrowser`
-
-Đây là APK Debug được GitHub Actions tạo và ký bằng debug key của runner, không phải bản Release ký bằng khóa phát hành cá nhân.
-
-## Giới hạn
-
-- NQV Browser dùng Android WebView, không phải Chromium fork.
-- Không thể cam kết chặn 100% quảng cáo; quảng cáo first-party, trong luồng video, cosmetic filters/scriptlets nâng cao hoặc nội dung website dựng động có thể vẫn xuất hiện.
-- Bộ đếm quảng cáo là số request bị chặn, không phải số quảng cáo nhìn thấy.
-- Phát nền, đăng nhập và tải xuống vẫn chịu chính sách của website/Android.
-- Chưa thay thế kiểm thử thực tế trên Vivo X200 Pro.
-
-## Bản quyền
-
-**© Nông Quang Vinh** — hiển thị ở màn hình chính, trang bắt đầu và Menu → Giới thiệu.
+**© Nông Quang Vinh**

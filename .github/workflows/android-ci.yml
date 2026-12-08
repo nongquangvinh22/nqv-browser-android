@@ -23,11 +23,11 @@ jobs:
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
-      - name: Cài Java 17
+      - name: Cài Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       - name: Cài Android SDK
         uses: android-actions/setup-android@v4
