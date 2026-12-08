@@ -409,45 +409,67 @@ with open(out / "06-youtube-ad-watchdog-test.txt", "w", encoding="utf-8") as f:
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "06-youtube-page.png", "wb"))
 
-# (12) Verify the native engine has loaded the required online subscriptions,
-# not only the built-in starter list, and capture its version/licence/status panel.
+# (12) Wait for the native engine to cache all required online filter sources.
+# Inspect app-private cache files rather than reading a stale Settings TextView.
 tap("Menu")
 tap("Cài đặt")
-engine_text = ""
-loaded_count = 0
-rule_count = 0
-for attempt in range(150):
-    engine_text = ui_text()
-    list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
-    rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
-    loaded_count = int(list_match.group(1)) if list_match else 0
-    rule_count = int(rule_match.group(1)) if rule_match else 0
-    if loaded_count >= 4 and rule_count >= 1000:
+settings_text = ui_text()
+for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+    if label.casefold() not in settings_text.casefold():
+        raise AssertionError("Rust engine/settings attribution missing: " + label)
+tap("Xong")
+
+def cached_filter_files():
+    listing = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "ls", "files/nqv-adblock-rust", check=False
+    )
+    return sorted(name.strip() for name in listing.splitlines() if name.strip().endswith(".txt"))
+
+cached_filters = []
+for attempt in range(180):
+    cached_filters = cached_filter_files()
+    if len(cached_filters) >= 4:
         break
     time.sleep(2)
-if loaded_count < 4 or rule_count < 1000:
-    # Request one explicit refresh through the app's UI, then wait again.
+
+if len(cached_filters) < 4:
+    # Trigger a user-visible manual refresh once, while retaining existing cache.
+    tap("Menu")
+    tap("Cài đặt")
     try:
-        tap("Cập nhật danh sách lọc ngay", attempts=3)
+        tap("Cập nhật danh sách lọc ngay", attempts=4)
     except RuntimeError:
         pass
-    for attempt in range(150):
-        engine_text = ui_text()
-        list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
-        rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
-        loaded_count = int(list_match.group(1)) if list_match else 0
-        rule_count = int(rule_match.group(1)) if rule_match else 0
-        if loaded_count >= 4 and rule_count >= 1000:
+    tap("Xong")
+    for attempt in range(180):
+        cached_filters = cached_filter_files()
+        if len(cached_filters) >= 4:
             break
         time.sleep(2)
+
+if len(cached_filters) < 4:
+    raise AssertionError(
+        "The four required filter subscriptions were not cached: " + repr(cached_filters)
+    )
+(OUT / "20-filter-cache-files.txt").write_text(
+    "\n".join(cached_filters) + "\n", encoding="utf-8"
+)
+
+# Re-open Settings after sync so its displayed counts/last-update time are current.
+tap("Menu")
+tap("Cài đặt")
+engine_text = ui_text()
+list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
+rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
+loaded_count = int(list_match.group(1)) if list_match else 0
+rule_count = int(rule_match.group(1)) if rule_match else 0
 if loaded_count < 4 or rule_count < 1000:
     raise AssertionError(
-        f"Filter sync did not load the 4 required subscriptions: lists={loaded_count}, rules={rule_count}"
+        f"Filter engine status is incomplete: lists={loaded_count}, rules={rule_count}"
     )
-if "EasyList" not in engine_text or "uBlock Origin" not in engine_text or "AdGuard" not in engine_text:
-    raise AssertionError("Filter source attribution is missing from the settings panel")
 capture("20-engine-settings.png")
-(out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
+(OUT / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
 tap("Xong")
 
 # About/version and copyright are checked last, after the browser feature tests.
