@@ -173,6 +173,10 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { showTabsDialog() }
         }
         header.addView(tabsStatus, LinearLayout.LayoutParams(dp(52), dp(34)))
+        header.addView(actionText("⛶", false).apply {
+            setOnClickListener { setBrowserFullscreen(true) }
+            contentDescription = "Xem toàn màn hình"
+        }, LinearLayout.LayoutParams(dp(38), dp(34)).apply { marginStart = dp(6) })
         root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)))
         chromeViews += header
 
