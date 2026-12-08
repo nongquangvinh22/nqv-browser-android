@@ -461,6 +461,8 @@ open class MainActivity : android.app.Activity() {
         tab.url = "https://start.nqv.local/"
         tab.title = "NQV Browser"
         tab.blockedCount = 0
+        synchronized(tab) { tab.blockedRequests.clear() }
+        setBrowserFullscreen(false)
         val html = """
             <!doctype html><html lang="vi"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1098,6 +1100,133 @@ open class MainActivity : android.app.Activity() {
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
+    private fun setBrowserFullscreen(fullscreen: Boolean) {
+        if (!::fullscreenButton.isInitialized || isWebFullscreen == fullscreen) return
+        isWebFullscreen = fullscreen
+        chromeViews.forEach { it.visibility = if (fullscreen) View.GONE else View.VISIBLE }
+        fullscreenButton.visibility = if (fullscreen) View.VISIBLE else View.GONE
+        (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
+            params.topMargin = if (fullscreen) 0 else dp(12)
+            params.bottomMargin = if (fullscreen) 0 else dp(10)
+            webContainer.layoutParams = params
+        }
+        root.requestLayout()
+    }
+
+    private fun showBlockedRequests() {
+        val tab = activeTab ?: return
+        val records = synchronized(tab) { tab.blockedRequests.toList().asReversed() }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        if (records.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Chưa ghi nhận yêu cầu nào bị chặn trong trang này.\n\nBộ đếm sẽ tăng khi một yêu cầu khớp danh sách lọc."
+                textSize = 13f
+                setTextColor(textSecondary)
+                setPadding(dp(16), dp(24), dp(16), dp(24))
+            })
+        } else {
+            records.forEach { item ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(15f, false)
+                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                }
+                card.addView(TextView(this).apply {
+                    text = item.host.ifBlank { item.url }
+                    textSize = 13f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.rgb(151, 240, 205))
+                })
+                card.addView(TextView(this).apply {
+                    text = item.url
+                    textSize = 10f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setTextColor(textSecondary)
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+                card.addView(TextView(this).apply {
+                    val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault()).format(Date(item.blockedAt))
+                    text = "${item.resourceType}  ·  ${stamp}"
+                    textSize = 10f
+                    setTextColor(Color.rgb(142, 164, 190))
+                })
+                list.addView(card, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(7) })
+            }
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
+        ))
+        AlertDialog.Builder(this)
+            .setTitle("Đã chặn ${records.size} yêu cầu")
+            .setView(panel)
+            .setNeutralButton("Xóa nhật ký") { _, _ ->
+                synchronized(tab) {
+                    tab.blockedRequests.clear()
+                    tab.blockedCount = 0
+                }
+                updateHeader()
+            }
+            .setPositiveButton("Đóng", null)
+            .show()
+    }
+
+    private fun startMediaMonitor(tab: BrowserTab) {
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        val monitor = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || activeTab !== tab) return
+                if (!tab.url.startsWith("http")) {
+                    if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
+                    mediaServiceActive = false
+                    return
+                }
+                tab.webView.evaluateJavascript(
+                    "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
+                ) { result ->
+                    if (activeTab !== tab || isFinishing || isDestroyed) return@evaluateJavascript
+                    if (result == "true") {
+                        MediaPlaybackService.start(this@MainActivity, tab.title, tab.url)
+                        mediaServiceActive = true
+                    } else if (mediaServiceActive) {
+                        MediaPlaybackService.stop(this@MainActivity)
+                        mediaServiceActive = false
+                    }
+                    mediaHandler.postDelayed(this, 900L)
+                }
+            }
+        }
+        mediaMonitor = monitor
+        mediaHandler.post(monitor)
+    }
+
+    private fun flushCookiesAsync() {
+        Thread {
+            runCatching { CookieManager.getInstance().flush() }
+        }.start()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeTab?.let { startMediaMonitor(it) }
+    }
+
+    override fun onPause() {
+        flushCookiesAsync()
+        // Do not call WebView.onPause(): active page media must remain eligible to play.
+        super.onPause()
+    }
+
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         val web = activeTab?.webView
@@ -1105,6 +1234,9 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        if (mediaServiceActive) MediaPlaybackService.stop(this)
+        flushCookiesAsync()
         activeTab = null
         if (privateMode) {
             tabs.forEach { tab ->
