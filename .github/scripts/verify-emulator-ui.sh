@@ -1,16 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p screenshots
-: "${NQV_TEST_COMMIT:?The workflow must identify the tested source commit}"
-FIXTURE_BASE="https://rawcdn.githack.com/nongquangvinh22/nqv-browser-android/${NQV_TEST_COMMIT}/test-fixtures"
-FIXTURE_URL="${FIXTURE_BASE}/browser-fixture.html?acceptance_id=nqv20261208nqvbrowserlonghistorytitleandurlverification"
-COOKIE_URL="${FIXTURE_BASE}/browser-fixture.html?write_cookie_nqv20261208longhistoryurlacceptance"
-curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL -D /tmp/nqv-browser-fixture-headers.txt "$FIXTURE_URL" -o /tmp/nqv-browser-fixture-preflight.html
-grep -Eqi "^content-type: *text/html" /tmp/nqv-browser-fixture-headers.txt
-grep -q "COOKIE_NEW" /tmp/nqv-browser-fixture-preflight.html
-curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$COOKIE_URL" -o /tmp/nqv-browser-cookie-fixture-preflight.html
-grep -q "write_cookie" /tmp/nqv-browser-cookie-fixture-preflight.html
-curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "${FIXTURE_BASE}/download-test.txt" -o /tmp/nqv-download-fixture-preflight.txt
+FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture"
+COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
+DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
+test -s app/src/debug/assets/nqv-browser-fixture.html
+grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
 grep -q "NQV Browser 1.3.0 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
 printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
 printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
@@ -124,20 +120,36 @@ def dismiss_system_anr(max_attempts=8):
     if "isn't responding" in visible.casefold() or "not responding" in visible.casefold() or "không phản hồi" in visible.casefold():
         raise AssertionError("System launcher ANR dialog remained after choosing Wait: " + visible[-800:])
 
-def assert_rendered_fixture():
-    visible = ui_text()
-    if "<!doctype html" in visible.casefold() or "<html lang=" in visible.casefold():
-        raise AssertionError("HTTPS fixture is being rendered as source text, not HTML")
-    if "NQV Browser — Kiểm tra nghiệm thu" not in visible:
-        raise AssertionError("Rendered HTML fixture heading was not found")
-    return visible
+def assert_tab_title(*markers, attempts=30, screenshot=None):
+    """Verify document.title propagated through WebView.onReceivedTitle into the tab card."""
+    tap("Mở trình quản lý tab", attempts=12)
+    last_text = ""
+    for _ in range(attempts):
+        root = ui_tree()
+        last_text = ui_text(root)
+        for node in root.iter("node"):
+            description = node.attrib.get("content-desc", "")
+            if description.startswith("Chuyển đến tab ") and all(
+                marker.casefold() in description.casefold() for marker in markers
+            ):
+                if screenshot:
+                    capture(screenshot)
+                tap(description, attempts=4)
+                return description
+        time.sleep(0.6)
+    if screenshot:
+        capture(screenshot)
+    raise AssertionError(
+        "WebView tab title did not expose expected fixture state " + repr(markers) +
+        "; visible UI=" + last_text[-1800:]
+    )
 
 def enter_url(url):
     x, y = locate("Thanh địa chỉ và tìm kiếm")
     adb("shell", "input", "tap", str(x), str(y))
     adb("shell", "input", "text", url)
     adb("shell", "input", "keyevent", "66")
-    time.sleep(6)
+    time.sleep(4)
 
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
 # first app launch is finishing. Choose Wait and keep the app foregrounded.
@@ -205,9 +217,7 @@ require_text("Menu")
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
-require_text("COOKIE_NEW")
-assert_rendered_fixture()
-require_text("COSMETIC_PASS", attempts=12)
+assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 capture("02-tab-preview-page.png")
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 tap("Mở trình quản lý tab")
@@ -273,8 +283,7 @@ tap("Xong")
 # Load a local looping audio fixture, start it with a user tap, and confirm
 # that the foreground media service and persistent notification survive HOME.
 enter_url(COOKIE_URL)
-require_text("COOKIE_NEW")
-assert_rendered_fixture()
+assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
 capture("08-cookie-first-load.png")
 try:
     tap("Bắt đầu thử phát nền", attempts=3)
@@ -315,8 +324,7 @@ adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
 adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
 time.sleep(3)
 enter_url(COOKIE_URL)
-normal_cookie = require_text("COOKIE_PRESENT")
-assert_rendered_fixture()
+normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
@@ -388,8 +396,7 @@ require_text("Ẩn danh", attempts=12)
 capture("16-incognito-window.png")
 private_bookmark_url = COOKIE_URL + "_private_bookmark_nqv20261208"
 enter_url(private_bookmark_url)
-private_cookie = require_text("COOKIE_NEW")
-assert_rendered_fixture()
+private_cookie = assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="17-private-cookie-grid.png")
 capture("17-private-cookie-isolated.png")
 (out / "17-private-cookie-ui.txt").write_text(private_cookie, encoding="utf-8")
 
