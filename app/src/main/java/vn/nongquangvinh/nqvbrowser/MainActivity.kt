@@ -409,7 +409,7 @@ open class MainActivity : android.app.Activity() {
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
                 flushCookiesAsync()
                 if (activeTab === tab) {
-                    setBrowserFullscreen(!isInternalStart(url))
+                    setBrowserFullscreen(false)
                     startMediaMonitor(tab)
                     addressInput.setText(if (isInternalStart(url)) "" else url)
                     addressInput.setSelection(addressInput.text.length)
@@ -526,7 +526,7 @@ open class MainActivity : android.app.Activity() {
             </style></head><body><main class="wrap">
             <div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT WEB</div>
             <h1>NQV Browser</h1><p class="sub">Tìm kiếm nhanh và truy cập các trang web yêu thích.</p>
-            <form id="search"><input id="q" autocomplete="off" autofocus placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+            <form id="search"><input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
             <button type="submit">Tìm kiếm</button></form>
             <div class="section-title">TRUY CẬP NHANH</div>
             <nav class="quick"><a href="https://www.google.com">Google</a><a href="https://www.youtube.com">YouTube</a>
