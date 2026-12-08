@@ -583,9 +583,9 @@ open class MainActivity : android.app.Activity() {
         privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
         privateStatus.setTextColor(if (privateMode) Color.WHITE else textSecondary)
         privateStatus.background = if (privateMode) GradientDrawable().apply {
-            setColor(Color.rgb(48, 52, 58))
-            cornerRadius = dp(18).toFloat()
-        } else glassBackground(18f, false)
+            setColor(accent)
+            cornerRadius = dp(16).toFloat()
+        } else glassBackground(16f, false)
         privateStatus.contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
             else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
     }
@@ -1027,7 +1027,7 @@ open class MainActivity : android.app.Activity() {
         panel.addView(TextView(this).apply {
             text = "Phiên bản $browserVersion\nAndroid 10 trở lên\n© Nông Quang Vinh"
             textSize = 11f
-            setTextColor(Color.rgb(142, 164, 190))
+            setTextColor(Color.rgb(112, 125, 116))
             setPadding(0, dp(14), 0, 0)
         })
         AlertDialog.Builder(this)
