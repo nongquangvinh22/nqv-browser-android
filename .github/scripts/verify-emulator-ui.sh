@@ -350,9 +350,12 @@ normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35,
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
-# (4) A real image request to doubleclick.net should appear in Rust's per-tab log.
+# (4) A cache-busted image request to doubleclick.net should appear in Rust's per-tab log.
+pre_log_ui = ui_text()
+if re.search(r"Đã chặn\s+0\s+QC", pre_log_ui):
+    raise AssertionError("No ad request was blocked on the fresh fixture navigation: " + pre_log_ui[-1500:])
 tap("Đã chặn")
-blocked_text = require_text("doubleclick.net", attempts=3)
+blocked_text = require_text("doubleclick.net", attempts=5)
 if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
     raise AssertionError("Blocked request log lacks resource type")
 if not re.search(r"\b\d{2}:\d{2}:\d{2}\b", blocked_text):
