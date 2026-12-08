@@ -43,7 +43,7 @@ footer{padding:22px;text-align:center;color:#65746b}
 </section>
 <section class="card">
 <h2>Tải xuống</h2>
-<a class="action" href="download-test.txt" download="nqv-browser-download-test.txt">Tải xuống tệp thử nghiệm</a>
+<a class="action" id="download-link" href="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt" download="nqv-browser-download-test.txt">Tải xuống tệp thử nghiệm</a>
 </section>
 <section class="card">
 <h2>Trang dài / toàn màn hình</h2>
@@ -57,7 +57,11 @@ footer{padding:22px;text-align:center;color:#65746b}
 (function(){
  const key='nqv_acceptance_cookie';
  const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
- document.getElementById('cookie-status').textContent=had?'COOKIE_PRESENT':'COOKIE_NEW';
+ const cookieState=had?'COOKIE_PRESENT':'COOKIE_NEW';
+ document.getElementById('cookie-status').textContent=cookieState;
+ const titleSuffix='NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification';
+ document.title=cookieState+' · '+titleSuffix;
+ window.addEventListener('error',function(e){document.title='FIXTURE_JS_ERROR · '+String(e.message||'unknown')+' · '+titleSuffix;});
  // Only the explicit write_cookie fixture URL sets a durable cookie.
  // The plain fixture URL is safe to use for tab-grid/favicon tests.
  if(location.search.includes('write_cookie')){
@@ -70,9 +74,11 @@ footer{padding:22px;text-align:center;color:#65746b}
    cosmeticChecks++;
    if(cosmeticTarget && getComputedStyle(cosmeticTarget).display==='none'){
      cosmeticStatus.textContent='COSMETIC_PASS';
+     document.title='COSMETIC_PASS · '+cookieState+' · '+titleSuffix;
      clearInterval(cosmeticTimer);
    }else if(cosmeticChecks>60){
      cosmeticStatus.textContent='COSMETIC_FAIL';
+     document.title='COSMETIC_FAIL · '+cookieState+' · '+titleSuffix;
      clearInterval(cosmeticTimer);
    }
  },250);
