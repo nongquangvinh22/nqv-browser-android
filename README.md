@@ -8,7 +8,7 @@
 | Phiên bản | **1.3.0** · versionCode **5** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
-| Build toolchain | JDK 21 · AGP 9.1.1 · KGP 2.4.20 · Gradle 9.3.1 · Build Tools 36.0.0 |
+| Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
 | Bản quyền | **© Nông Quang Vinh** |
 
 ## Trải nghiệm trình duyệt
@@ -75,11 +75,11 @@ NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị 
 
 Yêu cầu:
 - JDK 21
-- Android SDK Platform 37
+- Android SDK Platform 37 preview
 - Android Build Tools 36.0.0
-- Android Gradle Plugin 9.1.1
-- Kotlin Gradle Plugin 2.4.20
-- Gradle 9.3.1
+- Android Gradle Plugin 9.3.1
+- Kotlin compiler tích hợp AGP 9.3.1 (KGP 2.4.10)
+- Gradle 9.5.0
 
 Build và kiểm thử:
 
@@ -91,14 +91,13 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## GitHub Actions
 
-- **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 1.3.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, kiểm thử các luồng UI đã tự động hóa, chụp ảnh bằng `adb screencap` và upload artifact APK/screenshot.
-- Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh kiểm thử; một APK build xanh không chứng minh các tương tác đã chạy.
+- **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
+- **NQV Browser 1.3.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra 14 nhóm tiêu chí, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
+- Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
 ## Kiểm thử trên thiết bị thật
 
 Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần kiểm tra riêng chính sách pin và quyền thông báo khi khóa màn hình, đăng nhập tài khoản do người dùng sở hữu, tải tệp và hành vi cookie sau khi đóng/mở ứng dụng.
-
-Danh sách 14 điểm và trạng thái bằng chứng nằm trong [TIEU_CHI_NGHIEM_THU.md](TIEU_CHI_NGHIEM_THU.md). Không đánh dấu tiêu chí là Đạt khi chưa có log, screenshot hoặc kiểm tra thủ công tương ứng.
 
 **© Nông Quang Vinh**
