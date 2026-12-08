@@ -452,7 +452,7 @@ if len(cached_filters) < 4:
     raise AssertionError(
         "The four required filter subscriptions were not cached: " + repr(cached_filters)
     )
-(OUT / "20-filter-cache-files.txt").write_text(
+(out / "20-filter-cache-files.txt").write_text(
     "\n".join(cached_filters) + "\n", encoding="utf-8"
 )
 
@@ -469,7 +469,7 @@ if loaded_count < 4 or rule_count < 1000:
         f"Filter engine status is incomplete: lists={loaded_count}, rules={rule_count}"
     )
 capture("20-engine-settings.png")
-(OUT / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
+(out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
 tap("Xong")
 
 # About/version and copyright are checked last, after the browser feature tests.
