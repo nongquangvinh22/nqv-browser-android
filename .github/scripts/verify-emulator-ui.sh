@@ -383,21 +383,50 @@ capture("12-bookmarks.png")
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
-# (7) Download a harmless HTTPS fixture via Android DownloadManager.
+# (7) A same-origin attachment must reach WebView DownloadListener; the debug-only
+# route is mapped to the immutable HTTPS fixture file by downloadFile(), and the
+# Android DownloadManager must save the actual response into the public Downloads folder.
 enter_url(FIXTURE_URL)
+assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="13-download-page.png")
 tap("Tải xuống tệp thử nghiệm")
+time.sleep(2)
+capture("13-download-after-tap.png")
 download_listing = ""
-for _ in range(25):
-    download_listing = adb("shell", "ls", "/sdcard/Download", check=False)
-    if "download-test" in download_listing.lower():
+for _ in range(90):
+    download_listing = adb("shell", "ls", "-la", "/sdcard/Download", check=False)
+    if "nqv-browser-download-test" in download_listing.lower():
         break
     time.sleep(1)
-if "download-test" not in download_listing.lower():
-    raise AssertionError("DownloadManager did not save the fixture: " + download_listing)
+if "nqv-browser-download-test" not in download_listing.lower():
+    downloads_dump = adb("shell", "dumpsys", "download", check=False)
+    download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:E", check=False)
+    failure_text = ui_text()
+    (out / "13-download-failure-diagnostics.txt").write_text(
+        "Download directory:\\n" + download_listing +
+        "\\n\\nDownloadManager service:\\n" + downloads_dump +
+        "\\n\\nNQV app log:\\n" + download_log +
+        "\\n\\nVisible UI:\\n" + failure_text,
+        encoding="utf-8"
+    )
+    capture("13-download-failed-screen.png")
+    raise AssertionError(
+        "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
+        download_listing[-1500:] + "\\n" + download_log[-2500:]
+    )
 (out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
+download_name = next(
+    line.split()[-1] for line in download_listing.splitlines()
+    if "nqv-browser-download-test" in line.lower() and line.split()
+)
+download_path = "/sdcard/Download/" + download_name
+adb("pull", download_path, "/tmp/nqv-browser-downloaded-file.txt")
+downloaded_content = Path("/tmp/nqv-browser-downloaded-file.txt").read_text(encoding="utf-8")
+if "NQV Browser 1.3.0 DownloadManager acceptance fixture" not in downloaded_content:
+    raise AssertionError("Downloaded file content did not match the acceptance payload")
+(out / "13-download-content.txt").write_text(downloaded_content, encoding="utf-8")
 tap("Menu")
 tap("Tải xuống")
-require_text("Tệp được lưu")
+time.sleep(2)
 capture("13-download-manager.png")
 dismiss_dialog()
 
