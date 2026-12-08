@@ -825,31 +825,31 @@ for name in sorted(required_filter_files.intersection(set(cached_filters))):
         "wc", "-lc", "files/nqv-adblock-rust/" + name, check=False
     )
     filter_cache_details.append(detail.strip())
-filter_cache_details = "\\n".join(filter_cache_details)
+filter_cache_details = "\n".join(filter_cache_details)
 if not required_filter_files.issubset(set(cached_filters)):
     full_log = adb("logcat", "-d", "-v", "time", check=False)
-    filter_log = "\\n".join(
+    filter_log = "\n".join(
         line for line in full_log.splitlines()
         if "NQV-AdblockRust" in line or "FILTER_" in line
     )
     (out / "20-filter-cache-failure-diagnostics.txt").write_text(
         "Required cache files: " + repr(sorted(required_filter_files)) +
-        "\\nObserved files: " + repr(cached_filters) +
-        "\\nDirectory listing:\\n" + filter_cache_listing +
-        "\\nFile line/byte counts:\\n" + filter_cache_details +
-        "\\nFilter updater log:\\n" + filter_log,
+        "\nObserved files: " + repr(cached_filters) +
+        "\nDirectory listing:\n" + filter_cache_listing +
+        "\nFile line/byte counts:\n" + filter_cache_details +
+        "\nFilter updater log:\n" + filter_log,
         encoding="utf-8"
     )
     raise AssertionError(
         "The four required filter subscriptions were not cached: " + repr(cached_filters) +
-        "\\nDirectory listing:\\n" + filter_cache_listing +
-        "\\nFilter updater log:\\n" + filter_log[-8000:]
+        "\nDirectory listing:\n" + filter_cache_listing +
+        "\nFilter updater log:\n" + filter_log[-8000:]
     )
 if len(cached_filters) < 4:
     raise AssertionError("Required filter cache count is below four: " + repr(cached_filters))
 (out / "20-filter-cache-files.txt").write_text(
-    "\\n".join(cached_filters) + "\\n\\n" + filter_cache_listing +
-    "\\n\\nPer-file line/byte counts:\\n" + filter_cache_details,
+    "\n".join(cached_filters) + "\n\n" + filter_cache_listing +
+    "\n\nPer-file line/byte counts:\n" + filter_cache_details,
     encoding="utf-8"
 )
 
