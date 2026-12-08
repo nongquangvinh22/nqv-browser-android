@@ -560,41 +560,114 @@ open class MainActivity : android.app.Activity() {
             <meta name="color-scheme" content="light"><title>NQV Browser</title>
             <style>
             *{box-sizing:border-box}
-            body{margin:0;min-height:100vh;font-family:Roboto,Arial,sans-serif;color:#202124;background:#f3f7f4;
-            display:flex;align-items:center;justify-content:center;padding:28px 20px}
-            .wrap{width:min(620px,100%);text-align:center}
-            .logo{width:76px;height:76px;margin:0 auto 15px;border-radius:22px;display:flex;align-items:center;
-            justify-content:center;background:#078751;color:#fff;font-size:22px;font-weight:800;letter-spacing:-1px;
-            box-shadow:0 2px 7px #123a2518}
-            .eyebrow{letter-spacing:1.5px;font-size:10px;color:#47715c;font-weight:700}
-            h1{font-size:30px;margin:10px 0 7px;letter-spacing:-.6px;color:#202124;font-weight:700}
-            .sub{color:#5f6862;font-size:14px;line-height:1.5;margin:0 0 25px}
-            form{display:flex;align-items:center;gap:7px;padding:5px 6px 5px 14px;border:1px solid #d5dfd8;
-            border-radius:17px;background:#fff;box-shadow:0 2px 5px #1c35240d;min-height:60px}
-            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#202124;padding:12px 5px;font-size:15px}
-            input::placeholder{color:#858d87}
-            button{border:0;border-radius:13px;background:#078751;color:#fff;padding:0 18px;min-height:48px;
-            font-weight:700;font-size:14px}
-            .section-title{text-align:left;color:#58645d;font-size:12px;font-weight:700;margin:30px 0 11px}
-            .quick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-            .quick a{display:flex;align-items:center;justify-content:center;min-height:54px;color:#34443a;
-            text-decoration:none;border:1px solid #d8e2db;border-radius:14px;background:#fff;font-size:13px;font-weight:600}
-            .quick a:active{background:#eaf4ed}
-            .note{margin-top:24px;color:#7a857e;font-size:12px}
-            footer{margin-top:38px;color:#7a857e;font-size:11px}
-            @media(max-width:440px){.quick{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}}
-            </style></head><body><main class="wrap">
-            <div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT WEB</div>
-            <h1>NQV Browser</h1><p class="sub">Tìm kiếm nhanh và truy cập các trang web yêu thích.</p>
-            <form id="search"><input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+            body{margin:0;min-height:100vh;font-family:Roboto,Arial,sans-serif;color:#26342c;
+            background:#edf2f5;padding:16px 14px 30px}
+            .page{width:min(620px,100%);margin:0 auto}
+            .brand{display:flex;align-items:center;justify-content:center;gap:12px;margin:9px 0 18px}
+            .logo{width:62px;height:62px;border-radius:19px;display:flex;align-items:center;justify-content:center;
+            background:#07884b;color:#fff;font-size:18px;font-weight:900;letter-spacing:-.7px;
+            box-shadow:0 3px 9px #123c251c}
+            .brand-name{font-size:25px;font-weight:700;letter-spacing:-.5px;color:#34453a}
+            .tagline{font-size:12px;color:#7a8980;margin-top:3px}
+            .search{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #dbe4de;
+            border-radius:16px;padding:6px 7px 6px 15px;min-height:58px;
+            box-shadow:0 2px 8px #26372b0c}
+            .search .glass{color:#718178;font-size:20px}
+            input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#27352c;
+            font-size:15px;padding:9px 2px}
+            input::placeholder{color:#89958e}
+            button{border:0;border-radius:12px;min-height:46px;padding:0 17px;background:#07884b;color:white;
+            font-size:14px;font-weight:700}
+            .section-head{display:flex;justify-content:space-between;align-items:center;margin:25px 2px 11px}
+            .section-head strong{font-size:13px;letter-spacing:.25px;color:#55655b}
+            .section-head span{font-size:11px;color:#87948c}
+            .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 8px}
+            .shortcut{display:flex;flex-direction:column;align-items:center;gap:6px;color:#48564d;text-decoration:none;
+            font-size:11px;font-weight:500;min-width:0}
+            .shortcut .bubble{width:52px;height:52px;border-radius:17px;background:white;border:1px solid #e2e9e4;
+            display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:800;
+            box-shadow:0 2px 6px #23382b0d}
+            .shortcut .bubble.green{background:#e4f4e9;color:#087d47}
+            .shortcut .bubble.blue{background:#e7f0fb;color:#2d72c6}
+            .shortcut .bubble.red{background:#fff0ee;color:#c34b42}
+            .shortcut .bubble.dark{background:#edf0f0;color:#3d4b42}
+            .shortcut span:last-child{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+            .categories{display:flex;gap:23px;overflow:auto;white-space:nowrap;border-bottom:1px solid #dce4df;
+            margin:28px -14px 0;padding:0 18px;background:#fff}
+            .category{border:0;background:transparent;min-height:50px;padding:0 1px;border-radius:0;color:#7a8680;
+            font-size:13px;font-weight:600;position:relative;flex:0 0 auto}
+            .category.active{color:#087f48}
+            .category.active:after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;
+            background:#07884b;border-radius:3px 3px 0 0}
+            .feed{background:#fff;margin:0 -14px;padding:15px 14px 25px;min-height:145px}
+            .feature{background:#f5f8f6;border:1px solid #e4ebe6;border-radius:14px;padding:15px}
+            .feature small{color:#07884b;font-size:11px;font-weight:700;letter-spacing:.3px}
+            .feature h2{font-size:16px;line-height:1.35;margin:9px 0 6px;color:#2c3b32}
+            .feature p{font-size:12px;line-height:1.5;color:#738078;margin:0}
+            .feed-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:11px}
+            .feed-item{min-height:74px;border:1px solid #e5ebe7;border-radius:12px;padding:11px;background:#fff;
+            color:#4b5a50;font-size:12px;line-height:1.4}
+            .feed-item b{display:block;color:#33463a;margin-bottom:5px;font-size:12px}
+            .note{text-align:center;color:#86938b;font-size:10px;margin:23px 0 4px}
+            @media(max-width:360px){.brand-name{font-size:22px}.shortcut .bubble{width:48px;height:48px}}
+            </style></head><body><main class="page">
+            <header class="brand"><div class="logo">NQV</div><div style="text-align:left">
+            <div class="brand-name">NQV Browser</div><div class="tagline">Lướt web gọn nhẹ mỗi ngày</div></div></header>
+            <form class="search" id="search"><span class="glass">⌕</span>
+            <input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
             <button type="submit">Tìm kiếm</button></form>
-            <div class="section-title">TRUY CẬP NHANH</div>
-            <nav class="quick"><a href="https://www.google.com">Google</a><a href="https://www.youtube.com">YouTube</a>
-            <a href="https://www.wikipedia.org">Wikipedia</a><a href="https://coccoc.com">Cốc Cốc</a></nav>
-            <div class="note">Nhập địa chỉ trang web hoặc từ khóa vào ô tìm kiếm phía trên.</div>
-            <footer>© Nông Quang Vinh · NQV Browser</footer></main>
-            <script>document.getElementById('search').addEventListener('submit',function(e){e.preventDefault();var q=document.getElementById('q').value.trim();if(q){location.href='${searchBaseUrl()}'+encodeURIComponent(q);}});</script>
-            </body></html>
+            <div class="section-head"><strong>TRUY CẬP NHANH</strong><span>Trang web yêu thích</span></div>
+            <nav class="shortcuts">
+              <a class="shortcut" href="https://www.google.com"><span class="bubble blue">G</span><span>Google</span></a>
+              <a class="shortcut" href="https://www.youtube.com"><span class="bubble red">▶</span><span>YouTube</span></a>
+              <a class="shortcut" href="https://www.facebook.com"><span class="bubble blue">f</span><span>Facebook</span></a>
+              <a class="shortcut" href="https://www.wikipedia.org"><span class="bubble dark">W</span><span>Wikipedia</span></a>
+              <a class="shortcut" href="https://www.tiktok.com"><span class="bubble dark">♪</span><span>TikTok</span></a>
+              <a class="shortcut" href="https://coccoc.com"><span class="bubble green">C</span><span>Cốc Cốc</span></a>
+              <a class="shortcut" href="https://mail.google.com"><span class="bubble red">✉</span><span>Gmail</span></a>
+              <a class="shortcut" href="https://www.bing.com"><span class="bubble green">B</span><span>Bing</span></a>
+            </nav>
+            <nav class="categories">
+              <button class="category active" type="button" data-panel="news">Tin tức</button>
+              <button class="category" type="button" data-panel="music">Âm nhạc</button>
+              <button class="category" type="button" data-panel="games">Trò chơi</button>
+              <button class="category" type="button" data-panel="top">Top web</button>
+            </nav>
+            <section class="feed">
+              <div class="feature"><small id="eyebrow">KHÁM PHÁ WEB</small>
+              <h2 id="headline">Mở trang bạn yêu thích chỉ với một lần chạm</h2>
+              <p id="description">NQV Browser đặt tìm kiếm, trang web thường dùng và các mục giải trí trên trang bắt đầu.</p></div>
+              <div class="feed-grid">
+                <div class="feed-item"><b>Riêng tư hơn</b>Chuyển nhanh giữa tab thường và tab riêng tư.</div>
+                <div class="feed-item"><b>Chặn quảng cáo</b>Xem số yêu cầu đã chặn ngay trên thanh địa chỉ.</div>
+              </div>
+            </section>
+            <div class="note">© Nông Quang Vinh · NQV Browser</div>
+            </main>
+            <script>
+            (function(){
+              document.getElementById('search').addEventListener('submit',function(e){
+                e.preventDefault();var q=document.getElementById('q').value.trim();
+                if(q){location.href='${searchBaseUrl()}'+encodeURIComponent(q);}
+              });
+              var data={
+                news:['TIN TỨC','Tin tức và chủ đề bạn quan tâm','Mở báo điện tử và nguồn tin yêu thích của bạn.'],
+                music:['ÂM NHẠC','Nghe nhạc trực tuyến','Mở nền tảng âm nhạc và tiếp tục nghe khi chuyển ứng dụng nếu bật Phát nền.'],
+                games:['TRÒ CHƠI','Giải trí sau giờ học','Truy cập các trang trò chơi trên web yêu thích.'],
+                top:['TOP WEB','Các trang web phổ biến','Tìm nhanh các trang thường dùng và đã lưu trong dấu trang.']
+              };
+              document.querySelectorAll('.category').forEach(function(btn){
+                btn.addEventListener('click',function(){
+                  document.querySelectorAll('.category').forEach(function(b){b.classList.remove('active');});
+                  btn.classList.add('active');
+                  var d=data[btn.dataset.panel];
+                  document.getElementById('eyebrow').textContent=d[0];
+                  document.getElementById('headline').textContent=d[1];
+                  document.getElementById('description').textContent=d[2];
+                });
+              });
+            })();
+            </script></body></html>
         """.trimIndent()
         tab.webView.loadDataWithBaseURL("https://start.nqv.local/", html, "text/html", "UTF-8", null)
         if (activeTab === tab) {
