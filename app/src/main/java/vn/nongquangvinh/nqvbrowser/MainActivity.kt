@@ -483,7 +483,7 @@ open class MainActivity : android.app.Activity() {
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
-        setBrowserFullscreen(!isInternalStart(tab.url))
+        setBrowserFullscreen(false)
         startMediaMonitor(tab)
         updateHeader()
     }
