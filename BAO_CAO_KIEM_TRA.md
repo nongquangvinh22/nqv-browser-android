@@ -13,8 +13,8 @@ Ngày cập nhật: 08/12/2026
 
 ## Kiểm thử CI
 
-- **GitHub Actions run #45:** https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48049251465
-- **Commit:** edb33b862dcb2744ca01270c7ff07f51e6a2b040
+- **GitHub Actions run #47:** https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48049558691
+- **Commit:** 02e59511b3ed0f68fa5ce9a6cdaed4865896f831
 - **Kết luận:** **SUCCESS**
 - **Các bước:** testDebugUnitTest, lintDebug, assembleDebug, kiểm tra APK và upload artifact đều thành công.
 
@@ -22,13 +22,13 @@ Ngày cập nhật: 08/12/2026
 
 - Artifact: NQV-Browser-debug-APK
 - File: app-debug.apk
-- Kích thước: **2,520,537 byte** (xấp xỉ 2.40 MiB)
-- SHA-256: `91d51977a53a5eac3b721fd39bee82de7d4f441ba614447b9beab017d48ba021`
+- Kích thước: **2,520,537 byte (xấp xỉ 2.40 MiB)**
+- SHA-256: `aa7f0516a3cfbff253d1c9cc4bd53ede8a0aeb518c5b0e30026cf65ebdba5693`
 - Package: `vn.nongquangvinh.nqvbrowser`
 - Version: 1.2.0 (versionCode 3)
 - Min SDK: 29 (Android 10)
 
-APK được lấy từ artifact run #45, giải nén không lỗi và được nhận dạng là Android APK có APK Signing Block. Đây là Debug build ký bằng debug key của GitHub runner.
+APK được lấy từ artifact run #47, giải nén kiểm tra không lỗi; AndroidManifest.xml và các DEX entries đều hiện diện. Đây là Debug build ký bằng debug key của GitHub runner.
 
 ## Lưu ý kiểm thử thiết bị
 

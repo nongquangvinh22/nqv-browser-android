@@ -67,10 +67,10 @@ Mở tab Actions → chọn run xanh → Artifacts để tải. Thông tin run v
 
 ## Kết quả GitHub Actions 1.2.0
 
-- **Run #45:** [SUCCESS](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48049251465)
-- **Commit đã build:** `edb33b862dcb2744ca01270c7ff07f51e6a2b040`
+- **Run #47:** [SUCCESS](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48049558691)
+- **Commit đã build:** `02e59511b3ed0f68fa5ce9a6cdaed4865896f831`
 - **APK Debug:** 2,520,537 byte (xấp xỉ 2.40 MiB)
-- **SHA-256:** `91d51977a53a5eac3b721fd39bee82de7d4f441ba614447b9beab017d48ba021`
+- **SHA-256:** `aa7f0516a3cfbff253d1c9cc4bd53ede8a0aeb518c5b0e30026cf65ebdba5693`
 - **Package:** `vn.nongquangvinh.nqvbrowser`
 
 Đây là APK Debug được GitHub Actions tạo và ký bằng debug key của runner, không phải bản Release ký bằng khóa phát hành cá nhân.
