@@ -26,6 +26,19 @@ jobs:
           java-version: '21'
           cache: gradle
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android API 37 preview and Build Tools 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --channel=3 "platforms;android-37" "build-tools;36.0.0" "platform-tools"
+          sdkmanager --list --channel=3 | grep -F "platforms;android-37"
+
       - name: Set up Gradle 9.5.0
         uses: gradle/actions/setup-gradle@v4
         with:
