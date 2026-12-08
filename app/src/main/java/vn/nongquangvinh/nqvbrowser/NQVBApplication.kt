@@ -22,6 +22,8 @@ class NQVBApplication : Application() {
             // Initialize one native filter engine in the normal browser process.
             runCatching { NativeAdBlockManager.initialize(this) }
                 .onFailure { android.util.Log.e("NQV-Browser", "Native adblock initialization failed", it) }
+            runCatching { NativeAdBlockRefreshWorker.schedule(this) }
+                .onFailure { android.util.Log.e("NQV-Browser", "Could not schedule daily filter refresh", it) }
         }
     }
 }
