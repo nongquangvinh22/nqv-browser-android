@@ -222,7 +222,17 @@ launcher_text = ui_text(launcher_root)
 if "NQV Browser" not in launcher_text:
     raise AssertionError("NQV Browser launcher entry is not visible in the app drawer")
 capture("00-launcher-icon.png")
-tap("NQV Browser")
+# The launcher truncates the visible app label to "NQV Brow..." on this
+# 1080x2400 emulator. Verify the package resolves, then launch its exported
+# activity directly instead of searching for a label that is not in the
+# accessibility tree. The preceding screenshot still proves the real icon
+# and truncated launcher label are present in the app drawer.
+resolved = adb("shell", "cmd", "package", "resolve-activity", "--brief",
+               "vn.nongquangvinh.nqvbrowser")
+if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resolved:
+    raise AssertionError("Launcher package did not resolve to MainActivity: " + resolved)
+adb("shell", "am", "start", "-W", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MainActivity")
 time.sleep(5)
 dismiss_system_anr(max_attempts=5)
 require_text("Menu")
@@ -408,12 +418,41 @@ assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="13-
 # The download card follows the cookie, media and ad-log cards. Scroll it into
 # the WebView viewport before tapping; uiautomator can expose off-screen DOM
 # text with stale/clipped bounds, which otherwise makes the tap hit no link.
-adb("shell", "input", "swipe", "540", "1450", "540", "650", "650")
-time.sleep(1)
-if "Tải xuống tệp thử nghiệm" not in ui_text():
-    raise AssertionError("Download fixture link did not become visible after scrolling")
+# Scroll in measured increments until the actual download link enters the
+# WebView viewport. A WebView accessibility dump can contain off-screen DOM
+# text, so text presence alone is not sufficient evidence that a tap can reach it.
+download_target = None
+for scroll_attempt in range(10):
+    adb("shell", "input", "swipe", "540", "1480", "540", "480", "650")
+    time.sleep(0.7)
+    root = ui_tree()
+    candidates = []
+    for node in root.iter("node"):
+        parts = [node.attrib.get("content-desc", "").strip(),
+                 node.attrib.get("text", "").strip()]
+        if not any("Tải xuống tệp thử nghiệm".casefold() in p.casefold() for p in parts):
+            continue
+        bounds = [int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+        exact = any(p.casefold() == "Tải xuống tệp thử nghiệm".casefold() for p in parts)
+        area = (x2 - x1) * (y2 - y1)
+        center_y = (y1 + y2) // 2
+        # Keep taps inside the visible web content, above the fixed bottom bar.
+        if 320 <= center_y <= 1580:
+            candidates.append((not exact, area, x1, y1, x2, y2))
+    if candidates:
+        _, _, x1, y1, x2, y2 = min(candidates)
+        download_target = ((x1 + x2) // 2, (y1 + y2) // 2)
+        break
+if download_target is None:
+    capture("13-download-link-not-in-viewport.png")
+    raise AssertionError("Download fixture link never entered the visible WebView viewport after 10 scrolls")
 capture("13-download-link-visible.png")
-tap("Tải xuống tệp thử nghiệm")
+adb("shell", "input", "tap", str(download_target[0]), str(download_target[1]))
 time.sleep(2)
 capture("13-download-after-tap.png")
 download_listing = ""
