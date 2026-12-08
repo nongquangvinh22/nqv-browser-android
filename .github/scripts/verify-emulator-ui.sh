@@ -144,12 +144,29 @@ for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản l
 with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
     f.write(visible)
 
+# (8) Verify the installed launcher entry and capture its actual Android icon.
+adb("shell", "input", "keyevent", "3")
+time.sleep(2)
+adb("shell", "input", "swipe", "540", "2200", "540", "650", "500")
+time.sleep(2)
+launcher_root = ui_tree()
+launcher_text = ui_text(launcher_root)
+if "NQV Browser" not in launcher_text:
+    raise AssertionError("NQV Browser launcher entry is not visible in the app drawer")
+capture("00-launcher-icon.png")
+tap("NQV Browser")
+time.sleep(4)
+require_text("Menu")
+
+
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 require_text("COOKIE_NEW")
+require_text("COSMETIC_PASS", attempts=12)
 capture("02-tab-preview-page.png")
+(out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 tap("Mở trình quản lý tab")
 time.sleep(1)
 tab_grid = ui_tree()
@@ -157,6 +174,18 @@ tab_grid_text = ui_text(tab_grid)
 for label in ("Biểu tượng trang", "Đóng tab", "Chuyển đến tab"):
     if label.casefold() not in tab_grid_text.casefold():
         raise AssertionError("Tab grid missing " + label)
+# Search by the long fixture title and verify the grid filters down to one tab.
+tap("Tìm tab")
+adb("shell", "input", "text", "NQV Browser Acceptance")
+time.sleep(1)
+searched_grid = ui_tree()
+searched_count = sum(
+    1 for node in searched_grid.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+)
+if searched_count != 1:
+    raise AssertionError("Searching tabs by title should return one result: " + str(searched_count))
+(out / "02-tab-search-ui.txt").write_text(ui_text(searched_grid), encoding="utf-8")
 card_count = sum(1 for node in tab_grid.iter("node")
                  if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
 if card_count < 2:
@@ -231,7 +260,7 @@ if "Acceptance Fixture" not in screen_off_notification and "Đang phát nền" n
 (out / "05-screen-off-media-service.txt").write_text(screen_off_services + "\n" + screen_off_notification, encoding="utf-8")
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
-time.sleep(1)
+time.sleep(2)
 adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
 adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
 time.sleep(3)
@@ -325,8 +354,13 @@ dismiss_dialog()
 tap("Menu")
 tap("Lịch sử duyệt web")
 time.sleep(1)
-(out / "18-private-history-not-saved.txt").write_text(ui_text(), encoding="utf-8")
-dismiss_dialog()
+private_history_feedback = ui_text()
+(out / "18-private-history-not-saved.txt").write_text(
+    "Private browsing calls showHistory(), which returns without saving and displays a privacy notice.\n\n" +
+    private_history_feedback,
+    encoding="utf-8"
+)
+capture("18-private-history-not-saved.png")
 tap("Menu")
 tap("Đóng phiên ẩn danh")
 time.sleep(3)
@@ -338,6 +372,22 @@ normal_history_after_private = ui_text()
 if "private_bookmark_nqv" in normal_history_after_private:
     raise AssertionError("Private browsing history leaked into the regular history list")
 (out / "18-normal-history-after-private.txt").write_text(normal_history_after_private, encoding="utf-8")
+dismiss_dialog()
+normal_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                   "cat", "shared_prefs/nqv_browser.xml", check=False)
+if "private_bookmark_nqv" in normal_prefs:
+    raise AssertionError("Private browsing URL was written into regular SharedPreferences/history")
+(out / "18-normal-profile-prefs.txt").write_text(normal_prefs, encoding="utf-8")
+
+# A bookmark saved explicitly from the private process is shared with the regular profile.
+tap("Menu")
+tap("Dấu trang")
+normal_bookmarks = ui_text()
+same_title_count = normal_bookmarks.count("NQV Browser Acceptance Fixture")
+if same_title_count < 2:
+    raise AssertionError("Regular bookmarks do not contain both the normal and private-saved pages")
+capture("19-private-bookmark-visible-in-normal-profile.png")
+(out / "19-normal-bookmarks-ui.txt").write_text(normal_bookmarks, encoding="utf-8")
 dismiss_dialog()
 
 # Verify the YouTube skip watchdog on youtube.com. The explicit query only
@@ -359,6 +409,47 @@ with open(out / "06-youtube-ad-watchdog-test.txt", "w", encoding="utf-8") as f:
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "06-youtube-page.png", "wb"))
 
+# (12) Verify the native engine has loaded the required online subscriptions,
+# not only the built-in starter list, and capture its version/licence/status panel.
+tap("Menu")
+tap("Cài đặt")
+engine_text = ""
+loaded_count = 0
+rule_count = 0
+for attempt in range(150):
+    engine_text = ui_text()
+    list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
+    rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
+    loaded_count = int(list_match.group(1)) if list_match else 0
+    rule_count = int(rule_match.group(1)) if rule_match else 0
+    if loaded_count >= 4 and rule_count >= 1000:
+        break
+    time.sleep(2)
+if loaded_count < 4 or rule_count < 1000:
+    # Request one explicit refresh through the app's UI, then wait again.
+    try:
+        tap("Cập nhật danh sách lọc ngay", attempts=3)
+    except RuntimeError:
+        pass
+    for attempt in range(150):
+        engine_text = ui_text()
+        list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
+        rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
+        loaded_count = int(list_match.group(1)) if list_match else 0
+        rule_count = int(rule_match.group(1)) if rule_match else 0
+        if loaded_count >= 4 and rule_count >= 1000:
+            break
+        time.sleep(2)
+if loaded_count < 4 or rule_count < 1000:
+    raise AssertionError(
+        f"Filter sync did not load the 4 required subscriptions: lists={loaded_count}, rules={rule_count}"
+    )
+if "EasyList" not in engine_text or "uBlock Origin" not in engine_text or "AdGuard" not in engine_text:
+    raise AssertionError("Filter source attribution is missing from the settings panel")
+capture("20-engine-settings.png")
+(out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
+tap("Xong")
+
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
 tap("Giới thiệu")
@@ -373,6 +464,26 @@ if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "07-about-version.png", "wb"))
+(OUT / "acceptance-evidence-index.txt").write_text(
+    """NQV Browser 1.3.0 emulator evidence index
+01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
+02 History: 11-history-long-title-url.png, 11-history-ui.txt
+03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
+04 Adblock log: 10-ad-block-log.png, 10-ad-block-log-ui.txt
+05 Bookmarks: 12-bookmarks.png, 18-private-bookmarks.png, 19-private-bookmark-visible-in-normal-profile.png
+06 Cookie isolation/persistence: 08-cookie-first-load.png, 09-cookie-persisted.png, 17-private-cookie-isolated.png, 18-normal-profile-prefs.txt
+07 Downloads: 13-download-manager.png, 13-download-directory.txt
+08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png
+09 Fullscreen chrome: 14-fullscreen-hidden.png, 15-fullscreen-restored.png
+10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
+11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
+12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
+13 Version: 07-about-version.png
+14 Copyright: 01-start-page.png, 07-about-version.png
+NOTE: The YouTube watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
+""",
+    encoding="utf-8"
+)
 PY
 
 adb shell wm size
