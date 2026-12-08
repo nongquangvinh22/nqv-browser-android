@@ -19,8 +19,6 @@ jobs:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      NQV_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
