@@ -26,10 +26,15 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
       - name: Build and run unit tests
         run: |
-          chmod +x ./gradlew
-          ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug
+          gradle --version
+          gradle --no-daemon testDebugUnitTest lintDebug assembleDebug
 
       - name: Launch app on Android emulator and capture screens
         uses: reactivecircus/android-emulator-runner@v2
