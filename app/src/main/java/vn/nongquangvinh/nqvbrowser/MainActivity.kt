@@ -1063,7 +1063,7 @@ open class MainActivity : android.app.Activity() {
         }
         runCatching {
             val cookieManager = CookieManager.getInstance()
-            cookieManager.flush()
+            if (!privateMode) cookieManager.flush()
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 .take(120).ifBlank { "nqv-download" }
             val request = DownloadManager.Request(Uri.parse(url)).apply {
