@@ -541,6 +541,40 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    /**
+     * Applies a small cosmetic fallback after the native filter's page scripts run.
+     * The native engine remains responsible for network decisions; these selectors only
+     * hide common third-party ad containers and never target the media delivery host.
+     */
+    private fun injectCosmeticRules(web: WebView) {
+        val script = """
+            (function(){
+              try {
+                var id = '__nqv_browser_cosmetic_filter';
+                var style = document.getElementById(id);
+                if (!style) {
+                  style = document.createElement('style');
+                  style.id = id;
+                  style.textContent = [
+                    '.adsbygoogle',
+                    '[data-ad-client]',
+                    '[data-ad-slot]',
+                    '[id^="ad-container-"]',
+                    '[id^="ad-slot-"]',
+                    '[class*="advertisement-banner"]',
+                    '[class*="sponsored-content"]',
+                    'iframe[src*="doubleclick.net"]',
+                    'iframe[src*="googlesyndication.com"]',
+                    'iframe[src*="adservice.google.com"]'
+                  ].join(',') + '{display:none!important;visibility:hidden!important;}';
+                  (document.head || document.documentElement).appendChild(style);
+                }
+              } catch(e) {}
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script, null)
+    }
+
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
         val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
         if (!host.endsWith("youtube.com")) return
