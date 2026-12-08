@@ -818,11 +818,14 @@ filter_cache_listing = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
     "ls", "-l", "files/nqv-adblock-rust", check=False
 )
-filter_cache_details = adb(
-    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
-    "sh", "-c", "for f in files/nqv-adblock-rust/*.txt; do [ -f \"$f\" ] && wc -lc \"$f\"; done",
-    check=False
-)
+filter_cache_details = []
+for name in sorted(required_filter_files.intersection(set(cached_filters))):
+    detail = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "wc", "-lc", "files/nqv-adblock-rust/" + name, check=False
+    )
+    filter_cache_details.append(detail.strip())
+filter_cache_details = "\\n".join(filter_cache_details)
 if not required_filter_files.issubset(set(cached_filters)):
     full_log = adb("logcat", "-d", "-v", "time", check=False)
     filter_log = "\\n".join(
