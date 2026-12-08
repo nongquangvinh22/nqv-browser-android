@@ -545,38 +545,40 @@ open class MainActivity : android.app.Activity() {
 
     private fun toggleBookmark() {
         val tab = activeTab ?: return
-        if (privateMode || isInternalStart(tab.url) || !tab.url.startsWith("http")) {
-            showToast(if (privateMode) "Phiên riêng tư không lưu dấu trang." else "Trang này chưa thể lưu dấu trang.")
+        if (isInternalStart(tab.url) || !tab.url.startsWith("http")) {
+            showToast("Trang này chưa thể lưu dấu trang.")
             return
         }
-        val pages = readSavedPages("bookmarks")
-        val existing = pages.indexOfFirst { it.url == tab.url }
-        if (existing >= 0) {
-            pages.removeAt(existing)
+        if (BookmarkStore.contains(this, tab.url)) {
+            BookmarkStore.remove(this, tab.url)
             showToast("Đã bỏ dấu trang.")
         } else {
-            pages.add(0, SavedPage(tab.title, tab.url))
+            // Saving a bookmark is an explicit action and works in private tabs too.
+            BookmarkStore.save(this, tab.title, tab.url)
             showToast("Đã lưu dấu trang.")
         }
-        writeSavedPages("bookmarks", pages.take(500))
         updateHeader()
     }
 
     private fun saveHistory(title: String, url: String) {
         if (url.isBlank() || isInternalStart(url)) return
         val pages = readSavedPages("history")
-        if (pages.firstOrNull()?.url != url) pages.add(0, SavedPage(title, url))
+        pages.removeAll { it.url == url }
+        pages.add(0, SavedPage(title.ifBlank { safeHost(url) }, url, System.currentTimeMillis()))
         writeSavedPages("history", pages.distinctBy { it.url }.take(300))
     }
 
     private fun readSavedPages(key: String): MutableList<SavedPage> {
+        if (key == "bookmarks") return BookmarkStore.all(this)
         if (privateMode) return mutableListOf()
         val result = mutableListOf<SavedPage>()
         val json = runCatching { JSONArray(prefs.getString(key, "[]")) }.getOrNull() ?: return result
         for (index in 0 until json.length()) {
             val row = json.optJSONObject(index) ?: continue
             val url = row.optString("url")
-            if (url.startsWith("http")) result.add(SavedPage(row.optString("title", url), url))
+            if (url.startsWith("http")) result.add(
+                SavedPage(row.optString("title", url), url, row.optLong("visitedAt", 0L))
+            )
         }
         return result
     }
@@ -585,7 +587,12 @@ open class MainActivity : android.app.Activity() {
         if (privateMode) return
         val json = JSONArray()
         pages.forEach { page ->
-            json.put(JSONObject().put("title", page.title).put("url", page.url))
+            json.put(
+                JSONObject()
+                    .put("title", page.title)
+                    .put("url", page.url)
+                    .put("visitedAt", page.visitedAt)
+            )
         }
         prefs.edit().putString(key, json.toString()).apply()
     }
@@ -651,39 +658,102 @@ open class MainActivity : android.app.Activity() {
             showToast("Lịch sử không được lưu trong phiên riêng tư.")
             return
         }
-        val pages = readSavedPages("history")
-        if (pages.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("Lịch sử").setMessage("Chưa có trang web nào.")
-                .setPositiveButton("Đóng", null).show()
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Lịch sử duyệt web")
-            .setItems(pages.map { "${it.title}\n${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
-            .setPositiveButton("Xóa lịch sử") { _, _ ->
-                prefs.edit().remove("history").apply()
-                showToast("Đã xóa lịch sử duyệt web.")
-            }
-            .setNegativeButton("Đóng", null)
-            .show()
+        showSavedPagesDialog("Lịch sử duyệt web", readSavedPages("history"), allowRemove = false, clearHistory = true)
     }
 
     private fun showBookmarks() {
-        if (privateMode) {
-            showToast("Dấu trang không khả dụng trong phiên riêng tư.")
-            return
+        showSavedPagesDialog("Dấu trang", BookmarkStore.all(this), allowRemove = true, clearHistory = false)
+    }
+
+    private fun showSavedPagesDialog(
+        title: String,
+        pages: List<SavedPage>,
+        allowRemove: Boolean,
+        clearHistory: Boolean
+    ) {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
-        val pages = readSavedPages("bookmarks")
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list, ScrollView.LayoutParams(
+            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT
+        ))
         if (pages.isEmpty()) {
-            AlertDialog.Builder(this).setTitle("Dấu trang").setMessage("Bạn chưa lưu trang nào.")
-                .setPositiveButton("Đóng", null).show()
-            return
+            list.addView(TextView(this).apply {
+                text = if (allowRemove) "Bạn chưa lưu dấu trang nào." else "Chưa có trang web nào trong lịch sử."
+                textSize = 14f
+                setTextColor(textSecondary)
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(32), dp(20), dp(32))
+            })
+        } else {
+            pages.forEach { page ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(16f, false)
+                    setPadding(dp(13), dp(10), dp(13), dp(10))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener { navigate(page.url) }
+                }
+                val pageTitle = TextView(this).apply {
+                    text = page.title.ifBlank { safeHost(page.url) }
+                    textSize = 14f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(textPrimary)
+                }
+                val pageUrl = TextView(this).apply {
+                    text = page.url
+                    textSize = 11f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setTextColor(textSecondary)
+                    setPadding(0, dp(5), 0, dp(3))
+                }
+                val meta = TextView(this).apply {
+                    val stamp = if (page.visitedAt > 0L) {
+                        SimpleDateFormat("dd/MM/yyyy · HH:mm", Locale.getDefault()).format(Date(page.visitedAt))
+                    } else safeHost(page.url)
+                    text = stamp
+                    textSize = 10f
+                    setTextColor(Color.rgb(144, 177, 202))
+                }
+                card.addView(pageTitle)
+                card.addView(pageUrl)
+                card.addView(meta)
+                if (allowRemove) {
+                    card.addView(actionText("Bỏ dấu trang", false).apply {
+                        setOnClickListener {
+                            BookmarkStore.remove(this@MainActivity, page.url)
+                            showBookmarks()
+                        }
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)).apply {
+                        topMargin = dp(7)
+                    })
+                }
+                list.addView(card, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(7) })
+            }
         }
-        AlertDialog.Builder(this)
-            .setTitle("Dấu trang")
-            .setItems(pages.map { "${it.title}\n${it.url}" }.toTypedArray()) { _, which -> navigate(pages[which].url) }
+        content.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
+        ))
+        val builder = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(content)
             .setNegativeButton("Đóng", null)
-            .show()
+        if (clearHistory) {
+            builder.setPositiveButton("Xóa lịch sử") { _, _ ->
+                prefs.edit().remove("history").apply()
+                showToast("Đã xóa lịch sử duyệt web.")
+            }
+        }
+        builder.show()
     }
 
     private fun showDownloads() {
