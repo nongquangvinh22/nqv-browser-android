@@ -480,41 +480,46 @@ normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35,
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
-# (4) The fixture emits a cache-busted image request asynchronously from JavaScript.
-# Explicitly generate a second unique request after the fixture has fully loaded.
+# (4) Explicitly trigger a fresh third-party image request after the page is ready.
+# This makes the test independent of parser-time request ordering and proves
+# that a new WebView request reaches the Rust engine and is recorded in the UI.
+adb("shell", "input", "swipe", "540", "1900", "540", "700", "500")
+time.sleep(1)
+adb("shell", "logcat", "-c")
 tap("Kiểm tra chặn quảng cáo")
-time.sleep(0.5)
-# Wait for WebView interception + Rust decision + main-thread counter refresh instead
-# of sampling the UI immediately after navigation (which races the subresource load).
-def adblock_log():
-    return adb("shell", "logcat", "-d", "-v", "time", check=False)
-
 deadline = time.time() + 15
 pre_log_ui = ""
+adblock_diagnostics = ""
 while time.time() < deadline:
     pre_log_ui = ui_text()
-    if re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
+    full_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    adblock_diagnostics = "\\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-AdblockRust" in line or "NQV-Adblock" in line
+    )
+    if (re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui)
+            and "WEBVIEW_REQUEST" in adblock_diagnostics
+            and "matched=true" in adblock_diagnostics):
         break
     time.sleep(0.5)
 
-full_log = adblock_log()
-adblock_diagnostics = "\n".join(
-    line for line in full_log.splitlines()
-    if "NQV-AdblockRust" in line or "NQV-Adblock" in line
-)
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter after bounded wait:\n" + pre_log_ui +
-    "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
+    "Visible counter after explicit probe:\\n" + pre_log_ui +
+    "\\n\\nRust/WebView diagnostics:\\n" + adblock_diagnostics,
     encoding="utf-8"
 )
-if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
+if not re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+    capture("10-adblock-probe-not-blocked.png")
     raise AssertionError(
-        "No ad request was blocked after waiting 15s for the fresh fixture navigation. "
-        "The fixture's unique doubleclick.net image request must be intercepted and counted. "
-        "UI: " + pre_log_ui[-1500:] +
-        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-8000:]
+        "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
+        pre_log_ui[-1800:] + "\\n--- adblock-rust diagnostics ---\\n" +
+        adblock_diagnostics[-8000:]
     )
-
+if "WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics:
+    raise AssertionError(
+        "The UI counter changed but the Rust engine did not log a matching WebView request: " +
+        adblock_diagnostics[-8000:]
+    )
 tap("Đã chặn")
 blocked_text = require_text("doubleclick.net", attempts=8)
 if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
