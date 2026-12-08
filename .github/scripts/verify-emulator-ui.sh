@@ -112,28 +112,104 @@ def tap(needle, attempts=8):
     time.sleep(1.3)
 
 def dismiss_system_anr(max_attempts=8):
-    """Dismiss Android's transient Pixel Launcher ANR by choosing Wait, never Close app."""
-    history = []
+    """Recover a wedged emulator HOME process without dismissing app/test failures."""
+    def anr_visible():
+        value = ui_text()
+        lowered = value.casefold()
+        return value, (
+            "isn't responding" in lowered or
+            "not responding" in lowered or
+            "không phản hồi" in lowered
+        )
+
+    visible, present = anr_visible()
+    if not present:
+        return
+    (out / "00-system-anr-before-recovery.txt").write_text(
+        visible + "\\n", encoding="utf-8"
+    )
+    capture("00-system-anr-before-recovery.png")
+
+    # First give Android's normal "Wait" action several chances. Do not tap
+    # "Close app", and do not treat a still-visible dialog as a passing test.
     for attempt in range(max_attempts):
-        visible = ui_text()
-        lowered = visible.casefold()
-        if "isn't responding" not in lowered and "not responding" not in lowered and "không phản hồi" not in lowered:
+        visible, present = anr_visible()
+        if not present:
+            (out / "00-system-anr-recovery.txt").write_text(
+                f"Recovered by Wait after {attempt} attempt(s)\\n", encoding="utf-8"
+            )
             return
-        history.append(visible)
         try:
-            tap("Wait", attempts=3)
+            tap("Wait", attempts=2)
         except RuntimeError:
             try:
-                tap("Đợi", attempts=3)
+                tap("Đợi", attempts=2)
             except RuntimeError:
-                # Accessibility text may be missing while the system modal animates;
-                # center tap targets the safe/positive Wait row on the standard ANR dialog.
-                adb("shell", "input", "tap", "340", "1020")
-                time.sleep(1.5)
-        time.sleep(5)
-    visible = ui_text()
-    if "isn't responding" in visible.casefold() or "not responding" in visible.casefold() or "không phản hồi" in visible.casefold():
-        raise AssertionError("System launcher ANR dialog remained after choosing Wait: " + visible[-800:])
+                # Resolve the actual accessible Wait button and tap its bounds;
+                # never use a fixed screen coordinate that could hit Close app.
+                root = ui_tree()
+                wait_node = next((
+                    node for node in root.iter("node")
+                    if node.attrib.get("text", "").strip().casefold() in ("wait", "đợi")
+                ), None)
+                if wait_node is not None:
+                    bounds = [int(v) for v in re.findall(
+                        r"-?\\d+", wait_node.attrib.get("bounds", "")
+                    )]
+                    if len(bounds) == 4:
+                        x = (bounds[0] + bounds[2]) // 2
+                        y = (bounds[1] + bounds[3]) // 2
+                        adb("shell", "input", "tap", str(x), str(y))
+        time.sleep(8)
+
+    visible, present = anr_visible()
+    if not present:
+        (out / "00-system-anr-recovery.txt").write_text(
+            "Recovered after extended Wait retries\\n", encoding="utf-8"
+        )
+        return
+
+    if "pixel launcher" not in visible.casefold():
+        raise AssertionError(
+            "Non-launcher ANR dialog detected; refusing to dismiss or mask it: " + visible[-1000:]
+        )
+
+    # Pixel Launcher itself is wedged. Restart only the emulator HOME package;
+    # the browser process and its acceptance checks are not force-stopped.
+    home = adb(
+        "shell", "cmd", "package", "resolve-activity", "--brief",
+        "-a", "android.intent.action.MAIN",
+        "-c", "android.intent.category.HOME", check=False
+    ).strip().splitlines()
+    home_component = next((line.strip() for line in reversed(home) if "/" in line), "")
+    if not home_component:
+        raise AssertionError("Could not resolve emulator HOME activity during launcher ANR")
+    home_package = home_component.split("/", 1)[0]
+    if "launcher" not in home_package.casefold():
+        raise AssertionError("ANR owner is Pixel Launcher but HOME resolved to unexpected package: " + home_package)
+
+    adb("shell", "am", "force-stop", home_package)
+    time.sleep(3)
+    adb(
+        "shell", "am", "start", "-W", "-n",
+        "vn.nongquangvinh.nqvbrowser/.MainActivity"
+    )
+    time.sleep(6)
+    visible, present = anr_visible()
+    if present:
+        raise AssertionError(
+            "Pixel Launcher ANR dialog remained after restarting HOME package " +
+            home_package + ": " + visible[-1000:]
+        )
+    resumed = adb("shell", "dumpsys", "activity", "activities")
+    if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resumed:
+        raise AssertionError("Browser MainActivity did not resume after launcher recovery")
+    (out / "00-system-anr-recovery.txt").write_text(
+        "Pixel Launcher HOME process restarted: " + home_package +
+        "\\nBrowser MainActivity resumed and ANR dialog cleared\\n",
+        encoding="utf-8"
+    )
+    capture("00-system-anr-recovered.png")
 
 def assert_tab_title(*markers, attempts=30, screenshot=None):
     """Verify document.title propagated through WebView.onReceivedTitle into the tab card."""
