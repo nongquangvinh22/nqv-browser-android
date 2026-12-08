@@ -96,14 +96,13 @@ open class MainActivity : android.app.Activity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
-        FilterUpdater.loadCached(this, filterEngine)
+        if (privateMode) {
+            FilterUpdater.loadCached(this, filterEngine)
+        } else {
+            NativeAdBlockManager.initialize(this)
+        }
         buildInterface()
         createTab(initialUrl = intent?.data?.toString())
-        if (!privateMode) {
-            FilterUpdater.refreshIfStale(this, filterEngine) { result ->
-                if (result.updated) showToast(result.message)
-            }
-        }
         updateHeader()
     }
 
@@ -360,6 +359,7 @@ open class MainActivity : android.app.Activity() {
         }
         progressBar.bringToFront()
         configureWebView(tab)
+        if (!privateMode) MediaPlaybackService.setActiveWebView(webView)
         switchTo(tab)
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
     }
@@ -386,6 +386,9 @@ open class MainActivity : android.app.Activity() {
                 setBrowserFullscreen(false)
             }
             false
+        }
+        if (!privateMode && prefs.getBoolean("adblock_enabled", true)) {
+            NativeAdBlockManager.setupWebView(this, web)
         }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
@@ -426,9 +429,17 @@ open class MainActivity : android.app.Activity() {
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 if (!prefs.getBoolean("adblock_enabled", true) || request.isForMainFrame) return null
-                val currentPage = tab.url
-                val type = guessResourceType(request)
-                val blocked = filterEngine.shouldBlock(request.url.toString(), currentPage, type, request.isForMainFrame)
+
+                val resourceType = guessResourceType(request)
+                val nativeResult = if (!privateMode) {
+                    NativeAdBlockManager.shouldIntercept(this@MainActivity, view, request)
+                } else null
+                val blockedByNative = nativeResult?.shouldBlock == true
+                val blockedByLegacy = nativeResult == null && filterEngine.shouldBlock(
+                    request.url.toString(), tab.url, resourceType, request.isForMainFrame
+                )
+                val blocked = blockedByNative || blockedByLegacy
+
                 if (blocked) {
                     synchronized(tab) {
                         tab.blockedCount += 1
@@ -436,8 +447,9 @@ open class MainActivity : android.app.Activity() {
                         tab.blockedRequests += BlockedRequest(
                             url = blockedUrl,
                             host = request.url.host.orEmpty(),
-                            resourceType = type.name,
-                            blockedAt = System.currentTimeMillis()
+                            resourceType = resourceType.name,
+                            blockedAt = System.currentTimeMillis(),
+                            rule = nativeResult?.rule
                         )
                         if (tab.blockedRequests.size > 500) tab.blockedRequests.removeAt(0)
                     }
@@ -447,15 +459,20 @@ open class MainActivity : android.app.Activity() {
                             if (activeTab === tab) updateHeader()
                         }, 180)
                     }
-                    return emptyBlockedResponse()
+                    return nativeResult?.resourceResponse ?: emptyBlockedResponse()
                 }
-                return super.shouldInterceptRequest(view, request)
+
+                // A null response lets WebView fetch the requested resource normally.
+                return nativeResult?.resourceResponse
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.url = url
                 tab.blockedCount = 0
                 synchronized(tab) { tab.blockedRequests.clear() }
+                if (!privateMode && prefs.getBoolean("adblock_enabled", true)) {
+                    NativeAdBlockManager.performScript(this@MainActivity, view, url)
+                }
                 if (activeTab === tab) {
                     addressInput.setText(if (isInternalStart(url)) "" else url)
                     updateHeader()
@@ -465,7 +482,11 @@ open class MainActivity : android.app.Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
-                if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) injectCosmeticRules(view)
+                if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
+                    if (!privateMode) NativeAdBlockManager.performScript(this@MainActivity, view, url)
+                    injectCosmeticRules(view)
+                    injectYouTubeAdAssistant(view, url)
+                }
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
                 flushCookiesAsync()
                 if (activeTab === tab) {
@@ -540,6 +561,7 @@ open class MainActivity : android.app.Activity() {
 
     private fun switchTo(tab: BrowserTab) {
         activeTab = tab
+        if (!privateMode) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
@@ -730,6 +752,7 @@ open class MainActivity : android.app.Activity() {
     private fun toggleAdBlock() {
         val next = !prefs.getBoolean("adblock_enabled", true)
         prefs.edit().putBoolean("adblock_enabled", next).apply()
+        if (!privateMode) NativeAdBlockManager.setEnabled(this, next)
         updateHeader()
         showToast(if (next) "Đã bật chặn quảng cáo và theo dõi." else "Đã tắt chặn quảng cáo.")
         activeTab?.webView?.reload()
@@ -1155,41 +1178,91 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(13), 0, dp(13), 0)
             setOnClickListener { chooseSearchEngine() }
         }
-        panel.addView(engineButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
-            topMargin = dp(8); bottomMargin = dp(14)
-        })
+        panel.addView(engineButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+        ).apply { topMargin = dp(8); bottomMargin = dp(9) })
 
         val adSwitch = Switch(this).apply {
             text = "Chặn quảng cáo và theo dõi"
             setTextColor(textPrimary)
             textSize = 15f
+            minHeight = dp(48)
             isChecked = prefs.getBoolean("adblock_enabled", true)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                if (!privateMode) NativeAdBlockManager.setEnabled(this@MainActivity, checked)
                 updateHeader()
                 activeTab?.webView?.reload()
             }
         }
-        panel.addView(adSwitch, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52)))
-        panel.addView(TextView(this).apply {
-            text = "Bộ lọc: ${filterEngine.ruleCount} quy tắc đang nạp\nTự cập nhật tối đa mỗi 24 giờ khi có kết nối."
-            textSize = 12f
+        panel.addView(adSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+        ))
+
+        val backgroundSwitch = Switch(this).apply {
+            text = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+            setTextColor(textPrimary)
+            textSize = 14f
+            minHeight = dp(52)
+            isChecked = prefs.getBoolean("background_playback_enabled", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("background_playback_enabled", checked).apply()
+                if (!checked) {
+                    mediaServiceActive = false
+                    MediaPlaybackService.stop(this@MainActivity)
+                    showToast("Đã tắt phát nền.")
+                } else {
+                    showToast("Đã bật Phát nền. Mở nhạc/video rồi có thể chuyển ứng dụng.")
+                    activeTab?.let { startMediaMonitor(it) }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                        android.content.pm.PackageManager.PERMISSION_GRANTED
+                    ) {
+                        requestPermissions(
+                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                            4108
+                        )
+                    }
+                }
+            }
+        }
+        panel.addView(backgroundSwitch, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(62)
+        ))
+
+        val filterInfo = TextView(this).apply {
+            text = if (privateMode) {
+                "Bộ lọc dự phòng: ${filterEngine.ruleCount} quy tắc."
+            } else {
+                "Engine: Brave-based AdblockAndroid · LGPL-2.1\n" +
+                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin và AdGuard\n" +
+                    "Số quy tắc đã cài: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
+                    "Tự cập nhật khi có mạng; bộ lọc đã tải được lưu để dùng ngoại tuyến."
+            }
+            textSize = 11.5f
             setTextColor(textSecondary)
-        })
+            setPadding(0, dp(8), 0, dp(7))
+        }
+        panel.addView(filterInfo)
         panel.addView(actionText("Cập nhật danh sách lọc ngay", false).apply {
             setOnClickListener { refreshFilters() }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
-            topMargin = dp(10)
-        })
+        }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+        ).apply { topMargin = dp(7) })
         panel.addView(TextView(this).apply {
             text = "Phiên bản $browserVersion\nAndroid 10 trở lên\n© Nông Quang Vinh"
             textSize = 11f
             setTextColor(Color.rgb(112, 125, 116))
             setPadding(0, dp(14), 0, 0)
         })
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            addView(panel)
+        }
         AlertDialog.Builder(this)
             .setTitle("Cài đặt NQV Browser")
-            .setView(panel)
+            .setView(scroll)
             .setPositiveButton("Xong", null)
             .show()
     }
@@ -1222,11 +1295,21 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun refreshFilters() {
-        showToast("Đang cập nhật danh sách lọc…")
-        FilterUpdater.refresh(this, filterEngine) { result ->
-            showToast(result.message + " Tổng: ${result.rules} quy tắc.")
-            updateHeader()
-            activeTab?.webView?.reload()
+        if (privateMode) {
+            showToast("Đang cập nhật danh sách lọc dự phòng…")
+            FilterUpdater.refresh(this, filterEngine) { result ->
+                showToast(result.message + " Tổng: ${result.rules} quy tắc.")
+                updateHeader()
+                activeTab?.webView?.reload()
+            }
+        } else {
+            showToast("Đang cập nhật danh sách lọc…")
+            NativeAdBlockManager.refresh(this) { message ->
+                showToast(message)
+                updateHeader()
+                activeTab?.webView?.clearCache(false)
+                activeTab?.webView?.reload()
+            }
         }
     }
 
@@ -1383,10 +1466,11 @@ open class MainActivity : android.app.Activity() {
         val shouldShowChrome = !fullscreen
         if (browserChromeVisible == shouldShowChrome) return
         browserChromeVisible = shouldShowChrome
+        // Browser chrome is kept in the Activity layout; no floating controls cover page content.
         chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
         (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
-            params.topMargin = if (shouldShowChrome) dp(8) else 0
-            params.bottomMargin = if (shouldShowChrome) dp(6) else 0
+            params.topMargin = 0
+            params.bottomMargin = if (shouldShowChrome) dp(7) else 0
             webContainer.layoutParams = params
         }
         root.requestLayout()
@@ -1465,11 +1549,16 @@ open class MainActivity : android.app.Activity() {
         val monitor = object : Runnable {
             override fun run() {
                 if (isFinishing || isDestroyed || activeTab !== tab) return
-                if (!tab.url.startsWith("http")) {
+
+                val backgroundEnabled = prefs.getBoolean("background_playback_enabled", false)
+                if (privateMode || !backgroundEnabled || !tab.url.startsWith("http")) {
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
+                    mediaHandler.postDelayed(this, 1400L)
                     return
                 }
+
+                MediaPlaybackService.setActiveWebView(tab.webView)
                 tab.webView.evaluateJavascript(
                     "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
                 ) { result ->
