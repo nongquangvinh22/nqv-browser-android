@@ -11,7 +11,7 @@ android {
         applicationId = "vn.nongquangvinh.nqvbrowser"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
+        versionCode = 5
         versionName = "1.3.0"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
@@ -44,10 +44,11 @@ android {
     }
 
     packaging {
-        resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1")
+        resources.excludes += setOf("META-INF/AL2.0")
     }
 }
 
 dependencies {
+    implementation("com.github.Edsuns.AdblockAndroid:ad-filter:1.0")
     testImplementation("junit:junit:4.13.2")
 }
