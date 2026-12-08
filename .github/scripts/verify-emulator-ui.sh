@@ -136,7 +136,7 @@ def dismiss_system_anr(max_attempts=8):
         visible, present = anr_visible()
         if not present:
             (out / "00-system-anr-recovery.txt").write_text(
-                f"Recovered by Wait after {attempt} attempt(s)\\n", encoding="utf-8"
+                f"Recovered by Wait after {attempt} attempt(s)\n", encoding="utf-8"
             )
             return
         try:
@@ -165,7 +165,7 @@ def dismiss_system_anr(max_attempts=8):
     visible, present = anr_visible()
     if not present:
         (out / "00-system-anr-recovery.txt").write_text(
-            "Recovered after extended Wait retries\\n", encoding="utf-8"
+            "Recovered after extended Wait retries\n", encoding="utf-8"
         )
         return
 
@@ -206,7 +206,7 @@ def dismiss_system_anr(max_attempts=8):
         raise AssertionError("Browser MainActivity did not resume after launcher recovery")
     (out / "00-system-anr-recovery.txt").write_text(
         "Pixel Launcher HOME process restarted: " + home_package +
-        "\\nBrowser MainActivity resumed and ANR dialog cleared\\n",
+        "\nBrowser MainActivity resumed and ANR dialog cleared\n",
         encoding="utf-8"
     )
     capture("00-system-anr-recovered.png")
@@ -490,26 +490,26 @@ deadline = time.time() + 15
 pre_log_ui = ""
 while time.time() < deadline:
     pre_log_ui = ui_text()
-    if re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+    if re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
         break
     time.sleep(0.5)
 
 full_log = adblock_log()
-adblock_diagnostics = "\\n".join(
+adblock_diagnostics = "\n".join(
     line for line in full_log.splitlines()
     if "NQV-AdblockRust" in line or "NQV-Adblock" in line
 )
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter after bounded wait:\\n" + pre_log_ui +
-    "\\n\\nRust/WebView diagnostics:\\n" + adblock_diagnostics,
+    "Visible counter after bounded wait:\n" + pre_log_ui +
+    "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
     encoding="utf-8"
 )
-if not re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
     raise AssertionError(
         "No ad request was blocked after waiting 15s for the fresh fixture navigation. "
         "The fixture's unique doubleclick.net image request must be intercepted and counted. "
         "UI: " + pre_log_ui[-1500:] +
-        "\\n--- adblock-rust diagnostics ---\\n" + adblock_diagnostics[-8000:]
+        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-8000:]
     )
 
 tap("Đã chặn")
@@ -563,15 +563,15 @@ if "nqv-browser-download-test" not in download_listing.lower():
     download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:E", check=False)
     failure_text = ui_text()
     (out / "13-download-failure-diagnostics.txt").write_text(
-        "Download directory:\\n" + download_listing +
-        "\\n\\nDownloadManager service:\\n" + downloads_dump +
-        "\\n\\nNQV app log:\\n" + download_log +
-        "\\n\\nVisible UI:\\n" + failure_text,
+        "Download directory:\n" + download_listing +
+        "\n\nDownloadManager service:\n" + downloads_dump +
+        "\n\nNQV app log:\n" + download_log +
+        "\n\nVisible UI:\n" + failure_text,
         encoding="utf-8"
     )
     capture("13-download-failed-screen.png")
     raise AssertionError(
-        "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
+        "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\n" +
         download_listing[-1500:] + "\n" + download_log[-2500:]
     )
 download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:W", "NQV-DownloadManager:E", check=False)
