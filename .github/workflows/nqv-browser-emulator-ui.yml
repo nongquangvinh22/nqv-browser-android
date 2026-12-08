@@ -182,7 +182,6 @@ jobs:
             tap("Tab mới")
             tap("Mở trình quản lý tab")
             time.sleep(1)
-            adb("exec-out", "screencap", "-p")
             subprocess.run(["adb", "exec-out", "screencap", "-p"],
                            check=True, stdout=open(out / "02-tab-grid.png", "wb"))
             tap("Chuyển đến tab NQV Browser, tab 1")
