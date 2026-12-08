@@ -5,9 +5,7 @@ import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.ExistingWorkPolicy
 import androidx.work.Worker
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -40,13 +38,8 @@ class NativeAdBlockRefreshWorker(
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
-            if (!NativeAdBlockManager.hasCachedRules(context)) {
-                val initial = OneTimeWorkRequestBuilder<NativeAdBlockRefreshWorker>()
-                    .setConstraints(constraints)
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.MINUTES)
-                    .build()
-                wm.enqueueUniqueWork("$UNIQUE_WORK_NAME-initial", ExistingWorkPolicy.KEEP, initial)
-            }
+            // The first sync is started directly by NQVBApplication on the
+            // manager's dedicated executor. WorkManager handles recurring refreshes.
 
             val periodic = PeriodicWorkRequestBuilder<NativeAdBlockRefreshWorker>(
                 24, TimeUnit.HOURS

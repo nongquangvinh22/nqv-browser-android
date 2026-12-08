@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAE20lEQVR4nO2af1CTZQDHv++Y/BgymgzpWIIiP0Rrs1CBM5HDEOrIEo3jLiOCM6+4LM8kuIK7TjxPqM7OwvCMC6m0ksN2oUQIHu4MJQyKJgwTUBgDxmj8WH+x9vquvXvnyz238/38xfPl+T7Pd1/2/tjLKO+3Uy14gBGRDkAaoQDSAUgjFEA6AGmEAkgHII1QAOkApBEKIB2ANEIBpAOQRiiAdADSCAWQDkCaB74AMVfDJzveRPa6FJpmnp2Bqmw3buoHGPOTwh/HudwSmvZq7WGc1Kgd7hMhV+AF1WZsWqFEuDwYSyRSiCgKI5Pj6NUPolnbgW86fsHVW39wfQk0OBdgD08PMd5N3oXcmkP3vZZM4ocj217HTuVmiCiK8ftgaQCCpQGID12NgsQMqLs12PvtUehGh1zaj7dDIHNtEtYELb+vNcLlCrTklSNDlWj3xdsjOTIGrfnl2BCyyqU9eStARFF4L+Vll/1SLwlqswoRKgui6Vd0XdhWeQAPF+1EYGE6tn76Fi70/Eqbs0QiRc2ugwiWBnDP7XJiO6RFxyE2JNol776kTEQFLqNpTdrr2HKsAOpuDQxTRkyYTWjSXkfaZ/tx9rdm2twgPxneT83hvC/vV4HilGzOHqmXBHvinqVpcxYLXvv6CMyzM4z5cxYL8s9UwGieoukZqkSEPLSU0968FKDu1lh/TghTIjkyhpM/IUwJX09vmtakvYae4b//13NnYhR1Ny7TNA+RCE9FPMFpb14KOHj+BCyW//7BVJySDcrJkxgAxC9fzdBabnay+lr7mHPiQplrOYKXAjoGtKhpv2gdrw0OR/pjm5z2L10sY2h9TlzWevWDTq3lCN7OAUXqKkzbHK+FyVkQizyc8vp7+zI00/Q/rL5JM3OOzGexU3vOw1sB2pEBVLadt44j5ApkxSQ75R2bmmRoPou8WH0ST+Yc0wx7cbbwehUoaTiFSZu/3P4tL8Jb7MnqG5rQM7RH/ANZfffeMwBA/+hdVp8tvBYwOK7HR81nrGOFvxx74tNYfa19Nxja+mVRrL64EOYJT9Pfzeqzhff7gLLG0xg1TVjHWyPXsXoae9phmjbTtMSVKofvArmvP56JjqVpcxYLvuu8xCkv7wUYpow41FjD2XP88jmatshDjPLt+fAQMSOKKAoV2/MZ9w417Rdxy0DwEJjn40tncXtsmJOn9EI1/hq+TdNSo9ajLrcUiStV8PPyga+nN55c8Si+z/kAz63ZSJt712jAO3XHOWfl5ePwvZimzShtqMbR5/Oc9ugnx7GjqhA/5JRA4S+36glhSiSEKR16DVNGpH9RiIHxEc5ZF+yJUGVbvcNbWXv8PqRDbPle1F77GXMW57661NrbiY0Vb6BN1+VKzIUrYGZuFkXqKs6+YeMYXqouherwbhSrT6Lhz6voN9xhfPABgDZdF5KOFXAu2hbKnb4lFioLQkteOWQSP6t2oP5zlDWednlNt3oo2qsfRPZXH9IOj+KUV/D0qg0ur+lWBQDAj91XUPLTKetYRFE4kbmP8TDFWdyuAAAoafgS9V1t1vH84zR7H6rYcKtzwELglu8APhEKIB2ANEIBpAOQRiiAdADSCAWQDkAaoQDSAUgjFEA6AGmEAkgHII1QAOkApBEKIB2ANEIBpAOQ5l+pyly9sMEGagAAAABJRU5ErkJggg==">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f7f4;color:#26372d;font:16px Roboto,Arial,sans-serif}
+header{background:#087848;color:#fff;padding:24px 20px}header h1{font-size:22px;margin:0 0 8px}header p{margin:0;line-height:1.5}
+main{max-width:760px;margin:0 auto;padding:18px}
+.card{background:#fff;border:1px solid #dbe5dd;border-radius:16px;padding:18px;margin:0 0 14px;box-shadow:0 3px 12px #173a2812}
+h2{font-size:18px;margin:0 0 12px;color:#145c3d}
+button,a.action{display:inline-flex;align-items:center;justify-content:center;min-height:52px;padding:12px 18px;border:0;border-radius:12px;background:#087848;color:white;font-weight:700;text-decoration:none;margin:6px 4px 6px 0}
+.status{font-weight:700;color:#087848;overflow-wrap:anywhere}
+.row{padding:12px 0;border-bottom:1px solid #edf1ee;line-height:1.45}
+footer{padding:22px;text-align:center;color:#65746b}
+</style></head>
+<body>
+<header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p></header>
+<main>
+<section class="card">
+<h2>Cookie profile</h2>
+<div id="cookie-status" class="status">COOKIE_CHECKING</div>
+<p>Cookie này được đặt trên origin HTTPS. Sau khi force-stop/mở lại, profile thường phải nhận COOKIE_PRESENT; profile ẩn danh bắt đầu mới phải là COOKIE_NEW.</p>
+</section>
+<section class="card">
+<h2>Phát nền</h2>
+<audio id="audio" src="data:audio/wav;base64,UklGRsQPAABXQVZFZm10IBAAAAABAAEAoA8AAKAPAAABAAgAZGF0YaAPAACAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl4+AcGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj4BwaGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl4+AcGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocH+Pl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePgHBoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePgHBoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePgHBoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj4BwaGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePf3BoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHB/j5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhwgI+XlYh4a2hvfo6XlYp6bGhufIyWlot7bWhte4uWlox8bmhseoqVl45+b2hreIiVl49/cGhqd4eUl5CBcWhqdYWTl5GDc2lpdISSmJKEdGlpc4ORl5OFdWpocYGQl5SHd2pocICPl5WIeGtob36Ol5WKemxobnyMlpaLe21obXuLlpaMfG5obHqKlZeOfm9oa3iIlZePgHBoaneHlJeQgXFoanWFk5eRg3NpaXSEkpiShHRpaXODkZeThXVqaHGBkJeUh3dqaHCAj5eViHhraG9+jpeVinpsaG58jJaWi3ttaG17i5aWjHxuaGx6ipWXjn5vaGt4iJWXj39waGp3h5SXkIFxaGp1hZOXkYNzaWl0hJKYkoR0aWlzg5GXk4V1amhxgZCXlId3amhw" loop preload="auto"></audio>
+<button id="play">Bắt đầu thử phát nền</button>
+<div id="audio-state" class="status">Đang chờ thao tác</div>
+<p>Âm thanh thử là tone tổng hợp tạo riêng cho kiểm thử, không phụ thuộc máy chủ nhạc bên ngoài.</p>
+</section>
+<section class="card">
+<h2>Chặn request và nhật ký</h2>
+<p>Trang sẽ phát sinh request thử tới một domain quảng cáo; bộ đếm chặn phải tăng và nhật ký cần ghi domain, URL, loại tài nguyên cùng thời điểm.</p>
+<img id="ad-probe" width="1" height="1" alt="">
+<div id="ad-state" class="status">Đã gửi request fixture</div>
+<div class="row">
+  <span id="cosmetic-target" class="nqv-acceptance-cosmetic-test">COSMETIC_TARGET_VISIBLE</span>
+  <span id="cosmetic-status" class="status">COSMETIC_CHECKING</span>
+</div>
+</section>
+<section class="card">
+<h2>Tải xuống</h2>
+<a class="action" id="download-link" href="/download-test.txt">Tải xuống tệp thử nghiệm</a>
+</section>
+<section class="card">
+<h2>Trang dài / toàn màn hình</h2>
+<p>Cuộn xuống để thanh trình duyệt tự ẩn; chạm hoặc cuộn ngược lên để thanh hiện lại. Nội dung bên dưới cần đọc và bấm được.</p>
+<div class="row">Mục kiểm tra cuộn 1 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 2 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 3 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 4 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 5 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 6 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 7 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 8 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 9 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 10 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 11 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 12 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 13 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 14 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 15 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 16 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 17 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 18 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 19 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 20 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 21 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 22 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 23 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 24 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div>
+<button id="bottom-button">Nút kiểm tra cuối trang</button>
+</section>
+</main>
+<footer>Fixture chỉ dùng cho kiểm thử tự động — © Nông Quang Vinh</footer>
+<script>
+(function(){
+ const key='nqv_acceptance_cookie';
+ const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
+ const cookieState=had?'COOKIE_PRESENT':'COOKIE_NEW';
+ const adProbe=document.getElementById('ad-probe');
+ if(adProbe){adProbe.src='https://doubleclick.net/nqv-browser-acceptance-ad-test.png?nqv_probe='+Date.now();}
+ document.getElementById('cookie-status').textContent=cookieState;
+ const titleSuffix='NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification';
+ document.title=cookieState+' · '+titleSuffix;
+ window.addEventListener('error',function(e){document.title='FIXTURE_JS_ERROR · '+String(e.message||'unknown')+' · '+titleSuffix;});
+ // Only the explicit write_cookie fixture URL sets a durable cookie.
+ // The plain fixture URL is safe to use for tab-grid/favicon tests.
+ if(location.search.includes('write_cookie')){
+   document.cookie=key+'=persisted; max-age=7200; path=/; Secure; SameSite=Lax';
+ }
+ const cosmeticStatus=document.getElementById('cosmetic-status');
+ const cosmeticTarget=document.getElementById('cosmetic-target');
+ let cosmeticChecks=0;
+ const cosmeticTimer=setInterval(function(){
+   cosmeticChecks++;
+   if(cosmeticTarget && getComputedStyle(cosmeticTarget).display==='none'){
+     cosmeticStatus.textContent='COSMETIC_PASS';
+     document.title='COSMETIC_PASS · '+cookieState+' · '+titleSuffix;
+     clearInterval(cosmeticTimer);
+   }else if(cosmeticChecks>60){
+     cosmeticStatus.textContent='COSMETIC_FAIL';
+     document.title='COSMETIC_FAIL · '+cookieState+' · '+titleSuffix;
+     clearInterval(cosmeticTimer);
+   }
+ },250);
+ const audio=document.getElementById('audio');
+ const state=document.getElementById('audio-state');
+ document.getElementById('play').addEventListener('click',async()=>{
+   try{await audio.play();state.textContent='ĐANG PHÁT';}
+   catch(e){state.textContent='PLAY ERROR: '+e.message;}
+ });
+ audio.addEventListener('playing',()=>state.textContent='ĐANG PHÁT');
+ audio.addEventListener('pause',()=>state.textContent='ĐÃ TẠM DỪNG');
+})();
+</script>
+</body></html>

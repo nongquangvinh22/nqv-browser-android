@@ -44,11 +44,6 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
-    // Exclude the wrapper's optional GPL-3.0 uBlock scriptlet resource asset.
-    androidResources {
-        ignoreAssetsPattern += ":adblock/resources.json"
-    }
-
     packaging {
         resources.excludes += setOf("META-INF/AL2.0")
     }

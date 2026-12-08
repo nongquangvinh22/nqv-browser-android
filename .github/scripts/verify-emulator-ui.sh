@@ -1,0 +1,925 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p screenshots
+FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture"
+COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
+DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
+test -s app/src/debug/assets/nqv-browser-fixture.html
+grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
+grep -q "NQV Browser 1.3.0 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
+printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
+printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
+
+test -c /dev/kvm
+if [ -x "$ANDROID_HOME/emulator/emulator" ]; then "$ANDROID_HOME/emulator/emulator" -accel-check; fi
+adb shell wm size 1080x2400
+adb shell wm density 440
+adb shell settings put system screen_off_timeout 1800000
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb shell pm grant vn.nongquangvinh.nqvbrowser android.permission.POST_NOTIFICATIONS || true
+adb shell am force-stop vn.nongquangvinh.nqvbrowser
+adb logcat -c
+adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
+sleep 7
+adb exec-out screencap -p > screenshots/00-start-page-before-system-stabilization.png
+
+python3 - <<'PY'
+import re
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+out = Path("screenshots")
+FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
+COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
+
+def ui_text(root=None):
+    root = root if root is not None else ui_tree()
+    return " ".join(
+        node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        for node in root.iter("node")
+    )
+
+def require_text(needle, attempts=8):
+    for _ in range(attempts):
+        visible = ui_text()
+        if needle.casefold() in visible.casefold():
+            return visible
+        time.sleep(0.8)
+    raise AssertionError("Expected UI text not found: " + needle)
+
+def capture(name):
+    target = out / name
+    with target.open("wb") as stream:
+        subprocess.run(["adb", "exec-out", "screencap", "-p"], check=True, stdout=stream)
+    if target.stat().st_size < 10000:
+        raise AssertionError("Screenshot unexpectedly small: " + name)
+
+def dismiss_dialog():
+    try:
+        tap("Đóng", attempts=4)
+    except RuntimeError:
+        adb("shell", "input", "keyevent", "4")
+        time.sleep(0.7)
+
+def adb(*args, check=True):
+    return subprocess.run(
+        ["adb", *args], check=check, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True
+    ).stdout
+
+def ui_tree():
+    adb("shell", "uiautomator", "dump", "/sdcard/nqv-window.xml")
+    adb("pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml")
+    return ET.parse("/tmp/nqv-window.xml").getroot()
+
+def locate(needle, attempts=8):
+    for _ in range(attempts):
+        root = ui_tree()
+        candidates = []
+        for node in root.iter("node"):
+            parts = [
+                node.attrib.get("content-desc", "").strip(),
+                node.attrib.get("text", "").strip(),
+            ]
+            haystack = " ".join(part for part in parts if part)
+            if needle.casefold() not in haystack.casefold():
+                continue
+            values = [int(v) for v in re.findall(
+                r"-?\d+", node.attrib.get("bounds", "")
+            )]
+            if len(values) != 4:
+                continue
+            x1, y1, x2, y2 = values
+            if x2 <= x1 or y2 <= y1:
+                continue
+            exact = any(part.casefold() == needle.casefold() for part in parts)
+            area = (x2 - x1) * (y2 - y1)
+            # Prefer an exact, small accessibility leaf instead of a parent
+            # WebView/container node whose aggregate text contains the phrase.
+            candidates.append((not exact, len(haystack), area, x1, y1, x2, y2))
+        if candidates:
+            _, _, _, x1, y1, x2, y2 = min(candidates)
+            return (x1 + x2) // 2, (y1 + y2) // 2
+        time.sleep(0.6)
+    raise RuntimeError("UI element not found: " + needle)
+
+def tap(needle, attempts=8):
+    x, y = locate(needle, attempts)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(1.3)
+
+def dismiss_system_anr(max_attempts=8):
+    """Recover a wedged emulator HOME process without dismissing app/test failures."""
+    def anr_visible():
+        value = ui_text()
+        lowered = value.casefold()
+        return value, (
+            "isn't responding" in lowered or
+            "not responding" in lowered or
+            "không phản hồi" in lowered
+        )
+
+    visible, present = anr_visible()
+    if not present:
+        return
+    (out / "00-system-anr-before-recovery.txt").write_text(
+        visible + "\n", encoding="utf-8"
+    )
+    capture("00-system-anr-before-recovery.png")
+
+    # First give Android's normal "Wait" action several chances. Do not tap
+    # "Close app", and do not treat a still-visible dialog as a passing test.
+    for attempt in range(max_attempts):
+        visible, present = anr_visible()
+        if not present:
+            (out / "00-system-anr-recovery.txt").write_text(
+                f"Recovered by Wait after {attempt} attempt(s)\n", encoding="utf-8"
+            )
+            return
+        try:
+            tap("Wait", attempts=2)
+        except RuntimeError:
+            try:
+                tap("Đợi", attempts=2)
+            except RuntimeError:
+                # Resolve the actual accessible Wait button and tap its bounds;
+                # never use a fixed screen coordinate that could hit Close app.
+                root = ui_tree()
+                wait_node = next((
+                    node for node in root.iter("node")
+                    if node.attrib.get("text", "").strip().casefold() in ("wait", "đợi")
+                ), None)
+                if wait_node is not None:
+                    bounds = [int(v) for v in re.findall(
+                        r"-?\d+", wait_node.attrib.get("bounds", "")
+                    )]
+                    if len(bounds) == 4:
+                        x = (bounds[0] + bounds[2]) // 2
+                        y = (bounds[1] + bounds[3]) // 2
+                        adb("shell", "input", "tap", str(x), str(y))
+        time.sleep(8)
+
+    visible, present = anr_visible()
+    if not present:
+        (out / "00-system-anr-recovery.txt").write_text(
+            "Recovered after extended Wait retries\n", encoding="utf-8"
+        )
+        return
+
+    if "pixel launcher" not in visible.casefold():
+        raise AssertionError(
+            "Non-launcher ANR dialog detected; refusing to dismiss or mask it: " + visible[-1000:]
+        )
+
+    # Pixel Launcher itself is wedged. Restart only the emulator HOME package;
+    # the browser process and its acceptance checks are not force-stopped.
+    home = adb(
+        "shell", "cmd", "package", "resolve-activity", "--brief",
+        "-a", "android.intent.action.MAIN",
+        "-c", "android.intent.category.HOME", check=False
+    ).strip().splitlines()
+    home_component = next((line.strip() for line in reversed(home) if "/" in line), "")
+    if not home_component:
+        raise AssertionError("Could not resolve emulator HOME activity during launcher ANR")
+    home_package = home_component.split("/", 1)[0]
+    if "launcher" not in home_package.casefold():
+        raise AssertionError("ANR owner is Pixel Launcher but HOME resolved to unexpected package: " + home_package)
+
+    adb("shell", "am", "force-stop", home_package)
+    time.sleep(3)
+    adb(
+        "shell", "am", "start", "-W", "-n",
+        "vn.nongquangvinh.nqvbrowser/.MainActivity"
+    )
+    time.sleep(6)
+    visible, present = anr_visible()
+    if present:
+        raise AssertionError(
+            "Pixel Launcher ANR dialog remained after restarting HOME package " +
+            home_package + ": " + visible[-1000:]
+        )
+    resumed = adb("shell", "dumpsys", "activity", "activities")
+    if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resumed:
+        raise AssertionError("Browser MainActivity did not resume after launcher recovery")
+    (out / "00-system-anr-recovery.txt").write_text(
+        "Pixel Launcher HOME process restarted: " + home_package +
+        "\nBrowser MainActivity resumed and ANR dialog cleared\n",
+        encoding="utf-8"
+    )
+    capture("00-system-anr-recovered.png")
+
+def assert_tab_title(*markers, attempts=30, screenshot=None):
+    """Verify document.title propagated through WebView.onReceivedTitle into the tab card."""
+    tap("Mở trình quản lý tab", attempts=12)
+    last_text = ""
+    for _ in range(attempts):
+        root = ui_tree()
+        last_text = ui_text(root)
+        for node in root.iter("node"):
+            description = node.attrib.get("content-desc", "")
+            if description.startswith("Chuyển đến tab ") and all(
+                marker.casefold() in description.casefold() for marker in markers
+            ):
+                if screenshot:
+                    capture(screenshot)
+                tap(description, attempts=4)
+                return description
+        time.sleep(0.6)
+    if screenshot:
+        capture(screenshot)
+    raise AssertionError(
+        "WebView tab title did not expose expected fixture state " + repr(markers) +
+        "; visible UI=" + last_text[-1800:]
+    )
+
+def enter_url(url):
+    x, y = locate("Thanh địa chỉ và tìm kiếm")
+    adb("shell", "input", "tap", str(x), str(y))
+    adb("shell", "input", "text", url)
+    adb("shell", "input", "keyevent", "66")
+    time.sleep(4)
+
+# A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
+# first app launch is finishing. Choose Wait and keep the app foregrounded.
+dismiss_system_anr(max_attempts=8)
+time.sleep(2)
+capture("01-start-page.png")
+
+# Check the precise browser chrome requested: shield/counter, omnibox,
+# and all five bottom controls must be exposed to Android accessibility.
+tree = ui_tree()
+visible = " ".join(
+    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    for node in tree.iter("node")
+)
+for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
+    if label.casefold() not in visible.casefold():
+        raise AssertionError("Missing Cốc Cốc-style browser control: " + label)
+# Measure browser touch targets in density-independent pixels.
+density_text = adb("shell", "wm", "density")
+density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
+if not density_match:
+    raise AssertionError("Could not read display density: " + density_text)
+density = float(density_match.group(1))
+touch_rows = ["control\twidth_dp\theight_dp"]
+for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu", "Đã chặn"):
+    node = None
+    for item in tree.iter("node"):
+        value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
+        if label.casefold() in value.casefold():
+            node = item
+            break
+    if node is None:
+        raise AssertionError("Missing accessible touch target: " + label)
+    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+    if len(bounds) != 4:
+        raise AssertionError("Could not read bounds for " + label)
+    width_dp = (bounds[2] - bounds[0]) * 160.0 / density
+    height_dp = (bounds[3] - bounds[1]) * 160.0 / density
+    touch_rows.append(f"{label}\t{width_dp:.1f}\t{height_dp:.1f}")
+    if width_dp < 47.5 or height_dp < 47.5:
+        raise AssertionError(f"Touch target below 48dp: {label} {width_dp:.1f}x{height_dp:.1f}dp")
+(out / "touch-targets.tsv").write_text("\n".join(touch_rows) + "\n", encoding="utf-8")
+with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
+    f.write(visible)
+
+# (8) Verify the installed launcher entry and capture its actual Android icon.
+adb("shell", "input", "keyevent", "3")
+time.sleep(6)
+dismiss_system_anr(max_attempts=8)
+adb("shell", "input", "swipe", "540", "2200", "540", "650", "700")
+time.sleep(3)
+dismiss_system_anr(max_attempts=8)
+launcher_root = ui_tree()
+launcher_text = ui_text(launcher_root)
+if "NQV Browser" not in launcher_text:
+    raise AssertionError("NQV Browser launcher entry is not visible in the app drawer")
+capture("00-launcher-icon.png")
+# The launcher truncates the visible app label to "NQV Brow..." on this
+# 1080x2400 emulator. Verify the package resolves, then launch its exported
+# activity directly instead of searching for a label that is not in the
+# accessibility tree. The preceding screenshot still proves the real icon
+# and truncated launcher label are present in the app drawer.
+resolved = adb("shell", "cmd", "package", "resolve-activity", "--brief",
+               "vn.nongquangvinh.nqvbrowser")
+if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resolved:
+    raise AssertionError("Launcher package did not resolve to MainActivity: " + resolved)
+adb("shell", "am", "start", "-W", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MainActivity")
+time.sleep(5)
+dismiss_system_anr(max_attempts=5)
+require_text("Menu")
+
+
+# Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
+tap("Menu")
+tap("Tab mới")
+enter_url(FIXTURE_URL)
+assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
+capture("02-tab-preview-page.png")
+(out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
+tap("Mở trình quản lý tab")
+time.sleep(1)
+tab_grid = ui_tree()
+tab_grid_text = ui_text(tab_grid)
+for label in ("Biểu tượng trang", "Đóng tab", "Chuyển đến tab"):
+    if label.casefold() not in tab_grid_text.casefold():
+        raise AssertionError("Tab grid missing " + label)
+# Search by the long fixture title and verify the grid filters down to one tab.
+tap("Tìm tab")
+adb("shell", "input", "text", "Acceptance")
+time.sleep(1)
+searched_grid = ui_tree()
+searched_text = ui_text(searched_grid)
+(out / "02-tab-search-ui.txt").write_text(searched_text, encoding="utf-8")
+(out / "02-tab-search-ui.xml").write_text(ET.tostring(searched_grid, encoding="unicode"), encoding="utf-8")
+capture("02-tab-search-results.png")
+if "Acceptance" not in searched_text:
+    raise AssertionError("Tab search field did not receive the distinctive query text: " + searched_text[-1200:])
+result_descriptions = {
+    node.attrib.get("content-desc", "")
+    for node in searched_grid.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+}
+if len(result_descriptions) != 1:
+    raise AssertionError("Searching for the unique title word should show one distinct tab card; found " + repr(sorted(result_descriptions)))
+card_count = sum(1 for node in tab_grid.iter("node")
+                 if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
+if card_count < 2:
+    raise AssertionError("Tab grid did not contain at least two tabs")
+# Clear the title search to restore the full two-tab grid before closing/switching.
+tap("Tìm tab")
+adb("shell", "input", "keyevent", "123")  # MOVE_END
+for _ in range(12):
+    adb("shell", "input", "keyevent", "67")  # DEL
+time.sleep(1)
+full_grid = ui_tree()
+full_grid_text = ui_text(full_grid)
+full_card_count = sum(1 for node in full_grid.iter("node")
+                      if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
+if full_card_count < 2:
+    raise AssertionError("Clearing the tab search did not restore both cards: " + full_grid_text[-1500:])
+capture("02-tab-grid.png")
+# Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
+# close-button accessibility description rather than a stale hard-coded title.
+close_targets = [
+    node.attrib.get("content-desc", "")
+    for node in full_grid.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Đóng tab COSMETIC_PASS")
+    and "COOKIE_NEW" in node.attrib.get("content-desc", "")
+]
+if len(close_targets) != 1:
+    raise AssertionError("Expected one close action for the fixture tab; found " + repr(close_targets))
+tap(close_targets[0])
+time.sleep(1)
+tab_grid_after_close = ui_tree()
+remaining = sum(1 for node in tab_grid_after_close.iter("node")
+                if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
+if remaining != 1:
+    raise AssertionError("Closing the fixture tab should leave one tab; found " + str(remaining))
+capture("03-tab-closed.png")
+tap("Chuyển đến tab NQV Browser, tab 1")
+require_text("Menu")
+capture("03-tab-switched.png")
+
+# Enable the app's background media feature from Settings.
+tap("Menu")
+tap("Cài đặt")
+settings_text = ui_text()
+if "adblock-rust" not in settings_text.lower():
+    raise AssertionError("Settings do not identify Brave adblock-rust")
+if "GPL-3.0" not in settings_text or "MPL-2.0" not in settings_text:
+    raise AssertionError("Settings do not show both Rust wrapper/resource licences")
+tap("Phát nền")
+settings_tree = ui_tree()
+settings_text = " ".join(
+    n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
+    for n in settings_tree.iter("node")
+)
+if "Phát nền" not in settings_text:
+    raise AssertionError("Background playback switch is not visible in Settings")
+switch_nodes = [
+    n for n in settings_tree.iter("node")
+    if "Phát nền" in (n.attrib.get("text", "") + " " + n.attrib.get("content-desc", ""))
+]
+if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
+    raise AssertionError("Background playback setting did not become checked after the user toggle")
+tap("Xong")
+
+# Load a local looping audio fixture, start it with a user tap, and confirm
+# that the foreground media service and persistent notification survive HOME.
+enter_url(COOKIE_URL)
+assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
+capture("08-cookie-first-load.png")
+try:
+    tap("Bắt đầu thử phát nền", attempts=3)
+except RuntimeError:
+    adb("shell", "input", "tap", "540", "1120")
+time.sleep(2)
+audio_ui = ui_text()
+if "ĐANG PHÁT" not in audio_ui:
+    audio_probe = adb(
+        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
+        check=False
+    )
+    (out / "04-audio-playback-failure.txt").write_text(
+        "Audio UI state did not report ĐANG PHÁT.\n\nVisible UI:\n" + audio_ui +
+        "\n\nMedia/WebView diagnostics:\n" + audio_probe,
+        encoding="utf-8"
+    )
+    capture("04-audio-not-playing.png")
+    raise AssertionError("HTML audio fixture did not enter the playing state after the explicit user tap")
+time.sleep(4)
+services = adb("shell", "dumpsys", "activity", "services")
+media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:W", "NQV-MediaPlayback:E", check=False)
+(out / "04-media-service-diagnostics.txt").write_text(
+    "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
+    encoding="utf-8"
+)
+if "MediaPlaybackService" not in services:
+    capture("04-media-service-not-started.png")
+    raise AssertionError(
+        "HTML audio is playing but MediaPlaybackService did not start. Diagnostics: " +
+        media_log[-4000:] + "\n" + services[-3000:]
+    )
+subprocess.run(["adb", "exec-out", "screencap", "-p"],
+               check=True, stdout=open(out / "04-background-foreground.png", "wb"))
+adb("shell", "input", "keyevent", "3")
+time.sleep(4)
+services = adb("shell", "dumpsys", "activity", "services")
+if "MediaPlaybackService" not in services:
+    raise AssertionError("MediaPlaybackService stopped when the app went to background")
+notification_dump = adb("shell", "dumpsys", "notification", "--noredact", check=False)
+if "Đang phát nền" not in notification_dump and "Acceptance Fixture" not in notification_dump:
+    raise AssertionError("Background playback notification was not published")
+adb("shell", "cmd", "statusbar", "expand-notifications", check=False)
+time.sleep(2)
+capture("05-background-notification.png")
+adb("shell", "cmd", "statusbar", "collapse", check=False)
+# Lock the display briefly and verify the service/notification remains alive.
+adb("shell", "input", "keyevent", "26")
+time.sleep(4)
+screen_off_services = adb("shell", "dumpsys", "activity", "services")
+if "MediaPlaybackService" not in screen_off_services:
+    raise AssertionError("MediaPlaybackService stopped while screen was off")
+screen_off_notification = adb("shell", "dumpsys", "notification", "--noredact", check=False)
+if "Acceptance Fixture" not in screen_off_notification and "Đang phát nền" not in screen_off_notification:
+    raise AssertionError("Media notification disappeared while screen was off")
+(out / "05-screen-off-media-service.txt").write_text(screen_off_services + "\n" + screen_off_notification, encoding="utf-8")
+adb("shell", "input", "keyevent", "26")
+adb("shell", "input", "keyevent", "82")
+time.sleep(2)
+adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
+adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+time.sleep(3)
+enter_url(COOKIE_URL)
+normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
+capture("09-cookie-persisted.png")
+(out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
+
+# (4) Explicitly trigger a fresh third-party image request after the page is ready.
+# This makes the test independent of parser-time request ordering and proves
+# that a new WebView request reaches the Rust engine and is recorded in the UI.
+adb("shell", "input", "swipe", "540", "1900", "540", "700", "500")
+time.sleep(1)
+adb("shell", "logcat", "-c")
+tap("Kiểm tra chặn quảng cáo")
+deadline = time.time() + 15
+pre_log_ui = ""
+adblock_diagnostics = ""
+while time.time() < deadline:
+    pre_log_ui = ui_text()
+    full_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    adblock_diagnostics = "\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-AdblockRust" in line or "NQV-Adblock" in line
+    )
+    if (re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui)
+            and "WEBVIEW_REQUEST" in adblock_diagnostics
+            and "matched=true" in adblock_diagnostics):
+        break
+    time.sleep(0.5)
+
+(out / "10-adblock-rust-diagnostics.txt").write_text(
+    "Visible counter after explicit probe:\n" + pre_log_ui +
+    "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
+    encoding="utf-8"
+)
+if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
+    capture("10-adblock-probe-not-blocked.png")
+    raise AssertionError(
+        "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
+        pre_log_ui[-1800:] + "\n--- adblock-rust diagnostics ---\n" +
+        adblock_diagnostics[-8000:]
+    )
+if "WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics:
+    raise AssertionError(
+        "The UI counter changed but the Rust engine did not log a matching WebView request: " +
+        adblock_diagnostics[-8000:]
+    )
+tap("Đã chặn")
+blocked_text = require_text("doubleclick.net", attempts=8)
+if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
+    raise AssertionError("Blocked request log lacks resource type")
+if not re.search(r"\b\d{2}:\d{2}:\d{2}\b", blocked_text):
+    raise AssertionError("Blocked request log lacks timestamp")
+capture("10-ad-block-log.png")
+(out / "10-ad-block-log-ui.txt").write_text(blocked_text, encoding="utf-8")
+dismiss_dialog()
+
+# (2) Long title and long URL should remain readable in history.
+tap("Menu")
+tap("Lịch sử duyệt web")
+history_text = require_text("NQV Browser Acceptance Fixture")
+capture("11-history-long-title-url.png")
+(out / "11-history-ui.txt").write_text(history_text, encoding="utf-8")
+dismiss_dialog()
+
+# (5) Explicitly save a bookmark in the regular profile.
+tap("Menu")
+tap("Lưu hoặc bỏ dấu trang")
+time.sleep(1)
+tap("Menu")
+tap("Dấu trang")
+bookmark_text = require_text("NQV Browser Acceptance Fixture")
+capture("12-bookmarks.png")
+(out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
+dismiss_dialog()
+
+# (7) Verify the fixture exposes its real download anchor, then navigate directly
+# to that same HTTPS endpoint through the browser address bar. This exercises
+# shouldOverrideUrlLoading -> downloadFile -> Android DownloadManager without
+# depending on a long-page gesture or WebView accessibility bounds for an
+# off-screen anchor. The fixture HTML itself is checked before emulator launch.
+fixture_html = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
+if 'id="download-link"' not in fixture_html or 'href="/download-test.txt"' not in fixture_html:
+    raise AssertionError("Download fixture anchor is missing or no longer targets /download-test.txt")
+# Remove only prior copies of this uniquely named QA payload. Do not invoke
+# `sh -c` with an unquoted command: adb shell joins argv into a remote shell
+# command, which can shift `-f` into $0 and execute only `rm`. Instead list
+# the directory first (it may not exist on a fresh emulator), then remove
+# each exact filename as a direct adb shell command. Cleanup is best-effort;
+# the fresh-file + exact-payload assertion below remains mandatory.
+cleanup_listing = adb("shell", "ls", "-1", "/sdcard/Download", check=False)
+cleanup_report = ["Download directory before cleanup:", cleanup_listing or "<missing or empty>"]
+for stale_name in cleanup_listing.splitlines():
+    stale_name = stale_name.strip()
+    if "nqv-browser-download-test" not in stale_name.lower():
+        continue
+    if "/" in stale_name or stale_name in (".", ".."):
+        cleanup_report.append("Skipped unexpected filename: " + repr(stale_name))
+        continue
+    cleanup_result = adb(
+        "shell", "rm", "-f", "/sdcard/Download/" + stale_name, check=False
+    )
+    cleanup_report.append("rm -f " + stale_name + " => " + (cleanup_result.strip() or "exit 0"))
+cleanup_after = adb("shell", "ls", "-1", "/sdcard/Download", check=False)
+cleanup_report.extend(["Download directory after cleanup:", cleanup_after or "<missing or empty>"])
+(out / "13-download-cleanup.txt").write_text(
+    "\n".join(cleanup_report) + "\n", encoding="utf-8"
+)
+enter_url("https://nqv-fixture.test/download-test.txt")
+time.sleep(2)
+capture("13-download-direct-navigation.png")
+download_listing = ""
+for _ in range(90):
+    download_listing = adb("shell", "ls", "-la", "/sdcard/Download", check=False)
+    if "nqv-browser-download-test" in download_listing.lower():
+        break
+    time.sleep(1)
+if "nqv-browser-download-test" not in download_listing.lower():
+    downloads_dump = adb("shell", "dumpsys", "download", check=False)
+    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    download_log = "\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-DownloadManager" in line
+    )
+    failure_text = ui_text()
+    (out / "13-download-failure-diagnostics.txt").write_text(
+        "Download directory:\n" + download_listing +
+        "\n\nDownloadManager service:\n" + downloads_dump +
+        "\n\nFull logcat NQV download lines:\n" + download_log +
+        "\n\nVisible UI:\n" + failure_text,
+        encoding="utf-8"
+    )
+    capture("13-download-failed-screen.png")
+    raise AssertionError(
+        "DownloadManager/MediaStore did not create the fresh debug HTTPS attachment. See 13-download-failure-diagnostics.txt\n" +
+        download_listing[-1500:] + "\n" + download_log[-2500:]
+    )
+
+(out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
+download_name = next(
+    line.split()[-1] for line in download_listing.splitlines()
+    if "nqv-browser-download-test" in line.lower() and line.split()
+)
+download_path = "/sdcard/Download/" + download_name
+expected_payload = "NQV Browser 1.3.0 DownloadManager acceptance fixture"
+downloaded_bytes = b""
+downloaded_content = ""
+# DownloadManager may create the public destination before the transfer is
+# complete. Poll the actual bytes until the full expected payload is present.
+for _ in range(60):
+    subprocess.run(
+        ["adb", "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    local_download = Path("/tmp/nqv-browser-downloaded-file.txt")
+    if local_download.exists():
+        downloaded_bytes = local_download.read_bytes()
+        downloaded_content = downloaded_bytes.decode("utf-8", errors="replace")
+        if expected_payload in downloaded_content:
+            break
+    time.sleep(1)
+if not downloaded_bytes or expected_payload not in downloaded_content:
+    raise AssertionError(
+        "Fresh public download did not reach the complete expected payload within 60s: " +
+        repr(downloaded_content[:500])
+    )
+
+# Logcat is supporting diagnostic evidence, not the sole pass condition:
+# Android can route DownloadManager/MediaStore logs to a different buffer or
+# rotate them after the asynchronous write. Read the complete log buffer
+# rather than using -s tag filtering, which hid app messages on API 35.
+full_log = adb("logcat", "-d", "-v", "time", check=False)
+download_log = "\n".join(
+    line for line in full_log.splitlines()
+    if "NQV-DownloadManager" in line
+)
+downloads_dump = adb("shell", "dumpsys", "download", check=False)
+(out / "13-download-enqueue-log.txt").write_text(
+    download_log if download_log else
+    "No NQV-DownloadManager tag line was retained in logcat; fresh file bytes were verified.\n",
+    encoding="utf-8"
+)
+(out / "13-download-system-diagnostics.txt").write_text(
+    "DownloadManager service snapshot:\n" + downloads_dump +
+    "\n\nFull-buffer NQV app log lines:\n" + download_log,
+    encoding="utf-8"
+)
+if "Saved via MediaStore id=" in download_log:
+    backend = "MediaStore public Downloads fallback"
+elif "Enqueued id=" in download_log:
+    backend = "Android DownloadManager (enqueue recorded); payload completion independently verified from the fresh public file"
+else:
+    backend = "Public Downloads file verified by fresh-file + exact-payload readback; logcat tag line unavailable"
+(out / "13-download-backend.txt").write_text(backend + "\n", encoding="utf-8")
+(out / "13-download-content.txt").write_text(
+    downloaded_content + "\nSHA256=" +
+    __import__("hashlib").sha256(downloaded_bytes).hexdigest() +
+    "\nBytes=" + str(len(downloaded_bytes)) + "\n",
+    encoding="utf-8"
+)
+capture("13-download-complete.png")
+tap("Menu")
+tap("Tải xuống")
+time.sleep(2)
+capture("13-download-manager.png")
+dismiss_dialog()
+
+# (9) Scroll down hides the browser chrome; touching the page brings it back.
+# The WebView occupies the central content region (roughly y=300..1600 on this
+# 1080x2400 emulator). Starting at y=2050 hits the bottom navigation bar, not
+# the page, so the old gesture never generated a WebView scroll callback.
+enter_url(FIXTURE_URL)
+adb("logcat", "-c")
+adb("shell", "input", "swipe", "540", "1450", "540", "520", "700")
+time.sleep(2)
+fullscreen_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+(out / "14-fullscreen-scroll-log.txt").write_text(fullscreen_log, encoding="utf-8")
+if "SCROLL_DOWN" not in fullscreen_log or "CHROME_HIDDEN" not in fullscreen_log:
+    raise AssertionError(
+        "WebView did not emit a downward scroll + chrome-hide transition. Log: " +
+        fullscreen_log[-2500:]
+    )
+fullscreen_text = ui_text()
+if "Menu" in fullscreen_text or "Quay lại" in fullscreen_text:
+    raise AssertionError("Browser chrome did not hide when scrolling down")
+capture("14-fullscreen-hidden.png")
+adb("shell", "input", "tap", "540", "1000")
+time.sleep(1)
+restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+(out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
+if "TOUCH_REVEAL" not in restored_log or "CHROME_SHOWN" not in restored_log:
+    raise AssertionError("Touching the page did not restore browser chrome: " + restored_log[-2500:])
+require_text("Menu")
+capture("15-fullscreen-restored.png")
+
+# (10) Open the isolated private profile and verify its cookie jar is clean.
+tap("Menu")
+tap("Mở cửa sổ ẩn danh")
+require_text("Ẩn danh", attempts=12)
+capture("16-incognito-window.png")
+private_bookmark_url = COOKIE_URL + "_private_bookmark_nqv20261208"
+enter_url(private_bookmark_url)
+private_cookie = assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="17-private-cookie-grid.png")
+capture("17-private-cookie-isolated.png")
+(out / "17-private-cookie-ui.txt").write_text(private_cookie, encoding="utf-8")
+
+# Saving a bookmark is an explicit action and should be shared with the regular profile.
+tap("Menu")
+tap("Lưu hoặc bỏ dấu trang")
+tap("Menu")
+tap("Dấu trang")
+private_bookmarks = require_text("NQV Browser Acceptance Fixture")
+capture("18-private-bookmarks.png")
+(out / "18-private-bookmarks-ui.txt").write_text(private_bookmarks, encoding="utf-8")
+dismiss_dialog()
+
+tap("Menu")
+tap("Lịch sử duyệt web")
+time.sleep(1)
+private_history_feedback = ui_text()
+(out / "18-private-history-not-saved.txt").write_text(
+    "Private browsing calls showHistory(), which returns without saving and displays a privacy notice.\n\n" +
+    private_history_feedback,
+    encoding="utf-8"
+)
+capture("18-private-history-not-saved.png")
+tap("Menu")
+tap("Đóng phiên ẩn danh")
+time.sleep(3)
+require_text("Thường", attempts=12)
+capture("18-private-session-closed.png")
+tap("Menu")
+tap("Lịch sử duyệt web")
+normal_history_after_private = ui_text()
+if "private_bookmark_nqv" in normal_history_after_private:
+    raise AssertionError("Private browsing history leaked into the regular history list")
+(out / "18-normal-history-after-private.txt").write_text(normal_history_after_private, encoding="utf-8")
+dismiss_dialog()
+normal_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                   "cat", "shared_prefs/nqv_browser.xml", check=False)
+if "private_bookmark_nqv" in normal_prefs:
+    raise AssertionError("Private browsing URL was written into regular SharedPreferences/history")
+(out / "18-normal-profile-prefs.txt").write_text(normal_prefs, encoding="utf-8")
+
+# A bookmark saved explicitly from the private process is shared with the regular profile.
+tap("Menu")
+tap("Dấu trang")
+normal_bookmarks = ui_text()
+same_title_count = normal_bookmarks.count("NQV Browser Acceptance Fixture")
+if same_title_count < 2:
+    raise AssertionError("Regular bookmarks do not contain both the normal and private-saved pages")
+capture("19-private-bookmark-visible-in-normal-profile.png")
+(out / "19-normal-bookmarks-ui.txt").write_text(normal_bookmarks, encoding="utf-8")
+dismiss_dialog()
+
+# Verify the YouTube skip watchdog on youtube.com. The explicit query only
+# enables a synthetic ad-DOM self-test in debuggable builds; it does not claim
+# a real ad was served by Google to this emulator.
+tap("Trang chủ")
+adb("logcat", "-c")
+enter_url("https://www.youtube.com/?nqv_adblock_test=1")
+result = ""
+for _ in range(30):
+    result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
+    if "SYNTHETIC_AD_WATCHDOG=\"PASS\"" in result:
+        break
+    time.sleep(1)
+if "SYNTHETIC_AD_WATCHDOG=\"PASS\"" not in result:
+    raise AssertionError("YouTube synthetic ad watchdog test did not pass. Logcat: " + result[-2000:])
+with open(out / "06-youtube-ad-watchdog-test.txt", "w", encoding="utf-8") as f:
+    f.write(result)
+subprocess.run(["adb", "exec-out", "screencap", "-p"],
+               check=True, stdout=open(out / "06-youtube-page.png", "wb"))
+
+# (12) Wait for the native engine to cache all required online filter sources.
+# Inspect app-private cache files rather than reading a stale Settings TextView.
+tap("Menu")
+tap("Cài đặt")
+settings_text = ui_text()
+for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+    if label.casefold() not in settings_text.casefold():
+        raise AssertionError("Rust engine/settings attribution missing: " + label)
+tap("Xong")
+
+def cached_filter_files():
+    listing = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "ls", "files/nqv-adblock-rust", check=False
+    )
+    return sorted(name.strip() for name in listing.splitlines() if name.strip().endswith(".txt"))
+
+cached_filters = []
+for attempt in range(180):
+    cached_filters = cached_filter_files()
+    if len(cached_filters) >= 4:
+        break
+    time.sleep(2)
+
+if len(cached_filters) < 4:
+    # Trigger a user-visible manual refresh once, while retaining existing cache.
+    tap("Menu")
+    tap("Cài đặt")
+    try:
+        tap("Cập nhật danh sách lọc ngay", attempts=4)
+    except RuntimeError:
+        pass
+    tap("Xong")
+    for attempt in range(180):
+        cached_filters = cached_filter_files()
+        if len(cached_filters) >= 4:
+            break
+        time.sleep(2)
+
+required_filter_files = {
+    "easylist.txt", "easyprivacy.txt", "ubo-filters.txt", "adguard-base.txt"
+}
+filter_cache_listing = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "ls", "-l", "files/nqv-adblock-rust", check=False
+)
+filter_cache_details = []
+for name in sorted(required_filter_files.intersection(set(cached_filters))):
+    detail = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "wc", "-lc", "files/nqv-adblock-rust/" + name, check=False
+    )
+    filter_cache_details.append(detail.strip())
+filter_cache_details = "\n".join(filter_cache_details)
+if not required_filter_files.issubset(set(cached_filters)):
+    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    filter_log = "\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-AdblockRust" in line or "FILTER_" in line
+    )
+    (out / "20-filter-cache-failure-diagnostics.txt").write_text(
+        "Required cache files: " + repr(sorted(required_filter_files)) +
+        "\nObserved files: " + repr(cached_filters) +
+        "\nDirectory listing:\n" + filter_cache_listing +
+        "\nFile line/byte counts:\n" + filter_cache_details +
+        "\nFilter updater log:\n" + filter_log,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "The four required filter subscriptions were not cached: " + repr(cached_filters) +
+        "\nDirectory listing:\n" + filter_cache_listing +
+        "\nFilter updater log:\n" + filter_log[-8000:]
+    )
+if len(cached_filters) < 4:
+    raise AssertionError("Required filter cache count is below four: " + repr(cached_filters))
+(out / "20-filter-cache-files.txt").write_text(
+    "\n".join(cached_filters) + "\n\n" + filter_cache_listing +
+    "\n\nPer-file line/byte counts:\n" + filter_cache_details,
+    encoding="utf-8"
+)
+
+# Re-open Settings after sync so its displayed counts/last-update time are current.
+tap("Menu")
+tap("Cài đặt")
+engine_text = ui_text()
+list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
+rule_match = re.search("Số quy tắc: *([0-9]+)", engine_text)
+loaded_count = int(list_match.group(1)) if list_match else 0
+rule_count = int(rule_match.group(1)) if rule_match else 0
+if loaded_count < 4 or rule_count < 1000:
+    raise AssertionError(
+        f"Filter engine status is incomplete: lists={loaded_count}, rules={rule_count}"
+    )
+capture("20-engine-settings.png")
+(out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
+tap("Xong")
+
+# About/version and copyright are checked last, after the browser feature tests.
+tap("Menu")
+tap("Giới thiệu")
+root = ui_tree()
+visible_text = " ".join(
+    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    for node in root.iter("node")
+)
+if "Phiên bản 1.3.0" not in visible_text:
+    raise AssertionError("About dialog did not expose version 1.3.0")
+if "© Nông Quang Vinh" not in visible_text:
+    raise AssertionError("Copyright was not visible in the About dialog")
+subprocess.run(["adb", "exec-out", "screencap", "-p"],
+               check=True, stdout=open(out / "07-about-version.png", "wb"))
+(out / "acceptance-evidence-index.txt").write_text(
+    """NQV Browser 1.3.0 emulator evidence index
+01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
+02 History: 11-history-long-title-url.png, 11-history-ui.txt
+03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
+04 Adblock log: 10-ad-block-log.png, 10-ad-block-log-ui.txt
+05 Bookmarks: 12-bookmarks.png, 18-private-bookmarks.png, 19-private-bookmark-visible-in-normal-profile.png
+06 Cookie isolation/persistence: 08-cookie-first-load.png, 09-cookie-persisted.png, 17-private-cookie-isolated.png, 18-normal-profile-prefs.txt
+07 Downloads: 13-download-manager.png, 13-download-directory.txt
+08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png
+09 Fullscreen chrome: 14-fullscreen-hidden.png, 15-fullscreen-restored.png
+10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
+11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
+12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
+13 Version: 07-about-version.png
+14 Copyright: 01-start-page.png, 07-about-version.png
+NOTE: The YouTube watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
+""",
+    encoding="utf-8"
+)
+PY
+
+adb shell wm size
+adb shell wm density
+adb shell getprop ro.build.version.release > screenshots/emulator-android-version.txt

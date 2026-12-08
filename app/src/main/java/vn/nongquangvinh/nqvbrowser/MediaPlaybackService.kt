@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import android.webkit.WebView
 import java.lang.ref.WeakReference
 
@@ -43,7 +44,7 @@ class MediaPlaybackService : Service() {
             activeWebView = webView?.let { WeakReference(it) }
         }
 
-        fun start(context: Context, title: String, pageUrl: String) {
+        fun start(context: Context, title: String, pageUrl: String): Boolean {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 action = ACTION_START
                 putExtra("title", title.take(90))
@@ -52,10 +53,17 @@ class MediaPlaybackService : Service() {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
                 else context.startService(intent)
-            } catch (_: IllegalStateException) {
-                // Android can reject a late background start. The foreground monitor retries.
-            } catch (_: SecurityException) {
-                // Respect platform foreground-service restrictions and user notification settings.
+                Log.i("NQV-MediaPlayback", "Foreground media service start requested for ${pageUrl.take(120)}")
+                return true
+            } catch (error: IllegalStateException) {
+                Log.e("NQV-MediaPlayback", "Foreground media service start rejected by platform", error)
+                return false
+            } catch (error: SecurityException) {
+                Log.e("NQV-MediaPlayback", "Foreground media service start denied by permission/policy", error)
+                return false
+            } catch (error: RuntimeException) {
+                Log.e("NQV-MediaPlayback", "Unexpected foreground media service start failure", error)
+                return false
             }
         }
 
@@ -79,6 +87,7 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Log.i("NQV-MediaPlayback", "MediaPlaybackService onCreate")
         createNotificationChannel()
         createMediaSession()
         val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -88,6 +97,7 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.i("NQV-MediaPlayback", "onStartCommand action=${intent?.action} sdk=${Build.VERSION.SDK_INT}")
         when (intent?.action) {
             ACTION_STOP -> {
                 pauseWebMedia(resetPosition = true)
@@ -178,7 +188,6 @@ class MediaPlaybackService : Service() {
     }
 
     private fun startAsForeground(notification: Notification) {
-        isForeground = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -188,6 +197,8 @@ class MediaPlaybackService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForeground = true
+        Log.i("NQV-MediaPlayback", "Foreground notification published id=$NOTIFICATION_ID")
     }
 
     private fun buildNotification(): Notification {

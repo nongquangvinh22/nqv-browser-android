@@ -23,6 +23,15 @@ class NQVBApplication : Application() {
                 .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed", it) }
             runCatching { NativeAdBlockRefreshWorker.schedule(this) }
                 .onFailure { android.util.Log.e("NQV-Browser", "Could not schedule daily filter refresh", it) }
+            // WorkManager is responsible for the daily refresh, but its initial
+            // constrained request may wait behind scheduler quotas on a fresh
+            // install. Start the first sync immediately on the dedicated worker
+            // executor; this never blocks Application.onCreate or the UI thread.
+            if (!NativeAdBlockManager.hasAllRequiredCached(this)) {
+                NativeAdBlockManager.refresh(this) { message ->
+                    android.util.Log.i("NQV-Browser", "Initial filter sync: $message")
+                }
+            }
         }
     }
 }

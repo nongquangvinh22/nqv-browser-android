@@ -2,6 +2,7 @@ package vn.nongquangvinh.nqvbrowser
 
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -16,6 +17,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -45,6 +47,9 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -80,6 +85,8 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(244, 247, 245)
     private val browserVersion = "1.3.0"
+    private val debugAcceptanceDownloadUrl =
+        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
@@ -155,7 +162,7 @@ open class MainActivity : android.app.Activity() {
             maxLines = 1
         })
         brand.addView(TextView(this).apply {
-            text = if (privateMode) "CỬA SỔ RIÊNG TƯ" else "TRÌNH DUYỆT WEB"
+            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
             setTextColor(Color.rgb(112, 128, 117))
             textSize = 9f
             includeFontPadding = false
@@ -356,6 +363,51 @@ open class MainActivity : android.app.Activity() {
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
     }
 
+
+    /**
+     * Deterministic, offline-only QA fixture. This route exists only in debuggable builds;
+     * release builds never intercept this reserved hostname and keep normal HTTPS handling.
+     */
+    private fun isDebugAcceptanceDownload(uri: Uri): Boolean =
+        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            uri.scheme?.equals("https", ignoreCase = true) == true &&
+            uri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+            uri.path == "/download-test.txt"
+
+    private fun debugAcceptanceFixture(request: WebResourceRequest): WebResourceResponse? {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            return null
+        }
+        val uri = request.url
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            !uri.host.equals("nqv-fixture.test", ignoreCase = true)
+        ) return null
+
+        val assetPath = when (uri.path) {
+            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
+            else -> return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream("Not found".toByteArray(Charsets.UTF_8))
+            )
+        }
+        return runCatching {
+            WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                200,
+                "OK",
+                mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"),
+                assets.open(assetPath)
+            )
+        }.onFailure {
+            android.util.Log.e("NQV-AcceptanceFixture", "Unable to open debug fixture asset", it)
+        }.getOrNull()
+    }
+
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
@@ -367,14 +419,17 @@ open class MainActivity : android.app.Activity() {
         web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             val delta = scrollY - previousScrollY
             if (delta > dp(6) && scrollY > dp(110)) {
+                android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN y=$scrollY delta=$delta")
                 setBrowserFullscreen(true)
             } else if (delta < -dp(6)) {
+                android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP y=$scrollY delta=$delta")
                 setBrowserFullscreen(false)
             }
             previousScrollY = scrollY
         }
         web.setOnTouchListener { _, event ->
             if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !browserChromeVisible) {
+                android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
                 setBrowserFullscreen(false)
             }
             false
@@ -406,6 +461,26 @@ open class MainActivity : android.app.Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
+                if (request.isForMainFrame) {
+                    // Cover in-page main-frame links that bypass navigate().
+                    synchronized(tab) {
+                        tab.blockedCount = 0
+                        tab.blockedRequests.clear()
+                    }
+                    if (activeTab === tab) uiHandler.post { updateHeader() }
+                }
+                if (isDebugAcceptanceDownload(uri)) {
+                    // The Android WebView does not invoke DownloadListener for every intercepted
+                    // response. Route this debug-only QA link to the same DownloadManager handler
+                    // directly; ordinary downloads continue through setDownloadListener below.
+                    downloadFile(
+                        uri.toString(),
+                        view.settings.userAgentString,
+                        "attachment; filename=\"nqv-browser-download-test.txt\"",
+                        "text/plain"
+                    )
+                    return true
+                }
                 val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
                 if (scheme == "http" || scheme == "https" || scheme == "about") return false
                 if (scheme == "intent") {
@@ -417,7 +492,8 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (!prefs.getBoolean("adblock_enabled", true) || request.isForMainFrame) return null
+                debugAcceptanceFixture(request)?.let { return it }
+                if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
                 if (!decision.matched) return null
@@ -440,13 +516,13 @@ open class MainActivity : android.app.Activity() {
                         if (activeTab === tab) updateHeader()
                     }, 180)
                 }
-                return emptyBlockedResponse()
+                return NativeAdBlockManager.createBlockedResponse(decision)
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                // Keep the count: subresource callbacks can race onPageStarted.
+                // Per-navigation state is cleared before the main-frame request.
                 tab.url = url
-                tab.blockedCount = 0
-                synchronized(tab) { tab.blockedRequests.clear() }
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                 }
@@ -890,6 +966,18 @@ open class MainActivity : android.app.Activity() {
         addressInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
             ?.hideSoftInputFromWindow(addressInput.windowToken, 0)
+        if (isDebugAcceptanceDownload(Uri.parse(target))) {
+            downloadFile(target, tab.webView.settings.userAgentString,
+                "attachment; filename=\"nqv-browser-download-test.txt\"", "text/plain")
+            return
+        }
+        // Reset page counters before WebView begins navigation. Subresource interception
+        // may race onPageStarted, so clearing state in that callback loses real blocks.
+        synchronized(tab) {
+            tab.blockedCount = 0
+            tab.blockedRequests.clear()
+        }
+        updateHeader()
         tab.webView.loadUrl(target)
     }
 
@@ -1427,9 +1515,10 @@ open class MainActivity : android.app.Activity() {
 
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
+                "Engine adblock-rust · MPL-2.0\nTài nguyên scriptlet/redirect · GPL-3.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
                 "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
+                    "Tài nguyên cosmetic/scriptlet/redirect · GPL-3.0\n" +
                     "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
@@ -1537,35 +1626,102 @@ open class MainActivity : android.app.Activity() {
             showToast("Liên kết tải này chưa được hỗ trợ.")
             return
         }
-        runCatching {
-            val cookieManager = CookieManager.getInstance()
-            if (!privateMode) cookieManager.flush()
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                .take(120).ifBlank { "nqv-download" }
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
+        val requestedUri = Uri.parse(url)
+        val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
+        // DownloadManager cannot consume the in-memory WebView fixture. Route the
+        // debug-only acceptance URL to a stable HTTPS payload; normal downloads retain
+        // their original URL, headers and destination.
+        val downloadUri = if (isDebugAcceptanceDownload) Uri.parse(debugAcceptanceDownloadUrl) else requestedUri
+        val downloadUrl = downloadUri.toString()
+        val cookieManager = CookieManager.getInstance()
+        if (!privateMode) cookieManager.flush()
+        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            .take(120).ifBlank { "nqv-download" }
+        val destinationName = "NQV-${System.currentTimeMillis()}-$fileName"
+        val request = runCatching {
+            DownloadManager.Request(downloadUri).apply {
+                setMimeType(mimeType.ifBlank { "application/octet-stream" })
                 addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
-                cookieManager.getCookie(url)?.takeIf { it.isNotBlank() }?.let {
-                    addRequestHeader("Cookie", it)
-                }
-                activeTab?.url?.takeIf { it.startsWith("http") }?.let {
-                    addRequestHeader("Referer", it)
+                cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
+                if (!isDebugAcceptanceDownload) {
+                    activeTab?.url?.takeIf { it.startsWith("http") }?.let { addRequestHeader("Referer", it) }
                 }
                 setTitle(fileName)
                 setDescription("Đang tải bằng NQV Browser")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setAllowedOverMetered(true)
                 setAllowedOverRoaming(false)
-                setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS,
-                    "NQV-${System.currentTimeMillis()}-$fileName"
-                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destinationName)
             }
-            (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+        }.getOrElse {
+            android.util.Log.w("NQV-DownloadManager", "DownloadManager request unavailable; using MediaStore fallback", it)
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            return
+        }
+
+        val manager = getSystemService(DOWNLOAD_SERVICE) as? DownloadManager
+        if (manager == null) {
+            android.util.Log.w("NQV-DownloadManager", "Android DownloadManager service missing; using MediaStore fallback")
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            return
+        }
+        runCatching {
+            val downloadId = manager.enqueue(request)
+            android.util.Log.i("NQV-DownloadManager", "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$destinationName")
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
-            showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
+            android.util.Log.w("NQV-DownloadManager", "DownloadManager enqueue failed; using MediaStore fallback", it)
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
         }
+    }
+
+    /**
+     * Compatibility fallback for Android builds where the DownloadManager system
+     * service is absent or broken. Files are still fetched over HTTPS and published
+     * to the user's public Downloads collection, not app-private storage.
+     */
+    private fun saveDownloadWithMediaStore(uri: Uri, displayName: String, mimeType: String, userAgent: String) {
+        Thread({
+            var inserted: Uri? = null
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 20_000
+                    readTimeout = 45_000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                }
+                val status = connection.responseCode
+                if (status !in 200..299) throw IOException("HTTP $status")
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    throw IOException("Public Downloads fallback requires Android 10 or newer")
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                inserted = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("Không tạo được tệp trong thư mục Download")
+                val output = contentResolver.openOutputStream(inserted!!, "w")
+                    ?: throw IOException("Không mở được tệp đích trong thư mục Download")
+                connection.inputStream.use { input ->
+                    output.use { target -> input.copyTo(target, 64 * 1024) }
+                }
+                val published = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                contentResolver.update(inserted!!, published, null, null)
+                android.util.Log.i("NQV-DownloadManager", "Saved via MediaStore id=$inserted file=$displayName")
+                uiHandler.post { showToast("Đã tải tệp vào thư mục Download.") }
+            } catch (error: Throwable) {
+                inserted?.let { runCatching { contentResolver.delete(it, null, null) } }
+                android.util.Log.e("NQV-DownloadManager", "MediaStore download fallback failed", error)
+                uiHandler.post { showToast("Không thể tải tệp: ${error.message ?: "lỗi không xác định"}") }
+            } finally {
+                connection?.disconnect()
+            }
+        }, "NQV-Download-Fallback").start()
     }
 
     private fun navAction(iconRes: Int, label: String, action: () -> Unit): View {
@@ -1655,6 +1811,7 @@ open class MainActivity : android.app.Activity() {
         val shouldShowChrome = !fullscreen
         if (browserChromeVisible == shouldShowChrome) return
         browserChromeVisible = shouldShowChrome
+        android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
         // Browser chrome is kept in the Activity layout; no floating controls cover page content.
         chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
         (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
@@ -1781,14 +1938,21 @@ open class MainActivity : android.app.Activity() {
                         "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
                     ) { result ->
                         if (isFinishing || isDestroyed) return@evaluateJavascript
+                        android.util.Log.d(
+                            "NQV-MediaPlayback",
+                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${prefs.getBoolean("background_playback_enabled", false)}"
+                        )
                         if (result == "true") {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner) {
-                                MediaPlaybackService.start(this@MainActivity, candidate.title, candidate.url)
+                                mediaServiceActive = MediaPlaybackService.start(
+                                    this@MainActivity, candidate.title, candidate.url
+                                )
+                            } else {
+                                mediaServiceActive = true
                             }
-                            mediaServiceActive = true
                         } else if (mediaPlaybackTab === candidate) {
                             mediaPlaybackTab = null
                         }

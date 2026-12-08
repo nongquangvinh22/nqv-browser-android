@@ -1,20 +1,25 @@
 package vn.nongquangvinh.nqvbrowser
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Base64
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import org.mlm.adblock.AdblockEngine
 import org.mlm.adblock.BlockDecision
 import org.mlm.adblock.CosmeticResources
 import org.mlm.adblock.RequestTypeMapper
 import java.io.File
+import java.io.ByteArrayInputStream
+import java.nio.charset.Charset
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
-/** Brave adblock-rust JNI engine. Optional GPL-3.0 scriptlet resources are not packaged or loaded. */
+/** Brave adblock-rust JNI engine, including the wrapper's full cosmetic/scriptlet/redirect resources. */
 object NativeAdBlockManager {
     private const val TAG = "NQV-AdblockRust"
     private const val PREFS = "nqv_browser"
@@ -27,10 +32,31 @@ object NativeAdBlockManager {
         Source("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt", true),
         Source("easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt", true),
         Source("ubo-filters", "uBlock Origin · Filters", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt", true),
-        Source("ubo-privacy", "uBlock Origin · Privacy", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt", false),
-        Source("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt", true),
-        Source("adguard-tracking", "AdGuard Tracking Protection", "https://filters.adtidy.org/extension/chromium/filters/3.txt", false),
-        Source("adguard-mobile", "AdGuard Mobile Ads", "https://filters.adtidy.org/extension/chromium/filters/11.txt", false)
+        Source("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt", true)
+    )
+
+    // A minimal built-in network list remains active before the online subscriptions
+    // have been downloaded for the first time.
+    private val builtInRules = listOf(
+        "||doubleclick.net^",
+        "||googlesyndication.com^",
+        "||googleadservices.com^",
+        "||adservice.google.com^",
+        "||googletagservices.com^",
+        "||adnxs.com^",
+        "||taboola.com^",
+        "||outbrain.com^",
+        "||criteo.com^",
+        "||pubmatic.com^",
+        "||rubiconproject.com^",
+        "||openx.net^",
+        "||amazon-adsystem.com^",
+        "||scorecardresearch.com^",
+        "||quantserve.com^",
+        "||adform.net^",
+        "||ads-twitter.com^",
+        // A deliberately scoped cosmetic fixture validates Rust selector injection in CI.
+        "nqv-fixture.test##.nqv-acceptance-cosmetic-test"
     )
 
     private val lock = Any()
@@ -49,14 +75,27 @@ object NativeAdBlockManager {
             if (engine != null) return
             runCatching {
                 val created = AdblockEngine.create()
-                created.loadResources("[]")
                 val cached = readCachedLists(context.applicationContext)
-                if (cached.isNotBlank() && created.loadFilterList(cached)) {
-                    cachedRuleCount = countRules(cached)
+                val initialRules = (builtInRules + cached).joinToString("\n")
+                val listsLoaded = created.loadFilterList(initialRules)
+                check(loadBundledResources(context.applicationContext, created)) {
+                    "Không nạp được tài nguyên cosmetic/scriptlet của adblock-rust."
+                }
+                if (listsLoaded) {
+                    cachedRuleCount = countRules(initialRules)
                     loadedListCount = listOfCachedLists(context.applicationContext).size
                     ready = true
                 }
                 engine = created
+                if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    val probe = created.checkNetworkRequest(
+                        "https://doubleclick.net/nqv-browser-rust-self-test.png",
+                        "https://nqv-fixture.test/browser-fixture.html",
+                        "image"
+                    )
+                    Log.i(TAG, "INIT ready=$ready listsLoaded=$listsLoaded rules=$cachedRuleCount " +
+                        "networkSelfTest.matched=${probe.matched} exception=${probe.exception}")
+                }
             }.onFailure {
                 Log.e(TAG, "Không thể khởi tạo adblock-rust", it)
                 ready = false
@@ -71,6 +110,13 @@ object NativeAdBlockManager {
 
     fun hasCachedRules(context: Context): Boolean =
         listOfCachedLists(context.applicationContext).isNotEmpty()
+
+    fun hasAllRequiredCached(context: Context): Boolean {
+        val folder = File(context.applicationContext.filesDir, CACHE_DIR)
+        return sources.filter { it.required }.all { source ->
+            File(folder, "${source.id}.txt").let { it.isFile && it.length() > 0L }
+        }
+    }
 
     fun ruleCount(context: Context): Int {
         initialize(context.applicationContext)
@@ -95,7 +141,13 @@ object NativeAdBlockManager {
         val accept = request.requestHeaders.entries
             .firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
         val type = if (request.isForMainFrame) "document" else RequestTypeMapper.from(request.url, accept)
-        return checkUrl(context, request.url.toString(), sourcePageUrl, type)
+        val decision = checkUrl(context, request.url.toString(), sourcePageUrl, type)
+        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
+        ) {
+            Log.i(TAG, "WEBVIEW_REQUEST url=${request.url} source=$sourcePageUrl type=$type matched=${decision.matched} exception=${decision.exception}")
+        }
+        return decision
     }
 
     /** Used by the debug emulator workflow to exercise a real EasyList rule through Rust. */
@@ -122,6 +174,56 @@ object NativeAdBlockManager {
         }
     }
 
+    private fun loadBundledResources(context: Context, target: AdblockEngine): Boolean {
+        return runCatching {
+            val json = context.assets.open("adblock/resources.json")
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
+            target.loadResources(json)
+        }.onFailure {
+            Log.e(TAG, "Không đọc được adblock/resources.json", it)
+        }.getOrDefault(false)
+    }
+
+    /** Serve Rust redirect/rewrite decisions to WebView instead of silently dropping them. */
+    fun createBlockedResponse(decision: BlockDecision): WebResourceResponse {
+        val redirect = decision.redirect
+        if (!redirect.isNullOrBlank()) {
+            createDataResponse(redirect)?.let { return it }
+            return redirectResponse(redirect)
+        }
+        val rewritten = decision.rewrittenUrl
+        if (!rewritten.isNullOrBlank()) return redirectResponse(rewritten)
+        return WebResourceResponse(
+            "text/plain", "UTF-8", 204, "No Content",
+            emptyMap(), ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    private fun redirectResponse(location: String): WebResourceResponse = WebResourceResponse(
+        "text/plain", "UTF-8", 302, "Found",
+        mapOf("Location" to location, "Cache-Control" to "no-store"),
+        ByteArrayInputStream(ByteArray(0))
+    )
+
+    private fun createDataResponse(dataUrl: String): WebResourceResponse? {
+        if (!dataUrl.startsWith("data:", ignoreCase = true)) return null
+        return runCatching {
+            val comma = dataUrl.indexOf(',')
+            require(comma > 4)
+            val metadata = dataUrl.substring(5, comma)
+            val payload = dataUrl.substring(comma + 1)
+            val mime = metadata.substringBefore(';').ifBlank { "text/plain" }
+            val charsetName = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE)
+                .find(metadata)?.groupValues?.get(1) ?: "UTF-8"
+            val bytes = if (metadata.contains(";base64", ignoreCase = true)) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                Uri.decode(payload).toByteArray(Charset.forName(charsetName))
+            }
+            WebResourceResponse(mime, charsetName, ByteArrayInputStream(bytes))
+        }.getOrNull()
+    }
+
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean("adblock_enabled", enabled).apply()
@@ -144,39 +246,67 @@ object NativeAdBlockManager {
         val app = context.applicationContext
         initialize(app)
         val folder = File(app.filesDir, CACHE_DIR)
-        if (!folder.exists() && !folder.mkdirs()) return false
+        if (!folder.exists() && !folder.mkdirs()) {
+            Log.e(TAG, "Không tạo được thư mục cache: ${folder.absolutePath}")
+            return false
+        }
 
         val combinedById = linkedMapOf<String, String>()
-        val downloaded = mutableMapOf<String, String>()
+        val missingRequired = mutableListOf<String>()
+
+        // Persist each verified subscription immediately. Previously cache writes
+        // happened only after every source downloaded AND Rust accepted the merged
+        // ruleset; one unavailable host or a parser rejection therefore erased all
+        // successful downloads from disk and left the cache empty.
         for (source in sources) {
             val cache = File(folder, "${source.id}.txt")
-            val fresh = runCatching { downloadList(source.url) }
+            val selected = runCatching { downloadList(source.url) }
+                .onSuccess { data ->
+                    try {
+                        val temporary = File(folder, "${source.id}.txt.tmp")
+                        temporary.writeText(data, Charsets.UTF_8)
+                        if (!temporary.renameTo(cache)) {
+                            cache.writeText(data, Charsets.UTF_8)
+                            temporary.delete()
+                        }
+                        Log.i(TAG, "FILTER_CACHE source=${source.id} bytes=${cache.length()} path=${cache.name}")
+                    } catch (error: Exception) {
+                        Log.e(TAG, "Không lưu được cache ${source.id}", error)
+                    }
+                }
                 .onFailure { Log.w(TAG, "Tải ${source.title} thất bại; thử cache", it) }
                 .getOrNull()
-            val selected = if (fresh != null) {
-                downloaded[source.id] = fresh
-                fresh
-            } else {
-                cache.takeIf { it.isFile && it.length() > 0L }
+                ?: cache.takeIf { it.isFile && it.length() > 0L }
                     ?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
-            }
+
             if (selected.isNullOrBlank()) {
-                if (source.required) return false
+                if (source.required) missingRequired += source.id
+                Log.w(TAG, "FILTER_MISSING source=${source.id} required=${source.required}")
             } else {
                 combinedById[source.id] = selected
+                Log.i(TAG, "FILTER_READY source=${source.id} chars=${selected.length}")
             }
         }
 
-        if (sources.filter { it.required }.any { it.id !in combinedById }) return false
-        val combined = combinedById.values.joinToString("\n\n")
+        if (missingRequired.isNotEmpty()) {
+            Log.e(TAG, "FILTER_REFRESH_INCOMPLETE missingRequired=${missingRequired.joinToString(",")}; " +
+                "cached=${listOfCachedLists(app)}")
+            return false
+        }
+
+        val combined = (builtInRules + combinedById.values.joinToString("\n\n")).joinToString("\n")
         val next = runCatching { AdblockEngine.create() }.getOrElse {
             Log.e(TAG, "Không tạo được engine adblock-rust", it)
             return false
         }
-        runCatching { next.loadResources("[]") }
         if (!runCatching { next.loadFilterList(combined) }.getOrDefault(false)) {
             next.close()
-            Log.e(TAG, "adblock-rust từ chối filter lists")
+            Log.e(TAG, "adblock-rust từ chối filter lists; subscription cache đã được giữ nguyên")
+            return false
+        }
+        if (!loadBundledResources(app, next)) {
+            next.close()
+            Log.e(TAG, "Không nạp được tài nguyên cosmetic/scriptlet; subscription cache đã được giữ nguyên")
             return false
         }
 
@@ -189,21 +319,9 @@ object NativeAdBlockManager {
             previous?.takeIf { it !== next }?.close()
         }
 
-        for ((id, data) in downloaded) {
-            val temp = File(folder, "$id.txt.tmp")
-            val destination = File(folder, "$id.txt")
-            runCatching {
-                temp.writeText(data, Charsets.UTF_8)
-                if (!temp.renameTo(destination)) {
-                    destination.writeText(data, Charsets.UTF_8)
-                    temp.delete()
-                }
-            }.onFailure { Log.w(TAG, "Không lưu được cache $id", it) }
-        }
-
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
-        Log.i(TAG, "Nạp $loadedListCount lists / $cachedRuleCount rules")
+        Log.i(TAG, "FILTER_REFRESH_SUCCESS lists=$loadedListCount rules=$cachedRuleCount files=${listOfCachedLists(app)}")
         return true
     }
 
