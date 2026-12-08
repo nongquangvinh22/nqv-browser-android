@@ -388,7 +388,7 @@ open class MainActivity : android.app.Activity() {
             }
             false
         }
-        if (!privateMode && prefs.getBoolean("adblock_enabled", true)) {
+        if (!privateMode) {
             NativeAdBlockManager.setupWebView(this, web)
         }
         val cookieManager = CookieManager.getInstance()
