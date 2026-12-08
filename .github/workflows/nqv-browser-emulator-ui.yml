@@ -70,7 +70,7 @@ jobs:
             test -c /dev/kvm
             emulator -accel-check
           script: |
-            set -euo pipefail
+            set -eu
             mkdir -p screenshots /tmp/nqv-browser-media-test
 
             # Generate a harmless local tone so background playback can be tested
