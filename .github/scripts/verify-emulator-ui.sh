@@ -2,10 +2,11 @@
 set -euo pipefail
 mkdir -p screenshots
 : "${NQV_TEST_COMMIT:?The workflow must identify the tested source commit}"
-FIXTURE_BASE="https://cdn.jsdelivr.net/gh/nongquangvinh22/nqv-browser-android@${NQV_TEST_COMMIT}/test-fixtures"
+FIXTURE_BASE="https://rawcdn.githack.com/nongquangvinh22/nqv-browser-android/${NQV_TEST_COMMIT}/test-fixtures"
 FIXTURE_URL="${FIXTURE_BASE}/browser-fixture.html?acceptance_id=nqv20261208nqvbrowserlonghistorytitleandurlverification"
 COOKIE_URL="${FIXTURE_BASE}/browser-fixture.html?write_cookie_nqv20261208longhistoryurlacceptance"
-curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$FIXTURE_URL" -o /tmp/nqv-browser-fixture-preflight.html
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL -D /tmp/nqv-browser-fixture-headers.txt "$FIXTURE_URL" -o /tmp/nqv-browser-fixture-preflight.html
+grep -Eqi "^content-type: *text/html" /tmp/nqv-browser-fixture-headers.txt
 grep -q "COOKIE_NEW" /tmp/nqv-browser-fixture-preflight.html
 curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$COOKIE_URL" -o /tmp/nqv-browser-cookie-fixture-preflight.html
 grep -q "write_cookie" /tmp/nqv-browser-cookie-fixture-preflight.html
@@ -123,6 +124,14 @@ def dismiss_system_anr(max_attempts=8):
     if "isn't responding" in visible.casefold() or "not responding" in visible.casefold() or "không phản hồi" in visible.casefold():
         raise AssertionError("System launcher ANR dialog remained after choosing Wait: " + visible[-800:])
 
+def assert_rendered_fixture():
+    visible = ui_text()
+    if "<!doctype html" in visible.casefold() or "<html lang=" in visible.casefold():
+        raise AssertionError("HTTPS fixture is being rendered as source text, not HTML")
+    if "NQV Browser — Kiểm tra nghiệm thu" not in visible:
+        raise AssertionError("Rendered HTML fixture heading was not found")
+    return visible
+
 def enter_url(url):
     x, y = locate("Thanh địa chỉ và tìm kiếm")
     adb("shell", "input", "tap", str(x), str(y))
@@ -197,6 +206,7 @@ tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 require_text("COOKIE_NEW")
+assert_rendered_fixture()
 require_text("COSMETIC_PASS", attempts=12)
 capture("02-tab-preview-page.png")
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
@@ -209,16 +219,22 @@ for label in ("Biểu tượng trang", "Đóng tab", "Chuyển đến tab"):
         raise AssertionError("Tab grid missing " + label)
 # Search by the long fixture title and verify the grid filters down to one tab.
 tap("Tìm tab")
-adb("shell", "input", "text", "NQV Browser Acceptance")
+adb("shell", "input", "text", "Acceptance")
 time.sleep(1)
 searched_grid = ui_tree()
-searched_count = sum(
-    1 for node in searched_grid.iter("node")
+searched_text = ui_text(searched_grid)
+(out / "02-tab-search-ui.txt").write_text(searched_text, encoding="utf-8")
+(out / "02-tab-search-ui.xml").write_text(ET.tostring(searched_grid, encoding="unicode"), encoding="utf-8")
+capture("02-tab-search-results.png")
+if "Acceptance" not in searched_text:
+    raise AssertionError("Tab search field did not receive the distinctive query text: " + searched_text[-1200:])
+result_descriptions = {
+    node.attrib.get("content-desc", "")
+    for node in searched_grid.iter("node")
     if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
-)
-if searched_count != 1:
-    raise AssertionError("Searching tabs by title should return one result: " + str(searched_count))
-(out / "02-tab-search-ui.txt").write_text(ui_text(searched_grid), encoding="utf-8")
+}
+if len(result_descriptions) != 1:
+    raise AssertionError("Searching for the unique title word should show one distinct tab card; found " + repr(sorted(result_descriptions)))
 card_count = sum(1 for node in tab_grid.iter("node")
                  if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
 if card_count < 2:
@@ -258,6 +274,7 @@ tap("Xong")
 # that the foreground media service and persistent notification survive HOME.
 enter_url(COOKIE_URL)
 require_text("COOKIE_NEW")
+assert_rendered_fixture()
 capture("08-cookie-first-load.png")
 try:
     tap("Bắt đầu thử phát nền", attempts=3)
@@ -299,6 +316,7 @@ adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivi
 time.sleep(3)
 enter_url(COOKIE_URL)
 normal_cookie = require_text("COOKIE_PRESENT")
+assert_rendered_fixture()
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
 
@@ -371,6 +389,7 @@ capture("16-incognito-window.png")
 private_bookmark_url = COOKIE_URL + "&private_bookmark_nqv=1"
 enter_url(private_bookmark_url)
 private_cookie = require_text("COOKIE_NEW")
+assert_rendered_fixture()
 capture("17-private-cookie-isolated.png")
 (out / "17-private-cookie-ui.txt").write_text(private_cookie, encoding="utf-8")
 
