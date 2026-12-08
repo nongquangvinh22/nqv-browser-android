@@ -1005,25 +1005,36 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            showToast("Liên kết tải này chưa được hỗ trợ.")
+            return
+        }
         runCatching {
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.flush()
+            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                .take(120).ifBlank { "nqv-download" }
             val request = DownloadManager.Request(Uri.parse(url)).apply {
                 setMimeType(mimeType)
-                addRequestHeader("User-Agent", userAgent)
-                CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }?.let {
+                addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                cookieManager.getCookie(url)?.takeIf { it.isNotBlank() }?.let {
                     addRequestHeader("Cookie", it)
                 }
-                setTitle(URLUtil.guessFileName(url, contentDisposition, mimeType))
+                activeTab?.url?.takeIf { it.startsWith("http") }?.let {
+                    addRequestHeader("Referer", it)
+                }
+                setTitle(fileName)
                 setDescription("Đang tải bằng NQV Browser")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setAllowedOverMetered(true)
                 setAllowedOverRoaming(false)
                 setDestinationInExternalPublicDir(
                     Environment.DIRECTORY_DOWNLOADS,
-                    URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    "NQV Browser/${System.currentTimeMillis()}-$fileName"
                 )
             }
             (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            showToast("Đã thêm tệp vào hàng đợi tải xuống.")
+            showToast("Đã thêm tệp vào thư mục Download/NQV Browser.")
         }.onFailure {
             showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
         }
