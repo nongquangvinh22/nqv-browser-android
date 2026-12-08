@@ -45,7 +45,7 @@ Xem THIRD_PARTY_NOTICES.md và LICENSES/MPL-2.0.txt để biết nguồn, giấy
 
 ## Build
 
-Yêu cầu JDK 21, Android SDK Platform 35, Build Tools 35.0.0 và Gradle 8.9.
+Yêu cầu JDK 21, Android SDK Platform 37, Build Tools 36.0.0, AGP 9.3.1 và Gradle 9.5.0.
 
     gradle --no-daemon clean testDebugUnitTest lintDebug assembleDebug
 
