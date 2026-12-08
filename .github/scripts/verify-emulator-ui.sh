@@ -811,12 +811,43 @@ if len(cached_filters) < 4:
             break
         time.sleep(2)
 
-if len(cached_filters) < 4:
-    raise AssertionError(
-        "The four required filter subscriptions were not cached: " + repr(cached_filters)
+required_filter_files = {
+    "easylist.txt", "easyprivacy.txt", "ubo-filters.txt", "adguard-base.txt"
+}
+filter_cache_listing = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "ls", "-l", "files/nqv-adblock-rust", check=False
+)
+filter_cache_details = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "sh", "-c", "for f in files/nqv-adblock-rust/*.txt; do [ -f \"$f\" ] && wc -lc \"$f\"; done",
+    check=False
+)
+if not required_filter_files.issubset(set(cached_filters)):
+    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    filter_log = "\\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-AdblockRust" in line or "FILTER_" in line
     )
+    (out / "20-filter-cache-failure-diagnostics.txt").write_text(
+        "Required cache files: " + repr(sorted(required_filter_files)) +
+        "\\nObserved files: " + repr(cached_filters) +
+        "\\nDirectory listing:\\n" + filter_cache_listing +
+        "\\nFile line/byte counts:\\n" + filter_cache_details +
+        "\\nFilter updater log:\\n" + filter_log,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "The four required filter subscriptions were not cached: " + repr(cached_filters) +
+        "\\nDirectory listing:\\n" + filter_cache_listing +
+        "\\nFilter updater log:\\n" + filter_log[-8000:]
+    )
+if len(cached_filters) < 4:
+    raise AssertionError("Required filter cache count is below four: " + repr(cached_filters))
 (out / "20-filter-cache-files.txt").write_text(
-    "\n".join(cached_filters) + "\n", encoding="utf-8"
+    "\\n".join(cached_filters) + "\\n\\n" + filter_cache_listing +
+    "\\n\\nPer-file line/byte counts:\\n" + filter_cache_details,
+    encoding="utf-8"
 )
 
 # Re-open Settings after sync so its displayed counts/last-update time are current.
