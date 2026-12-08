@@ -80,6 +80,8 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(244, 247, 245)
     private val browserVersion = "1.3.0"
+    private val debugAcceptanceDownloadUrl =
+        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
@@ -369,6 +371,26 @@ open class MainActivity : android.app.Activity() {
         if (!uri.scheme.equals("https", ignoreCase = true) ||
             !uri.host.equals("nqv-fixture.test", ignoreCase = true)
         ) return null
+
+        if (uri.path == "/download-test.txt") {
+            // The WebView receives a same-origin attachment so its DownloadListener fires.
+            // downloadFile() maps this debug-only route to a real HTTPS file for DownloadManager.
+            return runCatching {
+                WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    200,
+                    "OK",
+                    mapOf(
+                        "Cache-Control" to "no-store",
+                        "Content-Disposition" to "attachment; filename=\"nqv-browser-download-test.txt\""
+                    ),
+                    assets.open("nqv-download-test.txt")
+                )
+            }.onFailure {
+                android.util.Log.e("NQV-AcceptanceFixture", "Unable to open download test asset", it)
+            }.getOrNull()
+        }
 
         val assetPath = when (uri.path) {
             "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
@@ -1579,18 +1601,35 @@ open class MainActivity : android.app.Activity() {
             return
         }
         runCatching {
+            val requestedUri = Uri.parse(url)
+            val isDebugAcceptanceDownload =
+                (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    requestedUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+                    requestedUri.path == "/download-test.txt"
+            // DownloadManager runs outside WebView and cannot see shouldInterceptRequest's
+            // in-memory fixture response. For this one debug-only route, point it at the
+            // immutable HTTPS fixture file in the repository; all real downloads keep
+            // their original URL and normal DownloadManager handling.
+            val downloadUri = if (isDebugAcceptanceDownload) {
+                Uri.parse(debugAcceptanceDownloadUrl)
+            } else {
+                requestedUri
+            }
+            val downloadUrl = downloadUri.toString()
             val cookieManager = CookieManager.getInstance()
             if (!privateMode) cookieManager.flush()
             val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 .take(120).ifBlank { "nqv-download" }
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setMimeType(mimeType)
+            val request = DownloadManager.Request(downloadUri).apply {
+                setMimeType(mimeType.ifBlank { "application/octet-stream" })
                 addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
-                cookieManager.getCookie(url)?.takeIf { it.isNotBlank() }?.let {
+                cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let {
                     addRequestHeader("Cookie", it)
                 }
-                activeTab?.url?.takeIf { it.startsWith("http") }?.let {
-                    addRequestHeader("Referer", it)
+                if (!isDebugAcceptanceDownload) {
+                    activeTab?.url?.takeIf { it.startsWith("http") }?.let {
+                        addRequestHeader("Referer", it)
+                    }
                 }
                 setTitle(fileName)
                 setDescription("Đang tải bằng NQV Browser")
@@ -1602,9 +1641,14 @@ open class MainActivity : android.app.Activity() {
                     "NQV-${System.currentTimeMillis()}-$fileName"
                 )
             }
-            (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            val downloadId = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+            android.util.Log.i(
+                "NQV-DownloadManager",
+                "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$fileName"
+            )
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
+            android.util.Log.e("NQV-DownloadManager", "Unable to enqueue download", it)
             showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
         }
     }
