@@ -1,15 +1,20 @@
 package vn.nongquangvinh.nqvbrowser
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Base64
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import org.mlm.adblock.AdblockEngine
 import org.mlm.adblock.BlockDecision
 import org.mlm.adblock.CosmeticResources
 import org.mlm.adblock.RequestTypeMapper
 import java.io.File
+import java.io.ByteArrayInputStream
+import java.nio.charset.Charset
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -49,9 +54,12 @@ object NativeAdBlockManager {
             if (engine != null) return
             runCatching {
                 val created = AdblockEngine.create()
-                created.loadResources("[]")
                 val cached = readCachedLists(context.applicationContext)
-                if (cached.isNotBlank() && created.loadFilterList(cached)) {
+                val listsLoaded = created.loadFilterList(cached)
+                check(loadBundledResources(context.applicationContext, created)) {
+                    "Không nạp được tài nguyên cosmetic/scriptlet của adblock-rust."
+                }
+                if (cached.isNotBlank() && listsLoaded) {
                     cachedRuleCount = countRules(cached)
                     loadedListCount = listOfCachedLists(context.applicationContext).size
                     ready = true
@@ -122,6 +130,56 @@ object NativeAdBlockManager {
         }
     }
 
+    private fun loadBundledResources(context: Context, target: AdblockEngine): Boolean {
+        return runCatching {
+            val json = context.assets.open("adblock/resources.json")
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
+            target.loadResources(json)
+        }.onFailure {
+            Log.e(TAG, "Không đọc được adblock/resources.json", it)
+        }.getOrDefault(false)
+    }
+
+    /** Serve Rust redirect/rewrite decisions to WebView instead of silently dropping them. */
+    fun createBlockedResponse(decision: BlockDecision): WebResourceResponse {
+        val redirect = decision.redirect
+        if (!redirect.isNullOrBlank()) {
+            createDataResponse(redirect)?.let { return it }
+            return redirectResponse(redirect)
+        }
+        val rewritten = decision.rewrittenUrl
+        if (!rewritten.isNullOrBlank()) return redirectResponse(rewritten)
+        return WebResourceResponse(
+            "text/plain", "UTF-8", 204, "No Content",
+            emptyMap(), ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    private fun redirectResponse(location: String): WebResourceResponse = WebResourceResponse(
+        "text/plain", "UTF-8", 302, "Found",
+        mapOf("Location" to location, "Cache-Control" to "no-store"),
+        ByteArrayInputStream(ByteArray(0))
+    )
+
+    private fun createDataResponse(dataUrl: String): WebResourceResponse? {
+        if (!dataUrl.startsWith("data:", ignoreCase = true)) return null
+        return runCatching {
+            val comma = dataUrl.indexOf(',')
+            require(comma > 4)
+            val metadata = dataUrl.substring(5, comma)
+            val payload = dataUrl.substring(comma + 1)
+            val mime = metadata.substringBefore(';').ifBlank { "text/plain" }
+            val charsetName = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE)
+                .find(metadata)?.groupValues?.get(1) ?: "UTF-8"
+            val bytes = if (metadata.contains(";base64", ignoreCase = true)) {
+                Base64.decode(payload, Base64.DEFAULT)
+            } else {
+                Uri.decode(payload).toByteArray(Charset.forName(charsetName))
+            }
+            WebResourceResponse(mime, charsetName, ByteArrayInputStream(bytes))
+        }.getOrNull()
+    }
+
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean("adblock_enabled", enabled).apply()
@@ -173,10 +231,14 @@ object NativeAdBlockManager {
             Log.e(TAG, "Không tạo được engine adblock-rust", it)
             return false
         }
-        runCatching { next.loadResources("[]") }
         if (!runCatching { next.loadFilterList(combined) }.getOrDefault(false)) {
             next.close()
             Log.e(TAG, "adblock-rust từ chối filter lists")
+            return false
+        }
+        if (!loadBundledResources(app, next)) {
+            next.close()
+            Log.e(TAG, "Không nạp được tài nguyên cosmetic/scriptlet của adblock-rust")
             return false
         }
 
