@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: nqv-browser-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
