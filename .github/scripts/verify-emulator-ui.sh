@@ -5,11 +5,11 @@ mkdir -p screenshots
 FIXTURE_BASE="https://cdn.jsdelivr.net/gh/nongquangvinh22/nqv-browser-android@${NQV_TEST_COMMIT}/test-fixtures"
 FIXTURE_URL="${FIXTURE_BASE}/browser-fixture.html?acceptance_id=nqv20261208nqvbrowserlonghistorytitleandurlverification"
 COOKIE_URL="${FIXTURE_BASE}/browser-fixture.html?write_cookie_nqv20261208longhistoryurlacceptance"
-curl -fsSL "$FIXTURE_URL" -o /tmp/nqv-browser-fixture-preflight.html
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$FIXTURE_URL" -o /tmp/nqv-browser-fixture-preflight.html
 grep -q "COOKIE_NEW" /tmp/nqv-browser-fixture-preflight.html
-curl -fsSL "$COOKIE_URL" -o /tmp/nqv-browser-cookie-fixture-preflight.html
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$COOKIE_URL" -o /tmp/nqv-browser-cookie-fixture-preflight.html
 grep -q "write_cookie" /tmp/nqv-browser-cookie-fixture-preflight.html
-curl -fsSL "${FIXTURE_BASE}/download-test.txt" -o /tmp/nqv-download-fixture-preflight.txt
+curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "${FIXTURE_BASE}/download-test.txt" -o /tmp/nqv-download-fixture-preflight.txt
 grep -q "NQV Browser 1.3.0 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
 printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
 printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
@@ -486,7 +486,7 @@ if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "07-about-version.png", "wb"))
-(OUT / "acceptance-evidence-index.txt").write_text(
+(out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 1.3.0 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
