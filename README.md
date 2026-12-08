@@ -96,6 +96,10 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
+## Fixture nghiệm thu emulator
+
+Workflow giao diện sử dụng fixture HTTPS cục bộ `https://nqv-fixture.test/`, được đóng gói riêng trong `app/src/debug/assets` và chỉ được WebView intercept khi APK có cờ `FLAG_DEBUGGABLE`. Bản Release không có asset hoặc route intercept này. Trạng thái cookie/cosmetic được xác minh qua `document.title` → `WebView.onReceivedTitle` → tiêu đề tab trong lưới tab; test không đọc marker từ HTML source. Tệp thử tải xuống vẫn được tải qua HTTPS công khai bằng Android DownloadManager.
+
 ## Kiểm thử trên thiết bị thật
 
 Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần kiểm tra riêng chính sách pin và quyền thông báo khi khóa màn hình, đăng nhập tài khoản do người dùng sở hữu, tải tệp và hành vi cookie sau khi đóng/mở ứng dụng.
