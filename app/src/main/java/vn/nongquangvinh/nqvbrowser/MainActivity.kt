@@ -155,7 +155,7 @@ open class MainActivity : android.app.Activity() {
             maxLines = 1
         })
         brand.addView(TextView(this).apply {
-            text = if (privateMode) "CỬA SỔ RIÊNG TƯ" else "TRÌNH DUYỆT WEB"
+            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
             setTextColor(Color.rgb(112, 128, 117))
             textSize = 9f
             includeFontPadding = false
@@ -417,7 +417,7 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                if (!prefs.getBoolean("adblock_enabled", true) || request.isForMainFrame) return null
+                if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
                 if (!decision.matched) return null
@@ -440,7 +440,7 @@ open class MainActivity : android.app.Activity() {
                         if (activeTab === tab) updateHeader()
                     }, 180)
                 }
-                return emptyBlockedResponse()
+                return NativeAdBlockManager.createBlockedResponse(decision)
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
