@@ -25,7 +25,7 @@ adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 sleep 7
-adb exec-out screencap -p > screenshots/01-start-page.png
+adb exec-out screencap -p > screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
 import re
@@ -99,12 +99,42 @@ def tap(needle, attempts=8):
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
 
+def dismiss_system_anr(max_attempts=8):
+    """Dismiss Android's transient Pixel Launcher ANR by choosing Wait, never Close app."""
+    history = []
+    for attempt in range(max_attempts):
+        visible = ui_text()
+        lowered = visible.casefold()
+        if "isn't responding" not in lowered and "not responding" not in lowered and "không phản hồi" not in lowered:
+            return
+        history.append(visible)
+        try:
+            tap("Wait", attempts=3)
+        except RuntimeError:
+            try:
+                tap("Đợi", attempts=3)
+            except RuntimeError:
+                # Accessibility text may be missing while the system modal animates;
+                # center tap targets the safe/positive Wait row on the standard ANR dialog.
+                adb("shell", "input", "tap", "340", "1020")
+                time.sleep(1.5)
+        time.sleep(5)
+    visible = ui_text()
+    if "isn't responding" in visible.casefold() or "not responding" in visible.casefold() or "không phản hồi" in visible.casefold():
+        raise AssertionError("System launcher ANR dialog remained after choosing Wait: " + visible[-800:])
+
 def enter_url(url):
     x, y = locate("Thanh địa chỉ và tìm kiếm")
     adb("shell", "input", "tap", str(x), str(y))
     adb("shell", "input", "text", url)
     adb("shell", "input", "keyevent", "66")
     time.sleep(6)
+
+# A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
+# first app launch is finishing. Choose Wait and keep the app foregrounded.
+dismiss_system_anr(max_attempts=8)
+time.sleep(2)
+capture("01-start-page.png")
 
 # Check the precise browser chrome requested: shield/counter, omnibox,
 # and all five bottom controls must be exposed to Android accessibility.
@@ -146,16 +176,19 @@ with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
 
 # (8) Verify the installed launcher entry and capture its actual Android icon.
 adb("shell", "input", "keyevent", "3")
-time.sleep(2)
-adb("shell", "input", "swipe", "540", "2200", "540", "650", "500")
-time.sleep(2)
+time.sleep(6)
+dismiss_system_anr(max_attempts=8)
+adb("shell", "input", "swipe", "540", "2200", "540", "650", "700")
+time.sleep(3)
+dismiss_system_anr(max_attempts=8)
 launcher_root = ui_tree()
 launcher_text = ui_text(launcher_root)
 if "NQV Browser" not in launcher_text:
     raise AssertionError("NQV Browser launcher entry is not visible in the app drawer")
 capture("00-launcher-icon.png")
 tap("NQV Browser")
-time.sleep(4)
+time.sleep(5)
+dismiss_system_anr(max_attempts=5)
 require_text("Menu")
 
 
