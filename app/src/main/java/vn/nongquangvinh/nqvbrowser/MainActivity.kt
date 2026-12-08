@@ -2,6 +2,7 @@ package vn.nongquangvinh.nqvbrowser
 
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -16,6 +17,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -45,6 +47,9 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -950,6 +955,11 @@ open class MainActivity : android.app.Activity() {
         addressInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
             ?.hideSoftInputFromWindow(addressInput.windowToken, 0)
+        if (isDebugAcceptanceDownload(Uri.parse(target))) {
+            downloadFile(target, tab.webView.settings.userAgentString,
+                "attachment; filename=\"nqv-browser-download-test.txt\"", "text/plain")
+            return
+        }
         tab.webView.loadUrl(target)
     }
 
@@ -1598,54 +1608,102 @@ open class MainActivity : android.app.Activity() {
             showToast("Liên kết tải này chưa được hỗ trợ.")
             return
         }
-        runCatching {
-            val requestedUri = Uri.parse(url)
-            val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
-            // DownloadManager runs outside WebView and cannot see shouldInterceptRequest's
-            // in-memory fixture response. For this one debug-only route, point it at the
-            // immutable HTTPS fixture file in the repository; all real downloads keep
-            // their original URL and normal DownloadManager handling.
-            val downloadUri = if (isDebugAcceptanceDownload) {
-                Uri.parse(debugAcceptanceDownloadUrl)
-            } else {
-                requestedUri
-            }
-            val downloadUrl = downloadUri.toString()
-            val cookieManager = CookieManager.getInstance()
-            if (!privateMode) cookieManager.flush()
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                .take(120).ifBlank { "nqv-download" }
-            val request = DownloadManager.Request(downloadUri).apply {
+        val requestedUri = Uri.parse(url)
+        val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
+        // DownloadManager cannot consume the in-memory WebView fixture. Route the
+        // debug-only acceptance URL to a stable HTTPS payload; normal downloads retain
+        // their original URL, headers and destination.
+        val downloadUri = if (isDebugAcceptanceDownload) Uri.parse(debugAcceptanceDownloadUrl) else requestedUri
+        val downloadUrl = downloadUri.toString()
+        val cookieManager = CookieManager.getInstance()
+        if (!privateMode) cookieManager.flush()
+        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            .take(120).ifBlank { "nqv-download" }
+        val destinationName = "NQV-${System.currentTimeMillis()}-$fileName"
+        val request = runCatching {
+            DownloadManager.Request(downloadUri).apply {
                 setMimeType(mimeType.ifBlank { "application/octet-stream" })
                 addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
-                cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let {
-                    addRequestHeader("Cookie", it)
-                }
+                cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
                 if (!isDebugAcceptanceDownload) {
-                    activeTab?.url?.takeIf { it.startsWith("http") }?.let {
-                        addRequestHeader("Referer", it)
-                    }
+                    activeTab?.url?.takeIf { it.startsWith("http") }?.let { addRequestHeader("Referer", it) }
                 }
                 setTitle(fileName)
                 setDescription("Đang tải bằng NQV Browser")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setAllowedOverMetered(true)
                 setAllowedOverRoaming(false)
-                setDestinationInExternalPublicDir(
-                    Environment.DIRECTORY_DOWNLOADS,
-                    "NQV-${System.currentTimeMillis()}-$fileName"
-                )
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destinationName)
             }
-            val downloadId = (getSystemService(DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
-            android.util.Log.i(
-                "NQV-DownloadManager",
-                "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$fileName"
-            )
+        }.getOrElse {
+            android.util.Log.w("NQV-DownloadManager", "DownloadManager request unavailable; using MediaStore fallback", it)
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            return
+        }
+
+        val manager = getSystemService(DOWNLOAD_SERVICE) as? DownloadManager
+        if (manager == null) {
+            android.util.Log.w("NQV-DownloadManager", "Android DownloadManager service missing; using MediaStore fallback")
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            return
+        }
+        runCatching {
+            val downloadId = manager.enqueue(request)
+            android.util.Log.i("NQV-DownloadManager", "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$destinationName")
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
-            android.util.Log.e("NQV-DownloadManager", "Unable to enqueue download", it)
-            showToast("Không thể tải tệp: ${it.message ?: "lỗi không xác định"}")
+            android.util.Log.w("NQV-DownloadManager", "DownloadManager enqueue failed; using MediaStore fallback", it)
+            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
         }
+    }
+
+    /**
+     * Compatibility fallback for Android builds where the DownloadManager system
+     * service is absent or broken. Files are still fetched over HTTPS and published
+     * to the user's public Downloads collection, not app-private storage.
+     */
+    private fun saveDownloadWithMediaStore(uri: Uri, displayName: String, mimeType: String, userAgent: String) {
+        Thread({
+            var inserted: Uri? = null
+            var connection: HttpURLConnection? = null
+            try {
+                connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 20_000
+                    readTimeout = 45_000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                }
+                val status = connection.responseCode
+                if (status !in 200..299) throw IOException("HTTP $status")
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    throw IOException("Public Downloads fallback requires Android 10 or newer")
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                inserted = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IOException("Không tạo được tệp trong thư mục Download")
+                val output = contentResolver.openOutputStream(inserted!!, "w")
+                    ?: throw IOException("Không mở được tệp đích trong thư mục Download")
+                connection.inputStream.use { input ->
+                    output.use { target -> input.copyTo(target, 64 * 1024) }
+                }
+                val published = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                contentResolver.update(inserted!!, published, null, null)
+                android.util.Log.i("NQV-DownloadManager", "Saved via MediaStore id=$inserted file=$displayName")
+                uiHandler.post { showToast("Đã tải tệp vào thư mục Download.") }
+            } catch (error: Throwable) {
+                inserted?.let { runCatching { contentResolver.delete(it, null, null) } }
+                android.util.Log.e("NQV-DownloadManager", "MediaStore download fallback failed", error)
+                uiHandler.post { showToast("Không thể tải tệp: ${error.message ?: "lỗi không xác định"}") }
+            } finally {
+                connection?.disconnect()
+            }
+        }, "NQV-Download-Fallback").start()
     }
 
     private fun navAction(iconRes: Int, label: String, action: () -> Unit): View {
