@@ -460,8 +460,8 @@ if len(cached_filters) < 4:
 tap("Menu")
 tap("Cài đặt")
 engine_text = ui_text()
-list_match = re.search(r"Danh sách đã nạp:\\s*(\\d+)", engine_text)
-rule_match = re.search(r"Số quy tắc:\\s*(\\d+)", engine_text)
+list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
+rule_match = re.search("Số quy tắc: *([0-9]+)", engine_text)
 loaded_count = int(list_match.group(1)) if list_match else 0
 rule_count = int(rule_match.group(1)) if rule_match else 0
 if loaded_count < 4 or rule_count < 1000:
