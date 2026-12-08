@@ -65,6 +65,16 @@ Workflow **NQV Browser Android CI** chạy unit test, Android Lint, assemble APK
 
 Mở tab Actions → chọn run xanh → Artifacts để tải. Thông tin run và checksum APK 1.2.0 sẽ được cập nhật sau khi CI hoàn tất.
 
+## Kết quả GitHub Actions 1.2.0
+
+- **Run #42:** [SUCCESS](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48048783554)
+- **Commit đã build:** `556c60d2db8f5c9d9d1b01617d3569f389430df4`
+- **APK Debug:** 2,520,537 byte (xấp xỉ 2.40 MiB)
+- **SHA-256:** `2cbe3a83ed5b7bc47de1853a90f0fece25b0b2f47dc3f50dce64072781963944`
+- **Package:** `vn.nongquangvinh.nqvbrowser`
+
+Đây là APK Debug được GitHub Actions tạo và ký bằng debug key của runner, không phải bản Release ký bằng khóa phát hành cá nhân.
+
 ## Giới hạn
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
