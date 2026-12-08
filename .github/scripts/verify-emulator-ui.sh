@@ -198,7 +198,7 @@ for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản l
             break
     if node is None:
         raise AssertionError("Missing accessible touch target: " + label)
-    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) != 4:
         raise AssertionError("Could not read bounds for " + label)
     width_dp = (bounds[2] - bounds[0]) * 160.0 / density
