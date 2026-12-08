@@ -493,26 +493,26 @@ adblock_diagnostics = ""
 while time.time() < deadline:
     pre_log_ui = ui_text()
     full_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
-    adblock_diagnostics = "\\n".join(
+    adblock_diagnostics = "\n".join(
         line for line in full_log.splitlines()
         if "NQV-AdblockRust" in line or "NQV-Adblock" in line
     )
-    if (re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui)
+    if (re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui)
             and "WEBVIEW_REQUEST" in adblock_diagnostics
             and "matched=true" in adblock_diagnostics):
         break
     time.sleep(0.5)
 
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter after explicit probe:\\n" + pre_log_ui +
-    "\\n\\nRust/WebView diagnostics:\\n" + adblock_diagnostics,
+    "Visible counter after explicit probe:\n" + pre_log_ui +
+    "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
     encoding="utf-8"
 )
-if not re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
     capture("10-adblock-probe-not-blocked.png")
     raise AssertionError(
         "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
-        pre_log_ui[-1800:] + "\\n--- adblock-rust diagnostics ---\\n" +
+        pre_log_ui[-1800:] + "\n--- adblock-rust diagnostics ---\n" +
         adblock_diagnostics[-8000:]
     )
 if "WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics:
