@@ -673,6 +673,68 @@ open class MainActivity : android.app.Activity() {
             })();
         """.trimIndent()
         web.evaluateJavascript(script, null)
+
+        // A deterministic test-only hook is activated solely by this explicit URL query.
+        // It simulates YouTube's ad DOM so CI can verify the real watchdog without relying
+        // on Google serving an actual ad to an unauthenticated emulator.
+        if (Uri.parse(pageUrl).getQueryParameter("nqv_adblock_test") == "1") {
+            val syntheticAd = """
+                (function(){
+                  try {
+                    window.__nqvYoutubeAdTestClicked = false;
+                    window.__nqvYoutubeAdTestResult = false;
+                    var player = document.querySelector('.html5-video-player');
+                    var createdPlayer = !player;
+                    if (!player) {
+                      player = document.createElement('div');
+                      player.className = 'html5-video-player';
+                      document.body.appendChild(player);
+                    }
+                    var video = player.querySelector('video') || document.querySelector('video');
+                    var createdVideo = !video;
+                    if (!video) {
+                      video = document.createElement('video');
+                      player.appendChild(video);
+                    }
+                    var originalMuted = video.muted;
+                    var originalRate = video.playbackRate || 1;
+                    player.classList.add('ad-showing');
+                    var skip = document.createElement('button');
+                    skip.className = 'ytp-ad-skip-button';
+                    skip.textContent = 'Skip';
+                    skip.style.cssText = 'position:fixed!important;left:12px!important;top:12px!important;width:110px!important;height:42px!important;display:block!important;visibility:visible!important;z-index:2147483647!important;';
+                    skip.addEventListener('click', function(){
+                      window.__nqvYoutubeAdTestClicked = true;
+                    });
+                    document.body.appendChild(skip);
+                    setTimeout(function(){
+                      window.__nqvYoutubeAdTestResult =
+                        window.__nqvYoutubeAdTestClicked === true &&
+                        video.muted === true &&
+                        Math.abs((video.playbackRate || 1) - 16) < 0.1;
+                      player.classList.remove('ad-showing');
+                      video.muted = originalMuted;
+                      try { video.playbackRate = originalRate; } catch(e) {}
+                      skip.remove();
+                      if (createdVideo) video.remove();
+                      if (createdPlayer) player.remove();
+                    }, 1000);
+                  } catch(e) {
+                    window.__nqvYoutubeAdTestResult = false;
+                  }
+                })();
+            """.trimIndent()
+            web.evaluateJavascript(syntheticAd, null)
+            Handler(Looper.getMainLooper()).postDelayed({
+                if (!web.isDestroyed) {
+                    web.evaluateJavascript(
+                        "window.__nqvYoutubeAdTestResult === true ? 'PASS' : 'FAIL'"
+                    ) { result ->
+                        android.util.Log.i("NQV-YOUTUBE-AD-TEST", "SYNTHETIC_AD_WATCHDOG=$result")
+                    }
+                }
+            }, 1500L)
+        }
     }
 
     private fun switchTo(tab: BrowserTab) {
