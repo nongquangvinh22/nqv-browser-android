@@ -74,10 +74,10 @@ open class MainActivity : android.app.Activity() {
     private lateinit var privateStatus: TextView
     private lateinit var fullscreenButton: TextView
 
-    private val accent = Color.rgb(91, 213, 255)
-    private val textPrimary = Color.rgb(242, 248, 255)
-    private val textSecondary = Color.rgb(177, 198, 221)
-    private val baseDark = Color.rgb(8, 18, 37)
+    private val accent = Color.rgb(26, 115, 232)
+    private val textPrimary = Color.rgb(32, 33, 36)
+    private val textSecondary = Color.rgb(95, 99, 104)
+    private val baseDark = Color.rgb(248, 249, 250)
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
         emptyMap(), ByteArrayInputStream(ByteArray(0))
@@ -85,8 +85,10 @@ open class MainActivity : android.app.Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.rgb(7, 15, 31)
-        window.navigationBarColor = Color.rgb(7, 15, 31)
+        window.statusBarColor = Color.WHITE
+        window.navigationBarColor = Color.WHITE
+        window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
@@ -112,10 +114,7 @@ open class MainActivity : android.app.Activity() {
     private fun buildInterface() {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(8, 18, 37), Color.rgb(12, 32, 57), Color.rgb(9, 20, 43))
-            )
+            setBackgroundColor(Color.rgb(248, 249, 250))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
@@ -139,22 +138,25 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(3), 0, 0, 0)
         }
         brand.addView(TextView(this).apply {
-            text = "NQV BROWSER"
+            text = "NQV Browser"
             setTextColor(textPrimary)
             textSize = 18f
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            letterSpacing = 0.08f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            letterSpacing = 0f
         })
         brand.addView(TextView(this).apply {
-            text = if (privateMode) "DUYỆT WEB RIÊNG TƯ" else "NHẸ • NHANH • AN TOÀN HƠN"
+            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
             setTextColor(textSecondary)
-            textSize = 9.5f
-            letterSpacing = 0.11f
+            textSize = 10f
+            letterSpacing = 0.04f
         })
         header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
 
-        privateStatus = pillText(if (privateMode) "Riêng tư" else "© NQV", 11f)
-        privateStatus.setTextColor(if (privateMode) Color.rgb(203, 182, 255) else textSecondary)
+        privateStatus = pillText(if (privateMode) "Ẩn danh" else "Thường", 11f).apply {
+            contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
+                else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
+            setOnClickListener { switchBrowsingMode() }
+        }
         header.addView(privateStatus, LinearLayout.LayoutParams(dp(78), dp(34)).apply {
             marginEnd = dp(7)
         })
@@ -189,7 +191,7 @@ open class MainActivity : android.app.Activity() {
         val secureMark = TextView(this).apply {
             text = "⌕"
             textSize = 21f
-            setTextColor(accent)
+            setTextColor(textSecondary)
             gravity = Gravity.CENTER
         }
         addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(26), dp(48)))
@@ -223,8 +225,8 @@ open class MainActivity : android.app.Activity() {
         chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
-            background = glassBackground(22f, false)
-            clipToOutline = true
+            setBackgroundColor(Color.WHITE)
+            clipToOutline = false
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -251,8 +253,8 @@ open class MainActivity : android.app.Activity() {
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = glassBackground(22f, true)
-            setPadding(dp(3), dp(4), dp(3), dp(4))
+            background = glassBackground(0f, true)
+            setPadding(dp(3), dp(2), dp(3), dp(2))
         }
         bottom.addView(navAction("‹", "Quay lại") { activeTab?.webView?.let { if (it.canGoBack()) it.goBack() } })
         bottom.addView(navAction("›", "Tiến tới") { activeTab?.webView?.let { if (it.canGoForward()) it.goForward() } })
@@ -267,7 +269,7 @@ open class MainActivity : android.app.Activity() {
         val copyright = TextView(this).apply {
             text = "© Nông Quang Vinh"
             textSize = 11f
-            setTextColor(Color.rgb(190, 211, 233))
+            setTextColor(Color.rgb(112, 117, 122))
             gravity = Gravity.CENTER
             setPadding(0, dp(4), 0, 0)
         }
@@ -474,19 +476,24 @@ open class MainActivity : android.app.Activity() {
             <meta name="viewport" content="width=device-width,initial-scale=1">
             <meta name="color-scheme" content="light"><title>NQV Browser</title>
             <style>
-            *{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:Arial,sans-serif;color:#eaf6ff;
-            background:radial-gradient(circle at 18% 12%,#1f557c 0,transparent 34%),linear-gradient(145deg,#0b1730,#102b49 58%,#0a1831);
+            *{box-sizing:border-box}
+            body{margin:0;min-height:100vh;font-family:Arial,sans-serif;color:#202124;background:#f8f9fa;
             display:flex;align-items:center;justify-content:center;padding:26px}
-            .wrap{width:min(560px,100%);text-align:center}.logo{width:76px;height:76px;margin:0 auto 20px;border-radius:25px;
-            display:grid;place-items:center;background:linear-gradient(145deg,#76e5ff,#2a90c3);color:#09213a;font-size:31px;font-weight:800;
-            box-shadow:0 16px 40px #0005}.eyebrow{letter-spacing:3px;font-size:11px;color:#9eddf7;font-weight:700}
-            h1{font-size:34px;margin:9px 0 7px;letter-spacing:-1px}.sub{color:#bad0e2;font-size:14px;margin:0 0 27px}
-            form{display:flex;padding:7px;border:1px solid #ffffff38;border-radius:20px;background:#ffffff18;backdrop-filter:blur(18px);box-shadow:0 12px 36px #0003}
-            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:white;padding:12px 11px;font-size:15px}input::placeholder{color:#b5cadd}
-            button{border:0;border-radius:14px;background:#63d7ff;color:#08213a;padding:0 18px;font-weight:700;font-size:14px}
-            .quick{display:flex;justify-content:center;flex-wrap:wrap;gap:10px;margin-top:20px}.quick a{color:#e4f3ff;text-decoration:none;
-            border:1px solid #ffffff30;border-radius:14px;padding:10px 15px;background:#ffffff12;font-size:13px}
-            footer{margin-top:48px;color:#91abc4;font-size:11px}
+            .wrap{width:min(560px,100%);text-align:center}
+            .logo{width:64px;height:64px;margin:0 auto 18px;border-radius:18px;display:grid;place-items:center;
+            background:#1a73e8;color:#fff;font-size:25px;font-weight:700;box-shadow:none}
+            .eyebrow{letter-spacing:1px;font-size:11px;color:#5f6368;font-weight:600}
+            h1{font-size:29px;margin:10px 0 7px;letter-spacing:-.5px;color:#202124}
+            .sub{color:#5f6368;font-size:14px;margin:0 0 24px}
+            form{display:flex;gap:6px;padding:5px;border:1px solid #dadce0;border-radius:28px;background:#fff;
+            box-shadow:0 1px 3px #00000012}
+            input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:#202124;padding:12px 13px;font-size:15px}
+            input::placeholder{color:#80868b}
+            button{border:0;border-radius:22px;background:#1a73e8;color:#fff;padding:0 18px;font-weight:600;font-size:14px}
+            .quick{display:flex;justify-content:center;flex-wrap:wrap;gap:10px;margin-top:20px}
+            .quick a{color:#3c4043;text-decoration:none;border:1px solid #dadce0;border-radius:18px;
+            padding:10px 15px;background:#fff;font-size:13px}
+            footer{margin-top:44px;color:#70757a;font-size:11px}
             </style></head><body><main class="wrap"><div class="logo">NQV</div><div class="eyebrow">TRÌNH DUYỆT CỦA BẠN</div>
             <h1>Chào mừng trở lại</h1><p class="sub">Tìm kiếm nhanh, lướt web gọn nhẹ và riêng tư hơn.</p>
             <form id="search"><input id="q" autocomplete="off" autofocus placeholder="Bạn muốn tìm điều gì?"><button type="submit">Tìm kiếm</button></form>
@@ -537,10 +544,16 @@ open class MainActivity : android.app.Activity() {
         val enabled = prefs.getBoolean("adblock_enabled", true)
         val count = activeTab?.blockedCount ?: 0
         blockStatus.text = if (enabled) "Chặn $count" else "Chặn: Tắt"
-        blockStatus.setTextColor(if (enabled) Color.rgb(151, 240, 205) else Color.rgb(255, 203, 137))
+        blockStatus.setTextColor(if (enabled) accent else Color.rgb(150, 95, 20))
         tabsStatus.text = "▢ ${tabs.size}"
-        privateStatus.text = if (privateMode) "Riêng tư" else "© NQV"
-        privateStatus.setTextColor(if (privateMode) Color.rgb(203, 182, 255) else textSecondary)
+        privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
+        privateStatus.setTextColor(if (privateMode) Color.WHITE else textSecondary)
+        privateStatus.background = if (privateMode) GradientDrawable().apply {
+            setColor(Color.rgb(48, 52, 58))
+            cornerRadius = dp(18).toFloat()
+        } else glassBackground(18f, false)
+        privateStatus.contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
+            else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
     }
 
     private fun toggleAdBlock() {
@@ -607,8 +620,10 @@ open class MainActivity : android.app.Activity() {
 
     private fun showMoreMenu(anchor: View) {
         PopupMenu(this, anchor).apply {
-            menu.add("Tab mới")
-            menu.add("Tab riêng tư mới")
+            val modeAction = if (privateMode) "Chuyển sang tab thường" else "Mở cửa sổ ẩn danh"
+            menu.add(if (privateMode) "Tab ẩn danh mới" else "Tab mới")
+            menu.add(modeAction)
+            if (privateMode) menu.add("Đóng phiên ẩn danh")
             menu.add("Lịch sử duyệt web")
             menu.add("Dấu trang")
             menu.add("Tải xuống")
@@ -618,8 +633,10 @@ open class MainActivity : android.app.Activity() {
             menu.add("Cập nhật danh sách chặn")
             setOnMenuItemClickListener { item ->
                 when (item.title.toString()) {
-                    "Tab mới" -> createTab()
-                    "Tab riêng tư mới" -> openPrivateMode()
+                    "Tab mới", "Tab ẩn danh mới" -> createTab()
+                    "Mở cửa sổ ẩn danh" -> openPrivateMode()
+                    "Chuyển sang tab thường" -> switchBrowsingMode()
+                    "Đóng phiên ẩn danh" -> closePrivateSession()
                     "Lịch sử duyệt web" -> showHistory()
                     "Dấu trang" -> showBookmarks()
                     "Tải xuống" -> showDownloads()
@@ -960,7 +977,7 @@ open class MainActivity : android.app.Activity() {
             topMargin = dp(10)
         })
         panel.addView(TextView(this).apply {
-            text = "Phiên bản 1.0.0\nAndroid 10 trở lên\n© Nông Quang Vinh"
+            text = "Phiên bản 1.2.0\nAndroid 10 trở lên\n© Nông Quang Vinh"
             textSize = 11f
             setTextColor(Color.rgb(142, 164, 190))
             setPadding(0, dp(14), 0, 0)
@@ -974,7 +991,7 @@ open class MainActivity : android.app.Activity() {
 
     private fun showAbout() {
         val message = "Trình duyệt web tiếng Việt, gọn nhẹ và ưu tiên quyền riêng tư.\n\n" +
-            "Phiên bản 1.1.0\n" +
+            "Phiên bản 1.2.0\n" +
             "Yêu cầu Android 10 trở lên\n\n" +
             "© Nông Quang Vinh"
         AlertDialog.Builder(this)
@@ -1010,10 +1027,33 @@ open class MainActivity : android.app.Activity() {
 
     private fun openPrivateMode() {
         if (privateMode) {
-            showToast("Bạn đang ở chế độ riêng tư.")
-            return
+            createTab()
+        } else {
+            startActivity(
+                Intent(this, PrivateActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            )
         }
-        startActivity(Intent(this, PrivateActivity::class.java))
+    }
+
+    /**
+     * Moves the normal and isolated private browser activities to the foreground
+     * without merging their WebView profiles or ending the private session.
+     */
+    private fun switchBrowsingMode() {
+        val target = if (privateMode) MainActivity::class.java else PrivateActivity::class.java
+        startActivity(
+            Intent(this, target).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        )
+    }
+
+    private fun closePrivateSession() {
+        if (privateMode) {
+            showToast("Đang đóng phiên ẩn danh và xóa dữ liệu phiên…")
+            finish()
+        } else {
+            showToast("Hãy chuyển sang cửa sổ ẩn danh để đóng phiên.")
+        }
     }
 
     private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
@@ -1093,22 +1133,19 @@ open class MainActivity : android.app.Activity() {
         textSize = 13f
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        setTextColor(if (emphasized) Color.rgb(6, 31, 50) else textPrimary)
-        background = if (emphasized) GradientDrawable(
-            GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(Color.rgb(111, 228, 255), Color.rgb(88, 185, 245))
-        ).apply { cornerRadius = dp(16).toFloat() } else glassBackground(15f, false)
+        setTextColor(if (emphasized) Color.WHITE else textPrimary)
+        background = if (emphasized) GradientDrawable().apply {
+            setColor(accent)
+            cornerRadius = dp(14).toFloat()
+        } else glassBackground(14f, false)
         isClickable = true
         isFocusable = true
     }
 
-    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        if (brighter) intArrayOf(Color.argb(54, 255, 255, 255), Color.argb(24, 146, 207, 245))
-        else intArrayOf(Color.argb(38, 255, 255, 255), Color.argb(16, 161, 202, 238))
-    ).apply {
+    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
+        setColor(if (brighter) Color.WHITE else Color.rgb(241, 243, 244))
         cornerRadius = dp(radius.toInt()).toFloat()
-        setStroke(dp(1), Color.argb(58, 221, 244, 255))
+        setStroke(dp(1), Color.rgb(218, 220, 224))
     }
 
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
@@ -1234,6 +1271,8 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun flushCookiesAsync() {
+        // Private profile data must never be flushed into a retained session store.
+        if (privateMode) return
         Thread {
             runCatching { CookieManager.getInstance().flush() }
         }.start()
@@ -1253,7 +1292,18 @@ open class MainActivity : android.app.Activity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         val web = activeTab?.webView
-        if (web?.canGoBack() == true) web.goBack() else if (privateMode) finish() else super.onBackPressed()
+        if (web?.canGoBack() == true) {
+            web.goBack()
+        } else if (privateMode) {
+            AlertDialog.Builder(this)
+                .setTitle("Đóng cửa sổ ẩn danh?")
+                .setMessage("Tất cả tab ẩn danh sẽ đóng. Cookie, cache và dữ liệu phiên ẩn danh sẽ được xóa.")
+                .setNegativeButton("Ở lại", null)
+                .setPositiveButton("Đóng phiên") { _, _ -> finish() }
+                .show()
+        } else {
+            super.onBackPressed()
+        }
     }
 
     override fun onDestroy() {
@@ -1273,10 +1323,19 @@ open class MainActivity : android.app.Activity() {
                 }
             }
             runCatching { WebStorage.getInstance().deleteAllData() }
-            runCatching { CookieManager.getInstance().removeAllCookies(null); CookieManager.getInstance().flush() }
+            runCatching {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.removeAllCookies {
+                    runCatching { cookieManager.flush() }
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }, 200)
+                }
+            }
+            // Safety fallback in case the WebView cookie callback is not delivered.
             Handler(Looper.getMainLooper()).postDelayed({
                 android.os.Process.killProcess(android.os.Process.myPid())
-            }, 350)
+            }, 1200)
         } else {
             tabs.forEach { tab ->
                 runCatching {
