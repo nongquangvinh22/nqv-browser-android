@@ -36,6 +36,10 @@ footer{padding:22px;text-align:center;color:#65746b}
 <p>Trang sẽ phát sinh request thử tới một domain quảng cáo; bộ đếm chặn phải tăng và nhật ký cần ghi domain, URL, loại tài nguyên cùng thời điểm.</p>
 <img src="https://doubleclick.net/nqv-browser-acceptance-ad-test.png" width="1" height="1" alt="">
 <div id="ad-state" class="status">Đã gửi request fixture</div>
+<div class="row">
+  <span id="cosmetic-target" class="nqv-acceptance-cosmetic-test">COSMETIC_TARGET_VISIBLE</span>
+  <span id="cosmetic-status" class="status">COSMETIC_CHECKING</span>
+</div>
 </section>
 <section class="card">
 <h2>Tải xuống</h2>
@@ -59,6 +63,19 @@ footer{padding:22px;text-align:center;color:#65746b}
  if(location.search.includes('write_cookie')){
    document.cookie=key+'=persisted; max-age=7200; path=/; Secure; SameSite=Lax';
  }
+ const cosmeticStatus=document.getElementById('cosmetic-status');
+ const cosmeticTarget=document.getElementById('cosmetic-target');
+ let cosmeticChecks=0;
+ const cosmeticTimer=setInterval(function(){
+   cosmeticChecks++;
+   if(cosmeticTarget && getComputedStyle(cosmeticTarget).display==='none'){
+     cosmeticStatus.textContent='COSMETIC_PASS';
+     clearInterval(cosmeticTimer);
+   }else if(cosmeticChecks>60){
+     cosmeticStatus.textContent='COSMETIC_FAIL';
+     clearInterval(cosmeticTimer);
+   }
+ },250);
  const audio=document.getElementById('audio');
  const state=document.getElementById('audio-state');
  document.getElementById('play').addEventListener('click',async()=>{
