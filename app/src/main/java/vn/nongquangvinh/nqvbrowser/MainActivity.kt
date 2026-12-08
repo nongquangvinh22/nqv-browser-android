@@ -7,6 +7,9 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.text.Editable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,6 +33,8 @@ import android.webkit.WebViewClient
 import android.webkit.URLUtil
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
@@ -40,6 +45,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,6 +59,11 @@ open class MainActivity : android.app.Activity() {
     private var activeTab: BrowserTab? = null
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val mediaHandler = Handler(Looper.getMainLooper())
+    private val chromeViews = mutableListOf<View>()
+    private var mediaMonitor: Runnable? = null
+    private var mediaServiceActive = false
+    private var isWebFullscreen = false
 
     private lateinit var root: LinearLayout
     private lateinit var webContainer: FrameLayout
@@ -60,6 +72,7 @@ open class MainActivity : android.app.Activity() {
     private lateinit var tabsStatus: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var privateStatus: TextView
+    private lateinit var fullscreenButton: TextView
 
     private val accent = Color.rgb(91, 213, 255)
     private val textPrimary = Color.rgb(242, 248, 255)
@@ -148,7 +161,8 @@ open class MainActivity : android.app.Activity() {
 
         blockStatus = pillText("Chặn 0", 11f).apply {
             setTextColor(Color.rgb(151, 240, 205))
-            setOnClickListener { toggleAdBlock() }
+            setOnClickListener { showBlockedRequests() }
+            contentDescription = "Xem danh sách yêu cầu quảng cáo đã chặn"
         }
         header.addView(blockStatus, LinearLayout.LayoutParams(dp(92), dp(34)).apply {
             marginEnd = dp(7)
@@ -160,6 +174,7 @@ open class MainActivity : android.app.Activity() {
         }
         header.addView(tabsStatus, LinearLayout.LayoutParams(dp(52), dp(34)))
         root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54)))
+        chromeViews += header
 
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -201,6 +216,7 @@ open class MainActivity : android.app.Activity() {
         root.addView(addressCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)).apply {
             topMargin = dp(7)
         })
+        chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
             background = glassBackground(22f, false)
@@ -219,6 +235,14 @@ open class MainActivity : android.app.Activity() {
             topMargin = dp(12)
             bottomMargin = dp(10)
         })
+        fullscreenButton = actionText("Hiện thanh công cụ", false).apply {
+            visibility = View.GONE
+            setOnClickListener { setBrowserFullscreen(false) }
+            elevation = dp(8).toFloat()
+        }
+        webContainer.addView(fullscreenButton, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, dp(38), Gravity.TOP or Gravity.END
+        ).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) })
 
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -234,6 +258,7 @@ open class MainActivity : android.app.Activity() {
         bottom.addView(navAction("☆", "Dấu trang") { toggleBookmark() })
         bottom.addView(navAction("•••", "Menu") { showMoreMenu(bottom) })
         root.addView(bottom, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(58)))
+        chromeViews += bottom
 
         val copyright = TextView(this).apply {
             text = "© Nông Quang Vinh"
@@ -243,6 +268,7 @@ open class MainActivity : android.app.Activity() {
             setPadding(0, dp(4), 0, 0)
         }
         root.addView(copyright, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(18)))
+        chromeViews += copyright
     }
 
     private fun createTab(initialUrl: String? = null) {
@@ -270,6 +296,9 @@ open class MainActivity : android.app.Activity() {
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(web, true)
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -310,7 +339,17 @@ open class MainActivity : android.app.Activity() {
                 val type = guessResourceType(request)
                 val blocked = filterEngine.shouldBlock(request.url.toString(), currentPage, type, request.isForMainFrame)
                 if (blocked) {
-                    synchronized(tab) { tab.blockedCount += 1 }
+                    synchronized(tab) {
+                        tab.blockedCount += 1
+                        val blockedUrl = request.url.toString()
+                        tab.blockedRequests += BlockedRequest(
+                            url = blockedUrl,
+                            host = request.url.host.orEmpty(),
+                            resourceType = type.name,
+                            blockedAt = System.currentTimeMillis()
+                        )
+                        if (tab.blockedRequests.size > 500) tab.blockedRequests.removeAt(0)
+                    }
                     if (activeTab === tab && counterUpdatePending.compareAndSet(false, true)) {
                         uiHandler.postDelayed({
                             counterUpdatePending.set(false)
@@ -325,6 +364,7 @@ open class MainActivity : android.app.Activity() {
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                 tab.url = url
                 tab.blockedCount = 0
+                synchronized(tab) { tab.blockedRequests.clear() }
                 if (activeTab === tab) {
                     addressInput.setText(if (isInternalStart(url)) "" else url)
                     updateHeader()
@@ -336,7 +376,10 @@ open class MainActivity : android.app.Activity() {
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) injectCosmeticRules(view)
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
+                flushCookiesAsync()
                 if (activeTab === tab) {
+                    setBrowserFullscreen(!isInternalStart(url))
+                    startMediaMonitor(tab)
                     addressInput.setText(if (isInternalStart(url)) "" else url)
                     addressInput.setSelection(addressInput.text.length)
                     updateHeader()
@@ -409,6 +452,8 @@ open class MainActivity : android.app.Activity() {
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
+        setBrowserFullscreen(!isInternalStart(tab.url))
+        startMediaMonitor(tab)
         updateHeader()
     }
 
