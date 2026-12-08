@@ -2,40 +2,48 @@
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
 **Version:** 1.3.0 · versionCode 5 · Android 10+  
-**Toolchain:** JDK 21 · AGP 9.1.1 · KGP 2.4.20 · Gradle 9.3.1 · compileSdk 37  
+**Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
-Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ công thực tế. Build thành công không tự động chứng minh tất cả tính năng.
+Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ công thực tế. Build thành công không tự động chứng minh tất cả tính năng. Emulator CI ghi bằng chứng cho các luồng tự động; đăng nhập tài khoản thật và quảng cáo video thực vẫn cần đánh giá thủ công.
 
-| ID | Tiêu chí nghiệm thu | Bằng chứng tối thiểu | Trạng thái |
+| ID | Tiêu chí nghiệm thu | Bằng chứng từ emulator runner | Trạng thái |
 |---|---|---|---|
-| 01 | Lưới tab có tiêu đề, favicon, nút đóng; chạm ô đếm mở lưới; chuyển và đóng tab; vùng chạm chính ít nhất 48dp | Ảnh lưới tab, ảnh sau chuyển/đóng tab, UIAutomator dump và bounds dp | Chưa nghiệm thu |
-| 02 | Lịch sử hiển thị title rõ, URL dài cắt gọn, thời gian rõ; không tràn/chồng chữ | Screenshot history với title/URL dài, accessibility dump | Chưa nghiệm thu |
-| 03 | Cài đặt có công tắc Phát nền; audio/video tiếp tục khi chuyển app và tắt màn hình; foreground service mediaPlayback và notification có Play/Pause/Stop | Screenshot media/notification, dumpsys service/notification, thử screen-off | Chưa nghiệm thu |
-| 04 | Ô khiên/bộ đếm chạm được và mở nhật ký có domain, URL, loại request, thời gian | Screenshot nhật ký sau khi chặn request thật từ filter fixture | Chưa nghiệm thu |
-| 05 | Dấu trang lưu/mở/bỏ được ở profile thường và lưu có chủ ý từ private profile | Screenshot danh sách sau khi lưu từ hai profile, thao tác mở bookmark | Chưa nghiệm thu |
-| 06 | Cookie profile thường duy trì đăng nhập qua force-stop/relaunch; cookie không chia sẻ với private profile | Bằng chứng login trước/sau force-stop/relaunch và kiểm tra tách cookie | Cần kiểm tra thủ công |
-| 07 | Tải tệp HTTP/HTTPS bằng Android DownloadManager | Screenshot notification/list DownloadManager và tệp thực trong Download | Chưa nghiệm thu |
-| 08 | Logo NQV mới, sắc nét và nhất quán ở launcher, màn hình chính và About | Screenshot launcher/màn hình chính/About trên emulator và Vivo | Chưa nghiệm thu |
-| 09 | Trang web toàn màn: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm/cuộn lên; không che/cắt nội dung hay nút | Screenshot trước/sau cuộn trên trang test dài, UI bounds | Chưa nghiệm thu |
-| 10 | Menu có “Mở cửa sổ ẩn danh”; nhãn “Ẩn danh”; profile riêng; không lưu history/cookie thường; có “Đóng phiên ẩn danh” | Screenshot menu/nhãn, history/cookie checks trước và sau khi đóng phiên | Chưa nghiệm thu |
-| 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút; không gradient tím/xanh kiểu AI | Screenshot màn hình chính/trang web, đo bounds và kiểm tra trực quan | Chưa nghiệm thu |
-| 12 | Brave adblock-rust JNI đầy đủ: network rules, exceptions, redirects/rewrites, cosmetic selectors, scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; công bố nguồn/giấy phép | Dependency/ABI, log matcher Rust, filter cache, redirect/cosmetic fixture, YouTube helper screenshot/log, LICENSES notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.0 | Screenshot About và UI dump có “Phiên bản 1.3.0” | Chưa nghiệm thu |
-| 14 | Giữ nguyên dòng © Nông Quang Vinh trong app | Screenshot màn hình chính/trang bắt đầu và About | Chưa nghiệm thu |
+| 01 | Lưới tab có tiêu đề, favicon, tìm kiếm, nút đóng; chạm ô đếm mở lưới; chuyển/đóng tab; vùng chạm chính tối thiểu 48dp | `02-tab-grid.png`, `02-tab-search-ui.txt`, `03-tab-closed.png`, `03-tab-switched.png`, `touch-targets.tsv` | Chưa nghiệm thu |
+| 02 | Lịch sử hiển thị title rõ, URL dài cắt gọn, thời gian rõ; không tràn/chồng chữ | `11-history-long-title-url.png`, `11-history-ui.txt` | Chưa nghiệm thu |
+| 03 | Cài đặt có công tắc Phát nền; audio tiếp tục khi chuyển app và tắt màn hình; foreground service mediaPlayback và notification có Play/Pause/Stop | `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt` | Chưa nghiệm thu |
+| 04 | Ô khiên/bộ đếm mở nhật ký có domain, URL, loại request, thời gian | `10-ad-block-log.png`, `10-ad-block-log-ui.txt` | Chưa nghiệm thu |
+| 05 | Dấu trang lưu/mở/bỏ được ở profile thường; có thể lưu chủ động từ private profile và thấy trong profile thường | `12-bookmarks.png`, `18-private-bookmarks.png`, `19-private-bookmark-visible-in-normal-profile.png`, `19-normal-bookmarks-ui.txt` | Chưa nghiệm thu |
+| 06 | Cookie profile thường duy trì qua force-stop/relaunch; cookie profile riêng tư độc lập và dữ liệu không rò vào SharedPreferences/lịch sử thường | `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
+| 07 | Tải tệp HTTPS qua Android DownloadManager và file thật có trong thư mục Download | `13-download-manager.png`, `13-download-directory.txt` | Chưa nghiệm thu |
+| 08 | Logo NQV có mặt ở launcher, màn hình chính và About; giao diện sắc nét, nhất quán | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
+| 09 | Trang web dài: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm; không che/cắt nội dung | `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` | Chưa nghiệm thu |
+| 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
+| 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
+| 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.0 | `07-about-version.png` | Chưa nghiệm thu |
+| 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
-## Screenshot dự kiến từ Emulator UI Verification
+## Screenshot/evidence từ Emulator UI Verification
 
-- `01-start-page.png` — màn hình chính.
-- `02-tab-grid.png` — lưới tab.
-- `03-tab-switched.png` — sau khi chuyển tab.
-- `04-background-foreground.png` — fixture âm thanh đang phát trong app.
-- `05-background-notification.png` — notification khi app ở nền.
-- `06-youtube-page.png` + `06-youtube-ad-watchdog-test.txt` — YouTube helper và watchdog tổng hợp.
-- `07-about-version.png` — phiên bản và bản quyền.
-- `emulator-android-version.txt` — Android version.
+- `00-launcher-icon.png` — NQV Browser trong app drawer.
+- `01-start-page.png`, `01-start-page-ui.txt` — màn hình chính và accessibility dump.
+- `02-tab-preview-page.png`, `02-tab-grid.png`, `02-tab-search-ui.txt` — trang tab mẫu, lưới và kết quả tìm.
+- `03-tab-closed.png`, `03-tab-switched.png` — sau khi đóng/chuyển tab.
+- `touch-targets.tsv` — kích thước dp của 6 vùng chạm chính.
+- `02-cosmetic-engine-ui.txt` — fixture báo COSMETIC_PASS khi selector Rust ẩn phần tử mục tiêu.
+- `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt` — media, notification, service khi màn hình tắt.
+- `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt` — YouTube helper synthetic watchdog.
+- `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png` — cookie mới/lưu/riêng tư.
+- `10-ad-block-log.png`, `10-ad-block-log-ui.txt` — request fixture bị chặn và nhật ký.
+- `11-history-long-title-url.png`, `12-bookmarks.png`, `13-download-manager.png` — lịch sử, dấu trang, tải xuống.
+- `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` — toolbar ẩn/hiện.
+- `16-incognito-window.png`, `18-private-bookmarks.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png` — quy trình ẩn danh.
+- `19-private-bookmark-visible-in-normal-profile.png` — bookmark lưu từ private xuất hiện ở profile thường.
+- `20-filter-cache-files.txt`, `20-engine-settings.png` — các cache bộ lọc, số list/rules và attribution.
+- `07-about-version.png`, `emulator-android-version.txt`, `acceptance-evidence-index.txt` — phiên bản, Android và bảng đối chiếu evidence.
 
-Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Watchdog YouTube synthetic chỉ kiểm tra DOM helper, không chứng minh Google đã phân phát quảng cáo thật.
+Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Watchdog YouTube synthetic chỉ kiểm tra logic helper trên DOM mô phỏng; không chứng minh Google đã phân phối quảng cáo video thật hoặc quảng cáo đã bị chặn trong một phiên xem video thực.
 
 ## Ma trận CI
 
@@ -43,33 +51,35 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 |---|---|
 | Unit test | `testDebugUnitTest` SUCCESS |
 | Android Lint | `lintDebug` SUCCESS |
-| APK | `assembleDebug`, APK khác rỗng và artifact tải được |
-| API/toolchain | API 37, AGP 9.1.1, Gradle 9.3.1, JDK 21 |
-| KVM/emulator | `/dev/kvm`, `emulator -accel-check`, `sys.boot_completed=1` |
+| APK | `assembleDebug`, APK khác rỗng, có SHA-256 và artifact tải được |
+| API/toolchain | compileSdk 37, AGP 9.3.1, Kotlin tích hợp AGP/KGP 2.4.10, Gradle 9.5.0, JDK 21 |
+| KVM/emulator | `/dev/kvm`, `emulator -accel-check`, Android system boot completed |
 | App install/launch | `adb install` và `am start` thành công |
-| UI test | Test script kết thúc exit code 0 |
-| Screenshot artifact | Có ảnh thật từ `adb screencap` cho từng bước đã chạy |
+| UI test | `.github/scripts/verify-emulator-ui.sh` kết thúc exit code 0 |
+| Screenshot artifact | Đủ ảnh tương ứng với các bước đã chạy; script lưu thêm `acceptance-evidence-index.txt` |
 
 ## Kiểm tra thực tế trên Vivo X200 Pro
 
 1. Cài APK 1.3.0, xác nhận package/version/logo.
-2. Mở ít nhất 5 tab; tìm, chuyển, đóng tab và kiểm tra vùng chạm.
+2. Mở nhiều tab; tìm, chuyển và đóng tab; kiểm tra vùng chạm.
 3. Duyệt trang có title/URL dài, mở lịch sử.
-4. Lưu bookmark từ thường và private.
+4. Lưu bookmark từ profile thường và private; xác nhận bookmark private có chủ ý vẫn thấy từ thường.
 5. Duyệt trong private, xác nhận cookie/history không rò sang thường; đóng phiên và mở lại.
 6. Đăng nhập website bằng tài khoản của người dùng, force-stop app rồi mở lại để kiểm tra cookie.
 7. Tải tệp thử và xác nhận trong Download.
-8. Bật Phát nền, phát media, chuyển app và khóa màn hình; kiểm tra notification controls.
+8. Bật Phát nền, phát audio/video, chuyển app và khóa màn hình; kiểm tra notification controls.
 9. Thử trang dài, cuộn xuống/lên và chạm để hiện toolbar.
 10. Kiểm tra bộ đếm và nhật ký chặn.
-11. Kiểm tra About hiển thị 1.3.0 và © Nông Quang Vinh.
+11. Mở About; xác nhận 1.3.0 và © Nông Quang Vinh.
+12. Thử website/video thật để đánh giá hành vi YouTube và các giới hạn WebView.
 
 ## Giới hạn phải ghi nhận
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
 - Không thể bảo đảm chặn 100% quảng cáo, nhất là quảng cáo first-party, server-side hoặc trong luồng video.
-- Đăng nhập Google/Gmail/YouTube phụ thuộc website, CAPTCHA, xác minh thiết bị và cookie.
-- Phát nền/tắt màn hình phụ thuộc quyền thông báo, foreground service, website, DRM và chính sách pin Android/OEM.
-- Emulator không thay thế kiểm tra trên Vivo X200 Pro/OriginOS.
+- Watchdog YouTube trong CI là synthetic DOM self-test; không mô phỏng máy chủ quảng cáo hoặc DRM thực.
+- Đăng nhập Google/Gmail/YouTube phụ thuộc chính sách website, CAPTCHA, xác minh thiết bị và cookie.
+- Phát nền/tắt màn hình trên Vivo còn phụ thuộc quyền thông báo, foreground service, website, DRM và chính sách pin OriginOS.
+- Emulator không thay thế kiểm tra trên Vivo X200 Pro/OriginOS; các tiêu chí thiết bị thật cần nghiệm thu riêng.
 
 **© Nông Quang Vinh**
