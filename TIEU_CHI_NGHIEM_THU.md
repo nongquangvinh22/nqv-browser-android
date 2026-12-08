@@ -1,53 +1,75 @@
-# Tiêu chí nghiệm thu NQV Browser 1.2.0
+# Tiêu chí nghiệm thu NQV Browser 1.3.0
 
-| ID | Hạng mục | Cách kiểm tra | Điều kiện đạt |
-|---|---|---|---|
-| ENV-01 | Android 10+ | Cài trên API 29 trở lên | Cài, mở, duyệt HTTPS ổn định |
-| ENV-02 | Package/version | Xem Gradle/APK | vn.nongquangvinh.nqvbrowser · 1.2.0 |
-| UI-01 | Giao diện trình duyệt | Mở trang bắt đầu và website | Nền sáng tự nhiên, thanh địa chỉ rõ, nút gọn, chữ dễ đọc |
-| UI-02 | Thanh trạng thái | Mở app trên Android 10+ | Status/navigation bar sáng, biểu tượng hệ thống tối dễ nhìn |
-| TAB-01 | Tab dạng lưới | Mở 5+ tab | Hiển thị thẻ hai cột, nhãn tab hiện tại |
-| TAB-02 | Tìm tab | Nhập tên miền/tiêu đề | Lọc chính xác tab theo tên và URL |
-| TAB-03 | Đóng/chuyển tab | Đóng một tab không phải tab hiện tại; chuyển tab | Chỉ đóng tab chọn; tab đang hoạt động không bị nhầm |
-| PRIV-01 | Mở ẩn danh | Menu → Mở cửa sổ ẩn danh | Mở Activity/profile riêng tư tách biệt |
-| PRIV-02 | Nhận biết ẩn danh | Quan sát thanh trên | Nhãn “Ẩn danh” nền tối rõ ràng |
-| PRIV-03 | Chuyển profile | Chạm nhãn Ẩn danh/Thường hoặc menu | Chuyển qua lại; phiên ẩn danh không tự đóng khi chuyển về thường |
-| PRIV-04 | Lịch sử riêng tư | Truy cập trang trong ẩn danh rồi mở lịch sử | Trang riêng tư không xuất hiện trong lịch sử thường |
-| PRIV-05 | Cô lập cookie | Đăng nhập trong ẩn danh, chuyển sang thường | Cookie không xuất hiện trong profile thường |
-| PRIV-06 | Xóa phiên | Đóng phiên ẩn danh rồi mở lại | Cookie/cache/WebStorage phiên cũ bị xóa; profile mới sạch |
-| PRIV-07 | Khôi phục sau crash | Buộc tiến trình :private khởi động mới | NQVBApplication xóa profile riêng trước khi tạo WebView |
-| HIST-01 | Hiển thị lịch sử | Mở nhiều trang có tiêu đề dài và URL dài | Tiêu đề tối đa hai dòng, URL rút gọn, không chồng/tràn chữ |
-| HIST-02 | Thời gian | Duyệt trang rồi mở lịch sử | Có ngày/giờ truy cập |
-| MEDIA-01 | Phát nền | Phát audio/video rồi chuyển app | Âm thanh tiếp tục phát khi app khác ở foreground nếu website cho phép |
-| MEDIA-02 | Màn hình tắt | Phát nội dung audio rồi khóa màn hình | Tiếng tiếp tục phát nếu website và hệ thống cho phép |
-| MEDIA-03 | Foreground service | Khi media phát, xem thông báo | Có service type mediaPlayback và thông báo nền |
-| BLOCK-01 | Mở nhật ký | Chạm vào ô Chặn N | Mở được danh sách request bị chặn |
-| BLOCK-02 | Chi tiết chặn | Kiểm tra mỗi bản ghi | Có host, URL, resource type và timestamp |
-| BOOK-01 | Dấu trang thường | Lưu/bỏ trang thường | Lưu và mở lại được |
-| BOOK-02 | Dấu trang riêng tư | Lưu trang trong private tab, mở danh sách | Có thể lưu/bỏ và thấy ở danh sách chung |
-| COOKIE-01 | Lưu cookie thường | Đăng nhập website cần cookie | Website giữ phiên trên profile thường |
-| COOKIE-02 | Third-party cookies | Kiểm tra API CookieManager | Accept cookie và third-party cookies bật cho WebView |
-| DL-01 | Tải tệp | Chạm link HTTP/HTTPS có cookie/referer | DownloadManager tạo tải, tệp nằm trong Download |
-| BRAND-01 | Bản quyền | Màn hình chính/trang bắt đầu/About | Hiển thị **© Nông Quang Vinh** ở đủ vị trí |
-| CI-01 | Unit test | GitHub Actions | testDebugUnitTest xanh |
-| CI-02 | Android Lint | GitHub Actions | lintDebug xanh |
-| CI-03 | APK | GitHub Actions | assembleDebug + kiểm tra file APK xanh |
-| CI-04 | Artifact | Mở Actions run | Artifact NQV-Browser-debug-APK tải được |
+**Package:** vn.nongquangvinh.nqvbrowser  
+**Phiên bản:** 1.3.0 · versionCode 5 · Android 10+  
+**Quy tắc:** chỉ đánh dấu Đạt khi có log/screenshot hoặc kiểm tra thủ công. CI build thành công không chứng minh mọi chức năng.
 
-## Kiểm tra trên Vivo X200 Pro
+| ID | Tiêu chí | Bằng chứng | Cách xác minh | Trạng thái |
+|---|---|---|---|---|
+| 01 | Lưới tab có tiêu đề, favicon, nút đóng; chạm ô đếm mở lưới; chuyển và đóng tab; hit target ít nhất 48dp | Screenshot tab grid, screenshot sau chuyển tab, accessibility dump/bounds | Mở nhiều tab, chuyển và đóng tab; đo vùng chạm | Chưa nghiệm thu |
+| 02 | Lịch sử: title rõ, URL dài rút gọn; không tràn/chồng chữ | Screenshot lịch sử với title/URL dài | Tải trang test có title/URL dài, mở Lịch sử | Chưa nghiệm thu |
+| 03 | Có nút cài đặt Phát nền; audio/video tiếp tục khi chuyển app và tắt màn hình; service foreground mediaPlayback và thông báo có điều khiển | Screenshot media và notification, service/notification dump | Chạy audio fixture, chuyển app, khóa màn hình; thử website thực | Chưa nghiệm thu |
+| 04 | Ô đếm quảng cáo mở nhật ký: domain, URL, loại resource, thời gian | Screenshot nhật ký sau request bị chặn | Duyệt trang test có request khớp filter rồi mở nhật ký | Chưa nghiệm thu |
+| 05 | Dấu trang dùng được; lưu chủ động được từ phiên riêng tư | Screenshot danh sách và thao tác mở dấu trang | Lưu, mở và bỏ dấu trang trong cả hai profile | Chưa nghiệm thu |
+| 06 | Cookie profile thường duy trì đăng nhập sau khi đóng/mở app; cookie không dùng chung ẩn danh | Bằng chứng login trước/sau force-stop/relaunch và kiểm tra cookie tách biệt | Đăng nhập bằng tài khoản của người dùng, đóng hẳn app và mở lại | Cần kiểm tra thủ công |
+| 07 | Tải HTTP/HTTPS bằng Android DownloadManager | Screenshot Download notification/list và file trong Download | Tải fixture HTTP/HTTPS | Chưa nghiệm thu |
+| 08 | Logo NQV chuyên nghiệp, nhất quán ở launcher và UI | Screenshot launcher, màn hình chính và About | Kiểm tra icon drawable + logo trên emulator/Vivo | Chưa nghiệm thu |
+| 09 | Website toàn màn: toolbar tự ẩn khi cuộn, hiện lại khi chạm; không che/cắt nội dung | Screenshot trước/sau cuộn và UI bounds | Dùng trang dài, cuộn xuống/lên, chạm để hiện lại toolbar | Chưa nghiệm thu |
+| 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | Screenshot menu/nhãn, kiểm tra WebView profile, history và cookie | Duyệt trong private, chuyển sang thường, đóng phiên rồi mở lại | Chưa nghiệm thu |
+| 11 | UI sáng tự nhiên, thanh địa chỉ trắng, khiên xanh Đã chặn N QC, thanh dưới 5 nút; không gradient tím/xanh kiểu AI | Screenshot màn hình chính/website | So màu, bố cục, text, touch target | Chưa nghiệm thu |
+| 12 | Brave adblock-rust qua JNI; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; hỗ trợ redirect, cosmetic/scriptlet và YouTube helper; công bố nguồn/giấy phép | Dependency, ABI, filter cache, request log, screenshot/log helper | Kiểm tra JNI, tải các filter, test request fixture; test quảng cáo thật riêng | Chưa nghiệm thu |
+| 13 | About hiện rõ phiên bản 1.3.0 | Screenshot About và UI dump | Menu → Giới thiệu | Chưa nghiệm thu |
+| 14 | Có © Nông Quang Vinh trong app | Screenshot About, màn hình chính/trang bắt đầu | Kiểm tra chuỗi bản quyền ở các vị trí | Chưa nghiệm thu |
 
-1. Duyệt thường, chạm nhãn **Thường** để mở ẩn danh.
-2. Kiểm tra nhãn **Ẩn danh** nền tối; mở 2–3 tab ẩn danh và thử tìm kiếm/chuyển tab.
-3. Đăng nhập một website trong ẩn danh, chuyển sang thường và kiểm tra website không nhận phiên đăng nhập đó.
-4. Chuyển trở lại ẩn danh; phiên đang mở cần còn hiệu lực khi chỉ chuyển profile.
-5. Chọn **Đóng phiên ẩn danh**, mở lại ẩn danh và xác nhận website yêu cầu đăng nhập lại.
-6. Mở lịch sử thường và xác nhận trang đã truy cập trong ẩn danh không xuất hiện.
-7. Thử thêm các chức năng tab, lịch sử, nhật ký quảng cáo, tải xuống, phát nền và toàn màn hình đã có từ 1.1.0.
-8. Xác nhận chữ **© Nông Quang Vinh** ở màn hình chính, trang bắt đầu và About.
+## Screenshot trong emulator workflow
 
-## Giới hạn
+Workflow NQV Browser 1.3.0 Emulator UI Verification dùng Android API 35 x86_64 và KVM. Artifact hiện được cấu hình gồm:
+
+- 01-start-page.png — giao diện chính.
+- 02-tab-grid.png — lưới tab.
+- 03-tab-switched.png — sau khi chuyển tab.
+- 04-background-foreground.png — media đang phát trong app.
+- 05-background-notification.png — thông báo sau khi chuyển app.
+- 06-youtube-page.png và 06-youtube-ad-watchdog-test.txt — YouTube và watchdog tổng hợp.
+- 07-about-version.png — phiên bản và bản quyền.
+- emulator-android-version.txt — phiên bản Android.
+
+Nếu job dừng trước bước kiểm thử, artifact có thể chỉ có APK; không coi artifact thiếu screenshot là bằng chứng nghiệm thu.
+
+## Ma trận CI
+
+| Check | Điều kiện |
+|---|---|
+| Unit tests | testDebugUnitTest thành công |
+| Android Lint | lintDebug thành công |
+| APK | assembleDebug, APK khác rỗng và được upload |
+| KVM/emulator | /dev/kvm, emulator -accel-check, sys.boot_completed=1 |
+| Cài/chạy app | adb install và am start thành công |
+| UI test | Script kết thúc exit code 0 |
+| Screenshot artifact | Có ảnh tương ứng với từng hành vi được xác minh |
+
+## Kiểm thử thực tế trên Vivo X200 Pro
+
+1. Cài APK 1.3.0; kiểm tra package, version và logo.
+2. Mở ít nhất 5 tab; thử tìm, chuyển và đóng tab.
+3. Mở trang có title/URL dài và kiểm tra lịch sử.
+4. Lưu dấu trang ở profile thường và private.
+5. Duyệt trong private, chuyển sang thường để kiểm tra cookie/history không rò; đóng private session và mở lại.
+6. Đăng nhập website bằng tài khoản của người dùng trong profile thường; force-stop app rồi mở lại để kiểm tra cookie.
+7. Tải file thử nghiệm và xác nhận file trong Download.
+8. Bật Phát nền, phát audio/video, chuyển app và khóa màn hình; kiểm tra notification/media controls.
+9. Thử trang dài, cuộn xuống/lên và chạm để hiện toolbar.
+10. Kiểm tra bộ đếm và nhật ký request bị chặn.
+11. Mở About; xác nhận 1.3.0 và © Nông Quang Vinh.
+
+## Giới hạn phải ghi nhận
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
-- Cookie trong profile ẩn danh được dùng trong thời gian phiên đang mở để website có thể đăng nhập; khi đóng phiên, cookie/cache/WebStorage được xóa. Nếu tiến trình bị hệ thống giết bất thường, profile sẽ được xóa khi tiến trình riêng tư được tạo lại.
-- Dấu trang là thao tác lưu có chủ ý và vẫn dùng chung giữa profile thường/ẩn danh; lịch sử/cookie không dùng chung.
-- Phát nền, đăng nhập và tải xuống vẫn chịu chính sách của website/Android.
+- Không thể cam kết chặn mọi quảng cáo, nhất là quảng cáo first-party, server-side và quảng cáo trong luồng video.
+- Watchdog YouTube tổng hợp kiểm tra helper được inject, không chứng minh Google đã phân phối quảng cáo thật.
+- Đăng nhập Google/Gmail/YouTube phụ thuộc chính sách website, xác minh thiết bị, CAPTCHA và cookie.
+- Phát nền và màn hình tắt phụ thuộc quyền thông báo, foreground service, website, DRM và chính sách pin Android/OEM.
+
+## Bản quyền
+
+**© Nông Quang Vinh**
