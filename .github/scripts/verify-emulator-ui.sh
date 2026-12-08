@@ -249,8 +249,30 @@ card_count = sum(1 for node in tab_grid.iter("node")
                  if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
 if card_count < 2:
     raise AssertionError("Tab grid did not contain at least two tabs")
+# Clear the title search to restore the full two-tab grid before closing/switching.
+tap("Tìm tab")
+adb("shell", "input", "keyevent", "123")  # MOVE_END
+for _ in range(12):
+    adb("shell", "input", "keyevent", "67")  # DEL
+time.sleep(1)
+full_grid = ui_tree()
+full_grid_text = ui_text(full_grid)
+full_card_count = sum(1 for node in full_grid.iter("node")
+                      if node.attrib.get("content-desc", "").startswith("Chuyển đến tab "))
+if full_card_count < 2:
+    raise AssertionError("Clearing the tab search did not restore both cards: " + full_grid_text[-1500:])
 capture("02-tab-grid.png")
-tap("Đóng tab NQV Browser Acceptance Fixture")
+# Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
+# close-button accessibility description rather than a stale hard-coded title.
+close_targets = [
+    node.attrib.get("content-desc", "")
+    for node in full_grid.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Đóng tab COSMETIC_PASS")
+    and "COOKIE_NEW" in node.attrib.get("content-desc", "")
+]
+if len(close_targets) != 1:
+    raise AssertionError("Expected one close action for the fixture tab; found " + repr(close_targets))
+tap(close_targets[0])
 time.sleep(1)
 tab_grid_after_close = ui_tree()
 remaining = sum(1 for node in tab_grid_after_close.iter("node")
