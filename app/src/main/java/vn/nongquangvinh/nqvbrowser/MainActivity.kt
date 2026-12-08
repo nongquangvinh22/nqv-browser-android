@@ -835,9 +835,10 @@ open class MainActivity : android.app.Activity() {
             textSize = 14f
             setTextColor(textPrimary)
             setHintTextColor(textSecondary)
-            background = glassBackground(14f, true)
+            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 14)
             setPadding(dp(14), 0, dp(14), 0)
             contentDescription = "Tìm tab"
+            minimumHeight = dp(50)
         }
         panel.addView(search, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(50)
@@ -871,9 +872,14 @@ open class MainActivity : android.app.Activity() {
                 val displayTitle = tab.title.ifBlank { "Tab mới" }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(16f, tab === activeTab)
-                    setPadding(dp(12), dp(12), dp(12), dp(10))
-                    minimumHeight = dp(174)
+                    background = roundedBackground(
+                        if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE,
+                        if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226),
+                        15
+                    )
+                    elevation = dp(2).toFloat()
+                    setPadding(dp(11), dp(11), dp(11), dp(10))
+                    minimumHeight = dp(184)
                     isClickable = true
                     isFocusable = true
                     contentDescription = "Chuyển đến tab $displayTitle, tab ${index + 1}"
@@ -882,32 +888,48 @@ open class MainActivity : android.app.Activity() {
                         switchTo(tab)
                     }
                 }
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val favicon = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageBitmap(tab.webView.favicon)
+                    if (tab.webView.favicon == null) setImageResource(R.drawable.ic_tab_favicon)
+                    contentDescription = "Biểu tượng trang $displayTitle"
+                }
+                titleRow.addView(favicon, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                    marginEnd = dp(8)
+                })
+                val title = TextView(this).apply {
+                    text = displayTitle
+                    textSize = 13.5f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(Color.rgb(38, 54, 44))
+                    includeFontPadding = false
+                }
+                titleRow.addView(title, LinearLayout.LayoutParams(0, dp(40), 1f))
                 val badge = TextView(this).apply {
                     text = when {
                         tab === activeTab && tab.privateMode -> "ĐANG XEM · RIÊNG TƯ"
                         tab === activeTab -> "ĐANG XEM"
                         tab.privateMode -> "RIÊNG TƯ"
-                        else -> "TAB"
+                        else -> "TAB ${index + 1}"
                     }
                     textSize = 9f
-                    letterSpacing = 0.06f
-                    setTextColor(if (tab.privateMode) accent else textSecondary)
-                }
-                val title = TextView(this).apply {
-                    text = displayTitle
-                    textSize = 14f
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setTextColor(textPrimary)
-                    setPadding(0, dp(7), 0, dp(5))
+                    letterSpacing = 0.04f
+                    setTextColor(if (tab.privateMode) accent else Color.rgb(91, 112, 98))
+                    setPadding(0, dp(7), 0, dp(4))
                 }
                 val url = TextView(this).apply {
                     text = tab.url
                     textSize = 10f
                     maxLines = 2
+                    minHeight = dp(34)
                     ellipsize = TextUtils.TruncateAt.MIDDLE
-                    setTextColor(textSecondary)
+                    setTextColor(Color.rgb(111, 124, 115))
                 }
                 val actions = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -930,14 +952,12 @@ open class MainActivity : android.app.Activity() {
                 }, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                     marginStart = dp(8)
                 })
+                card.addView(titleRow)
                 card.addView(badge)
-                card.addView(title)
-                card.addView(url, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(38)
-                ))
+                card.addView(url)
                 card.addView(actions, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
-                ).apply { topMargin = dp(9) })
+                ).apply { topMargin = dp(7) })
 
                 val params = GridLayout.LayoutParams().apply {
                     width = 0
@@ -964,7 +984,7 @@ open class MainActivity : android.app.Activity() {
         })
         render()
         dialog = AlertDialog.Builder(this)
-            .setTitle("Quản lý tab · ${tabs.size}")
+            .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
             .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
             .setNegativeButton("Đóng", null)
