@@ -1,72 +1,51 @@
-# NQV Browser 1.1.0
+# NQV Browser 1.2.0
 
-**Trình duyệt Android tiếng Việt, gọn nhẹ, chặn quảng cáo và tracker, giao diện kính lỏng.**
+**Trình duyệt Android tiếng Việt, gọn nhẹ, chặn quảng cáo và tracker, giao diện sáng theo phong cách trình duyệt di động.**
 
 - **Package:** `vn.nongquangvinh.nqvbrowser`
-- **Phiên bản:** 1.1.0 (versionCode 2)
+- **Phiên bản:** 1.2.0 (versionCode 3)
 - **Android tối thiểu:** Android 10 (API 29)
 - **Build:** Android WebView · Kotlin · Gradle 8.9 · Android Gradle Plugin 8.7.3
 - **Tác giả/bản quyền:** **© Nông Quang Vinh**
 
-## Điểm mới trong 1.1.0
+## Điểm mới trong 1.2.0
 
-1. **Quản lý tab dạng lưới:** hai cột thẻ, nhận diện tab đang mở/riêng tư, tìm theo tiêu đề hoặc URL, chuyển tab và đóng tab riêng lẻ.
-2. **Lịch sử dễ đọc:** tiêu đề có tối đa hai dòng, URL dài rút gọn ở giữa, có thời điểm truy cập và danh sách cuộn.
-3. **Phát media nền:** phát hiện audio/video HTML đang chạy và khởi chạy foreground service loại `mediaPlayback`; Activity không gọi `WebView.onPause()` để tránh tự dừng xử lý media. Có thông báo nền khi phát hiện nội dung đang chạy.
-4. **Nhật ký chặn:** chạm vào ô “Chặn N” để xem host, URL, loại tài nguyên và thời điểm từng request bị chặn (giữ tối đa 500 bản ghi gần nhất của tab).
-5. **Dấu trang trong riêng tư:** có thể thêm/bỏ dấu trang ngay cả ở tab riêng tư. Dấu trang được lưu bền vững trong SQLite dùng chung giữa hai tiến trình. Đây là hành động lưu có chủ ý; lịch sử của phiên riêng tư vẫn không được ghi.
-6. **Cookie bền vững:** bật chấp nhận cookie và cookie bên thứ ba cho WebView; flush cookie sau khi trang hoàn tất và khi Activity tạm dừng để giữ đăng nhập trên profile thường.
-7. **Tải xuống:** WebView DownloadListener chuyển liên kết HTTP/HTTPS sang Android DownloadManager; gửi kèm User-Agent, cookie và Referer, lưu trong thư mục Download với tên duy nhất.
-8. **Logo NQV:** biểu tượng ứng dụng dạng monogram NQV mới.
-9. **Toàn màn hình trang web:** trang website tự ẩn thanh trình duyệt; nút nổi “Hiện thanh công cụ” để quay lại điều khiển, nút ⛶ trên thanh công cụ để vào lại toàn màn hình.
+- **Giao diện trình duyệt tự nhiên:** nền sáng trung tính, thanh địa chỉ trắng, nút điều hướng và màu nhấn xanh dương; bỏ nền gradient/kính lỏng đậm.
+- **Chế độ ẩn danh:** mở từ menu; nhãn “Ẩn danh” màu tối dễ nhận biết; chạm nhãn hoặc chọn menu để chuyển qua lại giữa tab thường và tab ẩn danh.
+- **Cô lập phiên ẩn danh:** tiến trình `:private` và WebView data directory riêng; không ghi lịch sử; cookie không được flush từ phiên riêng tư; khi đóng phiên, cookie, cache và WebStorage được xóa. Profile cũ cũng được xóa khi tiến trình ẩn danh khởi động lại.
+- **Giữ phiên khi chuyển chế độ:** chuyển sang tab thường chỉ đưa cửa sổ thường lên trước, không tự đóng phiên ẩn danh; có lệnh **Đóng phiên ẩn danh** để đóng toàn bộ tab và xóa dữ liệu phiên.
 
-## Tính năng nền tảng
+## Tính năng
 
 - Thanh địa chỉ kiêm tìm kiếm; chọn Google, Bing, DuckDuckGo hoặc Cốc Cốc.
-- Nhiều tab WebView; quay lại/tiến tới/tải lại và trang bắt đầu.
+- Nhiều tab WebView; quản lý tab dạng lưới, tìm, chuyển và đóng tab.
 - Lịch sử duyệt web tối đa 300 mục; dấu trang tối đa 500 mục.
-- Tải tệp qua Android Download Manager.
-- Chế độ riêng tư chạy trong tiến trình/profile WebView riêng; cookie, cache và WebStorage riêng được dọn khi kết thúc phiên.
-- Bật/tắt chặn quảng cáo và tracker theo danh sách bộ lọc; bộ đếm theo số request bị chặn.
+- Tải tệp HTTP/HTTPS qua Android DownloadManager.
+- Chế độ ẩn danh chạy trong tiến trình/profile WebView riêng; lịch sử không ghi, cookie không dùng chung với profile thường và dữ liệu phiên được dọn khi đóng.
+- Chặn quảng cáo và tracker theo danh sách lọc; chạm bộ đếm để xem nhật ký request.
 - EasyList + EasyPrivacy được tải qua HTTPS và làm mới tối đa 24 giờ/lần khi có mạng.
-- Giao diện tiếng Việt, bề mặt kính lỏng có độ tương phản đủ đọc; biểu tượng NQV.
+- Phát hiện audio/video HTML và foreground service loại mediaPlayback để hỗ trợ phát nền.
+- Toàn màn hình website: thanh công cụ tự ẩn, có nút nổi để hiện lại.
+- Giao diện tiếng Việt sáng, nền trung tính, thanh địa chỉ và nút theo phong cách trình duyệt di động; biểu tượng NQV.
 - **© Nông Quang Vinh** hiện ở chân giao diện chính, chân trang bắt đầu và mục Menu → Giới thiệu.
 
-## Phát nhạc/video nền hoạt động thế nào?
+## Chuyển đổi giữa thường và ẩn danh
 
-NQV Browser kiểm tra các phần tử HTML `audio`/`video` đang phát. Khi phát hiện, app khởi động foreground service Android khai báo loại `mediaPlayback`, hiển thị thông báo “Đang phát trong nền” và giữ tiến trình ở mức ưu tiên media. App không chủ động gọi `WebView.onPause()` khi Activity tạm dừng.
+Trên thanh trên cùng, nhãn **Thường** cho biết đang ở profile thông thường. Chạm nhãn để mở cửa sổ ẩn danh. Khi ở ẩn danh, nhãn chuyển sang màu tối và ghi **Ẩn danh**; chạm nhãn để quay lại profile thường.
 
-**Giới hạn:** đây không phải công cụ ép mọi website phát nền. Một số website tự dừng media khi trang bị ẩn, nội dung DRM/iframe bên ngoài hoặc cơ chế tiết kiệm pin của hệ thống có thể vẫn tạm dừng phát. Cần thử từng website trên thiết bị thực. Foreground service giúp duy trì tiến trình nhưng không thể ghi đè chính sách của website hoặc Android.
+Menu thường có **Mở cửa sổ ẩn danh**. Menu ẩn danh có **Tab ẩn danh mới**, **Chuyển sang tab thường** và **Đóng phiên ẩn danh**. Chuyển chế độ không tự đóng cửa sổ ẩn danh; hai Activity được đưa lên trước riêng biệt, WebView profile không được hợp nhất.
 
-## Cookie và chế độ riêng tư
+Tab ẩn danh chạy ở tiến trình `:private`, có data directory WebView riêng. Lịch sử không được ghi vào lịch sử thường. Cookie trong phiên được dùng để website đăng nhập hoạt động nhưng không được app flush từ phiên riêng tư; khi đóng phiên, app xóa cookie, cache và WebStorage. Nếu tiến trình riêng tư phải khởi động lại, dữ liệu profile cũ cũng được xóa trước khi tạo WebView mới.
 
-- Profile thường dùng kho cookie WebView bền vững; cookie được flush xuống storage khi trang tải xong và khi app tạm dừng.
-- Cho phép third-party cookies để tăng tương thích đăng nhập, nhưng một website vẫn có thể áp dụng chính sách cookie riêng hoặc yêu cầu xác minh thêm.
-- Tab riêng tư có WebView data directory ở tiến trình `:private`; khi đóng phiên, app xóa cookie/storage/cache của profile đó.
-- Dấu trang lưu từ tab riêng tư vẫn được giữ vì người dùng đã chủ động chọn **Lưu dấu trang**. Lịch sử riêng tư không ghi vào lịch sử thường.
+**Lưu ý:** dấu trang được lưu khi người dùng chủ động chạm nút lưu vẫn dùng chung giữa hai profile. Đây là hành động lưu có chủ ý, không phải lịch sử duyệt.
+
+## Phát nhạc/video nền
+
+NQV Browser kiểm tra các phần tử HTML `audio`/`video` đang phát. Khi phát hiện, app khởi chạy foreground service loại `mediaPlayback`. Một số website tự dừng media khi trang bị ẩn, nội dung DRM/iframe hoặc cơ chế tiết kiệm pin có thể vẫn tạm dừng phát; foreground service không ghi đè được chính sách của website hoặc Android.
 
 ## Tải xuống
 
-Các liên kết tải HTTP/HTTPS được chuyển sang DownloadManager và lưu ở thư mục **Download** với tiền tố `NQV-`. DownloadManager hiển thị thông báo tiến trình/kết quả. Một số liên kết dạng `blob:`, nội dung yêu cầu xác thực tùy chỉnh hoặc website chỉ tải qua script riêng có thể không được DownloadManager xử lý trực tiếp.
-
-## Cấu trúc dự án
-
-```text
-.
-├── .github/workflows/android-ci.yml
-├── app/src/main/java/vn/nongquangvinh/nqvbrowser/
-│   ├── AdBlockEngine.kt
-│   ├── BookmarkStore.kt
-│   ├── BrowserModels.kt
-│   ├── FilterUpdater.kt
-│   ├── MainActivity.kt
-│   ├── MediaPlaybackService.kt
-│   ├── NQVBApplication.kt
-│   └── PrivateActivity.kt
-├── HUONG_DAN_SU_DUNG.md
-├── TIEU_CHI_NGHIEM_THU.md
-└── BAO_CAO_KIEM_TRA.md
-```
+Liên kết HTTP/HTTPS được chuyển sang DownloadManager, kèm User-Agent, cookie và Referer khi có. File được lưu vào thư mục **Download** với tên duy nhất. Liên kết `blob:` hoặc tải dựng bằng script riêng có thể không được DownloadManager xử lý trực tiếp.
 
 ## Build trên máy tính
 
@@ -76,11 +55,7 @@ Yêu cầu JDK 17, Android SDK Platform 35, Build Tools 35.0.0 và Gradle 8.9.
 gradle --no-daemon clean testDebugUnitTest lintDebug assembleDebug
 ```
 
-APK Debug đầu ra:
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
-```
+APK Debug đầu ra: `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## GitHub Actions
 
@@ -88,25 +63,15 @@ Workflow **NQV Browser Android CI** chạy unit test, Android Lint, assemble APK
 - `NQV-Browser-debug-APK` — APK cài đặt được, lưu 30 ngày.
 - `NQV-Browser-build-reports` — báo cáo unit test/Lint, lưu 14 ngày.
 
-Mở tab Actions → chọn run xanh → Artifacts để tải.
+Mở tab Actions → chọn run xanh → Artifacts để tải. Thông tin run và checksum APK 1.2.0 sẽ được cập nhật sau khi CI hoàn tất.
 
-## Kết quả build 1.1.0
+## Giới hạn
 
-- **GitHub Actions run #31:** [SUCCESS](https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48046112324)
-- **Commit đã build:** `4c33ffbf47e9561a3fd5a9c4552affe7ee3b61f7`
-- **Kích thước APK:** 2,517,253 byte (xấp xỉ 2.40 MiB)
-- **SHA-256 APK:** `ea4915aa412dec62b6b64dae25bfc5d6dc32dbbf4289ea7d8b2ac4b9db91d78f`
-- **Package:** `vn.nongquangvinh.nqvbrowser`
-
-Đây là APK Debug ký bằng debug key của runner. Không phải APK Release ký bằng khóa phát hành cá nhân.
-
-## Phạm vi xác minh và giới hạn
-
-CI xác nhận unit test, lint, compile và đóng gói APK. Chưa chạy kiểm thử thao tác thực tế 1.1.0 trên Vivo X200 Pro; cần xác nhận thêm phát nhạc/video nền trên YouTube và một trang audio, đăng nhập Gmail/YouTube rồi đóng/mở app, tải file có yêu cầu cookie, tab grid, nhật ký chặn và toàn màn hình.
-
-Engine chặn quảng cáo hỗ trợ tập con các network rule thông dụng (host/wildcard/separator, exception, loại tài nguyên, domain và third-party). Không cam kết chặn 100% quảng cáo; quảng cáo first-party, quảng cáo ghép vào luồng video, cosmetic filters/scriptlets nâng cao hoặc nội dung website dựng động có thể vẫn xuất hiện. Bộ đếm là số request bị chặn, không phải số quảng cáo nhìn thấy.
-
-Third-party site matching dùng bộ suffix phổ biến gọn nhẹ, chưa tích hợp toàn bộ Public Suffix List.
+- NQV Browser dùng Android WebView, không phải Chromium fork.
+- Không thể cam kết chặn 100% quảng cáo; quảng cáo first-party, trong luồng video, cosmetic filters/scriptlets nâng cao hoặc nội dung website dựng động có thể vẫn xuất hiện.
+- Bộ đếm quảng cáo là số request bị chặn, không phải số quảng cáo nhìn thấy.
+- Phát nền, đăng nhập và tải xuống vẫn chịu chính sách của website/Android.
+- Chưa thay thế kiểm thử thực tế trên Vivo X200 Pro.
 
 ## Bản quyền
 
