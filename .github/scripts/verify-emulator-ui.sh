@@ -572,22 +572,22 @@ for _ in range(90):
 if "nqv-browser-download-test" not in download_listing.lower():
     downloads_dump = adb("shell", "dumpsys", "download", check=False)
     full_log = adb("logcat", "-d", "-v", "time", check=False)
-    download_log = "\\n".join(
+    download_log = "\n".join(
         line for line in full_log.splitlines()
         if "NQV-DownloadManager" in line
     )
     failure_text = ui_text()
     (out / "13-download-failure-diagnostics.txt").write_text(
-        "Download directory:\\n" + download_listing +
-        "\\n\\nDownloadManager service:\\n" + downloads_dump +
-        "\\n\\nFull logcat NQV download lines:\\n" + download_log +
-        "\\n\\nVisible UI:\\n" + failure_text,
+        "Download directory:\n" + download_listing +
+        "\n\nDownloadManager service:\n" + downloads_dump +
+        "\n\nFull logcat NQV download lines:\n" + download_log +
+        "\n\nVisible UI:\n" + failure_text,
         encoding="utf-8"
     )
     capture("13-download-failed-screen.png")
     raise AssertionError(
-        "DownloadManager/MediaStore did not create the fresh debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
-        download_listing[-1500:] + "\\n" + download_log[-2500:]
+        "DownloadManager/MediaStore did not create the fresh debug HTTPS attachment. See 13-download-failure-diagnostics.txt\n" +
+        download_listing[-1500:] + "\n" + download_log[-2500:]
     )
 
 (out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
@@ -611,19 +611,19 @@ if not downloaded_bytes or expected_payload not in downloaded_content:
 # rotate them after the asynchronous write. Read the complete log buffer
 # rather than using -s tag filtering, which hid app messages on API 35.
 full_log = adb("logcat", "-d", "-v", "time", check=False)
-download_log = "\\n".join(
+download_log = "\n".join(
     line for line in full_log.splitlines()
     if "NQV-DownloadManager" in line
 )
 downloads_dump = adb("shell", "dumpsys", "download", check=False)
 (out / "13-download-enqueue-log.txt").write_text(
     download_log if download_log else
-    "No NQV-DownloadManager tag line was retained in logcat; fresh file bytes were verified.\\n",
+    "No NQV-DownloadManager tag line was retained in logcat; fresh file bytes were verified.\n",
     encoding="utf-8"
 )
 (out / "13-download-system-diagnostics.txt").write_text(
-    "DownloadManager service snapshot:\\n" + downloads_dump +
-    "\\n\\nFull-buffer NQV app log lines:\\n" + download_log,
+    "DownloadManager service snapshot:\n" + downloads_dump +
+    "\n\nFull-buffer NQV app log lines:\n" + download_log,
     encoding="utf-8"
 )
 if "Saved via MediaStore id=" in download_log:
@@ -632,11 +632,11 @@ elif "Enqueued id=" in download_log:
     backend = "Android DownloadManager (enqueue recorded); payload completion independently verified from the fresh public file"
 else:
     backend = "Public Downloads file verified by fresh-file + exact-payload readback; logcat tag line unavailable"
-(out / "13-download-backend.txt").write_text(backend + "\\n", encoding="utf-8")
+(out / "13-download-backend.txt").write_text(backend + "\n", encoding="utf-8")
 (out / "13-download-content.txt").write_text(
-    downloaded_content + "\\nSHA256=" +
+    downloaded_content + "\nSHA256=" +
     __import__("hashlib").sha256(downloaded_bytes).hexdigest() +
-    "\\nBytes=" + str(len(downloaded_bytes)) + "\\n",
+    "\nBytes=" + str(len(downloaded_bytes)) + "\n",
     encoding="utf-8"
 )
 capture("13-download-complete.png")
