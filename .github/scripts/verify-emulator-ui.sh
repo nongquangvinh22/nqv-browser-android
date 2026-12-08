@@ -401,6 +401,12 @@ settings_text = " ".join(
 )
 if "Phát nền" not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
+switch_nodes = [
+    n for n in settings_tree.iter("node")
+    if "Phát nền" in (n.attrib.get("text", "") + " " + n.attrib.get("content-desc", ""))
+]
+if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
+    raise AssertionError("Background playback setting did not become checked after the user toggle")
 tap("Xong")
 
 # Load a local looping audio fixture, start it with a user tap, and confirm
@@ -412,10 +418,33 @@ try:
     tap("Bắt đầu thử phát nền", attempts=3)
 except RuntimeError:
     adb("shell", "input", "tap", "540", "1120")
-time.sleep(5)
+time.sleep(2)
+audio_ui = ui_text()
+if "ĐANG PHÁT" not in audio_ui:
+    audio_probe = adb(
+        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
+        check=False
+    )
+    (out / "04-audio-playback-failure.txt").write_text(
+        "Audio UI state did not report ĐANG PHÁT.\n\nVisible UI:\n" + audio_ui +
+        "\n\nMedia/WebView diagnostics:\n" + audio_probe,
+        encoding="utf-8"
+    )
+    capture("04-audio-not-playing.png")
+    raise AssertionError("HTML audio fixture did not enter the playing state after the explicit user tap")
+time.sleep(4)
 services = adb("shell", "dumpsys", "activity", "services")
+media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:W", "NQV-MediaPlayback:E", check=False)
+(out / "04-media-service-diagnostics.txt").write_text(
+    "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
+    encoding="utf-8"
+)
 if "MediaPlaybackService" not in services:
-    raise AssertionError("MediaPlaybackService did not start after audio playback")
+    capture("04-media-service-not-started.png")
+    raise AssertionError(
+        "HTML audio is playing but MediaPlaybackService did not start. Diagnostics: " +
+        media_log[-4000:] + "\n" + services[-3000:]
+    )
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "04-background-foreground.png", "wb"))
 adb("shell", "input", "keyevent", "3")
