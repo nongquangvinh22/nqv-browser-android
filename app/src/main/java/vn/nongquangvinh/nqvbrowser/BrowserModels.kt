@@ -16,7 +16,8 @@ internal data class BlockedRequest(
     val url: String,
     val host: String,
     val resourceType: String,
-    val blockedAt: Long = System.currentTimeMillis()
+    val blockedAt: Long = System.currentTimeMillis(),
+    val rule: String? = null
 )
 
 internal data class SavedPage(
