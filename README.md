@@ -5,7 +5,7 @@
 - **Package:** vn.nongquangvinh.nqvbrowser
 - **Phiên bản:** 1.3.0 (versionCode 5)
 - **Android tối thiểu:** Android 10 (API 29)
-- **Build:** Kotlin · Android WebView · Gradle 8.9 · Android Gradle Plugin 8.7.3 · JDK 21
+- **Build:** Kotlin · Android WebView · Gradle 9.3.1 · Android Gradle Plugin 9.1.1 · Kotlin Gradle Plugin 2.4.20 · JDK 21 · compileSdk 37
 - **Bản quyền ứng dụng:** **© Nông Quang Vinh**
 
 ## Tính năng
@@ -60,7 +60,7 @@ Profile thường và profile ẩn danh chạy trong process/WebView data direct
 
 ## Build
 
-Yêu cầu JDK 21, Android SDK Platform 35, Build Tools 35.0.0 và Gradle 8.9.
+Yêu cầu JDK 21, Android SDK Platform 37, Build Tools 36.0.0, Android Gradle Plugin 9.1.1, Kotlin Gradle Plugin 2.4.20 và Gradle 9.3.1.
 
 APK Debug được tạo tại app/build/outputs/apk/debug/app-debug.apk.
 
