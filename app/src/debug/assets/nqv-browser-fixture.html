@@ -34,7 +34,7 @@ footer{padding:22px;text-align:center;color:#65746b}
 <section class="card">
 <h2>Chặn request và nhật ký</h2>
 <p>Trang sẽ phát sinh request thử tới một domain quảng cáo; bộ đếm chặn phải tăng và nhật ký cần ghi domain, URL, loại tài nguyên cùng thời điểm.</p>
-<img src="https://doubleclick.net/nqv-browser-acceptance-ad-test.png" width="1" height="1" alt="">
+<img id="ad-probe" width="1" height="1" alt="">
 <div id="ad-state" class="status">Đã gửi request fixture</div>
 <div class="row">
   <span id="cosmetic-target" class="nqv-acceptance-cosmetic-test">COSMETIC_TARGET_VISIBLE</span>
@@ -58,6 +58,8 @@ footer{padding:22px;text-align:center;color:#65746b}
  const key='nqv_acceptance_cookie';
  const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
  const cookieState=had?'COOKIE_PRESENT':'COOKIE_NEW';
+ const adProbe=document.getElementById('ad-probe');
+ if(adProbe){adProbe.src='https://doubleclick.net/nqv-browser-acceptance-ad-test.png?nqv_probe='+Date.now();}
  document.getElementById('cookie-status').textContent=cookieState;
  const titleSuffix='NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification';
  document.title=cookieState+' · '+titleSuffix;
