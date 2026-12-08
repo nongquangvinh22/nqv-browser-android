@@ -50,6 +50,6 @@ android {
 
 dependencies {
     implementation("com.github.Edsuns.AdblockAndroid:ad-filter:a585487eb19328f635a5b7b983fa38d4c97f2bc8")
-    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("androidx.work:work-runtime:2.12.0")
     testImplementation("junit:junit:4.13.2")
 }
