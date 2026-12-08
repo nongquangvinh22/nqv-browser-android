@@ -93,6 +93,7 @@ class MediaPlaybackService : Service() {
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                isForeground = false
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -153,6 +154,7 @@ class MediaPlaybackService : Service() {
                     releaseWakeLock()
                     publishPlaybackState()
                     stopForeground(STOP_FOREGROUND_REMOVE)
+                    isForeground = false
                     stopSelf()
                 }
             })
@@ -175,6 +177,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun startAsForeground(notification: Notification) {
+        isForeground = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -329,6 +332,7 @@ class MediaPlaybackService : Service() {
         }
         mediaSession = null
         isForeground = false
+        setActiveWebView(null)
         super.onDestroy()
     }
 
