@@ -90,6 +90,15 @@ object NativeAdBlockManager {
                     ready = true
                 }
                 engine = created
+                if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    val probe = created.checkNetworkRequest(
+                        "https://doubleclick.net/nqv-browser-rust-self-test.png",
+                        "https://nqv-fixture.test/browser-fixture.html",
+                        "image"
+                    )
+                    Log.i(TAG, "INIT ready=$ready listsLoaded=$listsLoaded rules=$cachedRuleCount " +
+                        "networkSelfTest.matched=${probe.matched} exception=${probe.exception}")
+                }
             }.onFailure {
                 Log.e(TAG, "Không thể khởi tạo adblock-rust", it)
                 ready = false
@@ -128,7 +137,13 @@ object NativeAdBlockManager {
         val accept = request.requestHeaders.entries
             .firstOrNull { it.key.equals("Accept", ignoreCase = true) }?.value
         val type = if (request.isForMainFrame) "document" else RequestTypeMapper.from(request.url, accept)
-        return checkUrl(context, request.url.toString(), sourcePageUrl, type)
+        val decision = checkUrl(context, request.url.toString(), sourcePageUrl, type)
+        if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
+        ) {
+            Log.i(TAG, "WEBVIEW_REQUEST url=${request.url} source=$sourcePageUrl type=$type matched=${decision.matched} exception=${decision.exception}")
+        }
+        return decision
     }
 
     /** Used by the debug emulator workflow to exercise a real EasyList rule through Rust. */
