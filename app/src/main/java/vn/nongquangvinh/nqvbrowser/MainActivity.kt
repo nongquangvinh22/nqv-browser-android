@@ -627,30 +627,164 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun showTabsDialog() {
-        if (tabs.isEmpty()) return
-        val labels = tabs.mapIndexed { index, tab ->
-            val mode = if (tab.privateMode) "[Riêng tư] " else ""
-            "${index + 1}. $mode${tab.title.ifBlank { "Tab mới" }}\n${tab.url}"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("Các tab đang mở (${tabs.size})")
-            .setItems(labels) { _, which -> switchTo(tabs[which]) }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(8), dp(14), dp(4))
+        }
+        val search = EditText(this).apply {
+            hint = "Tìm tab theo tên hoặc địa chỉ"
+            setSingleLine(true)
+            textSize = 14f
+            setTextColor(textPrimary)
+            setHintTextColor(textSecondary)
+            background = glassBackground(18f, false)
+            setPadding(dp(14), 0, dp(14), 0)
+        }
+        panel.addView(search, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ))
+        val scroll = ScrollView(this)
+        val grid = GridLayout(this).apply {
+            columnCount = 2
+            useDefaultMargins = false
+            alignmentMode = GridLayout.ALIGN_MARGINS
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        scroll.addView(grid, ScrollView.LayoutParams(
+            ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT
+        ))
+        panel.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
+        ))
+
+        lateinit var dialog: AlertDialog
+        fun render(query: String = "") {
+            grid.removeAllViews()
+            val needle = query.trim().lowercase(Locale.ROOT)
+            val filtered = tabs.filter {
+                needle.isEmpty() || it.title.lowercase(Locale.ROOT).contains(needle) ||
+                    it.url.lowercase(Locale.ROOT).contains(needle)
+            }
+            filtered.forEach { tab ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(18f, tab === activeTab)
+                    setPadding(dp(11), dp(10), dp(11), dp(9))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        switchTo(tab)
+                    }
+                }
+                val badge = TextView(this).apply {
+                    text = when {
+                        tab === activeTab && tab.privateMode -> "ĐANG XEM · RIÊNG TƯ"
+                        tab === activeTab -> "ĐANG XEM"
+                        tab.privateMode -> "RIÊNG TƯ"
+                        else -> "TAB"
+                    }
+                    textSize = 9f
+                    letterSpacing = 0.08f
+                    setTextColor(if (tab.privateMode) Color.rgb(207, 183, 255) else accent)
+                }
+                val title = TextView(this).apply {
+                    text = tab.title.ifBlank { "Tab mới" }
+                    textSize = 14f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(textPrimary)
+                    setPadding(0, dp(6), 0, dp(5))
+                }
+                val url = TextView(this).apply {
+                    text = tab.url
+                    textSize = 10f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setTextColor(textSecondary)
+                }
+                val actions = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                actions.addView(actionText("Mở", true).apply {
+                    setOnClickListener {
+                        dialog.dismiss()
+                        switchTo(tab)
+                    }
+                }, LinearLayout.LayoutParams(0, dp(34), 1f))
+                actions.addView(actionText("×", false).apply {
+                    textSize = 19f
+                    setOnClickListener {
+                        closeTab(tab)
+                        render(search.text?.toString().orEmpty())
+                    }
+                }, LinearLayout.LayoutParams(dp(38), dp(34)).apply {
+                    marginStart = dp(6)
+                })
+                card.addView(badge)
+                card.addView(title)
+                card.addView(url, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+                ))
+                card.addView(actions, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(36)
+                ).apply { topMargin = dp(8) })
+
+                val params = GridLayout.LayoutParams().apply {
+                    width = 0
+                    height = GridLayout.LayoutParams.WRAP_CONTENT
+                    columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(dp(4), dp(4), dp(4), dp(4))
+                }
+                grid.addView(card, params)
+            }
+            if (filtered.isEmpty()) {
+                grid.addView(TextView(this).apply {
+                    text = "Không tìm thấy tab phù hợp."
+                    textSize = 13f
+                    setTextColor(textSecondary)
+                    setPadding(dp(12), dp(20), dp(12), dp(20))
+                }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
+            }
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = render(s?.toString().orEmpty())
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+        render()
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Quản lý tab · ${tabs.size}")
+            .setView(panel)
             .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
-            .setNeutralButton("Đóng tab hiện tại") { _, _ -> closeActiveTab() }
             .setNegativeButton("Đóng", null)
-            .show()
+            .create()
+        dialog.show()
+    }
+
+    private fun closeTab(tab: BrowserTab) {
+        val wasActive = activeTab === tab
+        if (!tabs.remove(tab)) return
+        webContainer.removeView(tab.webView)
+        runCatching {
+            tab.webView.stopLoading()
+            tab.webView.loadUrl("about:blank")
+            tab.webView.clearHistory()
+            tab.webView.removeAllViews()
+            tab.webView.destroy()
+        }
+        if (tabs.isEmpty()) {
+            createTab()
+        } else if (wasActive) {
+            switchTo(tabs.last())
+        }
+        updateHeader()
     }
 
     private fun closeActiveTab() {
-        val current = activeTab ?: return
-        tabs.remove(current)
-        webContainer.removeView(current.webView)
-        current.webView.stopLoading()
-        current.webView.loadUrl("about:blank")
-        current.webView.clearHistory()
-        current.webView.removeAllViews()
-        current.webView.destroy()
-        if (tabs.isEmpty()) createTab() else switchTo(tabs.last())
+        activeTab?.let { closeTab(it) }
     }
 
     private fun showHistory() {
