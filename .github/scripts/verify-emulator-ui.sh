@@ -446,10 +446,14 @@ if "nqv-browser-download-test" not in download_listing.lower():
         "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
         download_listing[-1500:] + "\\n" + download_log[-2500:]
     )
-download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", check=False)
-if "Enqueued id=" not in download_log:
-    raise AssertionError("DownloadManager file exists but no enqueue evidence was logged: " + download_log[-1200:])
+download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:W", "NQV-DownloadManager:E", check=False)
+if "Enqueued id=" not in download_log and "Saved via MediaStore id=" not in download_log:
+    raise AssertionError("Downloaded file exists but neither DownloadManager nor MediaStore completion was logged: " + download_log[-1800:])
 (out / "13-download-enqueue-log.txt").write_text(download_log, encoding="utf-8")
+if "Saved via MediaStore id=" in download_log:
+    (out / "13-download-backend.txt").write_text("MediaStore public Downloads fallback (system DownloadManager unavailable)\n", encoding="utf-8")
+else:
+    (out / "13-download-backend.txt").write_text("Android DownloadManager service\n", encoding="utf-8")
 (out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
 download_name = next(
     line.split()[-1] for line in download_listing.splitlines()
@@ -461,6 +465,7 @@ downloaded_content = Path("/tmp/nqv-browser-downloaded-file.txt").read_text(enco
 if "NQV Browser 1.3.0 DownloadManager acceptance fixture" not in downloaded_content:
     raise AssertionError("Downloaded file content did not match the acceptance payload")
 (out / "13-download-content.txt").write_text(downloaded_content, encoding="utf-8")
+capture("13-download-complete.png")
 tap("Menu")
 tap("Tải xuống")
 time.sleep(2)
