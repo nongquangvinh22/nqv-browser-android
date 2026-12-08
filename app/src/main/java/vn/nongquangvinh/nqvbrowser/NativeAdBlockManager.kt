@@ -57,7 +57,9 @@ object NativeAdBlockManager {
         "||scorecardresearch.com^",
         "||quantserve.com^",
         "||adform.net^",
-        "||ads-twitter.com^"
+        "||ads-twitter.com^",
+        // A deliberately scoped cosmetic fixture validates Rust selector injection in CI.
+        "cdn.jsdelivr.net##.nqv-acceptance-cosmetic-test"
     )
 
     private val lock = Any()
