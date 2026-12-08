@@ -54,7 +54,11 @@ footer{padding:22px;text-align:center;color:#65746b}
  const key='nqv_acceptance_cookie';
  const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
  document.getElementById('cookie-status').textContent=had?'COOKIE_PRESENT':'COOKIE_NEW';
- document.cookie=key+'=persisted; max-age=7200; path=/; Secure; SameSite=Lax';
+ // Only the explicit write_cookie fixture URL sets a durable cookie.
+ // The plain fixture URL is safe to use for tab-grid/favicon tests.
+ if(location.search.includes('write_cookie')){
+   document.cookie=key+'=persisted; max-age=7200; path=/; Secure; SameSite=Lax';
+ }
  const audio=document.getElementById('audio');
  const state=document.getElementById('audio-state');
  document.getElementById('play').addEventListener('click',async()=>{
