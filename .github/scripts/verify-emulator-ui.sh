@@ -390,6 +390,14 @@ dismiss_dialog()
 # must show COOKIE_PRESENT rather than expecting a fresh cookie jar.
 enter_url(FIXTURE_URL)
 assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="13-download-page.png")
+# The download card follows the cookie, media and ad-log cards. Scroll it into
+# the WebView viewport before tapping; uiautomator can expose off-screen DOM
+# text with stale/clipped bounds, which otherwise makes the tap hit no link.
+adb("shell", "input", "swipe", "540", "1450", "540", "650", "650")
+time.sleep(1)
+if "Tải xuống tệp thử nghiệm" not in ui_text():
+    raise AssertionError("Download fixture link did not become visible after scrolling")
+capture("13-download-link-visible.png")
 tap("Tải xuống tệp thử nghiệm")
 time.sleep(2)
 capture("13-download-after-tap.png")
