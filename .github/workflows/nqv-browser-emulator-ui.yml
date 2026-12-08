@@ -67,7 +67,6 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
           pre-emulator-launch-script: |
-            set -euxo pipefail
             test -c /dev/kvm
             emulator -accel-check
           script: |
