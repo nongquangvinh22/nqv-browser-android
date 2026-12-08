@@ -943,7 +943,7 @@ open class MainActivity : android.app.Activity() {
                             dialog.dismiss()
                             showBookmarks()
                         }
-                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34)).apply {
+                    }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply {
                         topMargin = dp(7)
                     })
                 }
