@@ -111,6 +111,13 @@ object NativeAdBlockManager {
     fun hasCachedRules(context: Context): Boolean =
         listOfCachedLists(context.applicationContext).isNotEmpty()
 
+    fun hasAllRequiredCached(context: Context): Boolean {
+        val folder = File(context.applicationContext.filesDir, CACHE_DIR)
+        return sources.filter { it.required }.all { source ->
+            File(folder, "${source.id}.txt").let { it.isFile && it.length() > 0L }
+        }
+    }
+
     fun ruleCount(context: Context): Int {
         initialize(context.applicationContext)
         return cachedRuleCount
@@ -287,7 +294,7 @@ object NativeAdBlockManager {
             return false
         }
 
-        val combined = (builtInRules + combinedById.values.joinToString("\\n\\n")).joinToString("\\n")
+        val combined = (builtInRules + combinedById.values.joinToString("\n\n")).joinToString("\n")
         val next = runCatching { AdblockEngine.create() }.getOrElse {
             Log.e(TAG, "Không tạo được engine adblock-rust", it)
             return false
