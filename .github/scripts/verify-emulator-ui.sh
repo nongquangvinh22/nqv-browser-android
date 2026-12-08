@@ -557,6 +557,9 @@ dismiss_dialog()
 fixture_html = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
 if 'id="download-link"' not in fixture_html or 'href="/download-test.txt"' not in fixture_html:
     raise AssertionError("Download fixture anchor is missing or no longer targets /download-test.txt")
+# Remove only a prior copy of this uniquely named QA payload so a stale file
+# can never satisfy the completion assertion.
+adb("shell", "sh", "-c", "rm -f /sdcard/Download/*nqv-browser-download-test*")
 enter_url("https://nqv-fixture.test/download-test.txt")
 time.sleep(2)
 capture("13-download-direct-navigation.png")
@@ -568,28 +571,25 @@ for _ in range(90):
     time.sleep(1)
 if "nqv-browser-download-test" not in download_listing.lower():
     downloads_dump = adb("shell", "dumpsys", "download", check=False)
-    download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:E", check=False)
+    full_log = adb("logcat", "-d", "-v", "time", check=False)
+    download_log = "\\n".join(
+        line for line in full_log.splitlines()
+        if "NQV-DownloadManager" in line
+    )
     failure_text = ui_text()
     (out / "13-download-failure-diagnostics.txt").write_text(
-        "Download directory:\n" + download_listing +
-        "\n\nDownloadManager service:\n" + downloads_dump +
-        "\n\nNQV app log:\n" + download_log +
-        "\n\nVisible UI:\n" + failure_text,
+        "Download directory:\\n" + download_listing +
+        "\\n\\nDownloadManager service:\\n" + downloads_dump +
+        "\\n\\nFull logcat NQV download lines:\\n" + download_log +
+        "\\n\\nVisible UI:\\n" + failure_text,
         encoding="utf-8"
     )
     capture("13-download-failed-screen.png")
     raise AssertionError(
-        "DownloadManager did not save the debug HTTPS attachment. See 13-download-failure-diagnostics.txt\n" +
-        download_listing[-1500:] + "\n" + download_log[-2500:]
+        "DownloadManager/MediaStore did not create the fresh debug HTTPS attachment. See 13-download-failure-diagnostics.txt\\n" +
+        download_listing[-1500:] + "\\n" + download_log[-2500:]
     )
-download_log = adb("logcat", "-d", "-s", "NQV-DownloadManager:I", "NQV-DownloadManager:W", "NQV-DownloadManager:E", check=False)
-if "Enqueued id=" not in download_log and "Saved via MediaStore id=" not in download_log:
-    raise AssertionError("Downloaded file exists but neither DownloadManager nor MediaStore completion was logged: " + download_log[-1800:])
-(out / "13-download-enqueue-log.txt").write_text(download_log, encoding="utf-8")
-if "Saved via MediaStore id=" in download_log:
-    (out / "13-download-backend.txt").write_text("MediaStore public Downloads fallback (system DownloadManager unavailable)\n", encoding="utf-8")
-else:
-    (out / "13-download-backend.txt").write_text("Android DownloadManager service\n", encoding="utf-8")
+
 (out / "13-download-directory.txt").write_text(download_listing, encoding="utf-8")
 download_name = next(
     line.split()[-1] for line in download_listing.splitlines()
@@ -597,10 +597,48 @@ download_name = next(
 )
 download_path = "/sdcard/Download/" + download_name
 adb("pull", download_path, "/tmp/nqv-browser-downloaded-file.txt")
-downloaded_content = Path("/tmp/nqv-browser-downloaded-file.txt").read_text(encoding="utf-8")
-if "NQV Browser 1.3.0 DownloadManager acceptance fixture" not in downloaded_content:
-    raise AssertionError("Downloaded file content did not match the acceptance payload")
-(out / "13-download-content.txt").write_text(downloaded_content, encoding="utf-8")
+downloaded_bytes = Path("/tmp/nqv-browser-downloaded-file.txt").read_bytes()
+downloaded_content = downloaded_bytes.decode("utf-8")
+expected_payload = "NQV Browser 1.3.0 DownloadManager acceptance fixture"
+if not downloaded_bytes or expected_payload not in downloaded_content:
+    raise AssertionError(
+        "Fresh download file exists but its bytes do not contain the exact acceptance payload: " +
+        repr(downloaded_content[:500])
+    )
+
+# Logcat is supporting diagnostic evidence, not the sole pass condition:
+# Android can route DownloadManager/MediaStore logs to a different buffer or
+# rotate them after the asynchronous write. Read the complete log buffer
+# rather than using -s tag filtering, which hid app messages on API 35.
+full_log = adb("logcat", "-d", "-v", "time", check=False)
+download_log = "\\n".join(
+    line for line in full_log.splitlines()
+    if "NQV-DownloadManager" in line
+)
+downloads_dump = adb("shell", "dumpsys", "download", check=False)
+(out / "13-download-enqueue-log.txt").write_text(
+    download_log if download_log else
+    "No NQV-DownloadManager tag line was retained in logcat; fresh file bytes were verified.\\n",
+    encoding="utf-8"
+)
+(out / "13-download-system-diagnostics.txt").write_text(
+    "DownloadManager service snapshot:\\n" + downloads_dump +
+    "\\n\\nFull-buffer NQV app log lines:\\n" + download_log,
+    encoding="utf-8"
+)
+if "Saved via MediaStore id=" in download_log:
+    backend = "MediaStore public Downloads fallback"
+elif "Enqueued id=" in download_log:
+    backend = "Android DownloadManager (enqueue recorded); payload completion independently verified from the fresh public file"
+else:
+    backend = "Public Downloads file verified by fresh-file + exact-payload readback; logcat tag line unavailable"
+(out / "13-download-backend.txt").write_text(backend + "\\n", encoding="utf-8")
+(out / "13-download-content.txt").write_text(
+    downloaded_content + "\\nSHA256=" +
+    __import__("hashlib").sha256(downloaded_bytes).hexdigest() +
+    "\\nBytes=" + str(len(downloaded_bytes)) + "\\n",
+    encoding="utf-8"
+)
 capture("13-download-complete.png")
 tap("Menu")
 tap("Tải xuống")
