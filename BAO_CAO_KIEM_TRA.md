@@ -6,8 +6,8 @@ Ngày xác minh: 08/12/2026
 
 - Repository: https://github.com/nongquangvinh22/nqv-browser-android
 - Workflow: NQV Browser Android CI
-- Run #29: https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48045735762
-- Commit đã build: efa2e780446f146d9855c5e4cc2212f7235b8b56
+- Run #31: https://github.com/nongquangvinh22/nqv-browser-android/actions/runs/48046112324
+- Commit đã build: 4c33ffbf47e9561a3fd5a9c4552affe7ee3b61f7
 - Kết luận run: **SUCCESS**
 
 Các bước CI đều thành công:
@@ -25,12 +25,12 @@ Các bước CI đều thành công:
 - Artifact: NQV-Browser-debug-APK
 - File: app-debug.apk
 - Kích thước: **2,517,253 byte** (xấp xỉ 2.40 MiB)
-- SHA-256: `d6295888180e583cba0eb4975e4d86ffb5036ada4835e2f882f6d01a3dfe4cac`
+- SHA-256: `ea4915aa412dec62b6b64dae25bfc5d6dc32dbbf4289ea7d8b2ac4b9db91d78f`
 - Package: `vn.nongquangvinh.nqvbrowser`
 - Version: 1.1.0 (versionCode 2)
 - Min SDK: 29 (Android 10)
 
-APK được lấy từ artifact run #24, giải nén kiểm tra không lỗi và được nhận dạng là Android package có APK Signing Block. Đây là Debug build ký bằng debug key của GitHub runner, không phải Release ký bằng khóa phát hành cá nhân.
+APK được lấy từ artifact run #31, giải nén kiểm tra không lỗi và được nhận dạng là Android package có APK Signing Block. Đây là Debug build ký bằng debug key của GitHub runner, không phải Release ký bằng khóa phát hành cá nhân.
 
 ## Tính năng mới đã có trong source build
 
