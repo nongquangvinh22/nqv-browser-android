@@ -36,8 +36,8 @@ jobs:
         run: |
           set -euo pipefail
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --channel=3 "platforms;android-37" "build-tools;36.0.0" "platform-tools"
-          sdkmanager --list --channel=3 | grep -F "platforms;android-37"
+          sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+          sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
 
       - name: Set up Gradle 9.5.0
         uses: gradle/actions/setup-gradle@v4
@@ -45,7 +45,7 @@ jobs:
           gradle-version: '9.5.0'
 
       - name: Install Android API 37 and Build Tools 36
-        run: sdkmanager "platforms;android-37" "build-tools;36.0.0"
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Build and run unit tests
         run: |
