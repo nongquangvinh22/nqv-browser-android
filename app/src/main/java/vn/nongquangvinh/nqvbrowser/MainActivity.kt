@@ -356,6 +356,45 @@ open class MainActivity : android.app.Activity() {
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
     }
 
+
+    /**
+     * Deterministic, offline-only QA fixture. This route exists only in debuggable builds;
+     * release builds never intercept this reserved hostname and keep normal HTTPS handling.
+     */
+    private fun debugAcceptanceFixture(request: WebResourceRequest): WebResourceResponse? {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            return null
+        }
+        val uri = request.url
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            !uri.host.equals("nqv-fixture.test", ignoreCase = true)
+        ) return null
+
+        val assetPath = when (uri.path) {
+            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
+            else -> return WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                404,
+                "Not Found",
+                mapOf("Cache-Control" to "no-store"),
+                ByteArrayInputStream("Not found".toByteArray(Charsets.UTF_8))
+            )
+        }
+        return runCatching {
+            WebResourceResponse(
+                "text/html",
+                "UTF-8",
+                200,
+                "OK",
+                mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"),
+                assets.open(assetPath)
+            )
+        }.onFailure {
+            android.util.Log.e("NQV-AcceptanceFixture", "Unable to open debug fixture asset", it)
+        }.getOrNull()
+    }
+
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
@@ -417,6 +456,7 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                debugAcceptanceFixture(request)?.let { return it }
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
