@@ -386,7 +386,7 @@ tap("Menu")
 tap("Mở cửa sổ ẩn danh")
 require_text("Ẩn danh", attempts=12)
 capture("16-incognito-window.png")
-private_bookmark_url = COOKIE_URL + "&private_bookmark_nqv=1"
+private_bookmark_url = COOKIE_URL + "_private_bookmark_nqv20261208"
 enter_url(private_bookmark_url)
 private_cookie = require_text("COOKIE_NEW")
 assert_rendered_fixture()
