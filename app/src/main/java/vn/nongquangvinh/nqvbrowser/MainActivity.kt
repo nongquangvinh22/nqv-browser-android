@@ -116,17 +116,17 @@ open class MainActivity : android.app.Activity() {
     private fun buildInterface() {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(244, 247, 245))
+            setBackgroundColor(Color.rgb(240, 244, 247))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                view.setPadding(dp(14), bars.top + dp(8), dp(14), bars.bottom + dp(8))
+                view.setPadding(dp(12), bars.top + dp(5), dp(12), bars.bottom + dp(4))
                 insets
             }
         } else {
             @Suppress("DEPRECATION")
-            root.setPadding(dp(14), dp(16), dp(14), dp(8))
+            root.setPadding(dp(12), dp(10), dp(12), dp(4))
         }
         setContentView(root)
         root.requestApplyInsets()
@@ -134,13 +134,14 @@ open class MainActivity : android.app.Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), 0)
         }
         val brandIcon = ImageView(this).apply {
             setImageResource(R.drawable.ic_nqv_browser)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser"
         }
-        header.addView(brandIcon, LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+        header.addView(brandIcon, LinearLayout.LayoutParams(dp(38), dp(38)).apply {
             marginEnd = dp(8)
         })
         val brand = LinearLayout(this).apply {
@@ -149,72 +150,65 @@ open class MainActivity : android.app.Activity() {
         }
         brand.addView(TextView(this).apply {
             text = "NQV Browser"
-            setTextColor(textPrimary)
+            setTextColor(Color.rgb(39, 54, 46))
             textSize = 17f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         brand.addView(TextView(this).apply {
             text = if (privateMode) "CỬA SỔ RIÊNG TƯ" else "TRÌNH DUYỆT WEB"
-            setTextColor(textSecondary)
+            setTextColor(Color.rgb(112, 126, 117))
             textSize = 9f
+            includeFontPadding = false
             letterSpacing = 0.035f
         })
         header.addView(brand, LinearLayout.LayoutParams(0, dp(48), 1f))
 
-        privateStatus = pillText(if (privateMode) "Riêng tư" else "Thường", 11.5f).apply {
-            contentDescription = if (privateMode) "Đang ở chế độ riêng tư. Chạm để chuyển về thường."
+        privateStatus = pillText(if (privateMode) "Riêng tư" else "Thường", 11f).apply {
+            contentDescription = if (privateMode) "Đang ở chế độ riêng tư. Chạm để chuyển sang thường."
                 else "Đang ở chế độ thường. Chạm để mở cửa sổ riêng tư."
             setOnClickListener { switchBrowsingMode() }
+            background = roundedBackground(Color.WHITE, Color.rgb(220, 229, 223), 18)
+            setTextColor(if (privateMode) accent else Color.rgb(86, 100, 91))
         }
-        header.addView(privateStatus, LinearLayout.LayoutParams(dp(76), dp(48)).apply {
-            marginEnd = dp(6)
+        header.addView(privateStatus, LinearLayout.LayoutParams(dp(78), dp(48)).apply {
+            marginStart = dp(8)
         })
-
-        blockStatus = pillText("AD 0", 10.5f).apply {
-            setTextColor(accent)
-            contentDescription = "Xem số yêu cầu quảng cáo đã chặn"
-            setOnClickListener { showBlockedRequests() }
-        }
-        header.addView(blockStatus, LinearLayout.LayoutParams(dp(58), dp(48)).apply {
-            marginEnd = dp(6)
-        })
-
-        tabsStatus = pillText("▢ 1", 13f).apply {
-            setTextColor(textPrimary)
-            contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
-            setOnClickListener { showTabsDialog() }
-        }
-        header.addView(tabsStatus, LinearLayout.LayoutParams(dp(58), dp(48)))
         root.addView(header, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(54)
         ))
         chromeViews += header
 
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(17f, true)
-            setPadding(dp(10), 0, dp(6), 0)
+            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 17)
+            elevation = dp(2).toFloat()
+            setPadding(dp(9), 0, dp(7), 0)
         }
         val secureMark = TextView(this).apply {
             text = "⌕"
             textSize = 22f
-            setTextColor(textSecondary)
+            setTextColor(Color.rgb(105, 119, 110))
             gravity = Gravity.CENTER
+            includeFontPadding = false
             contentDescription = "Địa chỉ trang web"
         }
-        addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(30), dp(48)))
+        addressCard.addView(secureMark, LinearLayout.LayoutParams(dp(28), dp(48)))
 
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ web"
-            setHintTextColor(Color.rgb(128, 134, 139))
-            setTextColor(textPrimary)
+            setHintTextColor(Color.rgb(137, 146, 140))
+            setTextColor(Color.rgb(40, 48, 43))
             textSize = 14f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             background = null
-            setPadding(dp(5), 0, dp(5), 0)
+            setPadding(dp(4), 0, dp(4), 0)
+            includeFontPadding = false
             setSelectAllOnFocus(true)
             contentDescription = "Thanh địa chỉ và tìm kiếm"
             setOnEditorActionListener { _, actionId, event ->
@@ -226,18 +220,48 @@ open class MainActivity : android.app.Activity() {
             }
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
-        addressCard.addView(actionText("Đi", true).apply {
-            setOnClickListener { navigate(addressInput.text?.toString().orEmpty()) }
+
+        val goButton = actionText("→", true).apply {
+            textSize = 20f
             contentDescription = "Mở địa chỉ đã nhập"
-        }, LinearLayout.LayoutParams(dp(52), dp(48)))
+            setOnClickListener { navigate(addressInput.text?.toString().orEmpty()) }
+        }
+        addressCard.addView(goButton, LinearLayout.LayoutParams(dp(42), dp(48)).apply {
+            marginEnd = dp(5)
+        })
+
+        blockStatus = TextView(this).apply {
+            text = "Đã chặn 0 QC"
+            textSize = 10f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(7, 139, 76))
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_nqv_shield, 0, 0, 0)
+            compoundDrawablePadding = dp(3)
+            background = roundedBackground(Color.rgb(239, 249, 243), Color.rgb(208, 234, 217), 13)
+            setPadding(dp(6), 0, dp(6), 0)
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký."
+            setOnClickListener { showBlockedRequests() }
+        }
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(48)
+        ))
         root.addView(addressCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-        ).apply { topMargin = dp(8) })
+        ).apply {
+            topMargin = dp(7)
+            bottomMargin = dp(8)
+        })
         chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
-            clipToOutline = false
+            background = roundedBackground(Color.WHITE, Color.rgb(226, 232, 228), 15)
+            clipToOutline = true
+            elevation = dp(1).toFloat()
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -249,15 +273,15 @@ open class MainActivity : android.app.Activity() {
         root.addView(webContainer, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ).apply {
-            topMargin = dp(8)
-            bottomMargin = dp(6)
+            bottomMargin = dp(7)
         })
 
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = glassBackground(0f, true)
-            setPadding(dp(4), dp(3), dp(4), dp(3))
+            background = roundedBackground(Color.WHITE, Color.rgb(222, 230, 225), 17)
+            elevation = dp(4).toFloat()
+            setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         bottom.addView(navAction("‹", "Quay lại") {
             activeTab?.webView?.let { if (it.canGoBack()) it.goBack() }
@@ -268,8 +292,41 @@ open class MainActivity : android.app.Activity() {
         bottom.addView(navAction("⌂", "Trang chủ") {
             activeTab?.let { showStartPage(it) }
         })
-        bottom.addView(navAction("＋", "Tab mới") { createTab() })
-        bottom.addView(navAction("•••", "Menu") { showMoreMenu(bottom) })
+        val tabButton = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(56)
+            contentDescription = "Mở trình quản lý tab"
+            setBackgroundResource(android.R.drawable.list_selector_background)
+            val icon = TextView(this@MainActivity).apply {
+                text = "▢"
+                textSize = 21f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setTextColor(Color.rgb(51, 66, 57))
+            }
+            tabsStatus = TextView(this@MainActivity).apply {
+                text = "1"
+                textSize = 10f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(Color.rgb(89, 104, 94))
+                includeFontPadding = false
+            }
+            addView(icon, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(28)
+            ))
+            addView(tabsStatus, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
+            ))
+            setOnClickListener { showTabsDialog() }
+        }.also {
+            it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
+        }
+        bottom.addView(tabButton)
+        bottom.addView(navAction("☰", "Menu") { showMoreMenu(bottom) })
         root.addView(bottom, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
         ))
@@ -277,12 +334,15 @@ open class MainActivity : android.app.Activity() {
 
         val copyright = TextView(this).apply {
             text = "© Nông Quang Vinh"
-            textSize = 11f
-            setTextColor(Color.rgb(112, 117, 122))
+            textSize = 10f
+            setTextColor(Color.rgb(130, 140, 134))
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, 0)
+            includeFontPadding = false
+            setPadding(0, dp(3), 0, 0)
         }
-        root.addView(copyright, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(18)))
+        root.addView(copyright, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
+        ))
         chromeViews += copyright
     }
 
@@ -576,16 +636,20 @@ open class MainActivity : android.app.Activity() {
         if (!::blockStatus.isInitialized) return
         val enabled = prefs.getBoolean("adblock_enabled", true)
         val count = activeTab?.blockedCount ?: 0
-        blockStatus.text = if (enabled) "Chặn $count" else "Chặn: Tắt"
-        blockStatus.setTextColor(if (enabled) accent else Color.rgb(150, 95, 20))
-        tabsStatus.text = "▢ ${tabs.size}"
-        tabsStatus.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-        privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
-        privateStatus.setTextColor(if (privateMode) Color.WHITE else textSecondary)
-        privateStatus.background = if (privateMode) GradientDrawable().apply {
-            setColor(accent)
-            cornerRadius = dp(16).toFloat()
-        } else glassBackground(16f, false)
+        blockStatus.text = if (enabled) "Đã chặn $count QC" else "Chặn QC: Tắt"
+        blockStatus.setTextColor(if (enabled) Color.rgb(7, 139, 76) else Color.rgb(115, 122, 117))
+        blockStatus.contentDescription = if (enabled) {
+            "Đã chặn $count quảng cáo. Chạm để xem nhật ký."
+        } else {
+            "Chặn quảng cáo đang tắt. Chạm để xem nhật ký."
+        }
+        tabsStatus.text = tabs.size.toString()
+        tabsStatus.contentDescription = "Hiện có ${tabs.size} tab. Chạm để quản lý tab."
+        privateStatus.text = if (privateMode) "Riêng tư" else "Thường"
+        privateStatus.setTextColor(if (privateMode) accent else Color.rgb(86, 100, 91))
+        privateStatus.background = roundedBackground(
+            Color.WHITE, Color.rgb(220, 229, 223), 18
+        )
         privateStatus.contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
             else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
     }
@@ -1151,21 +1215,31 @@ open class MainActivity : android.app.Activity() {
             setBackgroundResource(android.R.drawable.list_selector_background)
             addView(TextView(this@MainActivity).apply {
                 text = symbol
-                textSize = 22f
+                textSize = 23f
                 gravity = Gravity.CENTER
-                setTextColor(textPrimary)
+                includeFontPadding = false
+                setTextColor(Color.rgb(49, 65, 55))
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
             addView(TextView(this@MainActivity).apply {
                 text = label
-                textSize = 10f
+                textSize = 9.5f
                 gravity = Gravity.CENTER
-                setTextColor(textSecondary)
+                includeFontPadding = false
+                setTextColor(Color.rgb(98, 112, 103))
+                maxLines = 1
             })
             setOnClickListener { action() }
         }.also {
             it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
         }
     }
+
+    private fun roundedBackground(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), stroke)
+        }
 
     private fun pillText(value: String, size: Float): TextView = TextView(this).apply {
         text = value
