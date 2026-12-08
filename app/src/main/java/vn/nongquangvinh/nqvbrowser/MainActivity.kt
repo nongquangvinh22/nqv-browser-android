@@ -360,7 +360,7 @@ open class MainActivity : android.app.Activity() {
         }
         progressBar.bringToFront()
         configureWebView(tab)
-        if (!privateMode) MediaPlaybackService.setActiveWebView(webView)
+        if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(webView)
         switchTo(tab)
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
     }
@@ -626,7 +626,7 @@ open class MainActivity : android.app.Activity() {
         web.evaluateJavascript(script, null)
     }
 
-    private fun switchTo(tab: BrowserTab) {    private fun switchTo(tab: BrowserTab) {
+    private fun switchTo(tab: BrowserTab) {
         activeTab = tab
         if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
@@ -1087,6 +1087,11 @@ open class MainActivity : android.app.Activity() {
     private fun closeTab(tab: BrowserTab) {
         val wasActive = activeTab === tab
         if (!tabs.remove(tab)) return
+        if (mediaPlaybackTab === tab) {
+            mediaPlaybackTab = null
+            mediaServiceActive = false
+            MediaPlaybackService.stop(this)
+        }
         webContainer.removeView(tab.webView)
         runCatching {
             tab.webView.stopLoading()
@@ -1589,7 +1594,7 @@ open class MainActivity : android.app.Activity() {
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(Color.rgb(151, 240, 205))
+                    setTextColor(Color.rgb(8, 126, 70))
                 })
                 card.addView(TextView(this).apply {
                     text = item.url
@@ -1599,11 +1604,21 @@ open class MainActivity : android.app.Activity() {
                     setTextColor(textSecondary)
                     setPadding(0, dp(4), 0, dp(4))
                 })
+                item.rule?.takeIf { it.isNotBlank() }?.let { ruleText ->
+                    card.addView(TextView(this).apply {
+                        text = "Quy tắc: $ruleText"
+                        textSize = 10f
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(Color.rgb(8, 126, 70))
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
                 card.addView(TextView(this).apply {
                     val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault()).format(Date(item.blockedAt))
                     text = "${item.resourceType}  ·  ${stamp}"
                     textSize = 10f
-                    setTextColor(Color.rgb(142, 164, 190))
+                    setTextColor(textSecondary)
                 })
                 list.addView(card, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1642,18 +1657,24 @@ open class MainActivity : android.app.Activity() {
                     return
                 }
 
-                // Keep checking the tab that owns the playing media even after the user
-                // switches to another tab. Also inspect the current tab for new playback.
+                // Inspect both the previously playing tab and the current tab. The service
+                // continues to control whichever WebView currently owns audible media.
                 val candidates = listOfNotNull(mediaPlaybackTab, activeTab)
                     .distinct()
-                    .filter { it.url.startsWith("http") }
+                    .filter { it.url.startsWith("http") && it in tabs }
                     .take(2)
 
                 fun inspect(index: Int) {
-                    if (index >= candidates.size || isFinishing || isDestroyed) {
+                    if (isFinishing || isDestroyed) return
+                    if (index >= candidates.size) {
+                        if (mediaPlaybackTab == null && mediaServiceActive) {
+                            MediaPlaybackService.stop(this@MainActivity)
+                            mediaServiceActive = false
+                        }
                         mediaHandler.postDelayed(this, 900L)
                         return
                     }
+
                     val candidate = candidates[index]
                     candidate.webView.evaluateJavascript(
                         "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
@@ -1666,10 +1687,6 @@ open class MainActivity : android.app.Activity() {
                             mediaServiceActive = true
                         } else if (mediaPlaybackTab === candidate) {
                             mediaPlaybackTab = null
-                            if (candidates.size == 1 || index == candidates.lastIndex) {
-                                MediaPlaybackService.stop(this@MainActivity)
-                                mediaServiceActive = false
-                            }
                         }
                         inspect(index + 1)
                     }
@@ -1722,6 +1739,7 @@ open class MainActivity : android.app.Activity() {
         if (mediaServiceActive) MediaPlaybackService.stop(this)
         flushCookiesAsync()
         activeTab = null
+        mediaPlaybackTab = null
         if (privateMode) {
             tabs.forEach { tab ->
                 runCatching {
