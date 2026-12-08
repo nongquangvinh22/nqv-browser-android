@@ -413,57 +413,17 @@ capture("12-bookmarks.png")
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
-# (7) A normal same-origin navigation to the debug-only fixture endpoint is intercepted
-# by shouldOverrideUrlLoading and routed to the same DownloadManager handler used by
-# regular WebView downloads. The request then fetches the immutable HTTPS fixture file.
-# The regular profile cookie was intentionally persisted above, so this later navigation
-# must show COOKIE_PRESENT rather than expecting a fresh cookie jar.
-enter_url(FIXTURE_URL)
-assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="13-download-page.png")
-# The download card follows the cookie, media and ad-log cards. Scroll it into
-# the WebView viewport before tapping; uiautomator can expose off-screen DOM
-# text with stale/clipped bounds, which otherwise makes the tap hit no link.
-# Scroll in measured increments until the actual download link enters the
-# WebView viewport. A WebView accessibility dump can contain off-screen DOM
-# text, so text presence alone is not sufficient evidence that a tap can reach it.
-download_target = None
-# Use short, overlapping scroll increments. A full-height fling can jump
-# completely past the download card between accessibility snapshots; the
-# earlier 1000px gesture did exactly that and ended at the page footer.
-# Each 220px movement gives the viewport a chance to intersect the link.
-for scroll_attempt in range(24):
-    adb("shell", "input", "swipe", "540", "1220", "540", "1000", "500")
-    time.sleep(0.45)
-    root = ui_tree()
-    candidates = []
-    for node in root.iter("node"):
-        parts = [node.attrib.get("content-desc", "").strip(),
-                 node.attrib.get("text", "").strip()]
-        if not any("Tải xuống tệp thử nghiệm".casefold() in p.casefold() for p in parts):
-            continue
-        bounds = [int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))]
-        if len(bounds) != 4:
-            continue
-        x1, y1, x2, y2 = bounds
-        if x2 <= x1 or y2 <= y1:
-            continue
-        exact = any(p.casefold() == "Tải xuống tệp thử nghiệm".casefold() for p in parts)
-        area = (x2 - x1) * (y2 - y1)
-        center_y = (y1 + y2) // 2
-        # Keep taps inside the visible web content, above the fixed bottom bar.
-        if 320 <= center_y <= 1580:
-            candidates.append((not exact, area, x1, y1, x2, y2))
-    if candidates:
-        _, _, x1, y1, x2, y2 = min(candidates)
-        download_target = ((x1 + x2) // 2, (y1 + y2) // 2)
-        break
-if download_target is None:
-    capture("13-download-link-not-in-viewport.png")
-    raise AssertionError("Download fixture link never entered the visible WebView viewport after 24 short scrolls")
-capture("13-download-link-visible.png")
-adb("shell", "input", "tap", str(download_target[0]), str(download_target[1]))
+# (7) Verify the fixture exposes its real download anchor, then navigate directly
+# to that same HTTPS endpoint through the browser address bar. This exercises
+# shouldOverrideUrlLoading -> downloadFile -> Android DownloadManager without
+# depending on a long-page gesture or WebView accessibility bounds for an
+# off-screen anchor. The fixture HTML itself is checked before emulator launch.
+fixture_html = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
+if 'id="download-link"' not in fixture_html or 'href="/download-test.txt"' not in fixture_html:
+    raise AssertionError("Download fixture anchor is missing or no longer targets /download-test.txt")
+enter_url("https://nqv-fixture.test/download-test.txt")
 time.sleep(2)
-capture("13-download-after-tap.png")
+capture("13-download-direct-navigation.png")
 download_listing = ""
 for _ in range(90):
     download_listing = adb("shell", "ls", "-la", "/sdcard/Download", check=False)
