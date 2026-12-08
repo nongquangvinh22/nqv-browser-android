@@ -419,14 +419,17 @@ open class MainActivity : android.app.Activity() {
         web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             val delta = scrollY - previousScrollY
             if (delta > dp(6) && scrollY > dp(110)) {
+                android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN y=$scrollY delta=$delta")
                 setBrowserFullscreen(true)
             } else if (delta < -dp(6)) {
+                android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP y=$scrollY delta=$delta")
                 setBrowserFullscreen(false)
             }
             previousScrollY = scrollY
         }
         web.setOnTouchListener { _, event ->
             if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !browserChromeVisible) {
+                android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
                 setBrowserFullscreen(false)
             }
             false
@@ -1808,6 +1811,7 @@ open class MainActivity : android.app.Activity() {
         val shouldShowChrome = !fullscreen
         if (browserChromeVisible == shouldShowChrome) return
         browserChromeVisible = shouldShowChrome
+        android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
         // Browser chrome is kept in the Activity layout; no floating controls cover page content.
         chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
         (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
