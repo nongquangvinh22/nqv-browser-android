@@ -458,6 +458,14 @@ open class MainActivity : android.app.Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
+                if (request.isForMainFrame) {
+                    // Cover in-page main-frame links that bypass navigate().
+                    synchronized(tab) {
+                        tab.blockedCount = 0
+                        tab.blockedRequests.clear()
+                    }
+                    if (activeTab === tab) uiHandler.post { updateHeader() }
+                }
                 if (isDebugAcceptanceDownload(uri)) {
                     // The Android WebView does not invoke DownloadListener for every intercepted
                     // response. Route this debug-only QA link to the same DownloadManager handler
@@ -509,9 +517,9 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                // Keep the count: subresource callbacks can race onPageStarted.
+                // Per-navigation state is cleared before the main-frame request.
                 tab.url = url
-                tab.blockedCount = 0
-                synchronized(tab) { tab.blockedRequests.clear() }
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                 }
@@ -960,6 +968,13 @@ open class MainActivity : android.app.Activity() {
                 "attachment; filename=\"nqv-browser-download-test.txt\"", "text/plain")
             return
         }
+        // Reset page counters before WebView begins navigation. Subresource interception
+        // may race onPageStarted, so clearing state in that callback loses real blocks.
+        synchronized(tab) {
+            tab.blockedCount = 0
+            tab.blockedRequests.clear()
+        }
+        updateHeader()
         tab.webView.loadUrl(target)
     }
 
