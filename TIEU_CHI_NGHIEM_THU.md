@@ -63,7 +63,7 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 | ID | Tiêu chí bổ sung | Bằng chứng cần có |
 |---|---|---|
 | 15 | Cuộn trang dài không giật; thanh trình duyệt ẩn/hiện theo hướng cuộn mà không giành cử chỉ cuộn của trang | `21-scroll-smoothness.mp4` hoặc log frame/scroll và screenshot trước/sau |
-| 16 | Mini player YouTube: vuốt xuống từ video thu nhỏ; phát tiếp khi duyệt trang khác; vuốt lên/đóng khôi phục đúng | `22-youtube-miniplayer.png`, `22-youtube-miniplayer-log.txt` và video kiểm thử thực |
+| 16 | Mini player HTML5: video vào custom fullscreen của WebView; vuốt xuống thu nhỏ thành cửa sổ nổi, có điều khiển; vuốt lên/chạm mở lại, kéo di chuyển và đóng được. YouTube chỉ tương thích nếu player phát sự kiện custom fullscreen của WebView | `22-html5-video-fullscreen.png`, `22-html5-miniplayer.png`, `22-html5-miniplayer-expanded.png`, `22-youtube-miniplayer-log.txt` |
 | 17 | Lưới tab có thumbnail chụp từ WebView, favicon, tiêu đề, URL, tìm kiếm và nút đóng | `23-tab-thumbnails.png`, `23-tab-thumbnail-capture.txt` |
 | 18 | Menu đầy đủ: tab mới, tab ẩn danh, dấu trang, lịch sử, tải xuống, cài đặt, chia sẻ, tìm trong trang, desktop site, ghim trang chủ | `24-full-menu.png` và log từng action |
 | 19 | Không có tên/biểu trưng thương hiệu trình duyệt đối thủ trong UI, shortcut hoặc danh sách công cụ tìm kiếm | `25-brand-audit.txt` + quét source/assets |
