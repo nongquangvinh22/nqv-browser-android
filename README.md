@@ -77,7 +77,7 @@ NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị 
 - Điều chỉnh ngưỡng cử chỉ cuộn để giảm việc ẩn/hiện toolbar liên tục; tăng ưu tiên render phần WebView.
 - Menu bổ sung chia sẻ trang, tìm trong trang, yêu cầu phiên bản desktop và ghim lối tắt.
 - Loại bỏ shortcut và lựa chọn công cụ tìm kiếm mang thương hiệu trình duyệt khác.
-- Mini player HTML5 dùng trực tiếp custom fullscreen surface của WebView, thu nhỏ thành cửa sổ nổi kéo được; có nút phát/tạm dừng, mở lại và đóng. Khi video đã vào chế độ fullscreen của WebView, vuốt xuống thu nhỏ; vuốt lên trên cửa sổ nổi hoặc chạm nút Mở lại khôi phục fullscreen.
+- Mini player HTML5 dùng trực tiếp custom fullscreen surface của WebView, thu nhỏ thành cửa sổ nổi kéo được và giới hạn bề ngang tối đa 35%; vùng video giữ tỷ lệ 16:9, dải điều khiển riêng có Play/Pause, Mở lại và Đóng. Vuốt xuống thu nhỏ; vuốt lên từ vùng video hoặc chạm Mở lại để khôi phục fullscreen. YouTube helper DOM cũng hỗ trợ vuốt xuống/ vuốt lên, đồng thời kiểm tra geometry sau từng trạng thái.
 - YouTube có thể thay đổi hành vi player hoặc không phát sự kiện fullscreen; khi đó mini player chỉ hoạt động với video HTML5 phát qua chế độ fullscreen mà WebView cung cấp. Không tuyên bố hỗ trợ mọi luồng DRM hoặc player tùy biến.
 - Emulator có fixture video HTML5 cục bộ để xác minh callback `onShowCustomView` / `onHideCustomView`, cửa sổ nổi, kéo, nút điều khiển, vuốt xuống/ lên và đóng/mở lại. Fixture này xác minh luồng HTML5 chung; YouTube chỉ tương thích khi player phát sự kiện fullscreen mà WebView hỗ trợ.
 - Cuộn mượt, mini player, thumbnail tab, menu, rà soát thương hiệu và full màn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
