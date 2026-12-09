@@ -623,7 +623,12 @@ def enter_url(url):
     # omnibox value before submitting navigation.
     chunk_size = 24
     for offset in range(0, len(url), chunk_size):
-        adb("shell", "input", "text", url[offset:offset + chunk_size])
+        chunk = url[offset:offset + chunk_size]
+        # adb shell re-parses its remote command; escape shell control
+        # characters so query separators such as '&' reach Android's input
+        # command as literal URL bytes instead of backgrounding the shell.
+        shell_safe_chunk = chunk.replace("&", r"\\&")
+        adb("shell", "input", "text", shell_safe_chunk)
         time.sleep(0.12)
     typed_ui = ui_text()
     if url not in typed_ui:
