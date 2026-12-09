@@ -394,8 +394,9 @@ open class MainActivity : android.app.Activity() {
             !uri.host.equals("nqv-fixture.test", ignoreCase = true)
         ) return null
 
-        val assetPath = when (uri.path) {
-            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
+        val asset = when (uri.path) {
+            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html" to "text/html"
+            "/mini-player-test.mp4" -> "nqv-mini-player-test.mp4" to "video/mp4"
             else -> return WebResourceResponse(
                 "text/plain",
                 "UTF-8",
@@ -407,12 +408,12 @@ open class MainActivity : android.app.Activity() {
         }
         return runCatching {
             WebResourceResponse(
-                "text/html",
-                "UTF-8",
+                asset.second,
+                if (asset.second == "text/html") "UTF-8" else null,
                 200,
                 "OK",
                 mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"),
-                assets.open(assetPath)
+                assets.open(asset.first)
             )
         }.onFailure {
             android.util.Log.e("NQV-AcceptanceFixture", "Unable to open debug fixture asset", it)
