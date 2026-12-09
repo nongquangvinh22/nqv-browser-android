@@ -1936,12 +1936,12 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     mini_root_bounds = node_bounds(mini_root_node)
     mini_surface_bounds = node_bounds(mini_surface_node)
     wm_size_text = adb("shell", "wm", "size")
-    wm_size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", wm_size_text)
+    wm_size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_size_text)
     density_text = adb("shell", "wm", "density")
-    density_match = re.search(r"Physical density:\\s*(\\d+)", density_text)
+    density_match = re.search(r"Physical density:\s*(\d+)", density_text)
     native_density = int(density_match.group(1))/160.0 if density_match else 2.75
     native_geometry = re.search(
-        r"MINI_PLAYER_SHOWN width=(\\d+) height=(\\d+) videoHeight=(\\d+) screenWidth=(\\d+)",
+        r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
         helper_console_log
     )
     if (
