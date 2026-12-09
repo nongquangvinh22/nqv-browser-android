@@ -142,9 +142,9 @@ def collect_host_diagnostics():
         ("cgroup_memory_max", "/sys/fs/cgroup/memory.max"),
     ):
         try:
-            details.append(f"===== {label} =====\\n" + Path(path).read_text(encoding="utf-8"))
+            details.append(f"===== {label} =====\n" + Path(path).read_text(encoding="utf-8"))
         except Exception as error:
-            details.append(f"===== {label} unavailable =====\\n{error}")
+            details.append(f"===== {label} unavailable =====\n{error}")
     for command in (
         ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
         ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
@@ -153,9 +153,9 @@ def collect_host_diagnostics():
         try:
             result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, timeout=15)
-            details.append("===== " + " ".join(command) + " =====\\n" + result.stdout)
+            details.append("===== " + " ".join(command) + " =====\n" + result.stdout)
         except Exception as error:
-            details.append("===== host command unavailable =====\\n" + str(error))
+            details.append("===== host command unavailable =====\n" + str(error))
     # Crash database and emulator log files are the best evidence when the
     # QEMU process exits without an Android-side kernel panic.
     crash_root = Path("/tmp/android-runner")
@@ -167,11 +167,11 @@ def collect_host_diagnostics():
         ):
             try:
                 details.append(
-                    f"===== file {candidate} ({candidate.stat().st_size} bytes) =====\\n" +
+                    f"===== file {candidate} ({candidate.stat().st_size} bytes) =====\n" +
                     candidate.read_bytes()[:16000].decode("utf-8", errors="replace")
                 )
             except Exception as error:
-                details.append(f"===== file {candidate} unavailable =====\\n{error}")
+                details.append(f"===== file {candidate} unavailable =====\n{error}")
             if candidate.suffix.lower() == ".db":
                 try:
                     import sqlite3
@@ -179,16 +179,16 @@ def collect_host_diagnostics():
                     tables = [row[0] for row in connection.execute(
                         "SELECT name FROM sqlite_master WHERE type='table'"
                     )]
-                    details.append(f"===== sqlite tables {candidate} =====\\n{tables}")
+                    details.append(f"===== sqlite tables {candidate} =====\n{tables}")
                     for table in tables[:8]:
                         safe_table = table.replace('"', '""')
                         rows = list(connection.execute(f'SELECT * FROM "{safe_table}" LIMIT 20'))
-                        details.append(f"===== sqlite {table} =====\\n{rows}")
+                        details.append(f"===== sqlite {table} =====\n{rows}")
                     connection.close()
                 except Exception as error:
-                    details.append(f"===== sqlite read failed {candidate} =====\\n{error}")
+                    details.append(f"===== sqlite read failed {candidate} =====\n{error}")
     (out / "adb-host-recovery-diagnostics.txt").write_text(
-        "\\n\\n".join(details), encoding="utf-8"
+        "\n\n".join(details), encoding="utf-8"
     )
 
 def wait_for_device():
@@ -232,7 +232,7 @@ def wait_for_device():
     collect_host_diagnostics()
     raise RuntimeError(
         f"Android emulator {ADB_DEVICE} did not reconnect after 4 attempts; "
-        f"last_state={last_state!r}; adb devices:\\n{devices}"
+        f"last_state={last_state!r}; adb devices:\n{devices}"
     )
 
 def adb_bytes(*args, timeout=30):
@@ -861,7 +861,7 @@ for _ in range(12):
     time.sleep(0.35)
 if audio_play_point is None:
     (out / "04-audio-button-not-visible.txt").write_text(
-        audio_ui_before_tap + "\\n" + audio_xml_before_tap, encoding="utf-8"
+        audio_ui_before_tap + "\n" + audio_xml_before_tap, encoding="utf-8"
     )
     capture("04-audio-button-not-visible.png")
     raise AssertionError(
@@ -869,7 +869,7 @@ if audio_play_point is None:
         audio_ui_before_tap[-1800:]
     )
 (out / "04-audio-button-visible.txt").write_text(
-    "Audio button visible at " + repr(audio_play_point) + "\\n" + audio_ui_before_tap,
+    "Audio button visible at " + repr(audio_play_point) + "\n" + audio_ui_before_tap,
     encoding="utf-8"
 )
 capture("04-audio-before-tap.png")
@@ -954,7 +954,7 @@ for _ in range(12):
     time.sleep(0.35)
 if ad_probe_point is None:
     (out / "10-ad-probe-target-not-visible.txt").write_text(
-        ad_probe_ui + "\\n" + ad_probe_xml, encoding="utf-8"
+        ad_probe_ui + "\n" + ad_probe_xml, encoding="utf-8"
     )
     capture("10-ad-probe-target-not-visible.png")
     raise AssertionError(
@@ -962,7 +962,7 @@ if ad_probe_point is None:
         ad_probe_ui[-1800:]
     )
 (out / "10-ad-probe-target-visible.txt").write_text(
-    "Ad probe visible at " + repr(ad_probe_point) + "\\n" + ad_probe_ui,
+    "Ad probe visible at " + repr(ad_probe_point) + "\n" + ad_probe_ui,
     encoding="utf-8"
 )
 capture("10-ad-probe-before-tap.png")
@@ -1416,7 +1416,7 @@ gpu_renderer_info = {
     "ro.hardware.vulkan": adb("shell", "getprop", "ro.hardware.vulkan", check=False).strip(),
 }
 (out / "21-gpu-renderer-info.txt").write_text(
-    "\\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\\n",
+    "\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\n",
     encoding="utf-8"
 )
 (out / "21-scroll-smoothness-log.txt").write_text(smooth_log, encoding="utf-8")
@@ -1442,14 +1442,14 @@ for _ in range(12):
     time.sleep(0.35)
 if mini_play_point is None:
     (out / "22-html5-fixture-button-not-visible.txt").write_text(
-        mini_play_ui + "\\n" + mini_play_xml, encoding="utf-8"
+        mini_play_ui + "\n" + mini_play_xml, encoding="utf-8"
     )
     raise AssertionError(
         "HTML5 mini-player button was not found inside the visible viewport. UI=" +
         mini_play_ui[-1800:]
     )
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "Mini-player button visible at " + repr(mini_play_point) + "\\n" + mini_play_ui,
+    "Mini-player button visible at " + repr(mini_play_point) + "\n" + mini_play_ui,
     encoding="utf-8"
 )
 adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
@@ -1717,7 +1717,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-fixture-layout-failed.png")
         raise AssertionError("Dedicated helper route still exposes long-page content: " + helper_layout_text[-1800:])
     (out / "23-youtube-helper-fixture-layout.txt").write_text(
-        "PASS: isolated single-player route; long-page fixture is hidden.\\n" + helper_layout_text,
+        "PASS: isolated single-player route; long-page fixture is hidden.\n" + helper_layout_text,
         encoding="utf-8"
     )
 
@@ -1730,7 +1730,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             break
         time.sleep(0.35)
     if helper_play_point is None:
-        (out / "23-youtube-helper-play-button-not-visible.txt").write_text(helper_ui + "\\n" + helper_xml, encoding="utf-8")
+        (out / "23-youtube-helper-play-button-not-visible.txt").write_text(helper_ui + "\n" + helper_xml, encoding="utf-8")
         capture("23-youtube-helper-play-button-not-visible.png")
         raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
     adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
@@ -1755,21 +1755,21 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             break
         time.sleep(0.35)
     if helper_player_point is None:
-        (out / "23-youtube-helper-player-not-visible.txt").write_text(helper_player_ui + "\\n" + helper_player_xml, encoding="utf-8")
+        (out / "23-youtube-helper-player-not-visible.txt").write_text(helper_player_ui + "\n" + helper_player_xml, encoding="utf-8")
         capture("23-youtube-helper-player-not-visible.png")
         raise AssertionError("Visible player container is not in the viewport: " + helper_player_ui[-1500:])
 
     helper_root = ET.fromstring(helper_player_xml)
     helper_node = next((node for node in helper_root.iter("node")
         if "youtube helper player fixture" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
-    helper_bounds = [int(v) for v in re.findall(r"-?\\d+", helper_node.attrib.get("bounds", ""))] if helper_node is not None else []
+    helper_bounds = [int(v) for v in re.findall(r"-?\d+", helper_node.attrib.get("bounds", ""))] if helper_node is not None else []
     if len(helper_bounds) != 4 or helper_bounds[2] <= helper_bounds[0] or helper_bounds[3] <= helper_bounds[1]:
         capture("23-youtube-helper-player-invalid-bounds.png")
         raise AssertionError("Player container has invalid visible bounds: " + (helper_node.attrib.get("bounds", "missing") if helper_node else "node missing"))
     helper_player_point = ((helper_bounds[0] + helper_bounds[2]) // 2, (helper_bounds[1] + helper_bounds[3]) // 2)
     (out / "23-youtube-helper-fixture-gesture-surface.txt").write_text(
-        "Gesture surface: visible YouTube helper player container\\nBounds: " + repr(helper_bounds) +
-        "\\nSwipe origin (screen px): " + repr(helper_player_point) + "\\n" + helper_player_ui,
+        "Gesture surface: visible YouTube helper player container\nBounds: " + repr(helper_bounds) +
+        "\nSwipe origin (screen px): " + repr(helper_player_point) + "\n" + helper_player_ui,
         encoding="utf-8"
     )
 
