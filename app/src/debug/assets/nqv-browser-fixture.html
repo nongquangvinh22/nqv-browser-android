@@ -99,13 +99,20 @@ footer{padding:22px;text-align:center;color:#65746b}
    }
  },250);
  const miniVideo=document.getElementById('mini-video');
- document.getElementById('mini-play').addEventListener('click',async()=>{
+ document.getElementById('mini-play').addEventListener('click',()=>{
    try{
      miniVideo.muted=true;
-     await miniVideo.play();
+     // Preserve the browser's transient user activation: invoke play and the
+     // fullscreen request synchronously in the click handler, never after await.
+     const playRequest=miniVideo.play();
+     let fullscreenRequest=null;
      if(typeof miniVideo.webkitEnterFullscreen==='function') miniVideo.webkitEnterFullscreen();
-     else if(miniVideo.requestFullscreen) await miniVideo.requestFullscreen();
+     else if(miniVideo.requestFullscreen) fullscreenRequest=miniVideo.requestFullscreen();
      else document.title='MINI_FULLSCREEN_UNSUPPORTED · '+titleSuffix;
+     if(playRequest && typeof playRequest.catch==='function')
+       playRequest.catch(e=>{document.title='MINI_PLAY_ERROR · '+String(e.message||e)+' · '+titleSuffix;});
+     if(fullscreenRequest && typeof fullscreenRequest.catch==='function')
+       fullscreenRequest.catch(e=>{document.title='MINI_FULLSCREEN_ERROR · '+String(e.message||e)+' · '+titleSuffix;});
    }catch(e){document.title='MINI_FULLSCREEN_ERROR · '+String(e.message||e)+' · '+titleSuffix;}
  });
  const audio=document.getElementById('audio');
