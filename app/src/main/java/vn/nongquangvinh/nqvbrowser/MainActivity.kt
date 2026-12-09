@@ -895,8 +895,18 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
-        val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        val pageUri = Uri.parse(pageUrl)
+        val host = pageUri.host.orEmpty().lowercase(Locale.ROOT)
         if (!host.endsWith("youtube.com")) return
+
+        val debugBuild =
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val syntheticAdTest = debugBuild && pageUri.getQueryParameter("nqv_adblock_test") == "1"
+        val youtubeSkipEnabled = prefs.getBoolean("youtube_ad_skip_enabled", true)
+        android.util.Log.i(
+            "NQV-YOUTUBE-AD-TEST",
+            "ASSISTANT_ENTERED host=$host debug=$debugBuild enabled=$youtubeSkipEnabled test=$syntheticAdTest url=$pageUrl"
+        )
 
         // YouTube inline-to-mini behavior is implemented in the page itself.
         // Its player does not consistently enter Android WebChromeClient's
@@ -1033,11 +1043,17 @@ open class MainActivity : android.app.Activity() {
         """.trimIndent()
         web.evaluateJavascript(miniPlayerScript, null)
 
-        if (!prefs.getBoolean("youtube_ad_skip_enabled", true)) {
+        if (!youtubeSkipEnabled) {
             web.evaluateJavascript(
                 "(function(){window.__nqvYoutubeAdAssistantEnabled=false;})()",
                 null
             )
+            if (syntheticAdTest) {
+                android.util.Log.w(
+                    "NQV-YOUTUBE-AD-TEST",
+                    "SYNTHETIC_AD_WATCHDOG=SKIPPED reason=youtube_ad_skip_enabled_false"
+                )
+            }
             return
         }
 
@@ -1132,9 +1148,11 @@ open class MainActivity : android.app.Activity() {
         // A deterministic test-only hook is activated solely by this explicit URL query.
         // It simulates YouTube's ad DOM so CI can verify the real watchdog without relying
         // on Google serving an actual ad to an unauthenticated emulator.
-        val debugBuild =
-            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (debugBuild && Uri.parse(pageUrl).getQueryParameter("nqv_adblock_test") == "1") {
+        if (syntheticAdTest) {
+            android.util.Log.i(
+                "NQV-YOUTUBE-AD-TEST",
+                "SYNTHETIC_AD_WATCHDOG_SCHEDULED url=$pageUrl"
+            )
             val syntheticAd = """
                 (function(){
                   try {
@@ -1187,7 +1205,10 @@ open class MainActivity : android.app.Activity() {
                     web.evaluateJavascript(
                         "window.__nqvYoutubeAdTestResult === true ? 'PASS' : 'FAIL'"
                     ) { result ->
-                        android.util.Log.i("NQV-YOUTUBE-AD-TEST", "SYNTHETIC_AD_WATCHDOG=$result")
+                        android.util.Log.i(
+                            "NQV-YOUTUBE-AD-TEST",
+                            "SYNTHETIC_AD_WATCHDOG=$result url=$pageUrl"
+                        )
                     }
                 }
             }, 1500L)
