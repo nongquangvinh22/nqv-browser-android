@@ -564,8 +564,31 @@ open class MainActivity : android.app.Activity() {
                     injectNativeCosmeticRules(view, url)
                     injectCosmeticRules(view)
                 }
-                // YouTube's in-page skip helper is independent from general network blocking.
-                if (!isInternalStart(url)) injectYouTubeAdAssistant(view, url)
+                // YouTube's in-page helper is independent from general network blocking.
+                // The debug-only acceptance route installs the exact same helper script
+                // on a local HTML5 player fixture when YouTube itself redirects the
+                // emulator to Google's anti-bot interstitial before page JavaScript runs.
+                // This branch is never present in release builds or normal browsing.
+                if (!isInternalStart(url)) {
+                    val finishedUri = Uri.parse(url)
+                    val debugBuild =
+                        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    val youtubeHelperFixture = debugBuild &&
+                        finishedUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+                        finishedUri.getQueryParameter("nqv_youtube_helper_test") == "1"
+                    if (youtubeHelperFixture) {
+                        android.util.Log.i(
+                            "NQV-AcceptanceFixture",
+                            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true"
+                        )
+                        injectYouTubeAdAssistant(
+                            view,
+                            "https://www.youtube.com/watch?v=nqv-acceptance-helper-fixture"
+                        )
+                    } else {
+                        injectYouTubeAdAssistant(view, url)
+                    }
+                }
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
                 flushCookiesAsync()
                 if (activeTab === tab) {
