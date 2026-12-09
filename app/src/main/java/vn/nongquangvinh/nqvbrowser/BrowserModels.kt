@@ -10,6 +10,9 @@ internal data class BrowserTab(
     var url: String = "https://start.nqv.local/",
     var title: String = "Tab mới",
     var thumbnail: Bitmap? = null,
+    // Thumbnails are captured lazily only when a tab is left or the tab grid opens.
+    // This prevents repeated full-WebView draws during page load/scroll.
+    var thumbnailDirty: Boolean = true,
     var blockedCount: Int = 0,
     val blockedRequests: MutableList<BlockedRequest> = mutableListOf()
 )
