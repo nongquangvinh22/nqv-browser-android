@@ -133,6 +133,32 @@ def _adb_raw(args, timeout=15):
         text=True, timeout=timeout
     )
 
+def collect_host_diagnostics():
+    details = []
+    for label, path in (
+        ("proc_meminfo", "/proc/meminfo"),
+        ("cgroup_memory_events", "/sys/fs/cgroup/memory.events"),
+        ("cgroup_memory_current", "/sys/fs/cgroup/memory.current"),
+        ("cgroup_memory_max", "/sys/fs/cgroup/memory.max"),
+    ):
+        try:
+            details.append(f"===== {label} =====\\n" + Path(path).read_text(encoding="utf-8"))
+        except Exception as error:
+            details.append(f"===== {label} unavailable =====\\n{error}")
+    for command in (
+        ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
+        ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
+    ):
+        try:
+            result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=15)
+            details.append("===== " + " ".join(command) + " =====\\n" + result.stdout)
+        except Exception as error:
+            details.append("===== host command unavailable =====\\n" + str(error))
+    (out / "adb-host-recovery-diagnostics.txt").write_text(
+        "\\n\\n".join(details), encoding="utf-8"
+    )
+
 def wait_for_device():
     # ADB's transport can flap while the Android guest itself remains booted.
     # Reconnect the existing emulator; never launch a second emulator instance.
@@ -171,6 +197,7 @@ def wait_for_device():
     devices = subprocess.run(["adb", "devices", "-l"], check=False,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, timeout=10).stdout
+    collect_host_diagnostics()
     raise RuntimeError(
         f"Android emulator {ADB_DEVICE} did not reconnect after 4 attempts; "
         f"last_state={last_state!r}; adb devices:\\n{devices}"
