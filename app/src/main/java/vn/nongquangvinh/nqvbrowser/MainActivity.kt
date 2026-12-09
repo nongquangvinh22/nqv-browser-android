@@ -22,6 +22,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.widget.Button
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
@@ -72,6 +75,11 @@ open class MainActivity : android.app.Activity() {
     private var mediaServiceActive = false
     private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
+    private var fullscreenCustomView: View? = null
+    private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenHost: FrameLayout? = null
+    private var miniPlayer: FrameLayout? = null
+    private var miniPlayerIsPlaying = true
 
     private lateinit var root: LinearLayout
     private lateinit var webContainer: FrameLayout
@@ -562,6 +570,14 @@ open class MainActivity : android.app.Activity() {
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                showVideoFullscreen(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                closeVideoFullscreen()
+            }
+
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 if (activeTab === tab) {
                     progressBar.progress = newProgress
@@ -580,6 +596,228 @@ open class MainActivity : android.app.Activity() {
         web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             downloadFile(url, userAgent, contentDisposition, mimeType)
         }
+    }
+
+    /**
+     * Hosts WebChromeClient's actual HTML5 fullscreen surface. A downward swipe
+     * detaches it from the fullscreen host and reattaches the same live surface
+     * inside a draggable in-app mini-player; the WebView decoder is never recreated.
+     */
+    private fun showVideoFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+        if (fullscreenCustomView != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        val host = window.decorView as? FrameLayout ?: run {
+            callback.onCustomViewHidden()
+            return
+        }
+        fullscreenCustomView = view
+        fullscreenCustomViewCallback = callback
+        fullscreenHost = host
+        setBrowserFullscreen(true)
+
+        val fullscreen = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            isClickable = true
+            addView(view, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        val downStart = floatArrayOf(Float.NaN, Float.NaN)
+        fullscreen.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downStart[0] = event.rawX
+                    downStart[1] = event.rawY
+                    false
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dy = event.rawY - downStart[1]
+                    val dx = kotlin.math.abs(event.rawX - downStart[0])
+                    if (!downStart[1].isNaN() && dy > dp(76) && dy > dx * 1.25f) {
+                        minimizeVideoFullscreen()
+                        true
+                    } else false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    downStart[0] = Float.NaN
+                    downStart[1] = Float.NaN
+                    false
+                }
+                else -> false
+            }
+        }
+        host.addView(fullscreen, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        fullscreen.tag = "nqv_video_fullscreen_host"
+        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_SHOWN")
+    }
+
+    private fun minimizeVideoFullscreen() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost ?: return
+        val fullscreen = view.parent as? ViewGroup ?: return
+        fullscreen.removeView(view)
+        host.removeView(fullscreen)
+        val mini = buildMiniPlayer(view)
+        miniPlayer = mini
+        val width = (resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(dp(220))
+        val height = (width * 9f / 16f).toInt() + dp(44)
+        val params = FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(96)
+            marginEnd = dp(12)
+        }
+        host.addView(mini, params)
+        mini.bringToFront()
+        mini.setOnTouchListener(makeMiniPlayerDragListener(mini))
+        setBrowserFullscreen(false)
+        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_SHOWN width=$width height=$height")
+    }
+
+    private fun buildMiniPlayer(videoSurface: View): FrameLayout {
+        val mini = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            elevation = dp(12).toFloat()
+            clipToOutline = true
+            background = roundedBackground(Color.BLACK, Color.rgb(40, 50, 44), 14)
+        }
+        val surface = FrameLayout(this)
+        surface.addView(videoSurface, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        mini.addView(surface, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), 0, dp(6), 0)
+            setBackgroundColor(0xCC111111.toInt())
+        }
+        val playPause = Button(this).apply {
+            text = "Ⅱ"
+            textSize = 15f
+            minWidth = dp(42)
+            minimumHeight = dp(38)
+            setOnClickListener { toggleMiniPlayerPlayback(this) }
+            contentDescription = "Tạm dừng hoặc tiếp tục video"
+        }
+        val expand = Button(this).apply {
+            text = "Mở lại"
+            textSize = 11f
+            setOnClickListener { expandMiniPlayer() }
+        }
+        val close = Button(this).apply {
+            text = "×"
+            textSize = 18f
+            minWidth = dp(38)
+            setOnClickListener { closeVideoFullscreen() }
+            contentDescription = "Đóng trình phát thu nhỏ"
+        }
+        controls.addView(playPause)
+        controls.addView(expand, LinearLayout.LayoutParams(0, dp(40), 1f))
+        controls.addView(close)
+        mini.addView(controls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM
+        ))
+        mini.setOnClickListener { expandMiniPlayer() }
+        return mini
+    }
+
+    private fun makeMiniPlayerDragListener(target: View): View.OnTouchListener {
+        var startX = 0f
+        var startY = 0f
+        var originX = 0
+        var originY = 0
+        var moved = false
+        return View.OnTouchListener { _, event ->
+            val params = target.layoutParams as? FrameLayout.LayoutParams ?: return@OnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX
+                    startY = event.rawY
+                    originX = params.leftMargin
+                    originY = params.topMargin
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - startX).toInt()
+                    val dy = (event.rawY - startY).toInt()
+                    if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(6)) moved = true
+                    val parent = target.parent as? View ?: return@OnTouchListener true
+                    params.gravity = Gravity.TOP or Gravity.START
+                    params.leftMargin = (originX + dx).coerceIn(0, (parent.width - target.width).coerceAtLeast(0))
+                    params.topMargin = (originY + dy).coerceIn(0, (parent.height - target.height).coerceAtLeast(0))
+                    target.layoutParams = params
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) expandMiniPlayer()
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun toggleMiniPlayerPlayback(button: Button) {
+        val web = activeTab?.webView ?: return
+        val script = "(function(){var v=document.querySelector('video');if(!v)return 'NO_VIDEO';" +
+            "if(v.paused){v.play();return 'PLAY';}v.pause();return 'PAUSE';})()"
+        web.evaluateJavascript(script) { result ->
+            miniPlayerIsPlaying = result?.contains("PAUSE") != true
+            button.text = if (miniPlayerIsPlaying) "Ⅱ" else "▶"
+            val action = if (miniPlayerIsPlaying) MediaPlaybackService.ACTION_PLAY else MediaPlaybackService.ACTION_PAUSE
+            runCatching { startService(Intent(this, MediaPlaybackService::class.java).setAction(action)) }
+        }
+    }
+
+    private fun expandMiniPlayer() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost ?: return
+        val mini = miniPlayer ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        host.removeView(mini)
+        miniPlayer = null
+        val fullscreen = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(view, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        host.addView(fullscreen, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        setBrowserFullscreen(true)
+        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_EXPANDED")
+    }
+
+    private fun closeVideoFullscreen() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost
+        (view.parent as? ViewGroup)?.removeView(view)
+        miniPlayer?.let { host?.removeView(it) }
+        host?.let { container ->
+            container.findViewWithTag<View>("nqv_video_fullscreen_host")?.let(container::removeView)
+        }
+        miniPlayer = null
+        fullscreenCustomView = null
+        fullscreenHost = null
+        val callback = fullscreenCustomViewCallback
+        fullscreenCustomViewCallback = null
+        callback?.onCustomViewHidden()
+        setBrowserFullscreen(false)
+        activeTab?.let { startMediaMonitor(it) }
+        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
     }
 
     private fun guessResourceType(request: WebResourceRequest): AdBlockEngine.ResourceType {
