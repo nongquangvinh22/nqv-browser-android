@@ -828,7 +828,33 @@ tap("Xong")
 enter_url(COOKIE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
 capture("08-cookie-first-load.png")
-audio_play_point = scroll_until_visible("Bắt đầu thử phát nền", max_swipes=8)
+# The fixture video and audio cards can consume native swipe gestures, and
+# WebView accessibility bounds after touch-scroll may be offset from screen
+# coordinates. Use the same deterministic in-page scrollIntoView route as the
+# ad probe, then validate the visible node and tap its current screen bounds.
+tap("Đi tới phát nền")
+audio_play_point = None
+audio_ui_before_tap = ""
+audio_xml_before_tap = ""
+for _ in range(12):
+    audio_play_point, audio_ui_before_tap, audio_xml_before_tap = locate_visible("Bắt đầu thử phát nền")
+    if audio_play_point is not None:
+        break
+    time.sleep(0.35)
+if audio_play_point is None:
+    (out / "04-audio-button-not-visible.txt").write_text(
+        audio_ui_before_tap + "\\n" + audio_xml_before_tap, encoding="utf-8"
+    )
+    capture("04-audio-button-not-visible.png")
+    raise AssertionError(
+        "Fixture scrollIntoView did not expose the background-audio button. UI=" +
+        audio_ui_before_tap[-1800:]
+    )
+(out / "04-audio-button-visible.txt").write_text(
+    "Audio button visible at " + repr(audio_play_point) + "\\n" + audio_ui_before_tap,
+    encoding="utf-8"
+)
+capture("04-audio-before-tap.png")
 print("[acceptance] tap visible audio play button at " + repr(audio_play_point), flush=True)
 adb("shell", "input", "tap", str(audio_play_point[0]), str(audio_play_point[1]))
 time.sleep(2)
