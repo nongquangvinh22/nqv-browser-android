@@ -424,7 +424,11 @@ def locate_visible(needle):
         haystack = " ".join(part for part in parts if part)
         if needle.casefold() not in haystack.casefold():
             continue
-        if node.attrib.get("visible-to-user", "false").lower() != "true":
+        # Some Android WebView accessibility providers omit this optional
+        # attribute entirely. In that case the element's non-zero on-screen
+        # bounds are the visibility proof; explicit false is still rejected.
+        visible_flag = node.attrib.get("visible-to-user")
+        if visible_flag is not None and visible_flag.lower() != "true":
             continue
         bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
         if len(bounds) != 4:
