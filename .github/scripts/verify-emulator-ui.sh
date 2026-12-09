@@ -688,8 +688,10 @@ dismiss_dialog()
 # the page, so the old gesture never generated a WebView scroll callback.
 enter_url(FIXTURE_URL)
 adb("logcat", "-c")
-adb("shell", "input", "swipe", "540", "1450", "540", "520", "700")
-time.sleep(2)
+# Use a slow deliberate gesture and avoid waiting through inertial scroll;
+# the immediate tap below must occur while the toolbar is still hidden.
+adb("shell", "input", "swipe", "540", "1450", "540", "700", "1100")
+time.sleep(0.15)
 fullscreen_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "14-fullscreen-scroll-log.txt").write_text(fullscreen_log, encoding="utf-8")
 if "SCROLL_DOWN" not in fullscreen_log or "CHROME_HIDDEN" not in fullscreen_log:
@@ -704,7 +706,7 @@ capture("14-fullscreen-hidden.png")
 # the screenshot is the visual acceptance evidence while CHROME_HIDDEN is the
 # runtime transition assertion. Do not fail solely on stale hidden descendants.
 adb("shell", "input", "tap", "540", "1000")
-time.sleep(1)
+time.sleep(0.25)
 restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
 if "TOUCH_REVEAL" not in restored_log or "CHROME_SHOWN" not in restored_log:
