@@ -53,7 +53,7 @@ def require_text(needle, attempts=8):
 def capture(name):
     target = out / name
     with target.open("wb") as stream:
-        subprocess.run(["adb", "exec-out", "screencap", "-p"], check=True, stdout=stream)
+        subprocess.run(["adb", "exec-out", "screencap", "-p"], check=True, stdout=stream, timeout=30)
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
 
@@ -65,9 +65,10 @@ def dismiss_dialog():
         time.sleep(0.7)
 
 def adb(*args, check=True):
+    print("[acceptance][adb] " + " ".join(args[:4]), flush=True)
     return subprocess.run(
         ["adb", *args], check=check, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True
+        stderr=subprocess.STDOUT, text=True, timeout=45
     ).stdout
 
 def ui_tree():
@@ -107,6 +108,7 @@ def locate(needle, attempts=8):
     raise RuntimeError("UI element not found: " + needle)
 
 def tap(needle, attempts=8):
+    print("[acceptance][tap] " + needle, flush=True)
     x, y = locate(needle, attempts)
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
@@ -887,6 +889,7 @@ tap("Xong")
 # (15) Repeated scrolls: capture transition logs and before/after screenshots.
 enter_url(FIXTURE_URL)
 adb("logcat", "-c")
+adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", "reset", check=False)
 capture("21-scroll-smoothness-before.png")
 for _ in range(4):
     adb("shell", "input", "swipe", "540", "1450", "540", "650", "450")
@@ -896,7 +899,11 @@ for _ in range(4):
 smooth_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 if "SCROLL_DOWN" not in smooth_log or "SCROLL_UP" not in smooth_log:
     raise AssertionError("Repeated scroll fixture did not produce both scroll directions")
+frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
 (out / "21-scroll-smoothness-log.txt").write_text(smooth_log, encoding="utf-8")
+(out / "21-scroll-frame-stats.txt").write_text(frame_stats, encoding="utf-8")
+if "Total frames rendered" not in frame_stats:
+    raise AssertionError("Android gfxinfo did not report frame statistics for scroll test")
 capture("21-scroll-smoothness-after.png")
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
@@ -981,9 +988,23 @@ if hits:
     encoding="utf-8"
 )
 
-# (19) Capture the fullscreen chrome state after the real video fixture.
-(out / "26-browser-chrome-hidden.png").write_bytes((out / "14-fullscreen-hidden.png").read_bytes())
-(out / "27-browser-chrome-restored.png").write_bytes((out / "15-fullscreen-restored.png").read_bytes())
+# (19) Capture fresh fullscreen chrome states on the 1.3.1 build; never reuse 1.3.0 screenshots.
+enter_url(FIXTURE_URL)
+adb("shell", "input", "swipe", "540", "1450", "540", "650", "500")
+time.sleep(1)
+hidden_chrome_text = ui_text()
+if "Menu" in hidden_chrome_text:
+    capture("26-browser-chrome-hidden-failed.png")
+    raise AssertionError("Browser toolbar remained visible after downward page scroll")
+capture("26-browser-chrome-hidden.png")
+adb("shell", "input", "swipe", "540", "650", "540", "1450", "500")
+time.sleep(1)
+restored_chrome_text = ui_text()
+if "Menu" not in restored_chrome_text:
+    capture("27-browser-chrome-restored-failed.png")
+    raise AssertionError("Browser toolbar did not return after upward page scroll")
+capture("27-browser-chrome-restored.png")
+# This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
 # About/version and copyright are checked last, after the browser feature tests.
@@ -1016,7 +1037,7 @@ subprocess.run(["adb", "exec-out", "screencap", "-p"],
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
 13 Version: 07-about-version.png
 14 Copyright: 01-start-page.png, 07-about-version.png
-15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt
+15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5 mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
 18 Full menu: 24-full-menu.png, 24-full-menu-actions.txt
