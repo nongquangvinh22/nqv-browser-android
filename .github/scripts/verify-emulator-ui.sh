@@ -991,7 +991,7 @@ for _ in range(12):
         break
     time.sleep(0.35)
 if ad_probe_point is None:
-    (out / "10-ad-probe-target-after-toolbar.txt").write_text(ad_probe_ui + "\\n" + ad_probe_xml, encoding="utf-8")
+    (out / "10-ad-probe-target-after-toolbar.txt").write_text(ad_probe_ui + "\n" + ad_probe_xml, encoding="utf-8")
     capture("10-ad-probe-target-after-toolbar-failed.png")
     raise AssertionError("Ad-probe button moved out of view after browser toolbar reveal: " + ad_probe_ui[-1800:])
 
@@ -1549,13 +1549,13 @@ native_surface_node = next((node for node in native_mini_root.iter("node")
     if "NQV Browser native mini player video surface".casefold() in
        (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
 def parse_node_bounds(node):
-    return [int(value) for value in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))] if node else []
+    return [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))] if node else []
 native_root_bounds = parse_node_bounds(native_root_node)
 native_surface_bounds = parse_node_bounds(native_surface_node)
 native_wm = adb("shell", "wm", "size")
-native_wm_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", native_wm)
+native_wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", native_wm)
 native_geometry = re.search(
-    r"MINI_PLAYER_SHOWN width=(\\d+) height=(\\d+) videoHeight=(\\d+) screenWidth=(\\d+)",
+    r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
     mini_log
 )
 if not native_geometry or not native_wm_match or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
@@ -1598,7 +1598,7 @@ mini_state = adb("shell", "dumpsys", "window", "windows", check=False)
 if "nqv_video_fullscreen_host" not in mini_state and "NQV Browser" not in ui_text():
     raise AssertionError("Mini player host/window was not retained")
 native_density_text = adb("shell", "wm", "density")
-native_density_match = re.search(r"Physical density:\\s*(\\d+)", native_density_text)
+native_density_match = re.search(r"Physical density:\s*(\d+)", native_density_text)
 native_density = int(native_density_match.group(1))/160.0 if native_density_match else 2.75
 native_swipe_distance = max(120, int(native_surface_height * 0.65), int(40 * native_density))
 native_swipe_start_x = (sx1+sx2)//2
@@ -2012,10 +2012,10 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             "Upward swipe did not restore the player. Expected the instrumented gesture end " +
             "and restore markers; log=" + helper_console_log[-4000:]
         )
-    gesture_end = re.search(r"NQV_YT_MINI_GESTURE_END active=true dx=(-?\\d+) dy=(-?\\d+)", helper_console_log)
+    gesture_end = re.search(r"NQV_YT_MINI_GESTURE_END active=true dx=(-?\d+) dy=(-?\d+)", helper_console_log)
     restored_geometry = re.search(
-        r"NQV_YT_MINI_RESTORED rect=(-?\\d+),(-?\\d+),(\\d+),(\\d+) " +
-        r"viewport=(\\d+),(\\d+) position=([a-z-]+) aspect=([\\d.]+)",
+        r"NQV_YT_MINI_RESTORED rect=(-?\d+),(-?\d+),(\d+),(\d+) " +
+        r"viewport=(\d+),(\d+) position=([a-z-]+) aspect=([\d.]+)",
         helper_console_log
     )
     if not gesture_end or int(gesture_end.group(2)) > -28:
@@ -2040,7 +2040,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
         "Upward gesture CSS delta=" + gesture_end.group(2) +
         "; restored geometry=" + repr((restored_left,restored_top,restored_width,restored_height)) +
-        "\\n" + helper_console_log, encoding="utf-8"
+        "\n" + helper_console_log, encoding="utf-8"
     )
     capture("23-youtube-helper-fixture-restored.png")
     (out / "23-youtube-playback-status.txt").write_text(
