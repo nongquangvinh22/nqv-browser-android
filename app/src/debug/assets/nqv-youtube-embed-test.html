@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>NQV YouTube Embed Acceptance</title>
+<style>
+html,body{margin:0;width:100%;min-height:100%;background:#111;color:#fff;font:14px system-ui,sans-serif}
+body{display:flex;flex-direction:column;gap:10px;padding:12px;box-sizing:border-box}
+#status{padding:8px 10px;border-radius:8px;background:#222;color:#d7eadf;min-height:20px}
+#player-shell{position:relative;width:100%;aspect-ratio:16/9;background:#000;overflow:hidden}
+#nqv-youtube-frame{position:absolute;inset:0;width:100%;height:100%;border:0}
+#fullscreen-test{align-self:flex-start;padding:10px 16px;border:0;border-radius:10px;background:#087c4b;color:#fff;font-weight:600}
+small{color:#aaa}
+</style>
+</head>
+<body>
+<div id="status">Đang tải YouTube player...</div>
+<div id="player-shell">
+  <iframe
+    id="nqv-youtube-frame"
+    title="YouTube acceptance video"
+    src="https://www.youtube.com/embed/aqz-KE-bpKQ?enablejsapi=1&amp;autoplay=1&amp;mute=1&amp;playsinline=1&amp;origin=https%3A%2F%2Fnqv-fixture.test"
+    referrerpolicy="strict-origin-when-cross-origin"
+    allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+    allowfullscreen>
+  </iframe>
+</div>
+<button id="fullscreen-test" type="button">Mở toàn màn hình video</button>
+<small>Trang kiểm thử nhúng YouTube trong ngữ cảnh HTTPS hợp lệ; không thay thế player bằng video giả lập.</small>
+<script>
+(function(){
+  const status=document.getElementById('status');
+  const frame=document.getElementById('nqv-youtube-frame');
+  let player=null;
+  function marker(name,detail){
+    status.textContent=name+(detail?' · '+detail:'');
+    document.title=name+' · NQV YouTube Embed Acceptance';
+    console.log(name+(detail?' '+detail:''));
+  }
+  function onYouTubeIframeAPIReady(){
+    try{
+      player=new YT.Player(frame,{
+        events:{
+          onReady:function(event){
+            marker('NQV_YT_EMBED_READY');
+            try{event.target.mute();event.target.playVideo();}catch(e){console.error('NQV_YT_AUTOPLAY_ERROR '+String(e&&e.message||e));}
+          },
+          onStateChange:function(event){
+            if(event.data===1) marker('NQV_YT_VIDEO_PLAYING');
+            else if(event.data===2) marker('NQV_YT_VIDEO_PAUSED');
+            else if(event.data===0) marker('NQV_YT_VIDEO_ENDED');
+          },
+          onError:function(event){marker('NQV_YT_EMBED_ERROR','code='+event.data);}
+        }
+      });
+    }catch(e){marker('NQV_YT_API_ERROR',String(e&&e.message||e));}
+  }
+  window.onYouTubeIframeAPIReady=onYouTubeIframeAPIReady;
+  const api=document.createElement('script');
+  api.src='https://www.youtube.com/iframe_api';
+  api.onerror=function(){marker('NQV_YT_API_LOAD_ERROR');};
+  document.head.appendChild(api);
+  document.getElementById('fullscreen-test').addEventListener('click',function(){
+    if(!player){marker('NQV_YT_PLAYER_NOT_READY');return;}
+    try{
+      player.mute();
+      player.playVideo();
+      const iframe=player.getIframe();
+      if(iframe.requestFullscreen) {
+        const request=iframe.requestFullscreen();
+        if(request&&request.catch) request.catch(function(e){console.error('NQV_YT_FULLSCREEN_ERROR '+String(e&&e.message||e));});
+      } else if(iframe.webkitRequestFullscreen) {
+        iframe.webkitRequestFullscreen();
+      }
+      marker('NQV_YT_FULLSCREEN_REQUESTED');
+    }catch(e){marker('NQV_YT_FULLSCREEN_ERROR',String(e&&e.message||e));}
+  });
+})();
+</script>
+</body>
+</html>
