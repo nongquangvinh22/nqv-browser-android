@@ -692,8 +692,8 @@ open class MainActivity : android.app.Activity() {
                     MotionEvent.ACTION_DOWN -> {
                         downX = event.rawX
                         downY = event.rawY
-                        originX = params?.leftMargin ?: 0
-                        originY = params?.topMargin ?: dp(96)
+                        originX = mini.left
+                        originY = mini.top
                         dragged = false
                     }
                     MotionEvent.ACTION_MOVE -> {
@@ -769,8 +769,11 @@ open class MainActivity : android.app.Activity() {
         web.evaluateJavascript(script) { result ->
             miniPlayerIsPlaying = result?.contains("PAUSE") != true
             button.text = if (miniPlayerIsPlaying) "Ⅱ" else "▶"
-            val action = if (miniPlayerIsPlaying) MediaPlaybackService.ACTION_PLAY else MediaPlaybackService.ACTION_PAUSE
-            runCatching { startService(Intent(this, MediaPlaybackService::class.java).setAction(action)) }
+            MediaPlaybackService.setActiveWebView(web)
+            if (mediaServiceActive) {
+                val action = if (miniPlayerIsPlaying) MediaPlaybackService.ACTION_PLAY else MediaPlaybackService.ACTION_PAUSE
+                runCatching { startService(Intent(this, MediaPlaybackService::class.java).setAction(action)) }
+            }
         }
     }
 
