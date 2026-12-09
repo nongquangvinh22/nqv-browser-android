@@ -238,7 +238,22 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     )
 
 def enter_url(url):
-    x, y = locate("Thanh địa chỉ và tìm kiếm")
+    # Fullscreen chrome intentionally hides the address bar while the page is
+    # scrolled. Before URL entry, restore it with an upward WebView gesture and
+    # a page tap; then locate the accessible omnibox again. Never type into a
+    # guessed coordinate or silently skip the address-bar assertion.
+    try:
+        x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=2)
+    except RuntimeError:
+        print("[acceptance] address bar hidden; restoring browser chrome", flush=True)
+        adb("shell", "input", "swipe", "540", "650", "540", "1450", "550")
+        time.sleep(0.8)
+        try:
+            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
+        except RuntimeError:
+            adb("shell", "input", "tap", "540", "1000")
+            time.sleep(0.8)
+            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
     adb("shell", "input", "tap", str(x), str(y))
     adb("shell", "input", "text", url)
     adb("shell", "input", "keyevent", "66")
