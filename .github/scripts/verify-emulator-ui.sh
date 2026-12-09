@@ -902,6 +902,9 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
+for _ in range(3):
+    adb("shell", "input", "swipe", "540", "1450", "540", "650", "500")
+    time.sleep(0.5)
 tap("Bắt đầu mini player HTML5", attempts=15)
 mini_log = ""
 for _ in range(20):
