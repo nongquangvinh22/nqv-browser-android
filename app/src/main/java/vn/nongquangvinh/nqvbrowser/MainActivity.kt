@@ -617,37 +617,29 @@ open class MainActivity : android.app.Activity() {
         fullscreenHost = host
         setBrowserFullscreen(true)
 
-        val fullscreen = FrameLayout(this).apply {
+        val fullscreen = object : FrameLayout(this) {
+            private var downX = Float.NaN
+            private var downY = Float.NaN
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    downX = event.rawX
+                    downY = event.rawY
+                } else if (event.actionMasked == MotionEvent.ACTION_UP && !downY.isNaN()) {
+                    val dy = event.rawY - downY
+                    val dx = kotlin.math.abs(event.rawX - downX)
+                    if (dy > dp(76) && dy > dx * 1.25f) {
+                        minimizeVideoFullscreen()
+                        return true
+                    }
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
             setBackgroundColor(Color.BLACK)
-            isClickable = true
             addView(view, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ))
-        }
-        val downStart = floatArrayOf(Float.NaN, Float.NaN)
-        fullscreen.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downStart[0] = event.rawX
-                    downStart[1] = event.rawY
-                    false
-                }
-                MotionEvent.ACTION_UP -> {
-                    val dy = event.rawY - downStart[1]
-                    val dx = kotlin.math.abs(event.rawX - downStart[0])
-                    if (!downStart[1].isNaN() && dy > dp(76) && dy > dx * 1.25f) {
-                        minimizeVideoFullscreen()
-                        true
-                    } else false
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    downStart[0] = Float.NaN
-                    downStart[1] = Float.NaN
-                    false
-                }
-                else -> false
-            }
         }
         host.addView(fullscreen, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -673,7 +665,7 @@ open class MainActivity : android.app.Activity() {
         }
         host.addView(mini, params)
         mini.bringToFront()
-        mini.setOnTouchListener(makeMiniPlayerDragListener(mini))
+        mini.findViewWithTag<View>("nqv_mini_video_surface")?.setOnTouchListener(makeMiniPlayerDragListener(mini))
         setBrowserFullscreen(false)
         android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_SHOWN width=$width height=$height")
     }
@@ -685,7 +677,7 @@ open class MainActivity : android.app.Activity() {
             clipToOutline = true
             background = roundedBackground(Color.BLACK, Color.rgb(40, 50, 44), 14)
         }
-        val surface = FrameLayout(this)
+        val surface = FrameLayout(this).apply { tag = "nqv_mini_video_surface" }
         surface.addView(videoSurface, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -726,7 +718,6 @@ open class MainActivity : android.app.Activity() {
         mini.addView(controls, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM
         ))
-        mini.setOnClickListener { expandMiniPlayer() }
         return mini
     }
 
@@ -787,6 +778,7 @@ open class MainActivity : android.app.Activity() {
         host.removeView(mini)
         miniPlayer = null
         val fullscreen = FrameLayout(this).apply {
+            tag = "nqv_video_fullscreen_host"
             setBackgroundColor(Color.BLACK)
             addView(view, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
