@@ -135,6 +135,20 @@ def open_tabs_grid():
     adb("shell", "input", "tap", "740", "2165")
     time.sleep(1.3)
 
+def scroll_until_visible(needle, max_swipes=10):
+    # Scroll the WebView in measured increments until the requested HTML/native
+    # control has real accessibility bounds. Never fall back to a guessed tap.
+    for attempt in range(max_swipes + 1):
+        try:
+            locate(needle, attempts=1)
+            return
+        except RuntimeError:
+            if attempt == max_swipes:
+                break
+            adb("shell", "input", "swipe", "540", "1500", "540", "850", "450")
+            time.sleep(0.5)
+    raise RuntimeError("Could not scroll control into view: " + needle)
+
 def dismiss_system_anr(max_attempts=8):
     """Recover a wedged emulator HOME process without dismissing app/test failures."""
     def anr_visible():
@@ -453,10 +467,8 @@ tap("Xong")
 enter_url(COOKIE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
 capture("08-cookie-first-load.png")
-try:
-    tap("Bắt đầu thử phát nền", attempts=3)
-except RuntimeError:
-    adb("shell", "input", "tap", "540", "1120")
+scroll_until_visible("Bắt đầu thử phát nền", max_swipes=8)
+tap("Bắt đầu thử phát nền", attempts=3)
 time.sleep(2)
 audio_ui = ui_text()
 if "ĐANG PHÁT" not in audio_ui:
@@ -962,20 +974,16 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
-# The mini-player fixture button is visibly rendered by WebView but Android
-# UIAutomator omits HTML button nodes from its accessibility bounds on this API.
-# Scroll the fixture to the mini-player section, capture the viewport, then tap
-# the stable centered button position on the 1080x2400 emulator. The actual
-# WebChromeClient callback assertion below remains mandatory.
-# Mini-player section is intentionally the first card after the page header,
-# so its visible button is near the top of the viewport. Do not blindly scroll
-# to the bottom: that previously moved past the video and tapped unrelated text.
+# The mini-player trigger is the first button in the first fixture card.
+# UIAutomator omits HTML button bounds on this WebView, so capture the actual
+# screen and tap its measured center (1080x2400; button center y≈1070).
+# No blind scroll: the section is intentionally at the top of the page.
 capture("22-html5-fixture-before-tap.png")
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "Mini-player is the first fixture card; button visibility is proven by screenshot.\n" +
+    "Mini-player button is the first HTML control below the fixture header; screenshot is the visual proof.\n" +
     ui_text(), encoding="utf-8"
 )
-adb("shell", "input", "tap", "540", "900")
+adb("shell", "input", "tap", "540", "1070")
 time.sleep(1)
 
 mini_log = ""
