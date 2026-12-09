@@ -4,6 +4,62 @@ mkdir -p screenshots
 FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture"
 COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
 DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
+
+# Keep the emulator serial explicit and recover ADB before every shell-level
+# operation. The emulator runner occasionally leaves transport state as
+# "offline" for several seconds while the guest is still booted.
+ADB_DEVICE="${ANDROID_SERIAL:-emulator-5554}"
+export ANDROID_SERIAL="$ADB_DEVICE"
+ADB_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/platform-tools/adb"
+adb_recover() {
+  "$ADB_BIN" start-server >/dev/null 2>&1 || true
+  for attempt in 1 2 3 4; do
+    local state
+    state=$("$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    if [[ "$state" == "device" ]]; then return 0; fi
+    echo "[adb-recovery] $ADB_DEVICE state='$state' attempt=$attempt/4" >&2
+    "$ADB_BIN" reconnect offline >/dev/null 2>&1 || true
+    "$ADB_BIN" reconnect device >/dev/null 2>&1 || true
+    timeout 15s "$ADB_BIN" -s "$ADB_DEVICE" wait-for-device >/dev/null 2>&1 || true
+    state=$("$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    if [[ "$state" == "device" ]]; then
+      echo "[adb-recovery] $ADB_DEVICE is online" >&2
+      return 0
+    fi
+    if [[ "$attempt" -eq 2 ]]; then
+      "$ADB_BIN" kill-server >/dev/null 2>&1 || true
+      "$ADB_BIN" start-server >/dev/null 2>&1 || true
+    fi
+    sleep 2
+  done
+  "$ADB_BIN" devices -l >&2 || true
+  echo "[adb-recovery] unable to restore $ADB_DEVICE" >&2
+  return 1
+}
+adb() {
+  local attempt output status
+  for attempt in 1 2 3; do
+    adb_recover || return 1
+    if output=$("$ADB_BIN" -s "$ADB_DEVICE" "$@" 2>&1); then
+      [[ -n "$output" ]] && printf '%s\\n' "$output"
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\\n' "$output" >&2
+    case "$output" in
+      *"device offline"*|*"not found"*|*"error: closed"*|*"Connection refused"*|*"no devices/emulators found"*)
+        echo "[adb-recovery] retrying failed command ($attempt/3): $*" >&2
+        sleep 2
+        ;;
+      *)
+        return "$status"
+        ;;
+    esac
+  done
+  return "$status"
+}
+adb_recover
 test -s app/src/debug/assets/nqv-browser-fixture.html
 grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
 curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
@@ -25,6 +81,7 @@ sleep 7
 adb exec-out screencap -p > screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
+import os
 import re
 import subprocess
 import time
@@ -34,6 +91,62 @@ from pathlib import Path
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
+ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
+ADB_TRANSIENT_ERRORS = (
+    "device offline", "device not found", "not found", "error: closed",
+    "connection refused", "no devices/emulators found", "failed to read response",
+    "cannot connect to daemon", "more than one device/emulator"
+)
+
+def _adb_raw(args, timeout=15):
+    return subprocess.run(
+        ["adb", "-s", ADB_DEVICE, *args], check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=timeout
+    )
+
+def wait_for_device():
+    # ADB's transport can flap while the Android guest itself remains booted.
+    # Reconnect the existing emulator; never launch a second emulator instance.
+    subprocess.run(["adb", "start-server"], check=False, stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, text=True, timeout=10)
+    last_state = ""
+    for attempt in range(1, 5):
+        try:
+            state = _adb_raw(["get-state"]).stdout.strip()
+        except subprocess.TimeoutExpired:
+            state = "get-state timed out"
+        if state == "device":
+            return
+        last_state = state
+        print(f"[acceptance][adb-recovery] {ADB_DEVICE} state={state!r} attempt={attempt}/4", flush=True)
+        subprocess.run(["adb", "reconnect", "offline"], check=False,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        subprocess.run(["adb", "reconnect", "device"], check=False,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        try:
+            _adb_raw(["wait-for-device"], timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            if _adb_raw(["get-state"]).stdout.strip() == "device":
+                print(f"[acceptance][adb-recovery] {ADB_DEVICE} reconnected", flush=True)
+                return
+        except subprocess.TimeoutExpired:
+            pass
+        if attempt == 2:
+            subprocess.run(["adb", "kill-server"], check=False,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+            subprocess.run(["adb", "start-server"], check=False,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        time.sleep(2)
+    devices = subprocess.run(["adb", "devices", "-l"], check=False,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=10).stdout
+    raise RuntimeError(
+        f"Android emulator {ADB_DEVICE} did not reconnect after 4 attempts; "
+        f"last_state={last_state!r}; adb devices:\\n{devices}"
+    )
 
 def ui_text(root=None):
     root = root if root is not None else ui_tree()
@@ -66,10 +179,45 @@ def dismiss_dialog():
 
 def adb(*args, check=True):
     print("[acceptance][adb] " + " ".join(args[:4]), flush=True)
-    return subprocess.run(
-        ["adb", *args], check=check, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, timeout=45
-    ).stdout
+    last_output = ""
+    last_error = None
+    for attempt in range(1, 4):
+        wait_for_device()
+        try:
+            result = _adb_raw(list(args), timeout=45)
+            last_output = result.stdout
+            if result.returncode == 0:
+                return last_output
+            is_transport_error = any(marker in last_output.lower()
+                                     for marker in ADB_TRANSIENT_ERRORS)
+            if not is_transport_error:
+                if check:
+                    raise subprocess.CalledProcessError(
+                        result.returncode, ["adb", "-s", ADB_DEVICE, *args],
+                        output=last_output
+                    )
+                return last_output
+            last_error = RuntimeError(last_output.strip())
+        except subprocess.TimeoutExpired as error:
+            last_error = error
+            last_output = str(error)
+        except subprocess.CalledProcessError:
+            raise
+        print(
+            f"[acceptance][adb-recovery] command retry {attempt}/3 after "
+            f"transport failure: {' '.join(args[:5])} · {last_output[-350:]}",
+            flush=True
+        )
+        # Re-establish transport then retry the same bounded operation. UI taps
+        # are retried only when ADB reports transport failure, never on app errors.
+        if attempt < 3:
+            time.sleep(2)
+    if check:
+        raise RuntimeError(
+            f"ADB command failed after 3 transport retries: {' '.join(args)}; "
+            f"last_error={last_error}; output={last_output[-1200:]}"
+        )
+    return last_output
 
 def ui_tree():
     # Emulator API 37 occasionally drops one uiautomator shell invocation while
