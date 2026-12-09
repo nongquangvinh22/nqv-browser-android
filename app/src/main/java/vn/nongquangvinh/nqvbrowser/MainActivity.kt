@@ -941,6 +941,7 @@ open class MainActivity : android.app.Activity() {
                 function restore(){
                   if (!player) return;
                   player.classList.remove('nqv-mini-player');
+                  player.style.translate = '0px 0px';
                   if (closeButton) closeButton.remove();
                   closeButton = null;
                   window.__nqvYoutubeMiniPlayerActive = false;
@@ -973,10 +974,16 @@ open class MainActivity : android.app.Activity() {
                 }
                 function bind(){
                   var candidate = findPlayer();
-                  if (!candidate || candidate.__nqvMiniBound) return;
-                  candidate.__nqvMiniBound = true;
+                  if (!candidate) return;
                   player = candidate;
                   video = candidate.querySelector('video');
+                  if (video && !video.__nqvMiniEventsBound) {
+                    video.__nqvMiniEventsBound = true;
+                    video.addEventListener('playing',function(){console.log('NQV_YT_VIDEO_PLAYING');});
+                    video.addEventListener('pause',function(){console.log('NQV_YT_VIDEO_PAUSED');});
+                  }
+                  if (candidate.__nqvMiniBound) return;
+                  candidate.__nqvMiniBound = true;
                   candidate.addEventListener('touchstart',function(e){
                     if (!e.touches || !e.touches.length) return;
                     startX = lastX = e.touches[0].clientX;
