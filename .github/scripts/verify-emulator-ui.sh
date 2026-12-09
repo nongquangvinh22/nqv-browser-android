@@ -979,16 +979,30 @@ adb("shell", "input", "tap", "540", "900")
 time.sleep(1)
 
 mini_log = ""
-for _ in range(20):
+for _ in range(30):
     mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
     if "HTML5_FULLSCREEN_SHOWN" in mini_log:
         break
     time.sleep(0.5)
+(out / "22-html5-miniplayer-initial-log.txt").write_text(mini_log, encoding="utf-8")
+capture("22-html5-after-user-tap.png")
+if "NQV_MINI_PLAY_CLICK" not in mini_log:
+    raise AssertionError(
+        "HTML5 fixture button did not receive the user tap; expected NQV_MINI_PLAY_CLICK. Log=" +
+        mini_log[-3000:]
+    )
+if "NQV_MINI_VIDEO_PLAYING" not in mini_log:
+    raise AssertionError(
+        "HTML5 video did not start after the user tap; check media asset/readiness. Log=" +
+        mini_log[-3000:]
+    )
 if "HTML5_FULLSCREEN_SHOWN" not in mini_log:
-    capture("22-html5-miniplayer-failed.png")
     failure_ui = ui_text()
     (out / "22-html5-miniplayer-failure-ui.txt").write_text(failure_ui, encoding="utf-8")
-    raise AssertionError("HTML5 video did not enter WebChromeClient fullscreen; log=" + mini_log[-2500:] + "; UI=" + failure_ui[-1800:])
+    raise AssertionError(
+        "Video playback started, but Android WebChromeClient.onShowCustomView was not invoked. " +
+        "Fullscreen promise diagnostics=" + mini_log[-3000:] + "; UI=" + failure_ui[-1800:]
+    )
 capture("22-html5-video-fullscreen.png")
 adb("shell", "input", "swipe", "540", "700", "540", "1250", "500")
 time.sleep(1)
