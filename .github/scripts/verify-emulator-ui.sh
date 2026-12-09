@@ -1375,16 +1375,31 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
-# The mini-player trigger is the first button in the first fixture card.
-# UIAutomator omits HTML button bounds on this WebView, so capture the actual
-# screen and tap its measured center (1080x2400; button center y≈1070).
-# No blind scroll: the section is intentionally at the top of the page.
+# Query the current accessibility tree for the actual visible button and
+# tap its current center. Its position changes when the fixture header/scroll
+# state changes; a hard-coded coordinate previously landed above the button.
 capture("22-html5-fixture-before-tap.png")
+mini_play_point = None
+mini_play_ui = ""
+mini_play_xml = ""
+for _ in range(12):
+    mini_play_point, mini_play_ui, mini_play_xml = locate_visible("Bắt đầu mini player HTML5")
+    if mini_play_point is not None:
+        break
+    time.sleep(0.35)
+if mini_play_point is None:
+    (out / "22-html5-fixture-button-not-visible.txt").write_text(
+        mini_play_ui + "\\n" + mini_play_xml, encoding="utf-8"
+    )
+    raise AssertionError(
+        "HTML5 mini-player button was not found inside the visible viewport. UI=" +
+        mini_play_ui[-1800:]
+    )
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "Mini-player button is the first HTML control below the fixture header; screenshot is the visual proof.\n" +
-    ui_text(), encoding="utf-8"
+    "Mini-player button visible at " + repr(mini_play_point) + "\\n" + mini_play_ui,
+    encoding="utf-8"
 )
-adb("shell", "input", "tap", "540", "1070")
+adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
 time.sleep(1)
 
 mini_log = ""
