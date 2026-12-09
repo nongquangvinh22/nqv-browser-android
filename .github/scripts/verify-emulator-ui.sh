@@ -945,15 +945,15 @@ enter_url(FIXTURE_URL)
 # Scroll the fixture to the mini-player section, capture the viewport, then tap
 # the stable centered button position on the 1080x2400 emulator. The actual
 # WebChromeClient callback assertion below remains mandatory.
-for _ in range(10):
-    adb("shell", "input", "swipe", "540", "1450", "540", "850", "450")
-    time.sleep(0.35)
+# Mini-player section is intentionally the first card after the page header,
+# so its visible button is near the top of the viewport. Do not blindly scroll
+# to the bottom: that previously moved past the video and tapped unrelated text.
 capture("22-html5-fixture-before-tap.png")
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "HTML5 button is reached by scrolling; Android UIAutomator omits its bounds.\n" +
+    "Mini-player is the first fixture card; button visibility is proven by screenshot.\n" +
     ui_text(), encoding="utf-8"
 )
-adb("shell", "input", "tap", "540", "1975")
+adb("shell", "input", "tap", "540", "900")
 time.sleep(1)
 
 mini_log = ""
