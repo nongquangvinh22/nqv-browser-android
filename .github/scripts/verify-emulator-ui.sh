@@ -627,7 +627,7 @@ def enter_url(url):
         # adb shell re-parses its remote command; escape shell control
         # characters so query separators such as '&' reach Android's input
         # command as literal URL bytes instead of backgrounding the shell.
-        shell_safe_chunk = chunk.replace("&", r"\\&")
+        shell_safe_chunk = chunk.replace("&", r"\&")
         adb("shell", "input", "text", shell_safe_chunk)
         time.sleep(0.12)
     typed_ui = ui_text()
