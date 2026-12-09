@@ -432,22 +432,40 @@ open class MainActivity : android.app.Activity() {
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
-        var previousScrollY = 0
-        web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            val delta = scrollY - previousScrollY
-            if (delta > dp(18) && scrollY > dp(140)) {
-                android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN y=$scrollY delta=$delta")
-                setBrowserFullscreen(true)
-            } else if (delta < -dp(18)) {
-                android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP y=$scrollY delta=$delta")
-                setBrowserFullscreen(false)
-            }
-            previousScrollY = scrollY
-        }
+        // Use the user touch direction once per completed gesture. Changing the
+        // toolbar changes WebView height and therefore scrollY; a scrollY listener
+        // can mistake that layout shift for a reverse scroll and flap the bars.
+        var gestureStartY = 0f
         web.setOnTouchListener { _, event ->
-            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !browserChromeVisible) {
-                android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
-                setBrowserFullscreen(false)
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    gestureStartY = event.rawY
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val fingerDeltaY = event.rawY - gestureStartY
+                    val scrollY = web.scrollY
+                    val threshold = dp(28).toFloat()
+                    when {
+                        kotlin.math.abs(fingerDeltaY) <= threshold && !browserChromeVisible -> {
+                            android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
+                            setBrowserFullscreen(false)
+                        }
+                        fingerDeltaY < -threshold && scrollY > dp(110) && browserChromeVisible -> {
+                            android.util.Log.d(
+                                "NQV-BrowserChrome",
+                                "SCROLL_DOWN y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
+                            )
+                            setBrowserFullscreen(true)
+                        }
+                        fingerDeltaY > threshold && !browserChromeVisible -> {
+                            android.util.Log.d(
+                                "NQV-BrowserChrome",
+                                "SCROLL_UP y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
+                            )
+                            setBrowserFullscreen(false)
+                        }
+                    }
+                }
             }
             false
         }
