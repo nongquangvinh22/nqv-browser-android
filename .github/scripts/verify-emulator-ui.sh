@@ -1197,7 +1197,7 @@ dismiss_dialog()
 # builds; it does not claim a real ad was served by Google to this emulator.
 tap("Trang chủ")
 adb("logcat", "-c")
-enter_url("https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1&playsinline=1")
+enter_url("https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1")
 capture("06-youtube-watchdog-page.png")
 result = ""
 for _ in range(60):
