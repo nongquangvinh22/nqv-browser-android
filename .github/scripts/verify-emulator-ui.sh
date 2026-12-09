@@ -977,7 +977,7 @@ adb("shell", "input", "tap", str(reveal_x), str(reveal_y))
 time.sleep(0.5)
 chrome_baseline_ui = ui_text()
 (out / "10-ad-probe-toolbar-baseline.txt").write_text(chrome_baseline_ui, encoding="utf-8")
-if not re.search(r"Đã chặn\\s+0\\s+QC", chrome_baseline_ui):
+if not re.search(r"Đã chặn\s+0\s+QC", chrome_baseline_ui):
     capture("10-ad-probe-toolbar-not-restored.png")
     chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
     raise AssertionError("Browser toolbar did not reveal a zero counter before the probe: " + chrome_baseline_ui[-1800:] + " CHROME_LOG " + chrome_log[-2500:])
