@@ -1,11 +1,11 @@
-# NQV Browser 1.3.0
+# NQV Browser 1.3.1
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **1.3.0** · versionCode **5** |
+| Phiên bản | **1.3.1** · versionCode **6** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
@@ -26,7 +26,7 @@ Thanh trình duyệt tự ẩn khi người dùng cuộn xuống trong trang và
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
 - **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback` có thông báo điều khiển Play/Pause và Stop.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **1.3.0** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **1.3.1** và **© Nông Quang Vinh**.
 
 ## Engine chặn quảng cáo đầy đủ
 
@@ -71,6 +71,17 @@ Danh sách lọc được tải từ publisher, không đóng gói nội dung da
 
 NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị request engine đã chặn, không phải số quảng cáo người dùng nhìn thấy.
 
+## Nâng cấp 1.3.1
+
+- Lưới tab bổ sung ảnh xem trước được chụp trực tiếp từ WebView; giữ tiêu đề, favicon, URL và tìm kiếm.
+- Thanh công cụ đổi trạng thái theo hướng ngón tay ở cuối cử chỉ; không dùng biến động `scrollY` do viewport resize để suy ra người dùng cuộn ngược, tránh ẩn/hiện toolbar liên tục.
+- Menu bổ sung chia sẻ trang, tìm trong trang, yêu cầu phiên bản desktop và ghim lối tắt.
+- Loại bỏ shortcut và lựa chọn công cụ tìm kiếm mang thương hiệu trình duyệt khác.
+- Mini player HTML5 dùng custom fullscreen surface của WebView, thu nhỏ thành cửa sổ nổi kéo được, tối đa 35% bề ngang; video giữ 16:9, controls có Play/Pause, Mở lại và Đóng. Vuốt xuống thu nhỏ; vuốt lên hoặc chạm Mở lại khôi phục. Với player tương thích, YouTube helper yêu cầu fullscreen trên chính video đang phát và chuyển custom surface qua `WebChromeClient` vào cửa sổ nổi native; fixture CI kiểm tra cả bounds fullscreen sau khôi phục. Không đảm bảo mọi bản YouTube/player đều cung cấp callback này.
+- YouTube có thể thay đổi hành vi player hoặc không phát sự kiện fullscreen; khi đó mini player chỉ hoạt động với video HTML5 phát qua chế độ fullscreen mà WebView cung cấp. Không tuyên bố hỗ trợ mọi luồng DRM hoặc player tùy biến.
+- Emulator có fixture video HTML5 cục bộ để xác minh callback `onShowCustomView` / `onHideCustomView`, cửa sổ nổi, kéo, nút điều khiển, vuốt xuống/ lên và đóng/mở lại. Fixture này xác minh luồng HTML5 chung; YouTube chỉ tương thích khi player phát sự kiện fullscreen mà WebView hỗ trợ.
+- Cuộn mượt, mini player, thumbnail tab, menu, rà soát thương hiệu và full màn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
+
 ## Build từ mã nguồn
 
 Yêu cầu:
@@ -92,7 +103,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 1.3.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra 14 nhóm tiêu chí, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 1.3.1 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra 14 nhóm tiêu chí, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 

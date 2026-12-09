@@ -15,9 +15,32 @@ button,a.action{display:inline-flex;align-items:center;justify-content:center;mi
 .status{font-weight:700;color:#087848;overflow-wrap:anywhere}
 .row{padding:12px 0;border-bottom:1px solid #edf1ee;line-height:1.45}
 footer{padding:22px;text-align:center;color:#65746b}
+body.helper-test-mode{min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:stretch;gap:12px;padding:16px;background:#eef3ef}
+body.helper-test-mode>header,body.helper-test-mode>main,body.helper-test-mode>footer{display:none!important}
+body.helper-test-mode #youtube-helper-card{display:block!important;width:min(760px,100%);margin:0 auto;padding:18px;box-shadow:0 8px 28px rgba(28,55,38,.12)}
+body.helper-test-mode #youtube-helper-card #mini-play,body.helper-test-mode #youtube-helper-card>p{display:none!important}
+body.helper-test-mode #youtube-helper-player{display:block!important;width:100%!important;height:auto!important;min-height:0!important;aspect-ratio:16/9!important;margin:0 auto;touch-action:pan-y}
+body.helper-test-mode #youtube-helper-player video{display:block!important;width:100%!important;height:100%!important;min-height:0!important;object-fit:contain!important}
+body.helper-test-mode #youtube-helper-play{display:inline-flex;min-height:52px;margin-top:12px}
+body.helper-test-mode #youtube-helper-state{display:block;min-height:24px;margin-top:8px}
 </style></head>
 <body>
-<header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p></header>
+<header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p>
+<button id="jump-to-audio" type="button">Đi tới phát nền</button>
+<button id="jump-to-ad-probe" type="button">Đi tới kiểm tra chặn quảng cáo</button>
+<button id="jump-to-youtube-helper" type="button">Đi tới helper video</button>
+</header>
+<section id="youtube-helper-card" class="card">
+<h2>Trình phát thử nghiệm mini player</h2>
+<button id="mini-play" type="button">Bắt đầu mini player HTML5</button>
+<div id="youtube-helper-player" class="html5-video-player" role="group" aria-label="YouTube helper player fixture" style="position:relative;width:100%;background:#101820;border-radius:12px;overflow:hidden">
+<video id="mini-video" src="/mini-player-test.mp4" controls playsinline muted loop preload="auto" width="100%" style="display:block;background:#101820;border-radius:12px;min-height:160px"></video>
+</div>
+<button id="youtube-helper-play" type="button">Phát video cho kiểm tra helper</button>
+<div id="youtube-helper-state" class="status">Helper fixture đang chờ</div>
+<p>Video mẫu cục bộ dùng riêng để kiểm tra helper thu nhỏ kiểu YouTube khi YouTube thật bị chặn bởi trang xác minh nhà cung cấp.</p>
+<p>Video này không được xem là bằng chứng phát YouTube thật.</p>
+</section>
 <main>
 <section class="card">
 <h2>Cookie profile</h2>
@@ -36,7 +59,7 @@ footer{padding:22px;text-align:center;color:#65746b}
 <p>Trang sẽ phát sinh request thử tới một domain quảng cáo; bộ đếm chặn phải tăng và nhật ký cần ghi domain, URL, loại tài nguyên cùng thời điểm.</p>
 <button id="ad-probe-button" type="button">Kiểm tra chặn quảng cáo</button>
 <img id="ad-probe" width="1" height="1" alt="">
-<div id="ad-state" class="status">Đã gửi request fixture</div>
+<div id="ad-state" class="status">Chưa gửi request thử</div>
 <div class="row">
   <span id="cosmetic-target" class="nqv-acceptance-cosmetic-test">COSMETIC_TARGET_VISIBLE</span>
   <span id="cosmetic-status" class="status">COSMETIC_CHECKING</span>
@@ -56,6 +79,23 @@ footer{padding:22px;text-align:center;color:#65746b}
 <footer>Fixture chỉ dùng cho kiểm thử tự động — © Nông Quang Vinh</footer>
 <script>
 (function(){
+ const helperTestMode = new URLSearchParams(location.search).get('nqv_youtube_helper_test') === '1';
+ if(helperTestMode) document.body.classList.add('helper-test-mode');
+ const jumpToAudio=document.getElementById('jump-to-audio');
+ if(jumpToAudio) jumpToAudio.addEventListener('click',()=>{
+   const target=document.getElementById('play');
+   if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
+ });
+ const jumpToAdProbe=document.getElementById('jump-to-ad-probe');
+ if(jumpToAdProbe) jumpToAdProbe.addEventListener('click',()=>{
+   const target=document.getElementById('ad-probe-button');
+   if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
+ });
+ const jumpToYoutubeHelper=document.getElementById('jump-to-youtube-helper');
+ if(jumpToYoutubeHelper) jumpToYoutubeHelper.addEventListener('click',()=>{
+   const target=document.getElementById('youtube-helper-play');
+   if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
+ });
  const key='nqv_acceptance_cookie';
  const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
  const cookieState=had?'COOKIE_PRESENT':'COOKIE_NEW';
@@ -66,7 +106,8 @@ footer{padding:22px;text-align:center;color:#65746b}
      document.getElementById('ad-state').textContent='Đã gửi request kiểm tra mới';
    }
  };
- if(adProbe){triggerAdProbe();}
+ // The acceptance runner starts from a zero-counter baseline and triggers one
+ // fresh image request only after tapping the visible probe button.
  document.getElementById('ad-probe-button').addEventListener('click',triggerAdProbe);
  document.getElementById('cookie-status').textContent=cookieState;
  const titleSuffix='NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification';
@@ -92,14 +133,82 @@ footer{padding:22px;text-align:center;color:#65746b}
      clearInterval(cosmeticTimer);
    }
  },250);
+ const miniVideo=document.getElementById('mini-video');
+ document.getElementById('youtube-helper-play').addEventListener('click',()=>{
+   const state=document.getElementById('youtube-helper-state');
+   miniVideo.muted=true;
+   try{
+     const playRequest=miniVideo.play();
+     state.textContent='Đã gửi lệnh phát cho helper fixture';
+     if(playRequest && typeof playRequest.catch==='function'){
+       playRequest.catch(e=>{
+         state.textContent='Không phát được: '+String(e && e.message || e);
+         console.error('NQV_YT_HELPER_FIXTURE_PLAY_ERROR '+String(e && e.message || e));
+       });
+     }
+   }catch(e){
+     state.textContent='Không phát được: '+String(e && e.message || e);
+     console.error('NQV_YT_HELPER_FIXTURE_PLAY_ERROR '+String(e && e.message || e));
+   }
+ });
+ document.getElementById('mini-play').addEventListener('click',()=>{
+   try{
+     miniVideo.muted=true;
+     // Preserve the browser's transient user activation: invoke play and the
+     // fullscreen request synchronously in the click handler, never after await.
+     const playRequest=miniVideo.play();
+     let fullscreenRequest=null;
+     console.log('NQV_MINI_PLAY_CLICK readyState='+miniVideo.readyState+' videoWidth='+miniVideo.videoWidth);
+     document.title='MINI_PLAY_REQUESTED · '+titleSuffix;
+     if(!miniVideo.requestFullscreen) throw new Error('HTMLVideoElement.requestFullscreen unavailable');
+     // Android WebView routes this standards-based fullscreen request through
+     // WebChromeClient.onShowCustomView; webkitEnterFullscreen is iOS-only.
+     fullscreenRequest=miniVideo.requestFullscreen();
+     if(playRequest && typeof playRequest.catch==='function')
+       playRequest.catch(e=>{console.error('NQV_MINI_PLAY_ERROR '+String(e.message||e));document.title='MINI_PLAY_ERROR · '+String(e.message||e)+' · '+titleSuffix;});
+     if(fullscreenRequest && typeof fullscreenRequest.then==='function')
+       fullscreenRequest.then(()=>{console.log('NQV_MINI_FULLSCREEN_PROMISE_RESOLVED');})
+         .catch(e=>{console.error('NQV_MINI_FULLSCREEN_ERROR '+String(e.message||e));document.title='MINI_FULLSCREEN_ERROR · '+String(e.message||e)+' · '+titleSuffix;});
+   }catch(e){document.title='MINI_FULLSCREEN_ERROR · '+String(e.message||e)+' · '+titleSuffix;}
+ });
+ miniVideo.addEventListener('error',()=>{console.error('NQV_MINI_VIDEO_ERROR code='+miniVideo.error?.code);document.title='MINI_VIDEO_ERROR · '+titleSuffix;});
+ miniVideo.addEventListener('playing',()=>{console.log('NQV_MINI_VIDEO_PLAYING');document.title='MINI_VIDEO_PLAYING · '+titleSuffix;});
  const audio=document.getElementById('audio');
  const state=document.getElementById('audio-state');
- document.getElementById('play').addEventListener('click',async()=>{
-   try{await audio.play();state.textContent='ĐANG PHÁT';}
-   catch(e){state.textContent='PLAY ERROR: '+e.message;}
+ document.getElementById('play').addEventListener('click',()=>{
+   // Invoke play synchronously inside the explicit user gesture and expose
+   // every result so the emulator acceptance test can distinguish a missed
+   // tap from a WebView playback-policy/decoder error.
+   state.textContent='ĐÃ NHẬN CHẠM · ĐANG YÊU CẦU PHÁT';
+   console.log('NQV_AUDIO_CLICK readyState='+audio.readyState+' networkState='+audio.networkState);
+   let playRequest;
+   try {
+     playRequest=audio.play();
+   } catch(e) {
+     state.textContent='PLAY ERROR: '+e.message;
+     console.error('NQV_AUDIO_PLAY_ERROR '+String(e && e.message || e));
+     return;
+   }
+   if(playRequest && typeof playRequest.then==='function'){
+     playRequest.then(()=>{
+       state.textContent='ĐANG PHÁT';
+       console.log('NQV_AUDIO_PLAY_PROMISE_RESOLVED');
+     }).catch(e=>{
+       state.textContent='PLAY ERROR: '+e.message;
+       console.error('NQV_AUDIO_PLAY_ERROR '+String(e && e.message || e));
+     });
+   }
  });
- audio.addEventListener('playing',()=>state.textContent='ĐANG PHÁT');
+ audio.addEventListener('playing',()=>{
+   state.textContent='ĐANG PHÁT';
+   console.log('NQV_AUDIO_PLAYING');
+ });
  audio.addEventListener('pause',()=>state.textContent='ĐÃ TẠM DỪNG');
+ audio.addEventListener('error',()=>{
+   const error=audio.error;
+   state.textContent='AUDIO ERROR: '+(error ? error.code : 'unknown');
+   console.error('NQV_AUDIO_MEDIA_ERROR code='+(error ? error.code : 'unknown'));
+ });
 })();
 </script>
 </body></html>

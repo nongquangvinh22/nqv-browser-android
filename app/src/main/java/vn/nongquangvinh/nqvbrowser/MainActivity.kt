@@ -5,6 +5,8 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -20,6 +22,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.widget.Button
 import android.view.View
 import android.view.WindowInsets
 import android.view.inputmethod.EditorInfo
@@ -70,6 +75,12 @@ open class MainActivity : android.app.Activity() {
     private var mediaServiceActive = false
     private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
+    private var fullscreenCustomView: View? = null
+    private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenHost: FrameLayout? = null
+    private var miniPlayer: FrameLayout? = null
+    private var miniPlayerIsPlaying = true
+    private var miniPlayerTab: BrowserTab? = null
 
     private lateinit var root: LinearLayout
     private lateinit var webContainer: FrameLayout
@@ -84,9 +95,9 @@ open class MainActivity : android.app.Activity() {
     private val textPrimary = Color.rgb(32, 33, 36)
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(244, 247, 245)
-    private val browserVersion = "1.3.0"
+    private val browserVersion = "1.3.1"
     private val debugAcceptanceDownloadUrl =
-        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
+        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
@@ -189,7 +200,7 @@ open class MainActivity : android.app.Activity() {
         ))
         chromeViews += header
 
-        // Cốc Cốc-inspired omnibox: green shield and blocked count sit to the LEFT
+        // NQV omnibox: green shield and blocked count sit to the LEFT
         // of the white address field, rather than being pushed to the trailing edge.
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -383,8 +394,13 @@ open class MainActivity : android.app.Activity() {
             !uri.host.equals("nqv-fixture.test", ignoreCase = true)
         ) return null
 
-        val assetPath = when (uri.path) {
-            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html"
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        android.util.Log.i("NQV-AcceptanceFixture", "INTERCEPT url=$uri debug=$debuggable")
+        val asset = when (uri.path) {
+            "/", "/browser-fixture.html" -> "nqv-browser-fixture.html" to "text/html"
+            "/youtube-embed-test.html" -> "nqv-youtube-embed-test.html" to "text/html"
+            "/youtube-ad-watchdog-test.html" -> "nqv-youtube-ad-watchdog-test.html" to "text/html"
+            "/mini-player-test.mp4" -> "nqv-mini-player-test.mp4" to "video/mp4"
             else -> return WebResourceResponse(
                 "text/plain",
                 "UTF-8",
@@ -394,14 +410,15 @@ open class MainActivity : android.app.Activity() {
                 ByteArrayInputStream("Not found".toByteArray(Charsets.UTF_8))
             )
         }
+        android.util.Log.i("NQV-AcceptanceFixture", "SERVE asset=${asset.first} mime=${asset.second}")
         return runCatching {
             WebResourceResponse(
-                "text/html",
-                "UTF-8",
+                asset.second,
+                if (asset.second == "text/html") "UTF-8" else null,
                 200,
                 "OK",
                 mapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"),
-                assets.open(assetPath)
+                assets.open(asset.first)
             )
         }.onFailure {
             android.util.Log.e("NQV-AcceptanceFixture", "Unable to open debug fixture asset", it)
@@ -415,22 +432,40 @@ open class MainActivity : android.app.Activity() {
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
-        var previousScrollY = 0
-        web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
-            val delta = scrollY - previousScrollY
-            if (delta > dp(6) && scrollY > dp(110)) {
-                android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN y=$scrollY delta=$delta")
-                setBrowserFullscreen(true)
-            } else if (delta < -dp(6)) {
-                android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP y=$scrollY delta=$delta")
-                setBrowserFullscreen(false)
-            }
-            previousScrollY = scrollY
-        }
+        // Use the user touch direction once per completed gesture. Changing the
+        // toolbar changes WebView height and therefore scrollY; a scrollY listener
+        // can mistake that layout shift for a reverse scroll and flap the bars.
+        var gestureStartY = 0f
         web.setOnTouchListener { _, event ->
-            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN && !browserChromeVisible) {
-                android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
-                setBrowserFullscreen(false)
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    gestureStartY = event.rawY
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val fingerDeltaY = event.rawY - gestureStartY
+                    val scrollY = web.scrollY
+                    val threshold = dp(28).toFloat()
+                    when {
+                        kotlin.math.abs(fingerDeltaY) <= threshold && !browserChromeVisible -> {
+                            android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
+                            setBrowserFullscreen(false)
+                        }
+                        fingerDeltaY < -threshold && scrollY > dp(110) && browserChromeVisible -> {
+                            android.util.Log.d(
+                                "NQV-BrowserChrome",
+                                "SCROLL_DOWN y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
+                            )
+                            setBrowserFullscreen(true)
+                        }
+                        fingerDeltaY > threshold && !browserChromeVisible -> {
+                            android.util.Log.d(
+                                "NQV-BrowserChrome",
+                                "SCROLL_UP y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
+                            )
+                            setBrowserFullscreen(false)
+                        }
+                    }
+                }
             }
             false
         }
@@ -496,6 +531,14 @@ open class MainActivity : android.app.Activity() {
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
+                ) {
+                    android.util.Log.i(
+                        "NQV-AdblockRust",
+                        "WEBVIEW_REQUEST_CALLBACK url=${request.url} type=$resourceType matched=${decision.matched}"
+                    )
+                }
                 if (!decision.matched) return null
 
                 synchronized(tab) {
@@ -520,9 +563,13 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.i("NQV-AcceptanceFixture", "PAGE_STARTED url=$url")
+                }
                 // Keep the count: subresource callbacks can race onPageStarted.
                 // Per-navigation state is cleared before the main-frame request.
                 tab.url = url
+                tab.thumbnailDirty = true
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                 }
@@ -533,14 +580,46 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.i("NQV-AcceptanceFixture", "PAGE_FINISHED url=$url title=${view.title}")
+                }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                // Snapshotting is deferred until this tab is left or the tab grid opens.
+                // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                     injectCosmeticRules(view)
                 }
-                // YouTube's in-page skip helper is independent from general network blocking.
-                if (!isInternalStart(url)) injectYouTubeAdAssistant(view, url)
+                // YouTube's in-page helper is independent from general network blocking.
+                // The debug-only acceptance route installs the exact same helper script
+                // on a local HTML5 player fixture when YouTube itself redirects the
+                // emulator to Google's anti-bot interstitial before page JavaScript runs.
+                // This branch is never present in release builds or normal browsing.
+                if (!isInternalStart(url)) {
+                    val finishedUri = Uri.parse(url)
+                    val debugBuild =
+                        (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                    val fixtureHost = finishedUri.host.equals("nqv-fixture.test", ignoreCase = true)
+                    val youtubeHelperFixture = debugBuild && fixtureHost &&
+                        finishedUri.getQueryParameter("nqv_youtube_helper_test") == "1"
+                    val youtubeAdWatchdogFixture = debugBuild && fixtureHost &&
+                        finishedUri.getQueryParameter("nqv_adblock_test") == "1"
+                    if (youtubeHelperFixture || youtubeAdWatchdogFixture) {
+                        android.util.Log.i(
+                            "NQV-AcceptanceFixture",
+                            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true watchdog=$youtubeAdWatchdogFixture"
+                        )
+                        val simulatedYoutubeUrl = if (youtubeAdWatchdogFixture) {
+                            "https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1"
+                        } else {
+                            "https://www.youtube.com/watch?v=nqv-acceptance-helper-fixture"
+                        }
+                        injectYouTubeAdAssistant(view, simulatedYoutubeUrl)
+                    } else {
+                        injectYouTubeAdAssistant(view, url)
+                    }
+                }
                 if (!privateMode && !isInternalStart(url) && url.startsWith("http")) saveHistory(tab.title, url)
                 flushCookiesAsync()
                 if (activeTab === tab) {
@@ -553,12 +632,54 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame && request.url.host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.e(
+                        "NQV-AcceptanceFixture",
+                        "MAIN_FRAME_ERROR url=${request.url} code=${error.errorCode} description=${error.description}"
+                    )
+                }
                 if (request.isForMainFrame && activeTab === tab) {
                     showToast("Không thể tải trang: ${error.description}")
                 }
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
+                android.util.Log.i("NQV-MiniPlayer", "JS ${message.message()} @${message.lineNumber()}")
+                return true
+            }
+
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+                showVideoFullscreen(tab, view, callback)
+                // YouTube's inline mini gesture requests fullscreen on the existing
+                // video element. Reuse WebChromeClient's real video surface and
+                // immediately move that same surface into our native mini window.
+                tab.webView.evaluateJavascript(
+                    "(window.__nqvYoutubeMiniPendingFullscreen === true) ? '1' : '0'"
+                ) { pending ->
+                    if (pending?.trim()?.trim('"') == "1") {
+                        tab.webView.evaluateJavascript(
+                            "window.__nqvYoutubeMiniPendingFullscreen=false;" +
+                                "window.__nqvYoutubeMiniPlayerActive=true;",
+                            null
+                        )
+                        window.decorView.post {
+                            if (fullscreenCustomView === view && miniPlayer == null) {
+                                minimizeVideoFullscreen()
+                                android.util.Log.i(
+                                    "NQV-MiniPlayer",
+                                    "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun onHideCustomView() {
+                closeVideoFullscreen()
+            }
+
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 if (activeTab === tab) {
                     progressBar.progress = newProgress
@@ -577,6 +698,272 @@ open class MainActivity : android.app.Activity() {
         web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             downloadFile(url, userAgent, contentDisposition, mimeType)
         }
+    }
+
+    /**
+     * Hosts WebChromeClient's actual HTML5 fullscreen surface. A downward swipe
+     * detaches it from the fullscreen host and reattaches the same live surface
+     * inside a draggable in-app mini-player; the WebView decoder is never recreated.
+     */
+    private fun showVideoFullscreen(owner: BrowserTab, view: View, callback: WebChromeClient.CustomViewCallback) {
+        miniPlayerTab = owner
+        MediaPlaybackService.setActiveWebView(owner.webView)
+        if (fullscreenCustomView != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        val host = window.decorView as? FrameLayout ?: run {
+            callback.onCustomViewHidden()
+            return
+        }
+        fullscreenCustomView = view
+        fullscreenCustomViewCallback = callback
+        fullscreenHost = host
+        setBrowserFullscreen(true)
+
+        val fullscreen = object : FrameLayout(this) {
+            private var downX = Float.NaN
+            private var downY = Float.NaN
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    downX = event.rawX
+                    downY = event.rawY
+                } else if (event.actionMasked == MotionEvent.ACTION_UP && !downY.isNaN()) {
+                    val dy = event.rawY - downY
+                    val dx = kotlin.math.abs(event.rawX - downX)
+                    if (dy > dp(76) && dy > dx * 1.25f) {
+                        minimizeVideoFullscreen()
+                        return true
+                    }
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
+            setBackgroundColor(Color.BLACK)
+            addView(view, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        host.addView(fullscreen, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        fullscreen.tag = "nqv_video_fullscreen_host"
+        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_SHOWN")
+    }
+
+    private fun minimizeVideoFullscreen() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost ?: return
+        val fullscreen = view.parent as? ViewGroup ?: return
+        fullscreen.removeView(view)
+        host.removeView(fullscreen)
+        val screenWidth = resources.displayMetrics.widthPixels
+        // Keep the in-app surface compact on both small emulator displays and
+        // high-density phones. The native mini-player must never exceed 35% width.
+        val width = (screenWidth * 0.34f).toInt()
+            .coerceAtLeast(dp(112))
+            .coerceAtMost((screenWidth * 0.35f).toInt().coerceAtLeast(dp(112)))
+        val videoHeight = (width * 9f / 16f).toInt()
+        val controlsHeight = dp(40)
+        val height = videoHeight + controlsHeight
+        val mini = buildMiniPlayer(view, videoHeight, controlsHeight)
+        miniPlayer = mini
+        val params = FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(96)
+            marginEnd = dp(12)
+        }
+        host.addView(mini, params)
+        mini.bringToFront()
+        setBrowserFullscreen(false)
+        mini.contentDescription = "NQV Browser native video mini player"
+        android.util.Log.i(
+            "NQV-MiniPlayer",
+            "MINI_PLAYER_SHOWN width=$width height=$height videoHeight=$videoHeight screenWidth=$screenWidth"
+        )
+    }
+
+    private fun buildMiniPlayer(
+        videoSurface: View,
+        videoHeight: Int,
+        controlsHeight: Int
+    ): FrameLayout {
+        val mini = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            elevation = dp(12).toFloat()
+            clipToOutline = true
+            background = roundedBackground(Color.BLACK, Color.rgb(40, 50, 44), 14)
+            contentDescription = "NQV Browser native video mini player"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+        val surface = object : FrameLayout(this) {
+            private var downX = 0f
+            private var downY = 0f
+            private var originX = 0
+            private var originY = 0
+            private var dragged = false
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val params = mini.layoutParams as? FrameLayout.LayoutParams
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        originX = mini.left
+                        originY = mini.top
+                        dragged = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downX).toInt()
+                        val dy = (event.rawY - downY).toInt()
+                        if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(8)) dragged = true
+                        if (dragged && params != null) {
+                            val parent = mini.parent as? View
+                            params.gravity = Gravity.TOP or Gravity.START
+                            params.leftMargin = (originX + dx).coerceIn(0, ((parent?.width ?: 0) - mini.width).coerceAtLeast(0))
+                            params.topMargin = (originY + dy).coerceIn(0, ((parent?.height ?: 0) - mini.height).coerceAtLeast(0))
+                            mini.layoutParams = params
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        // The swipe starts inside the 16:9 video surface; 32dp
+                        // is enough to restore on compact player sizes.
+                        val upwardSwipe = downY - event.rawY > dp(32)
+                        if (upwardSwipe || !dragged) expandMiniPlayer()
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> if (dragged) return true
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply {
+            tag = "nqv_mini_video_surface"
+            contentDescription = "NQV Browser native mini player video surface"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+        surface.addView(videoSurface, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        mini.addView(surface, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            videoHeight,
+            Gravity.TOP
+        ))
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), 0, dp(4), 0)
+            setBackgroundColor(0xCC111111.toInt())
+        }
+        val playPause = Button(this).apply {
+            text = "Ⅱ"
+            textSize = 14f
+            minWidth = dp(32)
+            minimumHeight = dp(32)
+            setOnClickListener { toggleMiniPlayerPlayback(this) }
+            contentDescription = "Tạm dừng hoặc tiếp tục video"
+        }
+        val expand = Button(this).apply {
+            text = "Mở lại"
+            textSize = 11f
+            setOnClickListener { expandMiniPlayer() }
+        }
+        val close = Button(this).apply {
+            text = "×"
+            textSize = 18f
+            minWidth = dp(32)
+            setOnClickListener { closeVideoFullscreen() }
+            contentDescription = "Đóng trình phát thu nhỏ"
+        }
+        controls.addView(playPause)
+        controls.addView(expand, LinearLayout.LayoutParams(0, dp(40), 1f))
+        controls.addView(close)
+        mini.addView(controls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, controlsHeight, Gravity.BOTTOM
+        ))
+        return mini
+    }
+
+    private fun toggleMiniPlayerPlayback(button: Button) {
+        val web = (miniPlayerTab ?: mediaPlaybackTab ?: activeTab)?.webView ?: return
+        val script = "(function(){var v=document.querySelector('video');if(!v)return 'NO_VIDEO';" +
+            "if(v.paused){v.play();return 'PLAY';}v.pause();return 'PAUSE';})()"
+        web.evaluateJavascript(script) { result ->
+            miniPlayerIsPlaying = result?.contains("PAUSE") != true
+            button.text = if (miniPlayerIsPlaying) "Ⅱ" else "▶"
+            MediaPlaybackService.setActiveWebView(web)
+            if (mediaServiceActive) {
+                val action = if (miniPlayerIsPlaying) MediaPlaybackService.ACTION_PLAY else MediaPlaybackService.ACTION_PAUSE
+                runCatching { startService(Intent(this, MediaPlaybackService::class.java).setAction(action)) }
+            }
+        }
+    }
+
+    private fun expandMiniPlayer() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost ?: return
+        val mini = miniPlayer ?: return
+        (view.parent as? ViewGroup)?.removeView(view)
+        host.removeView(mini)
+        miniPlayer = null
+        var fullscreenLayoutLogged = false
+        val fullscreen = FrameLayout(this).apply {
+            tag = "nqv_video_fullscreen_host"
+            contentDescription = "NQV Browser expanded video fullscreen"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setBackgroundColor(Color.BLACK)
+            addView(view, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+            addOnLayoutChangeListener { expanded, left, top, right, bottom, _, _, _, _ ->
+                val width = right - left
+                val height = bottom - top
+                if (!fullscreenLayoutLogged && width > 0 && height > 0) {
+                    fullscreenLayoutLogged = true
+                    android.util.Log.i(
+                        "NQV-MiniPlayer",
+                        "MINI_PLAYER_EXPANDED_LAYOUT bounds=" +
+                            left + "," + top + "," + right + "," + bottom +
+                            " host=" + host.width + "," + host.height
+                    )
+                }
+            }
+        }
+        host.addView(fullscreen, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        fullscreen.requestLayout()
+        host.requestLayout()
+        setBrowserFullscreen(true)
+        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_EXPANDED")
+        miniPlayerTab?.webView?.evaluateJavascript(
+            "window.__nqvYoutubeMiniPlayerActive=false;window.__nqvYoutubeMiniPendingFullscreen=false;",
+            null
+        )
+    }
+
+    private fun closeVideoFullscreen() {
+        val view = fullscreenCustomView ?: return
+        val host = fullscreenHost
+        (view.parent as? ViewGroup)?.removeView(view)
+        miniPlayer?.let { host?.removeView(it) }
+        host?.let { container ->
+            container.findViewWithTag<View>("nqv_video_fullscreen_host")?.let(container::removeView)
+        }
+        miniPlayer = null
+        miniPlayerTab = null
+        fullscreenCustomView = null
+        fullscreenHost = null
+        val callback = fullscreenCustomViewCallback
+        fullscreenCustomViewCallback = null
+        callback?.onCustomViewHidden()
+        setBrowserFullscreen(false)
+        activeTab?.let { startMediaMonitor(it) }
+        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
     }
 
     private fun guessResourceType(request: WebResourceRequest): AdBlockEngine.ResourceType {
@@ -647,13 +1034,319 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
-        val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        val pageUri = Uri.parse(pageUrl)
+        val host = pageUri.host.orEmpty().lowercase(Locale.ROOT)
         if (!host.endsWith("youtube.com")) return
-        if (!prefs.getBoolean("youtube_ad_skip_enabled", true)) {
+
+        val debugBuild =
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val syntheticAdTest = debugBuild && pageUri.getQueryParameter("nqv_adblock_test") == "1"
+        val youtubeSkipEnabled = prefs.getBoolean("youtube_ad_skip_enabled", true)
+        android.util.Log.i(
+            "NQV-YOUTUBE-AD-TEST",
+            "ASSISTANT_ENTERED host=$host debug=$debugBuild enabled=$youtubeSkipEnabled test=$syntheticAdTest url=$pageUrl"
+        )
+
+        // YouTube inline-to-mini behavior is implemented in the page itself.
+        // Its player does not consistently enter Android WebChromeClient's
+        // custom fullscreen mode when a user swipes down from the inline player.
+        // Keep the same live HTMLVideoElement and move its player container to a
+        // fixed, draggable in-page overlay instead of recreating the stream.
+        val miniPlayerScript = """
+            (function(){
+              try {
+                if (window.__nqvYoutubeMiniPlayerInstalled) return;
+                window.__nqvYoutubeMiniPlayerInstalled = true;
+                window.__nqvYoutubeMiniPlayerActive = false;
+                var player = null, video = null, closeButton = null, originalAriaLabel, originalRole;
+                var originalPlayerStyles = null, originalVideoStyles = null;
+                var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
+                var baseTitle = document.title;
+                var playerMiniStyleProps = [
+                  'position','left','top','right','bottom','width','height','aspect-ratio',
+                  'min-width','min-height','max-width','max-height','margin','z-index',
+                  'transform','translate','touch-action','border-radius','overflow','box-shadow','background-color'
+                ];
+                var videoMiniStyleProps = [
+                  'display','width','height','min-width','min-height','max-width','max-height','object-fit'
+                ];
+                function saveInlineStyles(element, properties) {
+                  var saved = {};
+                  properties.forEach(function(property) {
+                    saved[property] = {
+                      value: element.style.getPropertyValue(property),
+                      priority: element.style.getPropertyPriority(property)
+                    };
+                  });
+                  return saved;
+                }
+                function applyImportantStyles(element, values) {
+                  Object.keys(values).forEach(function(property) {
+                    element.style.setProperty(property, values[property], 'important');
+                  });
+                }
+                function restoreInlineStyles(element, saved) {
+                  if (!element || !saved) return;
+                  Object.keys(saved).forEach(function(property) {
+                    var original = saved[property];
+                    if (original.value) {
+                      element.style.setProperty(property, original.value, original.priority);
+                    } else {
+                      element.style.removeProperty(property);
+                    }
+                  });
+                }
+                var style = document.getElementById('__nqv_youtube_mini_style');
+                if (!style) {
+                  style = document.createElement('style');
+                  style.id = '__nqv_youtube_mini_style';
+                  style.textContent =
+                    '.html5-video-player.nqv-mini-player{' +
+                    'position:fixed!important;left:auto!important;top:auto!important;' +
+                    'right:12px!important;bottom:112px!important;width:min(30vw,150px)!important;' +
+                    'height:auto!important;aspect-ratio:16/9!important;min-width:112px!important;' +
+                    'max-width:150px!important;margin:0!important;z-index:2147483646!important;' +
+                    'transform:none!important;border-radius:12px!important;overflow:hidden!important;' +
+                    'box-shadow:0 8px 28px rgba(0,0,0,.48)!important;background:#000!important;' +
+                    '}' +
+                    '.html5-video-player.nqv-mini-player video{' +
+                    'width:100%!important;height:100%!important;object-fit:contain!important;' +
+                    '}' +
+                    '.html5-video-player.nqv-mini-player .nqv-mini-close{' +
+                    'display:flex!important;align-items:center!important;justify-content:center!important;' +
+                    'position:absolute!important;right:4px!important;top:4px!important;width:26px!important;' +
+                    'height:26px!important;min-width:26px!important;border:0!important;border-radius:16px!important;' +
+                    'background:rgba(0,0,0,.78)!important;color:#fff!important;font-size:18px!important;' +
+                    'z-index:2147483647!important;padding:0!important;' +
+                    '}';
+                  (document.head || document.documentElement).appendChild(style);
+                }
+                function findPlayer(){
+                  return document.querySelector('.html5-video-player');
+                }
+                function restore(){
+                  if (!player) return;
+                  player.classList.remove('nqv-mini-player');
+                  restoreInlineStyles(player, originalPlayerStyles);
+                  restoreInlineStyles(video, originalVideoStyles);
+                  originalPlayerStyles = null;
+                  originalVideoStyles = null;
+                  if (typeof originalAriaLabel === 'string' && originalAriaLabel.length) {
+                    player.setAttribute('aria-label', originalAriaLabel);
+                  } else {
+                    player.removeAttribute('aria-label');
+                  }
+                  if (typeof originalRole === 'string' && originalRole.length) {
+                    player.setAttribute('role', originalRole);
+                  } else {
+                    player.removeAttribute('role');
+                  }
+                  originalRole = undefined;
+                  player.removeAttribute('data-nqv-mini-player-state');
+                  player.removeAttribute('aria-expanded');
+                  originalAriaLabel = undefined;
+                  if (closeButton) closeButton.remove();
+                  closeButton = null;
+                  window.__nqvYoutubeMiniPlayerActive = false;
+                  document.title = baseTitle;
+                  var restoredRect = player.getBoundingClientRect();
+                  var restoredStyle = window.getComputedStyle(player);
+                  console.log(
+                    'NQV_YT_MINI_RESTORED rect=' +
+                    [restoredRect.left, restoredRect.top, restoredRect.width, restoredRect.height]
+                      .map(function(value){return Math.round(value);}).join(',') +
+                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
+                    ' position=' + restoredStyle.position +
+                    ' aspect=' + (restoredRect.width / Math.max(1, restoredRect.height)).toFixed(2)
+                  );
+                }
+                function minimize(){
+                  player = findPlayer();
+                  video = player && player.querySelector('video');
+                  if (!player || !video || video.paused || video.ended) {
+                    console.log('NQV_YT_MINI_NOT_PLAYING');
+                    return false;
+                  }
+
+                  // Prefer the actual WebChromeClient fullscreen surface over a
+                  // CSS-only resize of YouTube's inline player. Android WebView
+                  // may composite the video as a separate surface; shrinking only
+                  // the parent DOM element can leave the video visibly full-size.
+                  window.__nqvYoutubeMiniPendingFullscreen = true;
+                  console.log('NQV_YT_NATIVE_FULLSCREEN_REQUEST');
+                  try {
+                    if (typeof video.requestFullscreen === 'function') {
+                      var fullscreenRequest = video.requestFullscreen();
+                      if (fullscreenRequest && typeof fullscreenRequest.catch === 'function') {
+                        fullscreenRequest.catch(function(error) {
+                          window.__nqvYoutubeMiniPendingFullscreen = false;
+                          console.error('NQV_YT_NATIVE_FULLSCREEN_REJECTED ' +
+                            String(error && error.message || error));
+                        });
+                      }
+                      return true;
+                    }
+                    if (typeof video.webkitEnterFullscreen === 'function') {
+                      video.webkitEnterFullscreen();
+                      return true;
+                    }
+                  } catch (error) {
+                    window.__nqvYoutubeMiniPendingFullscreen = false;
+                    console.error('NQV_YT_NATIVE_FULLSCREEN_ERROR ' +
+                      String(error && error.message || error));
+                  }
+                  window.__nqvYoutubeMiniPendingFullscreen = false;
+                  console.log('NQV_YT_NATIVE_FULLSCREEN_UNAVAILABLE; using DOM fallback');
+                  originalAriaLabel = player.getAttribute('aria-label');
+                  originalRole = player.getAttribute('role');
+                  player.setAttribute('role', 'group');
+                  player.setAttribute('aria-label', 'NQV Browser mini player');
+                  player.setAttribute('aria-expanded', 'true');
+                  player.setAttribute('data-nqv-mini-player-state', 'active');
+                  originalPlayerStyles = saveInlineStyles(player, playerMiniStyleProps);
+                  originalVideoStyles = saveInlineStyles(video, videoMiniStyleProps);
+                  player.classList.add('nqv-mini-player');
+                  // Set the geometry as inline !important so fixture/page ID selectors
+                  // cannot override the mini size after the active class is attached.
+                  applyImportantStyles(player, {
+                    'position':'fixed',
+                    'left':'auto',
+                    'top':'auto',
+                    'right':'12px',
+                    'bottom':'112px',
+                    'width':'min(30vw, 150px)',
+                    'height':'auto',
+                    'aspect-ratio':'16 / 9',
+                    'min-width':'112px',
+                    'min-height':'0',
+                    'max-width':'150px',
+                    'max-height':'84px',
+                    'margin':'0',
+                    'z-index':'2147483646',
+                    'transform':'none',
+                    'translate':'0px 0px',
+                    'touch-action':'none',
+                    'border-radius':'12px',
+                    'overflow':'hidden',
+                    'box-shadow':'0 8px 28px rgba(0,0,0,.48)',
+                    'background-color':'#000'
+                  });
+                  applyImportantStyles(video, {
+                    'display':'block',
+                    'width':'100%',
+                    'height':'100%',
+                    'min-width':'0',
+                    'min-height':'0',
+                    'max-width':'100%',
+                    'max-height':'100%',
+                    'object-fit':'contain'
+                  });
+                  window.__nqvYoutubeMiniPlayerActive = true;
+                  if (!closeButton) {
+                    closeButton = document.createElement('button');
+                    closeButton.className = 'nqv-mini-close';
+                    closeButton.type = 'button';
+                    closeButton.textContent = '×';
+                    closeButton.setAttribute('aria-label','Đóng trình phát thu nhỏ');
+                    closeButton.addEventListener('click',function(e){
+                      e.preventDefault(); e.stopPropagation(); restore();
+                    },true);
+                    player.appendChild(closeButton);
+                  }
+                  document.title = 'NQV_YOUTUBE_MINI · ' + baseTitle;
+                  var miniRect = player.getBoundingClientRect();
+                  var miniComputed = window.getComputedStyle(player);
+                  console.log(
+                    'NQV_YT_MINI_ACTIVE rect=' +
+                    [miniRect.left, miniRect.top, miniRect.width, miniRect.height]
+                      .map(function(value){return Math.round(value);}).join(',') +
+                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
+                    ' position=' + miniComputed.position +
+                    ' aspect=' + (miniRect.width / Math.max(1, miniRect.height)).toFixed(2) +
+                    ' dpr=' + window.devicePixelRatio
+                  );
+                  return true;
+                }
+                function bind(){
+                  var candidate = findPlayer();
+                  if (!candidate) return;
+                  player = candidate;
+                  video = candidate.querySelector('video');
+                  if (video && !video.__nqvMiniEventsBound) {
+                    video.__nqvMiniEventsBound = true;
+                    video.addEventListener('playing',function(){console.log('NQV_YT_VIDEO_PLAYING');});
+                    video.addEventListener('pause',function(){console.log('NQV_YT_VIDEO_PAUSED');});
+                  }
+                  if (candidate.__nqvMiniBound) return;
+                  candidate.__nqvMiniBound = true;
+                  candidate.addEventListener('touchstart',function(e){
+                    if (!e.touches || !e.touches.length) return;
+                    startX = lastX = e.touches[0].clientX;
+                    startY = lastY = e.touches[0].clientY;
+                    dragging = false;
+                    console.log('NQV_YT_MINI_GESTURE_START active=' +
+                      window.__nqvYoutubeMiniPlayerActive + ' x=' + Math.round(startX) +
+                      ' y=' + Math.round(startY));
+                  },{capture:true,passive:true});
+                  candidate.addEventListener('touchmove',function(e){
+                    if (!window.__nqvYoutubeMiniPlayerActive || !e.touches || !e.touches.length) return;
+                    lastX = e.touches[0].clientX;
+                    lastY = e.touches[0].clientY;
+                    if (Math.abs(lastX-startX)+Math.abs(lastY-startY)>8) dragging=true;
+                    if (dragging) {
+                      var dx=lastX-startX, dy=lastY-startY;
+                      candidate.style.setProperty('translate', dx+'px '+dy+'px', 'important');
+                    }
+                  },{capture:true,passive:true});
+                  function finishMiniGesture(e){
+                    var endX = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientX : lastX;
+                    var endY = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientY : lastY;
+                    var dx = endX-startX, dy = endY-startY;
+                    var active = window.__nqvYoutubeMiniPlayerActive;
+                    console.log('NQV_YT_MINI_GESTURE_END active=' + active +
+                      ' dx=' + Math.round(dx) + ' dy=' + Math.round(dy));
+                    if (!active && dy>58 && Math.abs(dy)>Math.abs(dx)*1.2) {
+                      minimize();
+                    } else if (active && dy < -28) {
+                      candidate.style.setProperty('translate','0px 0px','important');
+                      restore();
+                    } else if (active) {
+                      candidate.style.setProperty('translate','0px 0px','important');
+                    }
+                  }
+                  candidate.addEventListener('touchend',finishMiniGesture,{capture:true,passive:true});
+                  candidate.addEventListener('touchcancel',finishMiniGesture,{capture:true,passive:true});
+                  candidate.addEventListener('click',function(e){
+                    if (window.__nqvYoutubeMiniPlayerActive &&
+                        !e.target.closest('.ytp-chrome-controls,.ytp-control,.nqv-mini-close,button')) {
+                      candidate.style.translate = '0px 0px';
+                      restore();
+                    }
+                  },true);
+                  console.log('NQV_YT_MINI_BOUND');
+                }
+                bind();
+                new MutationObserver(bind).observe(document.documentElement,{childList:true,subtree:true});
+                setInterval(bind,1200);
+                console.log('NQV_YT_MINI_INSTALLED');
+              } catch(e) {
+                console.error('NQV_YT_MINI_INSTALL_ERROR '+String(e && e.message || e));
+              }
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(miniPlayerScript, null)
+
+        if (!youtubeSkipEnabled) {
             web.evaluateJavascript(
                 "(function(){window.__nqvYoutubeAdAssistantEnabled=false;})()",
                 null
             )
+            if (syntheticAdTest) {
+                android.util.Log.w(
+                    "NQV-YOUTUBE-AD-TEST",
+                    "SYNTHETIC_AD_WATCHDOG=SKIPPED reason=youtube_ad_skip_enabled_false"
+                )
+            }
             return
         }
 
@@ -748,9 +1441,11 @@ open class MainActivity : android.app.Activity() {
         // A deterministic test-only hook is activated solely by this explicit URL query.
         // It simulates YouTube's ad DOM so CI can verify the real watchdog without relying
         // on Google serving an actual ad to an unauthenticated emulator.
-        val debugBuild =
-            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (debugBuild && Uri.parse(pageUrl).getQueryParameter("nqv_adblock_test") == "1") {
+        if (syntheticAdTest) {
+            android.util.Log.i(
+                "NQV-YOUTUBE-AD-TEST",
+                "SYNTHETIC_AD_WATCHDOG_SCHEDULED url=$pageUrl"
+            )
             val syntheticAd = """
                 (function(){
                   try {
@@ -781,10 +1476,21 @@ open class MainActivity : android.app.Activity() {
                     });
                     document.body.appendChild(skip);
                     setTimeout(function(){
-                      window.__nqvYoutubeAdTestResult =
-                        window.__nqvYoutubeAdTestClicked === true &&
-                        video.muted === true &&
-                        Math.abs((video.playbackRate || 1) - 16) < 0.1;
+                      var clickedOk = window.__nqvYoutubeAdTestClicked === true;
+                      var mutedOk = video.muted === true;
+                      var playbackRate = video.playbackRate || 1;
+                      var speedOk = Math.abs(playbackRate - 16) < 0.1;
+                      window.__nqvYoutubeAdTestDiagnostics = {
+                        clicked: clickedOk,
+                        muted: mutedOk,
+                        playbackRate: playbackRate,
+                        speedOk: speedOk,
+                        playerFound: !!player,
+                        videoFound: !!video,
+                        skipAttached: !!skip.parentNode,
+                        skipRectCount: skip.getClientRects().length
+                      };
+                      window.__nqvYoutubeAdTestResult = clickedOk && mutedOk && speedOk;
                       player.classList.remove('ad-showing');
                       video.muted = originalMuted;
                       try { video.playbackRate = originalRate; } catch(e) {}
@@ -794,6 +1500,7 @@ open class MainActivity : android.app.Activity() {
                     }, 1000);
                   } catch(e) {
                     window.__nqvYoutubeAdTestResult = false;
+                    window.__nqvYoutubeAdTestDiagnostics = {error:String(e && e.message || e)};
                   }
                 })();
             """.trimIndent()
@@ -803,7 +1510,18 @@ open class MainActivity : android.app.Activity() {
                     web.evaluateJavascript(
                         "window.__nqvYoutubeAdTestResult === true ? 'PASS' : 'FAIL'"
                     ) { result ->
-                        android.util.Log.i("NQV-YOUTUBE-AD-TEST", "SYNTHETIC_AD_WATCHDOG=$result")
+                        android.util.Log.i(
+                            "NQV-YOUTUBE-AD-TEST",
+                            "SYNTHETIC_AD_WATCHDOG=$result url=$pageUrl"
+                        )
+                        web.evaluateJavascript(
+                            "JSON.stringify(window.__nqvYoutubeAdTestDiagnostics || {})"
+                        ) { diagnostics ->
+                            android.util.Log.i(
+                                "NQV-YOUTUBE-AD-TEST",
+                                "SYNTHETIC_AD_WATCHDOG_DIAGNOSTICS=$diagnostics"
+                            )
+                        }
                     }
                 }
             }, 1500L)
@@ -811,6 +1529,8 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun switchTo(tab: BrowserTab) {
+        // Capture the outgoing visible tab once at low resolution, before it becomes GONE.
+        activeTab?.takeIf { it !== tab }?.let(::captureTabThumbnail)
         activeTab = tab
         if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
@@ -824,6 +1544,7 @@ open class MainActivity : android.app.Activity() {
     private fun showStartPage(tab: BrowserTab) {
         tab.url = "https://start.nqv.local/"
         tab.title = "NQV Browser"
+        tab.thumbnailDirty = true
         tab.blockedCount = 0
         synchronized(tab) { tab.blockedRequests.clear() }
         setBrowserFullscreen(false)
@@ -896,7 +1617,6 @@ open class MainActivity : android.app.Activity() {
               <a class="shortcut" href="https://www.facebook.com"><span class="bubble blue">f</span><span>Facebook</span></a>
               <a class="shortcut" href="https://www.wikipedia.org"><span class="bubble dark">W</span><span>Wikipedia</span></a>
               <a class="shortcut" href="https://www.tiktok.com"><span class="bubble dark">♪</span><span>TikTok</span></a>
-              <a class="shortcut" href="https://coccoc.com"><span class="bubble green">C</span><span>Cốc Cốc</span></a>
               <a class="shortcut" href="https://mail.google.com"><span class="bubble red">✉</span><span>Gmail</span></a>
               <a class="shortcut" href="https://www.bing.com"><span class="bubble green">B</span><span>Bing</span></a>
             </nav>
@@ -950,7 +1670,6 @@ open class MainActivity : android.app.Activity() {
     private fun searchBaseUrl(): String = when (prefs.getString("search_engine", "Google")) {
         "Bing" -> "https://www.bing.com/search?q="
         "DuckDuckGo" -> "https://duckduckgo.com/?q="
-        "Cốc Cốc" -> "https://coccoc.com/search?query="
         else -> "https://www.google.com/search?q="
     }
 
@@ -1084,6 +1803,10 @@ open class MainActivity : android.app.Activity() {
             menu.add("Dấu trang")
             menu.add("Tải xuống")
             menu.add("Lưu hoặc bỏ dấu trang")
+            menu.add("Chia sẻ trang")
+            menu.add("Tìm trong trang")
+            menu.add(if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính")
+            menu.add("Thêm vào màn hình chính")
             menu.add("Cài đặt")
             menu.add("Giới thiệu")
             menu.add(if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo")
@@ -1098,6 +1821,10 @@ open class MainActivity : android.app.Activity() {
                     "Dấu trang" -> showBookmarks()
                     "Tải xuống" -> showDownloads()
                     "Lưu hoặc bỏ dấu trang" -> toggleBookmark()
+                    "Chia sẻ trang" -> shareCurrentPage()
+                    "Tìm trong trang" -> findInPage()
+                    "Yêu cầu trang web cho máy tính", "Tắt trang web cho máy tính" -> toggleDesktopSite()
+                    "Thêm vào màn hình chính" -> pinCurrentPage()
                     "Cài đặt" -> showSettings()
                     "Giới thiệu" -> showAbout()
                     "Tắt chặn quảng cáo", "Bật chặn quảng cáo" -> toggleAdBlock()
@@ -1110,6 +1837,9 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun showTabsDialog() {
+        // Only the currently visible page is rendered on demand. Other cards reuse
+        // their cached image captured when they were last switched away from.
+        activeTab?.let(::captureTabThumbnail)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -1238,6 +1968,19 @@ open class MainActivity : android.app.Activity() {
                     marginStart = dp(8)
                 })
                 card.addView(titleRow)
+                val preview = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(tab.thumbnail)
+                    if (tab.thumbnail == null) {
+                        setImageResource(R.drawable.ic_tab_favicon)
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        setBackgroundColor(Color.rgb(241, 245, 242))
+                    }
+                    contentDescription = if (tab.thumbnail != null) "Ảnh xem trước tab $displayTitle" else "Chưa có ảnh xem trước tab $displayTitle"
+                }
+                card.addView(preview, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(96)
+                ).apply { topMargin = dp(7) })
                 card.addView(badge)
                 card.addView(url)
                 card.addView(actions, LinearLayout.LayoutParams(
@@ -1566,7 +2309,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun chooseSearchEngine() {
-        val engines = arrayOf("Google", "Bing", "DuckDuckGo", "Cốc Cốc")
+        val engines = arrayOf("Google", "Bing", "DuckDuckGo")
         val current = prefs.getString("search_engine", "Google") ?: "Google"
         val selected = engines.indexOf(current).coerceAtLeast(0)
         AlertDialog.Builder(this)
@@ -1668,11 +2411,178 @@ open class MainActivity : android.app.Activity() {
         runCatching {
             val downloadId = manager.enqueue(request)
             android.util.Log.i("NQV-DownloadManager", "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$destinationName")
+            monitorDownloadManagerRequest(
+                manager = manager,
+                downloadId = downloadId,
+                downloadUri = downloadUri,
+                displayName = destinationName,
+                mimeType = mimeType,
+                userAgent = userAgent,
+                debugAcceptanceDownload = isDebugAcceptanceDownload
+            )
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
             android.util.Log.w("NQV-DownloadManager", "DownloadManager enqueue failed; using MediaStore fallback", it)
             saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
         }
+    }
+
+
+    /**
+     * Some emulator/system images expose the DownloadManager client API but do not
+     * have a working download provider service. enqueue() can still return an ID,
+     * leaving a request permanently pending with no file in Downloads.
+     *
+     * Observe the actual request state. Successful/running downloads stay on the
+     * platform DownloadManager path; failed, missing, or stalled requests are
+     * cancelled and retried through the public MediaStore Downloads collection.
+     * The shorter thresholds apply only to our deterministic debug acceptance
+     * fixture; normal user downloads receive a longer grace period.
+     */
+    private fun monitorDownloadManagerRequest(
+        manager: DownloadManager,
+        downloadId: Long,
+        downloadUri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        debugAcceptanceDownload: Boolean
+    ) {
+        Thread({
+            val startedAt = System.currentTimeMillis()
+            var lastProgressAt = startedAt
+            var lastBytesDownloaded = -1L
+            var fallbackReason: String? = null
+            val pendingTimeoutMs = if (debugAcceptanceDownload) 18_000L else 45_000L
+            val stalledTimeoutMs = if (debugAcceptanceDownload) 25_000L else 60_000L
+            val pausedTimeoutMs = if (debugAcceptanceDownload) 35_000L else 90_000L
+
+            while (System.currentTimeMillis() - startedAt < 120_000L) {
+                try {
+                    val cursor = manager.query(
+                        DownloadManager.Query().setFilterById(downloadId)
+                    )
+                    if (cursor == null) {
+                        fallbackReason = "DownloadManager query returned null"
+                    } else {
+                        cursor.use { result ->
+                            if (!result.moveToFirst()) {
+                                fallbackReason = "DownloadManager request " + downloadId + " is missing from the queue"
+                            } else {
+                                val statusIndex = result.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                                if (statusIndex < 0) {
+                                    fallbackReason = "DownloadManager query omitted COLUMN_STATUS"
+                                } else {
+                                    val status = result.getInt(statusIndex)
+                                    val now = System.currentTimeMillis()
+                                    when (status) {
+                                        DownloadManager.STATUS_SUCCESSFUL -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            android.util.Log.i(
+                                                "NQV-DownloadManager",
+                                                "Completed id=" + downloadId + " bytes=" + bytes + " file=" + displayName
+                                            )
+                                            return@Thread
+                                        }
+
+                                        DownloadManager.STATUS_FAILED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            fallbackReason = "DownloadManager request failed reason=" + reason
+                                        }
+
+                                        DownloadManager.STATUS_PENDING -> {
+                                            if (now - startedAt >= pendingTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PENDING for " +
+                                                    (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_RUNNING -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            if (bytes >= 0L && bytes != lastBytesDownloaded) {
+                                                lastBytesDownloaded = bytes
+                                                lastProgressAt = now
+                                            } else if (now - lastProgressAt >= stalledTimeoutMs) {
+                                                fallbackReason = "DownloadManager request made no byte progress for " +
+                                                    (now - lastProgressAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_PAUSED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            if (now - startedAt >= pausedTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PAUSED reason=" +
+                                                    reason + " for " + (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        else -> fallbackReason = "DownloadManager returned unknown status=" + status
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    fallbackReason = "DownloadManager status query failed: " +
+                        error.javaClass.simpleName + ": " + error.message
+                }
+
+                if (fallbackReason != null) break
+                try {
+                    Thread.sleep(1_500L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@Thread
+                }
+            }
+
+            if (fallbackReason == null) {
+                fallbackReason = "DownloadManager status watchdog reached its 120s limit"
+            }
+
+            // Do not publish a second copy when the platform completed the file
+            // just as the status query became unavailable.
+            if (isDownloadPublishedInPublicDownloads(displayName)) {
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "File already exists in public Downloads; skip fallback file=" +
+                        displayName + " reason=" + fallbackReason
+                )
+                return@Thread
+            }
+
+            runCatching { manager.remove(downloadId) }
+                .onFailure {
+                    android.util.Log.w(
+                        "NQV-DownloadManager",
+                        "Unable to cancel stalled request id=" + downloadId + " before fallback",
+                        it
+                    )
+                }
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Fallback to MediaStore id=" + downloadId + " file=" + displayName +
+                    " reason=" + fallbackReason
+            )
+            saveDownloadWithMediaStore(downloadUri, displayName, mimeType, userAgent)
+        }, "NQV-Download-Watchdog").start()
+    }
+
+    private fun isDownloadPublishedInPublicDownloads(displayName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads._ID),
+                MediaStore.Downloads.DISPLAY_NAME + "=?",
+                arrayOf(displayName),
+                null
+            )?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
     }
 
     /**
@@ -1806,6 +2716,95 @@ open class MainActivity : android.app.Activity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
+
+
+    private fun captureTabThumbnail(tab: BrowserTab) {
+        val web = tab.webView
+        // A cached image is retained until the page navigates again.
+        if (!tab.thumbnailDirty && tab.thumbnail != null) return
+        // Never draw an off-screen/hidden WebView: its output can be blank and it
+        // would needlessly wake another renderer.
+        if (activeTab !== tab || web.visibility != View.VISIBLE ||
+            !web.isAttachedToWindow || web.width <= 0 || web.height <= 0
+        ) return
+
+        runCatching {
+            // 192x108 is sufficient for the 96dp tab-card preview and uses about
+            // 6.25x fewer pixels than the former 480x270 snapshot.
+            val bitmap = Bitmap.createBitmap(192, 108, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            val scale = minOf(192f / web.width, 108f / web.height)
+            canvas.save()
+            canvas.scale(scale, scale)
+            web.draw(canvas)
+            canvas.restore()
+
+            val previous = tab.thumbnail
+            tab.thumbnail = bitmap
+            tab.thumbnailDirty = false
+            if (previous !== bitmap) previous?.recycle()
+            android.util.Log.i(
+                "NQV-Tabs",
+                "THUMBNAIL_CAPTURED tab=${tab.id.take(8)} size=192x108"
+            )
+        }.onFailure {
+            android.util.Log.w("NQV-Tabs", "Unable to capture tab preview", it)
+        }
+    }
+
+    private fun shareCurrentPage() {
+        val tab = activeTab ?: return
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, tab.title)
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        startActivity(Intent.createChooser(share, "Chia sẻ trang"))
+    }
+
+    private fun findInPage() {
+        val tab = activeTab ?: return
+        val field = EditText(this).apply { hint = "Nhập nội dung cần tìm"; setSingleLine(true) }
+        AlertDialog.Builder(this).setTitle("Tìm trong trang").setView(field)
+            .setPositiveButton("Tìm tiếp") { _, _ -> tab.webView.findAllAsync(field.text.toString()) }
+            .setNegativeButton("Đóng", null).show()
+    }
+
+    private fun toggleDesktopSite() {
+        val tab = activeTab ?: return
+        val enabled = !prefs.getBoolean("desktop_site", false)
+        prefs.edit().putBoolean("desktop_site", enabled).apply()
+        tab.webView.settings.userAgentString = if (enabled) {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        } else {
+            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        }
+        tab.webView.settings.useWideViewPort = enabled
+        tab.webView.settings.loadWithOverviewMode = enabled
+        tab.webView.reload()
+        showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
+    }
+
+    private fun pinCurrentPage() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            showToast("Thiết bị chưa hỗ trợ ghim lối tắt.")
+            return
+        }
+        val tab = activeTab ?: return
+        val manager = getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (manager == null) {
+            showToast("Không thể truy cập trình quản lý lối tắt.")
+            return
+        }
+        val shortcut = android.content.pm.ShortcutInfo.Builder(this, "nqv-" + UUID.randomUUID())
+            .setShortLabel(tab.title.take(25).ifBlank { "Trang web" })
+            .setLongLabel(tab.title.ifBlank { tab.url })
+            .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(tab.url)).setClass(this, MainActivity::class.java))
+            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_nqv_browser))
+            .build()
+        manager.requestPinShortcut(shortcut, null)
+    }
 
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
@@ -1987,6 +2986,14 @@ open class MainActivity : android.app.Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (miniPlayer != null) {
+            expandMiniPlayer()
+            return
+        }
+        if (fullscreenCustomView != null) {
+            closeVideoFullscreen()
+            return
+        }
         val web = activeTab?.webView
         if (web?.canGoBack() == true) {
             web.goBack()

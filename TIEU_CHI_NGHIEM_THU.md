@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 1.3.0
+# Tiêu chí nghiệm thu NQV Browser 1.3.1
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 1.3.0 · versionCode 5 · Android 10+  
+**Version:** 1.3.1 · versionCode 6 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -21,7 +21,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
 | 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.0 | `07-about-version.png` | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.1 | `07-about-version.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
 ## Screenshot/evidence từ Emulator UI Verification
@@ -33,7 +33,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `touch-targets.tsv` — kích thước dp của 6 vùng chạm chính.
 - `02-cosmetic-engine-ui.txt` — fixture báo COSMETIC_PASS khi selector Rust ẩn phần tử mục tiêu.
 - `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt` — media, notification, service khi màn hình tắt.
-- `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt` — YouTube helper synthetic watchdog.
+- `06-youtube-page.png`, `06-youtube-ad-watchdog-fixture.png`, `06-youtube-ad-watchdog-test.txt`, `06-youtube-ad-watchdog-route.txt` — watchdog synthetic trên fixture HTTPS nội bộ; helper script chạy dưới ngữ cảnh YouTube giả lập chỉ trong debug build.
 - `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png` — cookie mới/lưu/riêng tư.
 - `10-ad-block-log.png`, `10-ad-block-log-ui.txt` — request fixture bị chặn và nhật ký.
 - `11-history-long-title-url.png`, `12-bookmarks.png`, `13-download-manager.png` — lịch sử, dấu trang, tải xuống.
@@ -43,7 +43,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `20-filter-cache-files.txt`, `20-engine-settings.png` — các cache bộ lọc, số list/rules và attribution.
 - `07-about-version.png`, `emulator-android-version.txt`, `acceptance-evidence-index.txt` — phiên bản, Android và bảng đối chiếu evidence.
 
-Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Watchdog YouTube synthetic chỉ kiểm tra logic helper trên DOM mô phỏng; không chứng minh Google đã phân phối quảng cáo video thật hoặc quảng cáo đã bị chặn trong một phiên xem video thực.
+Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Runner quy đổi cử chỉ từ pixel vật lý sang CSS pixel và xác nhận cả log gesture lẫn kích thước player sau khôi phục; native mini-player phải có accessibility bounds cho root và vùng video. Watchdog YouTube synthetic chạy trên fixture HTTPS nội bộ do app phục vụ trong debug build, nhưng gọi đúng helper script với URL/ngữ cảnh YouTube mô phỏng; vì vậy không phụ thuộc Google embed, Error 153, CAPTCHA hoặc việc YouTube có phân phối quảng cáo. Bài test chỉ kiểm tra logic DOM mô phỏng (nhận diện ad, bấm skip, mute và tăng playbackRate), không chứng minh quảng cáo/DRM/video thật trên YouTube đã hoạt động hoặc bị chặn. Mini-player helper phải đạt kích thước CSS thực tế không quá 52% viewport width, 25% viewport height, tỷ lệ khung hình 16:9 gần đúng và được UIAutomator ghi bounds của chính player; marker JavaScript đơn lẻ không đủ để đánh dấu đạt.
 
 ## Ma trận CI
 
@@ -58,9 +58,20 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 | UI test | `.github/scripts/verify-emulator-ui.sh` kết thúc exit code 0 |
 | Screenshot artifact | Đủ ảnh tương ứng với các bước đã chạy; script lưu thêm `acceptance-evidence-index.txt` |
 
+## Bổ sung nghiệm thu phiên bản 1.3.1
+
+| ID | Tiêu chí bổ sung | Bằng chứng cần có |
+|---|---|---|
+| 15 | Cuộn trang dài: toolbar ẩn sau cử chỉ cuộn xuống và hiện lại sau cử chỉ cuộn lên/chạm; không được có nhiều lần `CHROME_HIDDEN/CHROME_SHOWN` cho cùng một cử chỉ do viewport resize. Frame stats và renderer phải được lưu làm chẩn đoán; renderer software/emulation không được dùng làm bằng chứng FPS trên Vivo. | `21-scroll-smoothness-before.png`, `21-scroll-smoothness-after.png`, `21-scroll-smoothness-log.txt`, `21-scroll-chrome-transitions.txt`, `21-scroll-frame-stats.txt`, `21-gpu-renderer-info.txt` |
+| 16 | Native mini player HTML5: cửa sổ nổi không quá 35% bề ngang màn hình, video riêng 16:9; vuốt xuống thu nhỏ, vuốt lên hoặc Mở lại phải chuyển cùng custom video surface sang host fullscreen phủ tối thiểu 90% chiều rộng và 80% chiều cao màn hình. YouTube helper trên fixture phải dùng `WebChromeClient` native mini surface, có bounds/16:9, thu nhỏ và khôi phục về fullscreen; ảnh sau restore phải được chụp sau khi fullscreen host layout xong và khác ảnh mini. Không coi fixture là YouTube stream thật. | `22-html5-video-fullscreen.png`, `22-html5-miniplayer.png`, `22-html5-native-mini-accessibility.xml`, `22-html5-native-mini-geometry.txt`, `22-html5-native-mini-gesture.txt`, `22-html5-fullscreen-layout.txt`, `22-html5-miniplayer-expanded.png`, `23-youtube-helper-fixture-playing.png`, `23-youtube-helper-fixture-mini.png`, `23-youtube-helper-fixture-mini-accessibility.xml`, `23-youtube-helper-fixture-mini-accessibility.txt`, `23-youtube-helper-fixture-mini-gesture.txt`, `23-youtube-helper-fixture-fullscreen-layout.txt`, `23-youtube-helper-fixture-mini-restore-log.txt`, `23-youtube-helper-fixture-restored.png`, `23-youtube-playback-status.txt` |
+| 17 | Lưới tab có thumbnail chụp từ WebView, favicon, tiêu đề, URL, tìm kiếm và nút đóng | `23-tab-thumbnails.png`, `23-tab-thumbnail-capture.txt` |
+| 18 | Menu đầy đủ: tab mới, tab ẩn danh, dấu trang, lịch sử, tải xuống, cài đặt, chia sẻ, tìm trong trang, desktop site, ghim trang chủ | `24-full-menu.png` và log từng action |
+| 19 | Không có tên/biểu trưng thương hiệu trình duyệt đối thủ trong UI, shortcut hoặc danh sách công cụ tìm kiếm | `25-brand-audit.txt` + quét source/assets |
+| 20 | Thanh địa chỉ và thanh công cụ tự ẩn khi cuộn xuống, hiện lại khi cuộn lên/chạm; video fullscreen không bị toolbar che | `26-browser-chrome-hidden.png`, `27-browser-chrome-restored.png`, `28-video-fullscreen.png` |
+
 ## Kiểm tra thực tế trên Vivo X200 Pro
 
-1. Cài APK 1.3.0, xác nhận package/version/logo.
+1. Cài APK 1.3.1, xác nhận package/version/logo.
 2. Mở nhiều tab; tìm, chuyển và đóng tab; kiểm tra vùng chạm.
 3. Duyệt trang có title/URL dài, mở lịch sử.
 4. Lưu bookmark từ profile thường và private; xác nhận bookmark private có chủ ý vẫn thấy từ thường.
@@ -70,14 +81,21 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 8. Bật Phát nền, phát audio/video, chuyển app và khóa màn hình; kiểm tra notification controls.
 9. Thử trang dài, cuộn xuống/lên và chạm để hiện toolbar.
 10. Kiểm tra bộ đếm và nhật ký chặn.
-11. Mở About; xác nhận 1.3.0 và © Nông Quang Vinh.
+11. Mở About; xác nhận 1.3.1 và © Nông Quang Vinh.
 12. Thử website/video thật để đánh giá hành vi YouTube và các giới hạn WebView.
+
+
+Ghi chú kiểm thử adblock: fixture bắt đầu với bộ đếm 0 và chỉ phát request `doubleclick.net` sau lần nhấn nút rõ ràng; runner lưu logcat đầy đủ cùng dòng `WEBVIEW_REQUEST matched=true` để tránh false positive do request parser-time.
+
+
+Ghi chú kiểm thử adblock: runner khôi phục thanh trình duyệt bằng thao tác chạm trên vùng chữ không tương tác, rồi xác nhận bộ đếm hiển thị là 0 trước khi phát request thử.
 
 ## Giới hạn phải ghi nhận
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
 - Không thể bảo đảm chặn 100% quảng cáo, nhất là quảng cáo first-party, server-side hoặc trong luồng video.
-- Watchdog YouTube trong CI là synthetic DOM self-test; không mô phỏng máy chủ quảng cáo hoặc DRM thực.
+- Watchdog YouTube trong CI là synthetic DOM self-test trên fixture HTTPS nội bộ; debug-only routing cung cấp ngữ cảnh YouTube cho cùng helper script mà không gọi Google/YouTube. Test không mô phỏng máy chủ quảng cáo hoặc DRM thực.
+- Khi Google chặn YouTube trên runner, helper được kiểm tra trên route HTML5 Debug độc lập; route này ẩn trang nghiệm thu dài và vuốt trực tiếp trên vùng player, không phủ nút HTML lên bề mặt video native.
 - Đăng nhập Google/Gmail/YouTube phụ thuộc chính sách website, CAPTCHA, xác minh thiết bị và cookie.
 - Phát nền/tắt màn hình trên Vivo còn phụ thuộc quyền thông báo, foreground service, website, DRM và chính sách pin OriginOS.
 - Emulator không thay thế kiểm tra trên Vivo X200 Pro/OriginOS; các tiêu chí thiết bị thật cần nghiệm thu riêng.
