@@ -123,12 +123,40 @@ footer{padding:22px;text-align:center;color:#65746b}
  miniVideo.addEventListener('playing',()=>{console.log('NQV_MINI_VIDEO_PLAYING');document.title='MINI_VIDEO_PLAYING · '+titleSuffix;});
  const audio=document.getElementById('audio');
  const state=document.getElementById('audio-state');
- document.getElementById('play').addEventListener('click',async()=>{
-   try{await audio.play();state.textContent='ĐANG PHÁT';}
-   catch(e){state.textContent='PLAY ERROR: '+e.message;}
+ document.getElementById('play').addEventListener('click',()=>{
+   // Invoke play synchronously inside the explicit user gesture and expose
+   // every result so the emulator acceptance test can distinguish a missed
+   // tap from a WebView playback-policy/decoder error.
+   state.textContent='ĐÃ NHẬN CHẠM · ĐANG YÊU CẦU PHÁT';
+   console.log('NQV_AUDIO_CLICK readyState='+audio.readyState+' networkState='+audio.networkState);
+   let playRequest;
+   try {
+     playRequest=audio.play();
+   } catch(e) {
+     state.textContent='PLAY ERROR: '+e.message;
+     console.error('NQV_AUDIO_PLAY_ERROR '+String(e && e.message || e));
+     return;
+   }
+   if(playRequest && typeof playRequest.then==='function'){
+     playRequest.then(()=>{
+       state.textContent='ĐANG PHÁT';
+       console.log('NQV_AUDIO_PLAY_PROMISE_RESOLVED');
+     }).catch(e=>{
+       state.textContent='PLAY ERROR: '+e.message;
+       console.error('NQV_AUDIO_PLAY_ERROR '+String(e && e.message || e));
+     });
+   }
  });
- audio.addEventListener('playing',()=>state.textContent='ĐANG PHÁT');
+ audio.addEventListener('playing',()=>{
+   state.textContent='ĐANG PHÁT';
+   console.log('NQV_AUDIO_PLAYING');
+ });
  audio.addEventListener('pause',()=>state.textContent='ĐÃ TẠM DỪNG');
+ audio.addEventListener('error',()=>{
+   const error=audio.error;
+   state.textContent='AUDIO ERROR: '+(error ? error.code : 'unknown');
+   console.error('NQV_AUDIO_MEDIA_ERROR code='+(error ? error.code : 'unknown'));
+ });
 })();
 </script>
 </body></html>
