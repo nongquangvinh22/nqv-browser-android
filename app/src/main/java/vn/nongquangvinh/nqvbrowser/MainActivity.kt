@@ -513,6 +513,14 @@ open class MainActivity : android.app.Activity() {
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
+                ) {
+                    android.util.Log.i(
+                        "NQV-AdblockRust",
+                        "WEBVIEW_REQUEST_CALLBACK url=${request.url} type=$resourceType matched=${decision.matched}"
+                    )
+                }
                 if (!decision.matched) return null
 
                 synchronized(tab) {
