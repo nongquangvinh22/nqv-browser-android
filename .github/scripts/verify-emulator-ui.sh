@@ -127,6 +127,14 @@ def tap(needle, attempts=8):
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
 
+def open_tabs_grid():
+    # Fixed center of the native tab control on the 1080x2400 emulator.
+    # Avoid traversing the entire WebView accessibility subtree while a long
+    # page is loaded; validate the resulting tab grid immediately afterwards.
+    print("[acceptance] open native tab grid by stable control bounds", flush=True)
+    adb("shell", "input", "tap", "740", "2165")
+    time.sleep(1.3)
+
 def dismiss_system_anr(max_attempts=8):
     """Recover a wedged emulator HOME process without dismissing app/test failures."""
     def anr_visible():
@@ -229,7 +237,7 @@ def dismiss_system_anr(max_attempts=8):
 
 def assert_tab_title(*markers, attempts=30, screenshot=None):
     """Verify document.title propagated through WebView.onReceivedTitle into the tab card."""
-    tap("Mở trình quản lý tab", attempts=12)
+    open_tabs_grid()
     last_text = ""
     for _ in range(attempts):
         root = ui_tree()
@@ -352,7 +360,7 @@ enter_url(FIXTURE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 capture("02-tab-preview-page.png")
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
-tap("Mở trình quản lý tab")
+open_tabs_grid()
 time.sleep(1)
 tab_grid = ui_tree()
 tab_grid_text = ui_text(tab_grid)
