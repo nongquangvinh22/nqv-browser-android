@@ -2190,7 +2190,7 @@ enter_url(FIXTURE_URL)
 tap("Đi tới kiểm tra chặn quảng cáo")
 time.sleep(0.8)
 chrome_scroll_wm = adb("shell", "wm", "size")
-chrome_scroll_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", chrome_scroll_wm)
+chrome_scroll_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", chrome_scroll_wm)
 if not chrome_scroll_match:
     raise AssertionError("Could not read emulator size for real chrome-hide swipe: " + chrome_scroll_wm)
 chrome_scroll_width, chrome_scroll_height = map(int, chrome_scroll_match.groups())
@@ -2206,7 +2206,7 @@ if not (0 < chrome_swipe_x < chrome_scroll_width and
 (out / "26-browser-chrome-real-swipe.txt").write_text(
     "Actual upward finger swipe over browser content (screen px): " +
     repr((chrome_swipe_x, chrome_swipe_start_y, chrome_swipe_x, chrome_swipe_end_y)) +
-    "\\nScreen=" + repr((chrome_scroll_width, chrome_scroll_height)),
+    "\nScreen=" + repr((chrome_scroll_width, chrome_scroll_height)),
     encoding="utf-8"
 )
 adb("shell", "input", "swipe", str(chrome_swipe_x), str(chrome_swipe_start_y),
