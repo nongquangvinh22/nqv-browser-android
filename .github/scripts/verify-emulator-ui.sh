@@ -1038,6 +1038,72 @@ capture("22-html5-miniplayer-expanded.png")
 adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
+# (16b) Verify the in-page mini-player on the real YouTube mobile website,
+# using a public, non-age-restricted video. This is separate from the local
+# HTML5 WebChromeClient fixture and must prove a live YouTube video is playing.
+tap("Trang chủ")
+enter_url("https://m.youtube.com/watch?v=aqz-KE-bpKQ&autoplay=1&mute=1")
+youtube_log = ""
+for _ in range(90):
+    youtube_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    if "NQV_YT_MINI_BOUND" in youtube_log:
+        break
+    time.sleep(1)
+(out / "23-youtube-injection-log.txt").write_text(youtube_log, encoding="utf-8")
+if "NQV_YT_MINI_BOUND" not in youtube_log:
+    capture("23-youtube-player-not-bound.png")
+    raise AssertionError(
+        "Real YouTube page did not expose a player element for the NQV mini-player hook. Log=" +
+        youtube_log[-4000:]
+    )
+capture("23-youtube-player-before-mini.png")
+# Start or resume the actual page video with a deliberate user tap, then
+# require the injected video 'playing' event before testing the swipe gesture.
+adb("shell", "input", "tap", "540", "700")
+for _ in range(20):
+    youtube_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    if "NQV_YT_VIDEO_PLAYING" in youtube_log:
+        break
+    time.sleep(1)
+if "NQV_YT_VIDEO_PLAYING" not in youtube_log:
+    capture("23-youtube-video-not-playing.png")
+    raise AssertionError(
+        "The real YouTube video did not enter playing state after a user tap; log=" +
+        youtube_log[-4000:]
+    )
+# Swipe down on the playing YouTube player. The same DOM video must remain
+# playing while the YouTube player container becomes the floating overlay.
+adb("shell", "input", "swipe", "540", "700", "540", "830", "650")
+for _ in range(15):
+    youtube_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    if "NQV_YT_MINI_ACTIVE" in youtube_log:
+        break
+    time.sleep(0.5)
+(out / "23-youtube-mini-player-log.txt").write_text(youtube_log, encoding="utf-8")
+if "NQV_YT_MINI_ACTIVE" not in youtube_log:
+    capture("23-youtube-mini-player-failed.png")
+    raise AssertionError(
+        "Swiping down on a playing YouTube video did not create the in-page mini-player. Log=" +
+        youtube_log[-4000:]
+    )
+capture("23-youtube-mini-player.png")
+if "NQV_YT_VIDEO_PLAYING" not in youtube_log or "NQV_YT_VIDEO_PAUSED" in youtube_log:
+    raise AssertionError("YouTube video did not remain in the playing state inside mini-player")
+# The overlay is bottom-right. An upward swipe over it restores the inline
+# player to its original size without reloading or replacing the video.
+adb("shell", "input", "swipe", "800", "2040", "800", "1880", "600")
+for _ in range(12):
+    youtube_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    if "NQV_YT_MINI_RESTORED" in youtube_log:
+        break
+    time.sleep(0.5)
+if "NQV_YT_MINI_RESTORED" not in youtube_log:
+    capture("23-youtube-mini-player-restore-failed.png")
+    raise AssertionError("Upward swipe did not restore the real YouTube player: " + youtube_log[-4000:])
+capture("23-youtube-mini-player-restored.png")
+adb("shell", "input", "keyevent", "4")
+time.sleep(1)
+
 # (17) Full menu content and the six 1.3.1 acceptance areas.
 tap("Menu")
 menu_root = ui_tree()
