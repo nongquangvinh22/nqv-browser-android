@@ -71,7 +71,7 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 
 ## Kiểm tra thực tế trên Vivo X200 Pro
 
-1. Cài APK 1.3.0, xác nhận package/version/logo.
+1. Cài APK 1.3.1, xác nhận package/version/logo.
 2. Mở nhiều tab; tìm, chuyển và đóng tab; kiểm tra vùng chạm.
 3. Duyệt trang có title/URL dài, mở lịch sử.
 4. Lưu bookmark từ profile thường và private; xác nhận bookmark private có chủ ý vẫn thấy từ thường.
@@ -81,7 +81,7 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 8. Bật Phát nền, phát audio/video, chuyển app và khóa màn hình; kiểm tra notification controls.
 9. Thử trang dài, cuộn xuống/lên và chạm để hiện toolbar.
 10. Kiểm tra bộ đếm và nhật ký chặn.
-11. Mở About; xác nhận 1.3.0 và © Nông Quang Vinh.
+11. Mở About; xác nhận 1.3.1 và © Nông Quang Vinh.
 12. Thử website/video thật để đánh giá hành vi YouTube và các giới hạn WebView.
 
 ## Giới hạn phải ghi nhận
