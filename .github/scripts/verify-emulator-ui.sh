@@ -1132,7 +1132,7 @@ capture("06-youtube-watchdog-page.png")
 result = ""
 for _ in range(60):
     result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-    if "SYNTHETIC_AD_WATCHDOG=\\"PASS\\"" in result or "SYNTHETIC_AD_WATCHDOG=\\"FAIL\\"" in result:
+    if 'SYNTHETIC_AD_WATCHDOG="PASS"' in result or 'SYNTHETIC_AD_WATCHDOG="FAIL"' in result:
         break
     time.sleep(1)
 (out / "06-youtube-ad-watchdog-test.txt").write_text(result, encoding="utf-8")
@@ -1148,7 +1148,7 @@ if "SYNTHETIC_AD_WATCHDOG_SCHEDULED" not in result:
         "YouTube assistant entered but the debug synthetic watchdog was not scheduled "
         "(check debuggable flag or youtube_ad_skip_enabled). Logcat=" + result[-4000:]
     )
-if "SYNTHETIC_AD_WATCHDOG=\\"PASS\\"" not in result:
+if 'SYNTHETIC_AD_WATCHDOG="PASS"' not in result:
     capture("06-youtube-watchdog-failed.png")
     raise AssertionError("YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
 capture("06-youtube-page.png")
