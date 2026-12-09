@@ -895,9 +895,36 @@ capture("09-cookie-persisted.png")
 # (4) Explicitly trigger a fresh third-party image request after the page is ready.
 # This makes the test independent of parser-time request ordering and proves
 # that a new WebView request reaches the Rust engine and is recorded in the UI.
-scroll_until_visible("Kiểm tra chặn quảng cáo", max_swipes=8)
+# The mini-player video at the top of the fixture can consume vertical
+# swipe gestures. Use the fixture's explicit in-page anchor to scroll the
+# target into view, then require valid, on-screen Accessibility bounds before
+# tapping the actual ad-probe button.
+tap("Đi tới kiểm tra chặn quảng cáo")
+ad_probe_point = None
+ad_probe_ui = ""
+ad_probe_xml = ""
+for _ in range(12):
+    ad_probe_point, ad_probe_ui, ad_probe_xml = locate_visible("Kiểm tra chặn quảng cáo")
+    if ad_probe_point is not None:
+        break
+    time.sleep(0.35)
+if ad_probe_point is None:
+    (out / "10-ad-probe-target-not-visible.txt").write_text(
+        ad_probe_ui + "\\n" + ad_probe_xml, encoding="utf-8"
+    )
+    capture("10-ad-probe-target-not-visible.png")
+    raise AssertionError(
+        "Fixture scrollIntoView did not expose the ad-probe button in the viewport; " +
+        ad_probe_ui[-1800:]
+    )
+(out / "10-ad-probe-target-visible.txt").write_text(
+    "Ad probe visible at " + repr(ad_probe_point) + "\\n" + ad_probe_ui,
+    encoding="utf-8"
+)
+capture("10-ad-probe-before-tap.png")
 adb("shell", "logcat", "-c")
-tap("Kiểm tra chặn quảng cáo")
+adb("shell", "input", "tap", str(ad_probe_point[0]), str(ad_probe_point[1]))
+time.sleep(1.0)
 deadline = time.time() + 15
 pre_log_ui = ""
 adblock_diagnostics = ""
