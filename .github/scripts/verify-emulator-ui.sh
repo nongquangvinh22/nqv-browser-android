@@ -1795,8 +1795,8 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-fixture-mini-failed.png")
         raise AssertionError("Downward swipe did not activate mini-player: " + helper_console_log[-3000:])
     mini_state_match = re.search(
-        r"NQV_YT_MINI_ACTIVE rect=(-?\\d+),(-?\\d+),(\\d+),(\\d+) "
-        r"viewport=(\\d+),(\\d+) position=([a-z-]+) aspect=([\\d.]+)",
+        r"NQV_YT_MINI_ACTIVE rect=(-?\d+),(-?\d+),(\d+),(\d+) "
+        r"viewport=(\d+),(\d+) position=([a-z-]+) aspect=([\d.]+)",
         helper_console_log
     )
     (out / "23-youtube-helper-fixture-mini-state.txt").write_text(
@@ -1845,11 +1845,11 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     ), None)
     mini_player_bounds = [
         int(value) for value in re.findall(
-            r"-?\\d+", mini_player_node.attrib.get("bounds", "")
+            r"-?\d+", mini_player_node.attrib.get("bounds", "")
         )
     ] if mini_player_node is not None else []
     wm_size_text = adb("shell", "wm", "size")
-    wm_size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", wm_size_text)
+    wm_size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_size_text)
     if len(mini_player_bounds) != 4 or not wm_size_match:
         capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
         raise AssertionError(
