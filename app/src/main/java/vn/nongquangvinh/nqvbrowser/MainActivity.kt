@@ -908,18 +908,36 @@ open class MainActivity : android.app.Activity() {
         (view.parent as? ViewGroup)?.removeView(view)
         host.removeView(mini)
         miniPlayer = null
+        var fullscreenLayoutLogged = false
         val fullscreen = FrameLayout(this).apply {
             tag = "nqv_video_fullscreen_host"
+            contentDescription = "NQV Browser expanded video fullscreen"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             setBackgroundColor(Color.BLACK)
             addView(view, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ))
+            addOnLayoutChangeListener { expanded, left, top, right, bottom, _, _, _, _ ->
+                val width = right - left
+                val height = bottom - top
+                if (!fullscreenLayoutLogged && width > 0 && height > 0) {
+                    fullscreenLayoutLogged = true
+                    android.util.Log.i(
+                        "NQV-MiniPlayer",
+                        "MINI_PLAYER_EXPANDED_LAYOUT bounds=" +
+                            left + "," + top + "," + right + "," + bottom +
+                            " host=" + host.width + "," + host.height
+                    )
+                }
+            }
         }
         host.addView(fullscreen, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
+        fullscreen.requestLayout()
+        host.requestLayout()
         setBrowserFullscreen(true)
         android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_EXPANDED")
         miniPlayerTab?.webView?.evaluateJavascript(
