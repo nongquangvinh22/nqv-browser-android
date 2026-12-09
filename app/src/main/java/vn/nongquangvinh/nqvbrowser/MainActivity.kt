@@ -668,7 +668,6 @@ open class MainActivity : android.app.Activity() {
         }
         host.addView(mini, params)
         mini.bringToFront()
-        mini.findViewWithTag<View>("nqv_mini_video_surface")?.setOnTouchListener(makeMiniPlayerDragListener(mini))
         setBrowserFullscreen(false)
         android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_SHOWN width=$width height=$height")
     }
@@ -680,7 +679,45 @@ open class MainActivity : android.app.Activity() {
             clipToOutline = true
             background = roundedBackground(Color.BLACK, Color.rgb(40, 50, 44), 14)
         }
-        val surface = FrameLayout(this).apply { tag = "nqv_mini_video_surface" }
+        val surface = object : FrameLayout(this) {
+            private var downX = 0f
+            private var downY = 0f
+            private var originX = 0
+            private var originY = 0
+            private var dragged = false
+            override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                val params = mini.layoutParams as? FrameLayout.LayoutParams
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        originX = params?.leftMargin ?: 0
+                        originY = params?.topMargin ?: dp(96)
+                        dragged = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downX).toInt()
+                        val dy = (event.rawY - downY).toInt()
+                        if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(8)) dragged = true
+                        if (dragged && params != null) {
+                            val parent = mini.parent as? View
+                            params.gravity = Gravity.TOP or Gravity.START
+                            params.leftMargin = (originX + dx).coerceIn(0, ((parent?.width ?: 0) - mini.width).coerceAtLeast(0))
+                            params.topMargin = (originY + dy).coerceIn(0, ((parent?.height ?: 0) - mini.height).coerceAtLeast(0))
+                            mini.layoutParams = params
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (dragged) return true
+                        expandMiniPlayer()
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> if (dragged) return true
+                }
+                return super.dispatchTouchEvent(event)
+            }
+        }.apply { tag = "nqv_mini_video_surface" }
         surface.addView(videoSurface, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -722,43 +759,6 @@ open class MainActivity : android.app.Activity() {
             FrameLayout.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM
         ))
         return mini
-    }
-
-    private fun makeMiniPlayerDragListener(target: View): View.OnTouchListener {
-        var startX = 0f
-        var startY = 0f
-        var originX = 0
-        var originY = 0
-        var moved = false
-        return View.OnTouchListener { _, event ->
-            val params = target.layoutParams as? FrameLayout.LayoutParams ?: return@OnTouchListener false
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = event.rawX
-                    startY = event.rawY
-                    originX = params.leftMargin
-                    originY = params.topMargin
-                    moved = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = (event.rawX - startX).toInt()
-                    val dy = (event.rawY - startY).toInt()
-                    if (kotlin.math.abs(dx) + kotlin.math.abs(dy) > dp(6)) moved = true
-                    val parent = target.parent as? View ?: return@OnTouchListener true
-                    params.gravity = Gravity.TOP or Gravity.START
-                    params.leftMargin = (originX + dx).coerceIn(0, (parent.width - target.width).coerceAtLeast(0))
-                    params.topMargin = (originY + dy).coerceIn(0, (parent.height - target.height).coerceAtLeast(0))
-                    target.layoutParams = params
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) expandMiniPlayer()
-                    true
-                }
-                else -> true
-            }
-        }
     }
 
     private fun toggleMiniPlayerPlayback(button: Button) {
