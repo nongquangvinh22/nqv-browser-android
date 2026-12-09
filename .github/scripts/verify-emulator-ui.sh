@@ -570,7 +570,19 @@ def enter_url(url):
             time.sleep(0.8)
             x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
     adb("shell", "input", "tap", str(x), str(y))
-    adb("shell", "input", "text", url)
+    # The Android input CLI can silently truncate long URI strings in a single
+    # text injection. Type short chunks sequentially, then verify the complete
+    # omnibox value before submitting navigation.
+    chunk_size = 24
+    for offset in range(0, len(url), chunk_size):
+        adb("shell", "input", "text", url[offset:offset + chunk_size])
+        time.sleep(0.12)
+    typed_ui = ui_text()
+    if url not in typed_ui:
+        raise AssertionError(
+            "Address bar did not receive the complete URL before navigation. "
+            "expected=" + url + "; visible UI=" + typed_ui[-1600:]
+        )
     adb("shell", "input", "keyevent", "66")
     time.sleep(4)
 
