@@ -940,7 +940,9 @@ for _ in range(20):
     time.sleep(0.5)
 if "HTML5_FULLSCREEN_SHOWN" not in mini_log:
     capture("22-html5-miniplayer-failed.png")
-    raise AssertionError("HTML5 video did not enter WebChromeClient fullscreen; log=" + mini_log[-2500:])
+    failure_ui = ui_text()
+    (out / "22-html5-miniplayer-failure-ui.txt").write_text(failure_ui, encoding="utf-8")
+    raise AssertionError("HTML5 video did not enter WebChromeClient fullscreen; log=" + mini_log[-2500:] + "; UI=" + failure_ui[-1800:])
 capture("22-html5-video-fullscreen.png")
 adb("shell", "input", "swipe", "540", "700", "540", "1250", "500")
 time.sleep(1)
