@@ -1,4 +1,4 @@
-NQV Browser 1.3.0 DownloadManager acceptance fixture
+NQV Browser 1.3.1 DownloadManager acceptance fixture
 Package: vn.nongquangvinh.nqvbrowser
 Purpose: verify HTTPS download into Android Download folder.
 Copyright: © Nông Quang Vinh
