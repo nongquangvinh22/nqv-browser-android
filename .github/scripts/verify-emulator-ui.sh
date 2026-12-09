@@ -969,12 +969,12 @@ for root_path in scan_roots:
         except Exception:
             continue
         for line_no, line in enumerate(data.splitlines(), 1):
-            if _re.search(r"coccoc|cốc\\s+cốc", line, _re.IGNORECASE):
+            if _re.search(r"coccoc|cốc\s+cốc", line, _re.IGNORECASE):
                 hits.append(f"{file_path}:{line_no}:{line.strip()[:240]}")
 if hits:
-    raise AssertionError("Competing browser brand remains in shipped UI/source assets:\\n" + "\\n".join(hits))
+    raise AssertionError("Competing browser brand remains in shipped UI/source assets:\n" + "\n".join(hits))
 (out / "25-brand-audit.txt").write_text(
-    "PASS: no competing browser brand strings found in app/src/main or app/src/debug/assets text files.\\n",
+    "PASS: no competing browser brand strings found in app/src/main or app/src/debug/assets text files.\n",
     encoding="utf-8"
 )
 
@@ -1013,7 +1013,14 @@ subprocess.run(["adb", "exec-out", "screencap", "-p"],
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
 13 Version: 07-about-version.png
 14 Copyright: 01-start-page.png, 07-about-version.png
-NOTE: The YouTube watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
+15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt
+16 HTML5 mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt
+17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
+18 Full menu: 24-full-menu.png, 24-full-menu-actions.txt
+19 Brand audit: 25-brand-audit.txt
+20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
+NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
+NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
     encoding="utf-8"
 )
