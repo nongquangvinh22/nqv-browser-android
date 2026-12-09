@@ -895,6 +895,135 @@ open class MainActivity : android.app.Activity() {
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
         val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
         if (!host.endsWith("youtube.com")) return
+
+        // YouTube inline-to-mini behavior is implemented in the page itself.
+        // Its player does not consistently enter Android WebChromeClient's
+        // custom fullscreen mode when a user swipes down from the inline player.
+        // Keep the same live HTMLVideoElement and move its player container to a
+        // fixed, draggable in-page overlay instead of recreating the stream.
+        val miniPlayerScript = """
+            (function(){
+              try {
+                if (window.__nqvYoutubeMiniPlayerInstalled) return;
+                window.__nqvYoutubeMiniPlayerInstalled = true;
+                window.__nqvYoutubeMiniPlayerActive = false;
+                var player = null, video = null, closeButton = null;
+                var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
+                var baseTitle = document.title;
+                var style = document.getElementById('__nqv_youtube_mini_style');
+                if (!style) {
+                  style = document.createElement('style');
+                  style.id = '__nqv_youtube_mini_style';
+                  style.textContent =
+                    '.html5-video-player.nqv-mini-player{' +
+                    'position:fixed!important;left:auto!important;top:auto!important;' +
+                    'right:12px!important;bottom:84px!important;width:min(44vw,390px)!important;' +
+                    'height:auto!important;aspect-ratio:16/9!important;min-width:180px!important;' +
+                    'max-width:390px!important;margin:0!important;z-index:2147483646!important;' +
+                    'transform:none!important;border-radius:12px!important;overflow:hidden!important;' +
+                    'box-shadow:0 8px 28px rgba(0,0,0,.48)!important;background:#000!important;' +
+                    '}' +
+                    '.html5-video-player.nqv-mini-player video{' +
+                    'width:100%!important;height:100%!important;object-fit:contain!important;' +
+                    '}' +
+                    '.html5-video-player.nqv-mini-player .nqv-mini-close{' +
+                    'display:flex!important;align-items:center!important;justify-content:center!important;' +
+                    'position:absolute!important;right:7px!important;top:7px!important;width:32px!important;' +
+                    'height:32px!important;min-width:32px!important;border:0!important;border-radius:18px!important;' +
+                    'background:rgba(0,0,0,.78)!important;color:#fff!important;font-size:22px!important;' +
+                    'z-index:2147483647!important;padding:0!important;' +
+                    '}';
+                  (document.head || document.documentElement).appendChild(style);
+                }
+                function findPlayer(){
+                  return document.querySelector('.html5-video-player');
+                }
+                function restore(){
+                  if (!player) return;
+                  player.classList.remove('nqv-mini-player');
+                  if (closeButton) closeButton.remove();
+                  closeButton = null;
+                  window.__nqvYoutubeMiniPlayerActive = false;
+                  document.title = baseTitle;
+                  console.log('NQV_YT_MINI_RESTORED');
+                }
+                function minimize(){
+                  player = findPlayer();
+                  video = player && player.querySelector('video');
+                  if (!player || !video || video.paused || video.ended) {
+                    console.log('NQV_YT_MINI_NOT_PLAYING');
+                    return false;
+                  }
+                  player.classList.add('nqv-mini-player');
+                  window.__nqvYoutubeMiniPlayerActive = true;
+                  if (!closeButton) {
+                    closeButton = document.createElement('button');
+                    closeButton.className = 'nqv-mini-close';
+                    closeButton.type = 'button';
+                    closeButton.textContent = '×';
+                    closeButton.setAttribute('aria-label','Đóng trình phát thu nhỏ');
+                    closeButton.addEventListener('click',function(e){
+                      e.preventDefault(); e.stopPropagation(); restore();
+                    },true);
+                    player.appendChild(closeButton);
+                  }
+                  document.title = 'NQV_YOUTUBE_MINI · ' + baseTitle;
+                  console.log('NQV_YT_MINI_ACTIVE');
+                  return true;
+                }
+                function bind(){
+                  var candidate = findPlayer();
+                  if (!candidate || candidate.__nqvMiniBound) return;
+                  candidate.__nqvMiniBound = true;
+                  player = candidate;
+                  video = candidate.querySelector('video');
+                  candidate.addEventListener('touchstart',function(e){
+                    if (!e.touches || !e.touches.length) return;
+                    startX = lastX = e.touches[0].clientX;
+                    startY = lastY = e.touches[0].clientY;
+                    dragging = false;
+                  },{capture:true,passive:true});
+                  candidate.addEventListener('touchmove',function(e){
+                    if (!window.__nqvYoutubeMiniPlayerActive || !e.touches || !e.touches.length) return;
+                    lastX = e.touches[0].clientX;
+                    lastY = e.touches[0].clientY;
+                    if (Math.abs(lastX-startX)+Math.abs(lastY-startY)>8) dragging=true;
+                    if (dragging) {
+                      var dx=lastX-startX, dy=lastY-startY;
+                      candidate.style.translate = dx+'px '+dy+'px';
+                    }
+                  },{capture:true,passive:true});
+                  candidate.addEventListener('touchend',function(e){
+                    var endX = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientX : lastX;
+                    var endY = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientY : lastY;
+                    var dy = endY-startY;
+                    if (!window.__nqvYoutubeMiniPlayerActive && dy>58 && Math.abs(dy)>Math.abs(endX-startX)*1.2) {
+                      minimize();
+                    } else if (window.__nqvYoutubeMiniPlayerActive && dy < -52) {
+                      candidate.style.translate = '0px 0px';
+                      restore();
+                    }
+                  },{capture:true,passive:true});
+                  candidate.addEventListener('click',function(e){
+                    if (window.__nqvYoutubeMiniPlayerActive &&
+                        !e.target.closest('.ytp-chrome-controls,.ytp-control,.nqv-mini-close,button')) {
+                      candidate.style.translate = '0px 0px';
+                      restore();
+                    }
+                  },true);
+                  console.log('NQV_YT_MINI_BOUND');
+                }
+                bind();
+                new MutationObserver(bind).observe(document.documentElement,{childList:true,subtree:true});
+                setInterval(bind,1200);
+                console.log('NQV_YT_MINI_INSTALLED');
+              } catch(e) {
+                console.error('NQV_YT_MINI_INSTALL_ERROR '+String(e && e.message || e));
+              }
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(miniPlayerScript, null)
+
         if (!prefs.getBoolean("youtube_ad_skip_enabled", true)) {
             web.evaluateJavascript(
                 "(function(){window.__nqvYoutubeAdAssistantEnabled=false;})()",
