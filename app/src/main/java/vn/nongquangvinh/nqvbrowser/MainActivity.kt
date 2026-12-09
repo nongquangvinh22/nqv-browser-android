@@ -1493,7 +1493,7 @@ open class MainActivity : android.app.Activity() {
                         scaleType = ImageView.ScaleType.CENTER_INSIDE
                         setBackgroundColor(Color.rgb(241, 245, 242))
                     }
-                    contentDescription = "Ảnh xem trước tab $displayTitle"
+                    contentDescription = if (tab.thumbnail != null) "Ảnh xem trước tab $displayTitle" else "Chưa có ảnh xem trước tab $displayTitle"
                 }
                 card.addView(preview, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(96)
