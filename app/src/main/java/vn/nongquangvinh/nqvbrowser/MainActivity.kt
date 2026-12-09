@@ -572,6 +572,11 @@ open class MainActivity : android.app.Activity() {
             }
         }
         web.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
+                android.util.Log.i("NQV-MiniPlayer", "JS ${message.message()} @${message.lineNumber()}")
+                return true
+            }
+
             override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
                 showVideoFullscreen(tab, view, callback)
             }
