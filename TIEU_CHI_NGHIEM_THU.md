@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 1.3.0
+# Tiêu chí nghiệm thu NQV Browser 1.3.1
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 1.3.0 · versionCode 5 · Android 10+  
+**Version:** 1.3.1 · versionCode 6 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -21,7 +21,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
 | 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.0 | `07-about-version.png` | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.1 | `07-about-version.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
 ## Screenshot/evidence từ Emulator UI Verification
@@ -57,6 +57,17 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 | App install/launch | `adb install` và `am start` thành công |
 | UI test | `.github/scripts/verify-emulator-ui.sh` kết thúc exit code 0 |
 | Screenshot artifact | Đủ ảnh tương ứng với các bước đã chạy; script lưu thêm `acceptance-evidence-index.txt` |
+
+## Bổ sung nghiệm thu phiên bản 1.3.1
+
+| ID | Tiêu chí bổ sung | Bằng chứng cần có |
+|---|---|---|
+| 15 | Cuộn trang dài không giật; thanh trình duyệt ẩn/hiện theo hướng cuộn mà không giành cử chỉ cuộn của trang | `21-scroll-smoothness.mp4` hoặc log frame/scroll và screenshot trước/sau |
+| 16 | Mini player YouTube: vuốt xuống từ video thu nhỏ; phát tiếp khi duyệt trang khác; vuốt lên/đóng khôi phục đúng | `22-youtube-miniplayer.png`, `22-youtube-miniplayer-log.txt` và video kiểm thử thực |
+| 17 | Lưới tab có thumbnail chụp từ WebView, favicon, tiêu đề, URL, tìm kiếm và nút đóng | `23-tab-thumbnails.png`, `23-tab-thumbnail-capture.txt` |
+| 18 | Menu đầy đủ: tab mới, tab ẩn danh, dấu trang, lịch sử, tải xuống, cài đặt, chia sẻ, tìm trong trang, desktop site, ghim trang chủ | `24-full-menu.png` và log từng action |
+| 19 | Không có tên/biểu trưng thương hiệu trình duyệt đối thủ trong UI, shortcut hoặc danh sách công cụ tìm kiếm | `25-brand-audit.txt` + quét source/assets |
+| 20 | Thanh địa chỉ và thanh công cụ tự ẩn khi cuộn xuống, hiện lại khi cuộn lên/chạm; video fullscreen không bị toolbar che | `26-browser-chrome-hidden.png`, `27-browser-chrome-restored.png`, `28-video-fullscreen.png` |
 
 ## Kiểm tra thực tế trên Vivo X200 Pro
 
