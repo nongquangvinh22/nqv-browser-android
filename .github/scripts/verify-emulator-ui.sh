@@ -2181,13 +2181,44 @@ if hits:
     encoding="utf-8"
 )
 
-# (19) Verify Chrome-like page chrome auto-hide using a page-controlled scroll target.
-# The top fixture video can consume vertical swipe gestures, so navigate to the
-# known in-page anchor; its click scrolls the document (not the video surface).
-# Then assert native address/header/footer controls are actually absent.
+# (19) Verify Chrome-like page chrome auto-hide after an actual finger scroll.
+# The page anchor only brings a safe content area into the viewport; it uses
+# scrollIntoView() internally and is not itself a user gesture. Follow it with
+# a physical upward swipe over the right side of the content card (away from
+# buttons/video controls), then assert the native browser chrome is hidden.
 enter_url(FIXTURE_URL)
 tap("Đi tới kiểm tra chặn quảng cáo")
-time.sleep(1)
+time.sleep(0.8)
+chrome_scroll_wm = adb("shell", "wm", "size")
+chrome_scroll_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", chrome_scroll_wm)
+if not chrome_scroll_match:
+    raise AssertionError("Could not read emulator size for real chrome-hide swipe: " + chrome_scroll_wm)
+chrome_scroll_width, chrome_scroll_height = map(int, chrome_scroll_match.groups())
+chrome_swipe_x = int(chrome_scroll_width * 0.82)
+chrome_swipe_start_y = int(chrome_scroll_height * 0.78)
+chrome_swipe_end_y = int(chrome_scroll_height * 0.38)
+if not (0 < chrome_swipe_x < chrome_scroll_width and
+        0 < chrome_swipe_end_y < chrome_swipe_start_y < chrome_scroll_height):
+    raise AssertionError(
+        "Computed browser content swipe is outside the display: " +
+        repr((chrome_swipe_x, chrome_swipe_start_y, chrome_swipe_end_y, chrome_scroll_wm))
+    )
+(out / "26-browser-chrome-real-swipe.txt").write_text(
+    "Actual upward finger swipe over browser content (screen px): " +
+    repr((chrome_swipe_x, chrome_swipe_start_y, chrome_swipe_x, chrome_swipe_end_y)) +
+    "\\nScreen=" + repr((chrome_scroll_width, chrome_scroll_height)),
+    encoding="utf-8"
+)
+adb("shell", "input", "swipe", str(chrome_swipe_x), str(chrome_swipe_start_y),
+    str(chrome_swipe_x), str(chrome_swipe_end_y), "550")
+time.sleep(0.9)
+chrome_hide_gesture_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+if "SCROLL_DOWN" not in chrome_hide_gesture_log or "CHROME_HIDDEN" not in chrome_hide_gesture_log:
+    capture("26-browser-chrome-hidden-gesture-failed.png")
+    raise AssertionError(
+        "Actual upward swipe over page content did not hide the browser chrome: " +
+        chrome_hide_gesture_log[-3000:]
+    )
 hidden_chrome_text = ui_text()
 (out / "26-browser-chrome-hidden-ui.txt").write_text(hidden_chrome_text, encoding="utf-8")
 required_hidden_labels = (
