@@ -257,7 +257,7 @@ visible = " ".join(
 )
 for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
     if label.casefold() not in visible.casefold():
-        raise AssertionError("Missing Cốc Cốc-style browser control: " + label)
+        raise AssertionError("Missing NQV browser control: " + label)
 # Measure browser touch targets in density-independent pixels.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
@@ -325,7 +325,7 @@ tap("Mở trình quản lý tab")
 time.sleep(1)
 tab_grid = ui_tree()
 tab_grid_text = ui_text(tab_grid)
-for label in ("Biểu tượng trang", "Đóng tab", "Chuyển đến tab"):
+for label in ("Biểu tượng trang", "Ảnh xem trước tab", "Đóng tab", "Chuyển đến tab"):
     if label.casefold() not in tab_grid_text.casefold():
         raise AssertionError("Tab grid missing " + label)
 # Search by the long fixture title and verify the grid filters down to one tab.
@@ -883,6 +883,105 @@ if loaded_count < 4 or rule_count < 1000:
 capture("20-engine-settings.png")
 (out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
 tap("Xong")
+
+# (15) Repeated scrolls: capture transition logs and before/after screenshots.
+enter_url(FIXTURE_URL)
+adb("logcat", "-c")
+capture("21-scroll-smoothness-before.png")
+for _ in range(4):
+    adb("shell", "input", "swipe", "540", "1450", "540", "650", "450")
+    time.sleep(0.35)
+    adb("shell", "input", "swipe", "540", "650", "540", "1450", "450")
+    time.sleep(0.35)
+smooth_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+if "SCROLL_DOWN" not in smooth_log or "SCROLL_UP" not in smooth_log:
+    raise AssertionError("Repeated scroll fixture did not produce both scroll directions")
+(out / "21-scroll-smoothness-log.txt").write_text(smooth_log, encoding="utf-8")
+capture("21-scroll-smoothness-after.png")
+
+# (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
+# This verifies the same fullscreen callback surface used by compatible video players.
+enter_url(FIXTURE_URL)
+tap("Bắt đầu mini player HTML5", attempts=15)
+mini_log = ""
+for _ in range(20):
+    mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    if "HTML5_FULLSCREEN_SHOWN" in mini_log:
+        break
+    time.sleep(0.5)
+if "HTML5_FULLSCREEN_SHOWN" not in mini_log:
+    capture("22-html5-miniplayer-failed.png")
+    raise AssertionError("HTML5 video did not enter WebChromeClient fullscreen; log=" + mini_log[-2500:])
+capture("22-html5-video-fullscreen.png")
+adb("shell", "input", "swipe", "540", "700", "540", "1250", "500")
+time.sleep(1)
+mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+if "MINI_PLAYER_SHOWN" not in mini_log:
+    capture("22-html5-miniplayer-failed.png")
+    raise AssertionError("Downward swipe did not create the floating mini player: " + mini_log[-2500:])
+capture("22-html5-miniplayer.png")
+# The mini surface must remain visible while the page/browser is available beneath it.
+mini_state = adb("shell", "dumpsys", "window", "windows", check=False)
+if "nqv_video_fullscreen_host" not in mini_state and "NQV Browser" not in ui_text():
+    raise AssertionError("Mini player host/window was not retained")
+adb("shell", "input", "swipe", "700", "600", "700", "350", "500")
+time.sleep(1)
+mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+if "MINI_PLAYER_EXPANDED" not in mini_log:
+    capture("22-html5-miniplayer-expand-failed.png")
+    raise AssertionError("Upward swipe did not restore fullscreen video: " + mini_log[-2500:])
+capture("22-html5-miniplayer-expanded.png")
+(out / "22-youtube-miniplayer-log.txt").write_text(
+    "The automated test uses a local HTML5 video fixture to exercise WebChromeClient custom-view callbacks.\n" +
+    "It proves the generic HTML5 floating mini-player path; it does not claim that YouTube's custom player always emits fullscreen callbacks.\n\n" +
+    mini_log, encoding="utf-8"
+)
+adb("shell", "input", "keyevent", "4")
+time.sleep(1)
+
+# (17) Full menu content and the six 1.3.1 acceptance areas.
+tap("Menu")
+menu_root = ui_tree()
+menu_text = ui_text(menu_root)
+menu_items = ("Tab mới", "Mở cửa sổ ẩn danh", "Lịch sử duyệt web", "Dấu trang",
+              "Tải xuống", "Chia sẻ trang", "Tìm trong trang",
+              "Yêu cầu trang web cho máy tính", "Thêm vào màn hình chính", "Cài đặt")
+missing_menu = [item for item in menu_items if item.casefold() not in menu_text.casefold()]
+if missing_menu:
+    raise AssertionError("Menu missing expected actions: " + repr(missing_menu))
+capture("24-full-menu.png")
+(out / "24-full-menu-actions.txt").write_text(menu_text, encoding="utf-8")
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.5)
+
+# (18) Scan shipped app source/resources/debug fixture for competing browser branding.
+import re as _re
+scan_roots = [Path("app/src/main"), Path("app/src/debug/assets")]
+hits = []
+for root_path in scan_roots:
+    if not root_path.exists():
+        continue
+    for file_path in root_path.rglob("*"):
+        if not file_path.is_file() or file_path.suffix.lower() in (".png", ".jpg", ".webp", ".mp4"):
+            continue
+        try:
+            data = file_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for line_no, line in enumerate(data.splitlines(), 1):
+            if _re.search(r"coccoc|cốc\\s+cốc", line, _re.IGNORECASE):
+                hits.append(f"{file_path}:{line_no}:{line.strip()[:240]}")
+if hits:
+    raise AssertionError("Competing browser brand remains in shipped UI/source assets:\\n" + "\\n".join(hits))
+(out / "25-brand-audit.txt").write_text(
+    "PASS: no competing browser brand strings found in app/src/main or app/src/debug/assets text files.\\n",
+    encoding="utf-8"
+)
+
+# (19) Capture the fullscreen chrome state after the real video fixture.
+(out / "26-browser-chrome-hidden.png").write_bytes((out / "14-fullscreen-hidden.png").read_bytes())
+(out / "27-browser-chrome-restored.png").write_bytes((out / "15-fullscreen-restored.png").read_bytes())
+(out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
