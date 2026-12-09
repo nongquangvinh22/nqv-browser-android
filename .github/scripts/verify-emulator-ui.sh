@@ -361,6 +361,89 @@ def ui_tree():
             time.sleep(2)
     raise RuntimeError("Could not obtain a valid Android UI snapshot after 3 attempts: " + last_error)
 
+def assert_expanded_video_host(evidence_prefix):
+    # A log marker alone is not enough: the old mini window can remain visible
+    # while the Java method has already emitted MINI_PLAYER_EXPANDED. Wait until
+    # both the measured native layout and Android accessibility bounds cover the
+    # display before capturing the restored/fullscreen evidence.
+    layout_log = ""
+    for _ in range(40):
+        layout_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+        if "MINI_PLAYER_EXPANDED_LAYOUT" in layout_log:
+            break
+        time.sleep(0.25)
+    layout_match = re.search(
+        r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\\d+),(-?\\d+),(-?\\d+),(-?\\d+) " +
+        r"host=(\\d+),(\\d+)",
+        layout_log
+    )
+    if not layout_match:
+        capture(evidence_prefix + "-fullscreen-layout-failed.png")
+        raise AssertionError(
+            "Expanded video host did not report a completed layout: " + layout_log[-3000:]
+        )
+    left, top, right, bottom, host_width, host_height = [
+        int(value) for value in layout_match.groups()
+    ]
+    wm_text = adb("shell", "wm", "size")
+    wm_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", wm_text)
+    if not wm_match:
+        raise AssertionError("Could not read display size after fullscreen restore: " + wm_text)
+    screen_width, screen_height = map(int, wm_match.groups())
+    tree = ui_tree()
+    xml_text = ET.tostring(tree, encoding="unicode")
+    fullscreen_node = next((
+        node for node in tree.iter("node")
+        if "NQV Browser expanded video fullscreen".casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
+    ), None)
+    fullscreen_bounds = [
+        int(value) for value in re.findall(r"-?\\d+", fullscreen_node.attrib.get("bounds", ""))
+    ] if fullscreen_node is not None else []
+    if (
+        host_width < screen_width * 0.90 or host_height < screen_height * 0.80 or
+        right-left < screen_width * 0.90 or bottom-top < screen_height * 0.80 or
+        len(fullscreen_bounds) != 4
+    ):
+        capture(evidence_prefix + "-fullscreen-layout-failed.png")
+        raise AssertionError(
+            "Fullscreen host layout/accessibility did not cover the display: " +
+            f"layout={(left,top,right,bottom)} host={(host_width,host_height)} " +
+            f"nodeBounds={fullscreen_bounds} screen={(screen_width,screen_height)} " +
+            xml_text[-3000:]
+        )
+    fx1, fy1, fx2, fy2 = fullscreen_bounds
+    if fx2-fx1 < screen_width*0.90 or fy2-fy1 < screen_height*0.80:
+        capture(evidence_prefix + "-fullscreen-layout-failed.png")
+        raise AssertionError(
+            "Accessibility fullscreen surface is not full-size: " +
+            f"bounds={fullscreen_bounds} screen={(screen_width,screen_height)}"
+        )
+    mini_node = next((
+        node for node in tree.iter("node")
+        if "NQV Browser native video mini player".casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
+    ), None)
+    if mini_node is not None:
+        mini_bounds = [int(value) for value in re.findall(r"-?\\d+", mini_node.attrib.get("bounds", ""))]
+        if len(mini_bounds) == 4 and mini_bounds[2]-mini_bounds[0] < screen_width*0.90:
+            capture(evidence_prefix + "-fullscreen-layout-failed.png")
+            raise AssertionError(
+                "Mini-player accessibility node is still visible after the restore gesture: " +
+                repr(mini_bounds)
+            )
+    (out / (evidence_prefix + "-fullscreen-layout.txt")).write_text(
+        "Expanded fullscreen layout PASS\\n" +
+        f"View layout bounds={(left,top,right,bottom)} host={(host_width,host_height)}\\n" +
+        f"Accessibility bounds={fullscreen_bounds} display={(screen_width,screen_height)}\\n",
+        encoding="utf-8"
+    )
+    time.sleep(0.7)
+    return layout_log
+
+
 def locate(needle, attempts=8):
     for _ in range(attempts):
         root = ui_tree()
@@ -1460,6 +1543,22 @@ for _ in range(4):
 smooth_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 if "SCROLL_DOWN" not in smooth_log or "SCROLL_UP" not in smooth_log:
     raise AssertionError("Repeated scroll fixture did not produce both scroll directions")
+hidden_transitions = smooth_log.count("CHROME_HIDDEN")
+shown_transitions = smooth_log.count("CHROME_SHOWN")
+if hidden_transitions > 4 or shown_transitions > 4:
+    raise AssertionError(
+        "Browser toolbar flapped more than once per user gesture: " +
+        f"hidden={hidden_transitions} shown={shown_transitions}\\n" + smooth_log[-3000:]
+    )
+if hidden_transitions < 3 or shown_transitions < 3:
+    raise AssertionError(
+        "Toolbar did not follow repeated user scroll directions reliably: " +
+        f"hidden={hidden_transitions} shown={shown_transitions}\\n" + smooth_log[-3000:]
+    )
+(out / "21-scroll-chrome-transitions.txt").write_text(
+    f"CHROME_HIDDEN={hidden_transitions}\\nCHROME_SHOWN={shown_transitions}\\n" + smooth_log,
+    encoding="utf-8"
+)
 frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
 gpu_renderer_info = {
     "ro.hardware.egl": adb("shell", "getprop", "ro.hardware.egl", check=False).strip(),
@@ -1619,6 +1718,7 @@ mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
 if "MINI_PLAYER_EXPANDED" not in mini_log:
     capture("22-html5-miniplayer-expand-failed.png")
     raise AssertionError("Measured upward swipe did not restore fullscreen video: " + mini_log[-3000:])
+mini_log = assert_expanded_video_host("22-html5")
 capture("22-html5-miniplayer-expanded.png")
 (out / "22-youtube-miniplayer-log.txt").write_text(
     "The automated test uses a local HTML5 video fixture to exercise WebChromeClient custom-view callbacks.\n" +
@@ -2008,6 +2108,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             "Upward swipe on native YouTube mini-player did not expand the same video surface: " +
             helper_console_log[-4000:]
         )
+    helper_console_log = assert_expanded_video_host("23-youtube-helper-fixture")
     capture("23-youtube-helper-fixture-restored.png")
     mini_digest = hashlib.sha256((out / "23-youtube-helper-fixture-mini.png").read_bytes()).hexdigest()
     restored_digest = hashlib.sha256((out / "23-youtube-helper-fixture-restored.png").read_bytes()).hexdigest()
