@@ -709,8 +709,8 @@ open class MainActivity : android.app.Activity() {
                         }
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (dragged) return true
-                        expandMiniPlayer()
+                        val upwardSwipe = downY - event.rawY > dp(60)
+                        if (upwardSwipe || !dragged) expandMiniPlayer()
                         return true
                     }
                     MotionEvent.ACTION_CANCEL -> if (dragged) return true
