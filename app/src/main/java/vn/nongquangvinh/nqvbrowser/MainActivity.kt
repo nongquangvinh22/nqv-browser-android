@@ -394,6 +394,8 @@ open class MainActivity : android.app.Activity() {
             !uri.host.equals("nqv-fixture.test", ignoreCase = true)
         ) return null
 
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        android.util.Log.i("NQV-AcceptanceFixture", "INTERCEPT url=$uri debug=$debuggable")
         val asset = when (uri.path) {
             "/", "/browser-fixture.html" -> "nqv-browser-fixture.html" to "text/html"
             "/mini-player-test.mp4" -> "nqv-mini-player-test.mp4" to "video/mp4"
@@ -406,6 +408,7 @@ open class MainActivity : android.app.Activity() {
                 ByteArrayInputStream("Not found".toByteArray(Charsets.UTF_8))
             )
         }
+        android.util.Log.i("NQV-AcceptanceFixture", "SERVE asset=${asset.first} mime=${asset.second}")
         return runCatching {
             WebResourceResponse(
                 asset.second,
@@ -532,6 +535,9 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.i("NQV-AcceptanceFixture", "PAGE_STARTED url=$url")
+                }
                 // Keep the count: subresource callbacks can race onPageStarted.
                 // Per-navigation state is cleared before the main-frame request.
                 tab.url = url
@@ -546,6 +552,9 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.i("NQV-AcceptanceFixture", "PAGE_FINISHED url=$url title=${view.title}")
+                }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
@@ -568,6 +577,12 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (request.isForMainFrame && request.url.host.equals("nqv-fixture.test", ignoreCase = true)) {
+                    android.util.Log.e(
+                        "NQV-AcceptanceFixture",
+                        "MAIN_FRAME_ERROR url=${request.url} code=${error.errorCode} description=${error.description}"
+                    )
+                }
                 if (request.isForMainFrame && activeTab === tab) {
                     showToast("Không thể tải trang: ${error.description}")
                 }
