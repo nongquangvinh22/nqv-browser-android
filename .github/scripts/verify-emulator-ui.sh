@@ -373,8 +373,8 @@ def assert_expanded_video_host(evidence_prefix):
             break
         time.sleep(0.25)
     layout_match = re.search(
-        r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\\d+),(-?\\d+),(-?\\d+),(-?\\d+) " +
-        r"host=(\\d+),(\\d+)",
+        r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+) " +
+        r"host=(\d+),(\d+)",
         layout_log
     )
     if not layout_match:
@@ -386,7 +386,7 @@ def assert_expanded_video_host(evidence_prefix):
         int(value) for value in layout_match.groups()
     ]
     wm_text = adb("shell", "wm", "size")
-    wm_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", wm_text)
+    wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_text)
     if not wm_match:
         raise AssertionError("Could not read display size after fullscreen restore: " + wm_text)
     screen_width, screen_height = map(int, wm_match.groups())
@@ -399,7 +399,7 @@ def assert_expanded_video_host(evidence_prefix):
         ).casefold()
     ), None)
     fullscreen_bounds = [
-        int(value) for value in re.findall(r"-?\\d+", fullscreen_node.attrib.get("bounds", ""))
+        int(value) for value in re.findall(r"-?\d+", fullscreen_node.attrib.get("bounds", ""))
     ] if fullscreen_node is not None else []
     if (
         host_width < screen_width * 0.90 or host_height < screen_height * 0.80 or
@@ -427,7 +427,7 @@ def assert_expanded_video_host(evidence_prefix):
         ).casefold()
     ), None)
     if mini_node is not None:
-        mini_bounds = [int(value) for value in re.findall(r"-?\\d+", mini_node.attrib.get("bounds", ""))]
+        mini_bounds = [int(value) for value in re.findall(r"-?\d+", mini_node.attrib.get("bounds", ""))]
         if len(mini_bounds) == 4 and mini_bounds[2]-mini_bounds[0] < screen_width*0.90:
             capture(evidence_prefix + "-fullscreen-layout-failed.png")
             raise AssertionError(
@@ -435,9 +435,9 @@ def assert_expanded_video_host(evidence_prefix):
                 repr(mini_bounds)
             )
     (out / (evidence_prefix + "-fullscreen-layout.txt")).write_text(
-        "Expanded fullscreen layout PASS\\n" +
-        f"View layout bounds={(left,top,right,bottom)} host={(host_width,host_height)}\\n" +
-        f"Accessibility bounds={fullscreen_bounds} display={(screen_width,screen_height)}\\n",
+        "Expanded fullscreen layout PASS\n" +
+        f"View layout bounds={(left,top,right,bottom)} host={(host_width,host_height)}\n" +
+        f"Accessibility bounds={fullscreen_bounds} display={(screen_width,screen_height)}\n",
         encoding="utf-8"
     )
     time.sleep(0.7)
