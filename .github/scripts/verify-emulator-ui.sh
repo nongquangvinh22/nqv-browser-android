@@ -534,8 +534,7 @@ capture("09-cookie-persisted.png")
 # (4) Explicitly trigger a fresh third-party image request after the page is ready.
 # This makes the test independent of parser-time request ordering and proves
 # that a new WebView request reaches the Rust engine and is recorded in the UI.
-adb("shell", "input", "swipe", "540", "1900", "540", "700", "500")
-time.sleep(1)
+scroll_until_visible("Kiểm tra chặn quảng cáo", max_swipes=8)
 adb("shell", "logcat", "-c")
 tap("Kiểm tra chặn quảng cáo")
 deadline = time.time() + 15
