@@ -79,9 +79,12 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_2
-          cores: 4
-          ram-size: 4096M
-          heap-size: 1024M
+          # Keep host memory headroom on ubuntu-24.04 while retaining enough
+          # guest RAM for WebView/video acceptance; the 4G guest was being
+          # killed mid-run (ADB returned "error: closed", device not found).
+          cores: 2
+          ram-size: 3072M
+          heap-size: 768M
           disk-size: 6G
           emulator-boot-timeout: 900
           disable-linux-hw-accel: false
