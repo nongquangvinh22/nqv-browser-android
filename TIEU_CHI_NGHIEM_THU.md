@@ -33,7 +33,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `touch-targets.tsv` — kích thước dp của 6 vùng chạm chính.
 - `02-cosmetic-engine-ui.txt` — fixture báo COSMETIC_PASS khi selector Rust ẩn phần tử mục tiêu.
 - `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt` — media, notification, service khi màn hình tắt.
-- `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt` — YouTube helper synthetic watchdog.
+- `06-youtube-page.png`, `06-youtube-ad-watchdog-fixture.png`, `06-youtube-ad-watchdog-test.txt`, `06-youtube-ad-watchdog-route.txt` — watchdog synthetic trên fixture HTTPS nội bộ; helper script chạy dưới ngữ cảnh YouTube giả lập chỉ trong debug build.
 - `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png` — cookie mới/lưu/riêng tư.
 - `10-ad-block-log.png`, `10-ad-block-log-ui.txt` — request fixture bị chặn và nhật ký.
 - `11-history-long-title-url.png`, `12-bookmarks.png`, `13-download-manager.png` — lịch sử, dấu trang, tải xuống.
@@ -43,7 +43,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `20-filter-cache-files.txt`, `20-engine-settings.png` — các cache bộ lọc, số list/rules và attribution.
 - `07-about-version.png`, `emulator-android-version.txt`, `acceptance-evidence-index.txt` — phiên bản, Android và bảng đối chiếu evidence.
 
-Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Watchdog YouTube synthetic chỉ kiểm tra logic helper trên DOM mô phỏng; không chứng minh Google đã phân phối quảng cáo video thật hoặc quảng cáo đã bị chặn trong một phiên xem video thực.
+Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm thu. Watchdog YouTube synthetic chạy trên fixture HTTPS nội bộ do app phục vụ trong debug build, nhưng gọi đúng helper script với URL/ngữ cảnh YouTube mô phỏng; vì vậy không phụ thuộc Google embed, Error 153, CAPTCHA hoặc việc YouTube có phân phối quảng cáo. Bài test chỉ kiểm tra logic DOM mô phỏng (nhận diện ad, bấm skip, mute và tăng playbackRate), không chứng minh quảng cáo/DRM/video thật trên YouTube đã hoạt động hoặc bị chặn.
 
 ## Ma trận CI
 
@@ -88,7 +88,7 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
 - Không thể bảo đảm chặn 100% quảng cáo, nhất là quảng cáo first-party, server-side hoặc trong luồng video.
-- Watchdog YouTube trong CI là synthetic DOM self-test; không mô phỏng máy chủ quảng cáo hoặc DRM thực.
+- Watchdog YouTube trong CI là synthetic DOM self-test trên fixture HTTPS nội bộ; debug-only routing cung cấp ngữ cảnh YouTube cho cùng helper script mà không gọi Google/YouTube. Test không mô phỏng máy chủ quảng cáo hoặc DRM thực.
 - Khi Google chặn YouTube trên runner, helper được kiểm tra trên route HTML5 Debug độc lập; route này ẩn trang nghiệm thu dài và vuốt trực tiếp trên vùng player, không phủ nút HTML lên bề mặt video native.
 - Đăng nhập Google/Gmail/YouTube phụ thuộc chính sách website, CAPTCHA, xác minh thiết bị và cookie.
 - Phát nền/tắt màn hình trên Vivo còn phụ thuộc quyền thông báo, foreground service, website, DRM và chính sách pin OriginOS.

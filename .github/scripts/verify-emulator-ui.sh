@@ -1266,37 +1266,45 @@ capture("19-private-bookmark-visible-in-normal-profile.png")
 (out / "19-normal-bookmarks-ui.txt").write_text(normal_bookmarks, encoding="utf-8")
 dismiss_dialog()
 
-# Verify the YouTube skip watchdog using YouTube's official embed endpoint.
-# The mobile home page can stop at a bot-confirmation shell on hosted emulators;
-# the embed endpoint was confirmed to load the actual YouTube HTML5 player.
-# The explicit query only enables a synthetic ad-DOM self-test in debuggable
-# builds; it does not claim a real ad was served by Google to this emulator.
+# Exercise the YouTube ad assistant on an app-owned HTTPS fixture.
+# The debug-only route injects the exact YouTube helper script with a synthetic
+# YouTube URL context, while the page itself is served from app assets. This
+# keeps the watchdog deterministic and independent of Google's embed/Error 153,
+# CAPTCHA, sign-in policy, or whether YouTube serves an ad to the CI emulator.
 tap("Trang chủ")
 adb("logcat", "-c")
-enter_url("https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1")
-capture("06-youtube-watchdog-page.png")
+enter_url("https://nqv-fixture.test/youtube-ad-watchdog-test.html?nqv_adblock_test=1")
+time.sleep(2)
+capture("06-youtube-ad-watchdog-fixture.png")
+route_log = adb("logcat", "-d", "-s", "NQV-AcceptanceFixture:I", check=False)
+(out / "06-youtube-ad-watchdog-route.txt").write_text(route_log, encoding="utf-8")
+if "SERVE asset=nqv-youtube-ad-watchdog-test.html" not in route_log:
+    raise AssertionError(
+        "The local YouTube watchdog fixture was not served by the app's debug route. " +
+        route_log[-3000:]
+    )
 result = ""
-for _ in range(60):
+for _ in range(12):
     result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
     if 'SYNTHETIC_AD_WATCHDOG="PASS"' in result or 'SYNTHETIC_AD_WATCHDOG="FAIL"' in result:
         break
-    time.sleep(1)
+    time.sleep(0.5)
 (out / "06-youtube-ad-watchdog-test.txt").write_text(result, encoding="utf-8")
 if "ASSISTANT_ENTERED" not in result:
     capture("06-youtube-watchdog-not-entered.png")
     (out / "06-youtube-watchdog-ui.txt").write_text(ui_text(), encoding="utf-8")
     raise AssertionError(
-        "YouTube embed did not reach WebViewClient.onPageFinished/assistant entry. "
-        "This is a page-load/network issue, not an adblock PASS. Logcat=" + result[-4000:]
+        "The local fixture did not reach the YouTube assistant's debug-only entry point. " +
+        result[-4000:]
     )
 if "SYNTHETIC_AD_WATCHDOG_SCHEDULED" not in result:
     raise AssertionError(
-        "YouTube assistant entered but the debug synthetic watchdog was not scheduled "
-        "(check debuggable flag or youtube_ad_skip_enabled). Logcat=" + result[-4000:]
+        "YouTube assistant entered but the synthetic watchdog was not scheduled " +
+        "(check debug fixture routing or youtube_ad_skip_enabled). Logcat=" + result[-4000:]
     )
 if 'SYNTHETIC_AD_WATCHDOG="PASS"' not in result:
     capture("06-youtube-watchdog-failed.png")
-    raise AssertionError("YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
+    raise AssertionError("Local YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
 capture("06-youtube-page.png")
 
 # (12) Wait for the native engine to cache all required online filter sources.

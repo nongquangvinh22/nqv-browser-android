@@ -399,6 +399,7 @@ open class MainActivity : android.app.Activity() {
         val asset = when (uri.path) {
             "/", "/browser-fixture.html" -> "nqv-browser-fixture.html" to "text/html"
             "/youtube-embed-test.html" -> "nqv-youtube-embed-test.html" to "text/html"
+            "/youtube-ad-watchdog-test.html" -> "nqv-youtube-ad-watchdog-test.html" to "text/html"
             "/mini-player-test.mp4" -> "nqv-mini-player-test.mp4" to "video/mp4"
             else -> return WebResourceResponse(
                 "text/plain",
@@ -573,18 +574,22 @@ open class MainActivity : android.app.Activity() {
                     val finishedUri = Uri.parse(url)
                     val debugBuild =
                         (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-                    val youtubeHelperFixture = debugBuild &&
-                        finishedUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+                    val fixtureHost = finishedUri.host.equals("nqv-fixture.test", ignoreCase = true)
+                    val youtubeHelperFixture = debugBuild && fixtureHost &&
                         finishedUri.getQueryParameter("nqv_youtube_helper_test") == "1"
-                    if (youtubeHelperFixture) {
+                    val youtubeAdWatchdogFixture = debugBuild && fixtureHost &&
+                        finishedUri.getQueryParameter("nqv_adblock_test") == "1"
+                    if (youtubeHelperFixture || youtubeAdWatchdogFixture) {
                         android.util.Log.i(
                             "NQV-AcceptanceFixture",
-                            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true"
+                            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true watchdog=$youtubeAdWatchdogFixture"
                         )
-                        injectYouTubeAdAssistant(
-                            view,
+                        val simulatedYoutubeUrl = if (youtubeAdWatchdogFixture) {
+                            "https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1"
+                        } else {
                             "https://www.youtube.com/watch?v=nqv-acceptance-helper-fixture"
-                        )
+                        }
+                        injectYouTubeAdAssistant(view, simulatedYoutubeUrl)
                     } else {
                         injectYouTubeAdAssistant(view, url)
                     }
@@ -1222,10 +1227,21 @@ open class MainActivity : android.app.Activity() {
                     });
                     document.body.appendChild(skip);
                     setTimeout(function(){
-                      window.__nqvYoutubeAdTestResult =
-                        window.__nqvYoutubeAdTestClicked === true &&
-                        video.muted === true &&
-                        Math.abs((video.playbackRate || 1) - 16) < 0.1;
+                      var clickedOk = window.__nqvYoutubeAdTestClicked === true;
+                      var mutedOk = video.muted === true;
+                      var playbackRate = video.playbackRate || 1;
+                      var speedOk = Math.abs(playbackRate - 16) < 0.1;
+                      window.__nqvYoutubeAdTestDiagnostics = {
+                        clicked: clickedOk,
+                        muted: mutedOk,
+                        playbackRate: playbackRate,
+                        speedOk: speedOk,
+                        playerFound: !!player,
+                        videoFound: !!video,
+                        skipAttached: !!skip.parentNode,
+                        skipRectCount: skip.getClientRects().length
+                      };
+                      window.__nqvYoutubeAdTestResult = clickedOk && mutedOk && speedOk;
                       player.classList.remove('ad-showing');
                       video.muted = originalMuted;
                       try { video.playbackRate = originalRate; } catch(e) {}
@@ -1235,6 +1251,7 @@ open class MainActivity : android.app.Activity() {
                     }, 1000);
                   } catch(e) {
                     window.__nqvYoutubeAdTestResult = false;
+                    window.__nqvYoutubeAdTestDiagnostics = {error:String(e && e.message || e)};
                   }
                 })();
             """.trimIndent()
@@ -1248,6 +1265,14 @@ open class MainActivity : android.app.Activity() {
                             "NQV-YOUTUBE-AD-TEST",
                             "SYNTHETIC_AD_WATCHDOG=$result url=$pageUrl"
                         )
+                        web.evaluateJavascript(
+                            "JSON.stringify(window.__nqvYoutubeAdTestDiagnostics || {})"
+                        ) { diagnostics ->
+                            android.util.Log.i(
+                                "NQV-YOUTUBE-AD-TEST",
+                                "SYNTHETIC_AD_WATCHDOG_DIAGNOSTICS=$diagnostics"
+                            )
+                        }
                     }
                 }
             }, 1500L)
