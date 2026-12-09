@@ -940,27 +940,19 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
-# The mini-player fixture is below the cookie/ad/download cards. Scroll in
-# small steps and stop as soon as its actual button enters the viewport; three
-# blind swipes could scroll past it on a tall emulator.
-mini_button_visible = False
-for _ in range(10):
-    try:
-        _, button_center_y = locate("Bắt đầu mini player HTML5", attempts=1)
-        # The native bottom toolbar begins near y=1620; a partially clipped
-        # button can exist in the accessibility tree but its center is untappable.
-        if 300 < button_center_y < 1580:
-            mini_button_visible = True
-            break
-    except RuntimeError:
-        pass
-    adb("shell", "input", "swipe", "540", "1450", "540", "850", "450")
-    time.sleep(0.5)
-if not mini_button_visible:
-    capture("22-html5-fixture-button-missing.png")
-    (out / "22-html5-fixture-button-missing-ui.txt").write_text(ui_text(), encoding="utf-8")
-    raise AssertionError("Could not scroll to the HTML5 mini-player fixture button")
-tap("Bắt đầu mini player HTML5", attempts=2)
+# The mini-player fixture button is visibly rendered by WebView but Android
+# UIAutomator omits HTML button nodes from its accessibility dump on this API.
+# Capture the viewport and tap the centered button at the fixture's stable
+# layout position (1080x2400 emulator); verify the actual WebChromeClient
+# fullscreen callback below, so a missed tap still fails the acceptance test.
+capture("22-html5-fixture-before-tap.png")
+(out / "22-html5-fixture-button-accessibility.txt").write_text(
+    "UIAutomator omits the visible HTML button node; screenshot evidence is captured.\n" +
+    ui_text(), encoding="utf-8"
+)
+adb("shell", "input", "tap", "540", "1975")
+time.sleep(1)
+
 mini_log = ""
 for _ in range(20):
     mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
