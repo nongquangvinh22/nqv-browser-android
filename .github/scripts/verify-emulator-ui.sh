@@ -1537,17 +1537,87 @@ mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
 if "MINI_PLAYER_SHOWN" not in mini_log:
     capture("22-html5-miniplayer-failed.png")
     raise AssertionError("Downward swipe did not create the floating mini player: " + mini_log[-2500:])
+
+# Validate the actual native mini-player window and its separate 16:9 video surface.
+native_mini_root = ui_tree()
+native_mini_xml = ET.tostring(native_mini_root, encoding="unicode")
+(out / "22-html5-native-mini-accessibility.xml").write_text(native_mini_xml, encoding="utf-8")
+native_root_node = next((node for node in native_mini_root.iter("node")
+    if "NQV Browser native video mini player".casefold() in
+       (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
+native_surface_node = next((node for node in native_mini_root.iter("node")
+    if "NQV Browser native mini player video surface".casefold() in
+       (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
+def parse_node_bounds(node):
+    return [int(value) for value in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))] if node else []
+native_root_bounds = parse_node_bounds(native_root_node)
+native_surface_bounds = parse_node_bounds(native_surface_node)
+native_wm = adb("shell", "wm", "size")
+native_wm_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", native_wm)
+native_geometry = re.search(
+    r"MINI_PLAYER_SHOWN width=(\\d+) height=(\\d+) videoHeight=(\\d+) screenWidth=(\\d+)",
+    mini_log
+)
+if not native_geometry or not native_wm_match or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
+    capture("22-html5-native-mini-geometry-failed.png")
+    raise AssertionError(
+        "Native mini-player geometry/accessibility evidence is incomplete: " +
+        f"log={mini_log[-1800:]} root={native_root_bounds} surface={native_surface_bounds} wm={native_wm}"
+    )
+native_width, native_height, native_video_height, logged_screen_width = map(int, native_geometry.groups())
+native_screen_width, native_screen_height = map(int, native_wm_match.groups())
+rx1, ry1, rx2, ry2 = native_root_bounds
+sx1, sy1, sx2, sy2 = native_surface_bounds
+native_surface_width, native_surface_height = sx2-sx1, sy2-sy1
+native_surface_aspect = native_surface_width / max(1, native_surface_height)
+if (
+    logged_screen_width != native_screen_width or
+    native_width > native_screen_width * 0.35 or
+    rx1 < 0 or ry1 < 0 or rx2 > native_screen_width or ry2 > native_screen_height or
+    rx2-rx1 > native_screen_width * 0.35 or
+    native_surface_width <= 0 or native_surface_height <= 0 or
+    not 1.55 <= native_surface_aspect <= 2.0
+):
+    capture("22-html5-native-mini-geometry-failed.png")
+    raise AssertionError(
+        "Native mini-player is not compact (<=35% screen width) with a true 16:9 surface: " +
+        f"logged={(native_width,native_height,native_video_height,logged_screen_width)} " +
+        f"root={native_root_bounds} surface={native_surface_bounds} " +
+        f"screen={(native_screen_width,native_screen_height)} aspect={native_surface_aspect:.2f}"
+    )
+(out / "22-html5-native-mini-geometry.txt").write_text(
+    f"Native mini-player bounds={native_root_bounds}; video surface bounds={native_surface_bounds}; " +
+    f"window={native_width}x{native_height}px; display={native_screen_width}x{native_screen_height}px; " +
+    f"video aspect={native_surface_aspect:.2f}; width ratio={(rx2-rx1)/native_screen_width:.3f}",
+    encoding="utf-8"
+)
 capture("22-html5-miniplayer.png")
-# The mini surface must remain visible while the page/browser is available beneath it.
+
+# Restore from a swipe that begins inside the measured 16:9 video surface.
 mini_state = adb("shell", "dumpsys", "window", "windows", check=False)
 if "nqv_video_fullscreen_host" not in mini_state and "NQV Browser" not in ui_text():
     raise AssertionError("Mini player host/window was not retained")
-adb("shell", "input", "swipe", "700", "600", "700", "350", "500")
+native_density_text = adb("shell", "wm", "density")
+native_density_match = re.search(r"Physical density:\\s*(\\d+)", native_density_text)
+native_density = int(native_density_match.group(1))/160.0 if native_density_match else 2.75
+native_swipe_distance = max(120, int(native_surface_height * 0.65), int(40 * native_density))
+native_swipe_start_x = (sx1+sx2)//2
+native_swipe_start_y = (sy1+sy2)//2
+native_swipe_end_y = max(80, native_swipe_start_y-native_swipe_distance)
+if native_swipe_start_y-native_swipe_end_y <= 32*native_density:
+    raise AssertionError("Native upward swipe would be shorter than the 32dp gesture threshold")
+(out / "22-html5-native-mini-gesture.txt").write_text(
+    f"Swipe origin={(native_swipe_start_x,native_swipe_start_y)} destination={(native_swipe_start_x,native_swipe_end_y)}; " +
+    f"distance={native_swipe_start_y-native_swipe_end_y}px; density={native_density:.2f}",
+    encoding="utf-8"
+)
+adb("shell", "input", "swipe", str(native_swipe_start_x), str(native_swipe_start_y),
+    str(native_swipe_start_x), str(native_swipe_end_y), "500")
 time.sleep(1)
 mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
 if "MINI_PLAYER_EXPANDED" not in mini_log:
     capture("22-html5-miniplayer-expand-failed.png")
-    raise AssertionError("Upward swipe did not restore fullscreen video: " + mini_log[-2500:])
+    raise AssertionError("Measured upward swipe did not restore fullscreen video: " + mini_log[-3000:])
 capture("22-html5-miniplayer-expanded.png")
 (out / "22-youtube-miniplayer-log.txt").write_text(
     "The automated test uses a local HTML5 video fixture to exercise WebChromeClient custom-view callbacks.\n" +
@@ -1913,7 +1983,10 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             f"aspect={physical_aspect:.2f}"
         )
     mini_overlay_point = ((x1 + x2) // 2, (y1 + y2) // 2)
-    helper_up_y = max(mini_overlay_point[1] - max(80, physical_height // 2), 120)
+    # UIAutomator bounds use physical pixels; TouchEvent.clientY uses CSS pixels.
+    # A 220px-or-larger physical swipe safely crosses the 28 CSS-pixel threshold.
+    helper_up_distance_px = max(220, int(physical_height * 1.35))
+    helper_up_y = max(mini_overlay_point[1] - helper_up_distance_px, 90)
     (out / "23-youtube-helper-fixture-mini-accessibility.txt").write_text(
         "Mini player parent bounds: " + repr(mini_player_bounds) + "\n" +
         "Screen bounds: " + repr((screen_width, screen_height)) + "\n" +
@@ -1935,9 +2008,39 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         time.sleep(0.5)
     if "NQV_YT_MINI_RESTORED" not in helper_console_log:
         capture("23-youtube-helper-fixture-restore-failed.png")
-        raise AssertionError("Upward swipe did not restore the player: " + helper_console_log[-3000:])
+        raise AssertionError(
+            "Upward swipe did not restore the player. Expected the instrumented gesture end " +
+            "and restore markers; log=" + helper_console_log[-4000:]
+        )
+    gesture_end = re.search(r"NQV_YT_MINI_GESTURE_END active=true dx=(-?\\d+) dy=(-?\\d+)", helper_console_log)
+    restored_geometry = re.search(
+        r"NQV_YT_MINI_RESTORED rect=(-?\\d+),(-?\\d+),(\\d+),(\\d+) " +
+        r"viewport=(\\d+),(\\d+) position=([a-z-]+) aspect=([\\d.]+)",
+        helper_console_log
+    )
+    if not gesture_end or int(gesture_end.group(2)) > -28:
+        capture("23-youtube-helper-fixture-restore-failed.png")
+        raise AssertionError("Upward gesture did not cross the CSS-pixel threshold: " + helper_console_log[-4000:])
+    if not restored_geometry:
+        capture("23-youtube-helper-fixture-restore-failed.png")
+        raise AssertionError("Mini-player restore log did not include actual full-size geometry: " + helper_console_log[-4000:])
+    restored_left, restored_top, restored_width, restored_height, restored_viewport_width, restored_viewport_height = [
+        int(value) for value in restored_geometry.groups()[:6]
+    ]
+    restored_position = restored_geometry.group(7)
+    restored_aspect = float(restored_geometry.group(8))
+    if restored_width < restored_viewport_width * 0.70 or restored_position == "fixed" or not 1.55 <= restored_aspect <= 2.0:
+        capture("23-youtube-helper-fixture-restore-failed.png")
+        raise AssertionError(
+            "Restore marker was emitted but player geometry is still mini/incorrect: " +
+            f"rect={(restored_left,restored_top,restored_width,restored_height)} " +
+            f"viewport={(restored_viewport_width,restored_viewport_height)} " +
+            f"position={restored_position} aspect={restored_aspect:.2f}"
+        )
     (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
-        helper_console_log, encoding="utf-8"
+        "Upward gesture CSS delta=" + gesture_end.group(2) +
+        "; restored geometry=" + repr((restored_left,restored_top,restored_width,restored_height)) +
+        "\\n" + helper_console_log, encoding="utf-8"
     )
     capture("23-youtube-helper-fixture-restored.png")
     (out / "23-youtube-playback-status.txt").write_text(
