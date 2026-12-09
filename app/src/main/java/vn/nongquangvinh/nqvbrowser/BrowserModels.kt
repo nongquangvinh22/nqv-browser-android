@@ -1,5 +1,6 @@
 package vn.nongquangvinh.nqvbrowser
 
+import android.graphics.Bitmap
 import android.webkit.WebView
 
 internal data class BrowserTab(
@@ -8,6 +9,7 @@ internal data class BrowserTab(
     val privateMode: Boolean,
     var url: String = "https://start.nqv.local/",
     var title: String = "Tab mới",
+    var thumbnail: Bitmap? = null,
     var blockedCount: Int = 0,
     val blockedRequests: MutableList<BlockedRequest> = mutableListOf()
 )
