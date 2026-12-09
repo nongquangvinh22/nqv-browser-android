@@ -47,6 +47,12 @@ footer{padding:22px;text-align:center;color:#65746b}
 <a class="action" id="download-link" href="/download-test.txt">Tải xuống tệp thử nghiệm</a>
 </section>
 <section class="card">
+<h2>Mini player HTML5</h2>
+<video id="mini-video" src="/mini-player-test.mp4" controls playsinline muted loop preload="auto" width="100%" style="background:#101820;border-radius:12px;min-height:160px"></video>
+<button id="mini-play" type="button">Bắt đầu mini player HTML5</button>
+<p>Video mẫu cục bộ chỉ dùng để kiểm tra WebChromeClient fullscreen, thu nhỏ, kéo, vuốt lên và mở lại.</p>
+</section>
+<section class="card">
 <h2>Trang dài / toàn màn hình</h2>
 <p>Cuộn xuống để thanh trình duyệt tự ẩn; chạm hoặc cuộn ngược lên để thanh hiện lại. Nội dung bên dưới cần đọc và bấm được.</p>
 <div class="row">Mục kiểm tra cuộn 1 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 2 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 3 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 4 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 5 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 6 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 7 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 8 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 9 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 10 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 11 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 12 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 13 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 14 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 15 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 16 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 17 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 18 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 19 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 20 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 21 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 22 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 23 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div><div class="row">Mục kiểm tra cuộn 24 — NQV Browser phải không che nội dung, không cắt chữ hoặc nút khi thanh công cụ tự ẩn.</div>
@@ -92,6 +98,16 @@ footer{padding:22px;text-align:center;color:#65746b}
      clearInterval(cosmeticTimer);
    }
  },250);
+ const miniVideo=document.getElementById('mini-video');
+ document.getElementById('mini-play').addEventListener('click',async()=>{
+   try{
+     miniVideo.muted=true;
+     await miniVideo.play();
+     if(typeof miniVideo.webkitEnterFullscreen==='function') miniVideo.webkitEnterFullscreen();
+     else if(miniVideo.requestFullscreen) await miniVideo.requestFullscreen();
+     else document.title='MINI_FULLSCREEN_UNSUPPORTED · '+titleSuffix;
+   }catch(e){document.title='MINI_FULLSCREEN_ERROR · '+String(e.message||e)+' · '+titleSuffix;}
+ });
  const audio=document.getElementById('audio');
  const state=document.getElementById('audio-state');
  document.getElementById('play').addEventListener('click',async()=>{
