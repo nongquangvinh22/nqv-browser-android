@@ -2259,11 +2259,178 @@ open class MainActivity : android.app.Activity() {
         runCatching {
             val downloadId = manager.enqueue(request)
             android.util.Log.i("NQV-DownloadManager", "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$destinationName")
+            monitorDownloadManagerRequest(
+                manager = manager,
+                downloadId = downloadId,
+                downloadUri = downloadUri,
+                displayName = destinationName,
+                mimeType = mimeType,
+                userAgent = userAgent,
+                debugAcceptanceDownload = isDebugAcceptanceDownload
+            )
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
             android.util.Log.w("NQV-DownloadManager", "DownloadManager enqueue failed; using MediaStore fallback", it)
             saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
         }
+    }
+
+
+    /**
+     * Some emulator/system images expose the DownloadManager client API but do not
+     * have a working download provider service. enqueue() can still return an ID,
+     * leaving a request permanently pending with no file in Downloads.
+     *
+     * Observe the actual request state. Successful/running downloads stay on the
+     * platform DownloadManager path; failed, missing, or stalled requests are
+     * cancelled and retried through the public MediaStore Downloads collection.
+     * The shorter thresholds apply only to our deterministic debug acceptance
+     * fixture; normal user downloads receive a longer grace period.
+     */
+    private fun monitorDownloadManagerRequest(
+        manager: DownloadManager,
+        downloadId: Long,
+        downloadUri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        debugAcceptanceDownload: Boolean
+    ) {
+        Thread({
+            val startedAt = System.currentTimeMillis()
+            var lastProgressAt = startedAt
+            var lastBytesDownloaded = -1L
+            var fallbackReason: String? = null
+            val pendingTimeoutMs = if (debugAcceptanceDownload) 18_000L else 45_000L
+            val stalledTimeoutMs = if (debugAcceptanceDownload) 25_000L else 60_000L
+            val pausedTimeoutMs = if (debugAcceptanceDownload) 35_000L else 90_000L
+
+            while (System.currentTimeMillis() - startedAt < 120_000L) {
+                try {
+                    val cursor = manager.query(
+                        DownloadManager.Query().setFilterById(downloadId)
+                    )
+                    if (cursor == null) {
+                        fallbackReason = "DownloadManager query returned null"
+                    } else {
+                        cursor.use { result ->
+                            if (!result.moveToFirst()) {
+                                fallbackReason = "DownloadManager request " + downloadId + " is missing from the queue"
+                            } else {
+                                val statusIndex = result.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                                if (statusIndex < 0) {
+                                    fallbackReason = "DownloadManager query omitted COLUMN_STATUS"
+                                } else {
+                                    val status = result.getInt(statusIndex)
+                                    val now = System.currentTimeMillis()
+                                    when (status) {
+                                        DownloadManager.STATUS_SUCCESSFUL -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            android.util.Log.i(
+                                                "NQV-DownloadManager",
+                                                "Completed id=" + downloadId + " bytes=" + bytes + " file=" + displayName
+                                            )
+                                            return@Thread
+                                        }
+
+                                        DownloadManager.STATUS_FAILED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            fallbackReason = "DownloadManager request failed reason=" + reason
+                                        }
+
+                                        DownloadManager.STATUS_PENDING -> {
+                                            if (now - startedAt >= pendingTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PENDING for " +
+                                                    (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_RUNNING -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            if (bytes >= 0L && bytes != lastBytesDownloaded) {
+                                                lastBytesDownloaded = bytes
+                                                lastProgressAt = now
+                                            } else if (now - lastProgressAt >= stalledTimeoutMs) {
+                                                fallbackReason = "DownloadManager request made no byte progress for " +
+                                                    (now - lastProgressAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_PAUSED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            if (now - startedAt >= pausedTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PAUSED reason=" +
+                                                    reason + " for " + (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        else -> fallbackReason = "DownloadManager returned unknown status=" + status
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    fallbackReason = "DownloadManager status query failed: " +
+                        error.javaClass.simpleName + ": " + error.message
+                }
+
+                if (fallbackReason != null) break
+                try {
+                    Thread.sleep(1_500L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@Thread
+                }
+            }
+
+            if (fallbackReason == null) {
+                fallbackReason = "DownloadManager status watchdog reached its 120s limit"
+            }
+
+            // Do not publish a second copy when the platform completed the file
+            // just as the status query became unavailable.
+            if (isDownloadPublishedInPublicDownloads(displayName)) {
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "File already exists in public Downloads; skip fallback file=" +
+                        displayName + " reason=" + fallbackReason
+                )
+                return@Thread
+            }
+
+            runCatching { manager.remove(downloadId) }
+                .onFailure {
+                    android.util.Log.w(
+                        "NQV-DownloadManager",
+                        "Unable to cancel stalled request id=" + downloadId + " before fallback",
+                        it
+                    )
+                }
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Fallback to MediaStore id=" + downloadId + " file=" + displayName +
+                    " reason=" + fallbackReason
+            )
+            saveDownloadWithMediaStore(downloadUri, displayName, mimeType, userAgent)
+        }, "NQV-Download-Watchdog").start()
+    }
+
+    private fun isDownloadPublishedInPublicDownloads(displayName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads._ID),
+                MediaStore.Downloads.DISPLAY_NAME + "=?",
+                arrayOf(displayName),
+                null
+            )?.use { it.moveToFirst() } ?: false
+        }.getOrDefault(false)
     }
 
     /**
