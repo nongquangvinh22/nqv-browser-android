@@ -5,6 +5,8 @@ import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -84,7 +86,7 @@ open class MainActivity : android.app.Activity() {
     private val textPrimary = Color.rgb(32, 33, 36)
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(244, 247, 245)
-    private val browserVersion = "1.3.0"
+    private val browserVersion = "1.3.1"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -189,7 +191,7 @@ open class MainActivity : android.app.Activity() {
         ))
         chromeViews += header
 
-        // Cốc Cốc-inspired omnibox: green shield and blocked count sit to the LEFT
+        // NQV omnibox: green shield and blocked count sit to the LEFT
         // of the white address field, rather than being pushed to the trailing edge.
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -418,10 +420,10 @@ open class MainActivity : android.app.Activity() {
         var previousScrollY = 0
         web.setOnScrollChangeListener { _, _, scrollY, _, _ ->
             val delta = scrollY - previousScrollY
-            if (delta > dp(6) && scrollY > dp(110)) {
+            if (delta > dp(18) && scrollY > dp(140)) {
                 android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN y=$scrollY delta=$delta")
                 setBrowserFullscreen(true)
-            } else if (delta < -dp(6)) {
+            } else if (delta < -dp(18)) {
                 android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP y=$scrollY delta=$delta")
                 setBrowserFullscreen(false)
             }
@@ -535,6 +537,7 @@ open class MainActivity : android.app.Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                captureTabThumbnail(tab)
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                     injectCosmeticRules(view)
@@ -896,7 +899,6 @@ open class MainActivity : android.app.Activity() {
               <a class="shortcut" href="https://www.facebook.com"><span class="bubble blue">f</span><span>Facebook</span></a>
               <a class="shortcut" href="https://www.wikipedia.org"><span class="bubble dark">W</span><span>Wikipedia</span></a>
               <a class="shortcut" href="https://www.tiktok.com"><span class="bubble dark">♪</span><span>TikTok</span></a>
-              <a class="shortcut" href="https://coccoc.com"><span class="bubble green">C</span><span>Cốc Cốc</span></a>
               <a class="shortcut" href="https://mail.google.com"><span class="bubble red">✉</span><span>Gmail</span></a>
               <a class="shortcut" href="https://www.bing.com"><span class="bubble green">B</span><span>Bing</span></a>
             </nav>
@@ -950,7 +952,6 @@ open class MainActivity : android.app.Activity() {
     private fun searchBaseUrl(): String = when (prefs.getString("search_engine", "Google")) {
         "Bing" -> "https://www.bing.com/search?q="
         "DuckDuckGo" -> "https://duckduckgo.com/?q="
-        "Cốc Cốc" -> "https://coccoc.com/search?query="
         else -> "https://www.google.com/search?q="
     }
 
@@ -1084,6 +1085,10 @@ open class MainActivity : android.app.Activity() {
             menu.add("Dấu trang")
             menu.add("Tải xuống")
             menu.add("Lưu hoặc bỏ dấu trang")
+            menu.add("Chia sẻ trang")
+            menu.add("Tìm trong trang")
+            menu.add(if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính")
+            menu.add("Thêm vào màn hình chính")
             menu.add("Cài đặt")
             menu.add("Giới thiệu")
             menu.add(if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo")
@@ -1098,6 +1103,10 @@ open class MainActivity : android.app.Activity() {
                     "Dấu trang" -> showBookmarks()
                     "Tải xuống" -> showDownloads()
                     "Lưu hoặc bỏ dấu trang" -> toggleBookmark()
+                    "Chia sẻ trang" -> shareCurrentPage()
+                    "Tìm trong trang" -> findInPage()
+                    "Yêu cầu trang web cho máy tính", "Tắt trang web cho máy tính" -> toggleDesktopSite()
+                    "Thêm vào màn hình chính" -> pinCurrentPage()
                     "Cài đặt" -> showSettings()
                     "Giới thiệu" -> showAbout()
                     "Tắt chặn quảng cáo", "Bật chặn quảng cáo" -> toggleAdBlock()
@@ -1238,6 +1247,19 @@ open class MainActivity : android.app.Activity() {
                     marginStart = dp(8)
                 })
                 card.addView(titleRow)
+                val preview = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setImageBitmap(tab.thumbnail)
+                    if (tab.thumbnail == null) {
+                        setImageResource(R.drawable.ic_tab_favicon)
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        setBackgroundColor(Color.rgb(241, 245, 242))
+                    }
+                    contentDescription = "Ảnh xem trước tab $displayTitle"
+                }
+                card.addView(preview, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(96)
+                ).apply { topMargin = dp(7) })
                 card.addView(badge)
                 card.addView(url)
                 card.addView(actions, LinearLayout.LayoutParams(
@@ -1566,7 +1588,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun chooseSearchEngine() {
-        val engines = arrayOf("Google", "Bing", "DuckDuckGo", "Cốc Cốc")
+        val engines = arrayOf("Google", "Bing", "DuckDuckGo")
         val current = prefs.getString("search_engine", "Google") ?: "Google"
         val selected = engines.indexOf(current).coerceAtLeast(0)
         AlertDialog.Builder(this)
