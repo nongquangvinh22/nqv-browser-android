@@ -941,13 +941,16 @@ capture("21-scroll-smoothness-after.png")
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
 # The mini-player fixture button is visibly rendered by WebView but Android
-# UIAutomator omits HTML button nodes from its accessibility dump on this API.
-# Capture the viewport and tap the centered button at the fixture's stable
-# layout position (1080x2400 emulator); verify the actual WebChromeClient
-# fullscreen callback below, so a missed tap still fails the acceptance test.
+# UIAutomator omits HTML button nodes from its accessibility bounds on this API.
+# Scroll the fixture to the mini-player section, capture the viewport, then tap
+# the stable centered button position on the 1080x2400 emulator. The actual
+# WebChromeClient callback assertion below remains mandatory.
+for _ in range(10):
+    adb("shell", "input", "swipe", "540", "1450", "540", "850", "450")
+    time.sleep(0.35)
 capture("22-html5-fixture-before-tap.png")
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "UIAutomator omits the visible HTML button node; screenshot evidence is captured.\n" +
+    "HTML5 button is reached by scrolling; Android UIAutomator omits its bounds.\n" +
     ui_text(), encoding="utf-8"
 )
 adb("shell", "input", "tap", "540", "1975")
