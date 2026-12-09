@@ -968,42 +968,60 @@ if ad_probe_point is None:
     "Ad probe visible at " + repr(ad_probe_point) + "\n" + ad_probe_ui,
     encoding="utf-8"
 )
+before_probe_ui = ui_text()
+if not re.search(r"Đã chặn\\s+0\\s+QC", before_probe_ui):
+    (out / "10-ad-probe-nonzero-baseline.txt").write_text(before_probe_ui, encoding="utf-8")
+    capture("10-ad-probe-nonzero-baseline.png")
+    raise AssertionError("Ad-block counter was not zero before the explicit probe: " + before_probe_ui[-1800:])
+if "Chưa gửi request thử" not in before_probe_ui:
+    raise AssertionError("Fixture did not start in the no-probe state: " + before_probe_ui[-1800:])
+
 capture("10-ad-probe-before-tap.png")
 adb("shell", "logcat", "-c")
 adb("shell", "input", "tap", str(ad_probe_point[0]), str(ad_probe_point[1]))
-time.sleep(1.0)
+time.sleep(0.5)
 deadline = time.time() + 15
 pre_log_ui = ""
+full_adblock_log = ""
 adblock_diagnostics = ""
 while time.time() < deadline:
     pre_log_ui = ui_text()
-    full_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
-    adblock_diagnostics = "\n".join(
-        line for line in full_log.splitlines()
+    full_adblock_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    adblock_diagnostics = "\\n".join(
+        line for line in full_adblock_log.splitlines()
         if "NQV-AdblockRust" in line or "NQV-Adblock" in line
     )
-    if (re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui)
+    if ("Đã gửi request kiểm tra mới" in pre_log_ui
+            and re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui)
             and "WEBVIEW_REQUEST" in adblock_diagnostics
-            and "matched=true" in adblock_diagnostics):
+            and "matched=true" in adblock_diagnostics
+            and "nqv-browser-acceptance-ad-test.png" in adblock_diagnostics):
         break
     time.sleep(0.5)
 
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter after explicit probe:\n" + pre_log_ui +
-    "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
+    "Visible counter before explicit probe:\\n" + before_probe_ui +
+    "\\n\\nVisible counter after explicit probe:\\n" + pre_log_ui +
+    "\\n\\nRust/WebView diagnostics:\\n" + adblock_diagnostics,
     encoding="utf-8"
 )
-if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
-    capture("10-adblock-probe-not-blocked.png")
+(out / "10-adblock-full-logcat.txt").write_text(full_adblock_log, encoding="utf-8")
+if "Đã gửi request kiểm tra mới" not in pre_log_ui:
+    capture("10-ad-probe-click-not-fired.png")
+    raise AssertionError("The explicit ad-probe button did not fire its click handler: " + pre_log_ui[-1800:])
+if not re.search(r"Đã chặn\\s+[1-9]\\d*\\s+QC", pre_log_ui):
+    capture("10-ad-probe-not-blocked.png")
     raise AssertionError(
         "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
-        pre_log_ui[-1800:] + "\n--- adblock-rust diagnostics ---\n" +
+        pre_log_ui[-1800:] + "\\n--- adblock-rust diagnostics ---\\n" +
         adblock_diagnostics[-8000:]
     )
-if "WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics:
+if ("WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics
+        or "nqv-browser-acceptance-ad-test.png" not in adblock_diagnostics):
     raise AssertionError(
-        "The UI counter changed but the Rust engine did not log a matching WebView request: " +
-        adblock_diagnostics[-8000:]
+        "The explicit probe changed UI state but Rust did not record the exact fresh WebView request: " +
+        adblock_diagnostics[-8000:] + "\\n--- full logcat tail ---\\n" +
+        full_adblock_log[-5000:]
     )
 tap("Đã chặn")
 blocked_text = require_text("doubleclick.net", attempts=8)

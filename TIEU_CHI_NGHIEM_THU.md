@@ -84,6 +84,9 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 11. Mở About; xác nhận 1.3.1 và © Nông Quang Vinh.
 12. Thử website/video thật để đánh giá hành vi YouTube và các giới hạn WebView.
 
+
+Ghi chú kiểm thử adblock: fixture bắt đầu với bộ đếm 0 và chỉ phát request `doubleclick.net` sau lần nhấn nút rõ ràng; runner lưu logcat đầy đủ cùng dòng `WEBVIEW_REQUEST matched=true` để tránh false positive do request parser-time.
+
 ## Giới hạn phải ghi nhận
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.
