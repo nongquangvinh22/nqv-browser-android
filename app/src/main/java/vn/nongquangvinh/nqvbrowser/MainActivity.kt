@@ -80,6 +80,7 @@ open class MainActivity : android.app.Activity() {
     private var fullscreenHost: FrameLayout? = null
     private var miniPlayer: FrameLayout? = null
     private var miniPlayerIsPlaying = true
+    private var miniPlayerTab: BrowserTab? = null
 
     private lateinit var root: LinearLayout
     private lateinit var webContainer: FrameLayout
@@ -571,7 +572,7 @@ open class MainActivity : android.app.Activity() {
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
-                showVideoFullscreen(view, callback)
+                showVideoFullscreen(tab, view, callback)
             }
 
             override fun onHideCustomView() {
@@ -603,7 +604,9 @@ open class MainActivity : android.app.Activity() {
      * detaches it from the fullscreen host and reattaches the same live surface
      * inside a draggable in-app mini-player; the WebView decoder is never recreated.
      */
-    private fun showVideoFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
+    private fun showVideoFullscreen(owner: BrowserTab, view: View, callback: WebChromeClient.CustomViewCallback) {
+        miniPlayerTab = owner
+        MediaPlaybackService.setActiveWebView(owner.webView)
         if (fullscreenCustomView != null) {
             callback.onCustomViewHidden()
             return
@@ -759,7 +762,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun toggleMiniPlayerPlayback(button: Button) {
-        val web = activeTab?.webView ?: return
+        val web = (miniPlayerTab ?: mediaPlaybackTab ?: activeTab)?.webView ?: return
         val script = "(function(){var v=document.querySelector('video');if(!v)return 'NO_VIDEO';" +
             "if(v.paused){v.play();return 'PLAY';}v.pause();return 'PAUSE';})()"
         web.evaluateJavascript(script) { result ->
@@ -802,6 +805,7 @@ open class MainActivity : android.app.Activity() {
             container.findViewWithTag<View>("nqv_video_fullscreen_host")?.let(container::removeView)
         }
         miniPlayer = null
+        miniPlayerTab = null
         fullscreenCustomView = null
         fullscreenHost = null
         val callback = fullscreenCustomViewCallback
