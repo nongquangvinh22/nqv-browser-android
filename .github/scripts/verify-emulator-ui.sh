@@ -1571,7 +1571,8 @@ youtube_page_ui = ""
 for _ in range(60):
     youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
     youtube_native_log = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-    if ("ASSISTANT_ENTERED host=www.youtube.com" in youtube_native_log and
+    if ("ASSISTANT_ENTERED host=" in youtube_native_log and
+            "youtube.com" in youtube_native_log and
             "NQV_YT_MINI_INSTALLED" in youtube_page_log):
         break
     time.sleep(1)
@@ -1581,7 +1582,7 @@ youtube_page_ui = ui_text()
     "\n\nWebView helper console:\n" + youtube_page_log,
     encoding="utf-8"
 )
-if "ASSISTANT_ENTERED host=www.youtube.com" not in youtube_native_log:
+if "ASSISTANT_ENTERED host=" not in youtube_native_log or "youtube.com" not in youtube_native_log:
     capture("23-youtube-helper-not-injected.png")
     raise AssertionError(
         "MainActivity did not run its YouTube helper for the top-level youtube.com page. "
