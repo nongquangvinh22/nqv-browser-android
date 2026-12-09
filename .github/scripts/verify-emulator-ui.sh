@@ -148,6 +148,7 @@ def collect_host_diagnostics():
     for command in (
         ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
         ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
+        ["bash", "-lc", "find /tmp/android-runner \u0024HOME/.android/avd -maxdepth 5 -type f \( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \) -printf '%p %s bytes\\n' 2>/dev/null || true"],
     ):
         try:
             result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
@@ -155,6 +156,37 @@ def collect_host_diagnostics():
             details.append("===== " + " ".join(command) + " =====\\n" + result.stdout)
         except Exception as error:
             details.append("===== host command unavailable =====\\n" + str(error))
+    # Crash database and emulator log files are the best evidence when the
+    # QEMU process exits without an Android-side kernel panic.
+    crash_root = Path("/tmp/android-runner")
+    for candidate in list(crash_root.glob("*")) + list(Path.home().joinpath(".android", "avd").glob("**/*")):
+        if candidate.is_file() and (
+            "crash" in candidate.name.lower() or candidate.suffix.lower() == ".db"
+            or "emulator" in candidate.name.lower() and candidate.suffix.lower() == ".log"
+            or candidate.name.lower().startswith("qemu") and candidate.suffix.lower() == ".log"
+        ):
+            try:
+                details.append(
+                    f"===== file {candidate} ({candidate.stat().st_size} bytes) =====\\n" +
+                    candidate.read_bytes()[:16000].decode("utf-8", errors="replace")
+                )
+            except Exception as error:
+                details.append(f"===== file {candidate} unavailable =====\\n{error}")
+            if candidate.suffix.lower() == ".db":
+                try:
+                    import sqlite3
+                    connection = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True)
+                    tables = [row[0] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )]
+                    details.append(f"===== sqlite tables {candidate} =====\\n{tables}")
+                    for table in tables[:8]:
+                        safe_table = table.replace('"', '""')
+                        rows = list(connection.execute(f'SELECT * FROM "{safe_table}" LIMIT 20'))
+                        details.append(f"===== sqlite {table} =====\\n{rows}")
+                    connection.close()
+                except Exception as error:
+                    details.append(f"===== sqlite read failed {candidate} =====\\n{error}")
     (out / "adb-host-recovery-diagnostics.txt").write_text(
         "\\n\\n".join(details), encoding="utf-8"
     )
