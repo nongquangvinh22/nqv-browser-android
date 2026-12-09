@@ -638,7 +638,7 @@ def enter_url(url):
             try:
                 failure_ui = ui_text()
                 (out / "address-input-failure.txt").write_text(
-                    f"URL={url}\\nchunk={chunk_index}\\nerror={error}\\n\\nUI={failure_ui}",
+                    f"URL={url}\nchunk={chunk_index}\nerror={error}\n\nUI={failure_ui}",
                     encoding="utf-8"
                 )
                 capture("address-input-failure.png")
@@ -1522,7 +1522,7 @@ if "NQV_YT_EMBED_READY" not in youtube_embed_log:
     )
 capture("23-youtube-embed-before-play.png")
 youtube_embed_code = None
-embed_error = re.search(r"NQV_YT_EMBED_ERROR\\s+code=(101|150)", youtube_embed_log)
+embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(101|150)", youtube_embed_log)
 if embed_error:
     youtube_embed_code = embed_error.group(1)
 youtube_embed_ui = ui_text()
@@ -1535,12 +1535,12 @@ embed_bot_gate = any(marker in youtube_embed_ui.casefold() for marker in bot_gat
 embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
 if embed_provider_blocked:
     (out / "23-youtube-embed-provider-blocked.txt").write_text(
-        "YouTube IFrame API initialized, but the provider did not allow playback in this emulator session.\\n"
-        f"iframe_error_code={youtube_embed_code or 'none'}\\n"
-        f"bot_gate_visible={embed_bot_gate}\\n"
+        "YouTube IFrame API initialized, but the provider did not allow playback in this emulator session.\n"
+        f"iframe_error_code={youtube_embed_code or 'none'}\n"
+        f"bot_gate_visible={embed_bot_gate}\n"
         "Official API semantics: error 101/150 means the owner does not allow playback in embedded players; "
-        "the visible sign-in verification screen is separately recorded as a provider challenge.\\n"
-        + youtube_embed_log[-5000:] + "\\n\\nUI=\\n" + youtube_embed_ui,
+        "the visible sign-in verification screen is separately recorded as a provider challenge.\n"
+        + youtube_embed_log[-5000:] + "\n\nUI=\n" + youtube_embed_ui,
         encoding="utf-8"
     )
 else:
@@ -1577,8 +1577,8 @@ for _ in range(60):
     time.sleep(1)
 youtube_page_ui = ui_text()
 (out / "23-youtube-helper-install-log.txt").write_text(
-    "Native injection record:\\n" + youtube_native_log +
-    "\\n\\nWebView helper console:\\n" + youtube_page_log,
+    "Native injection record:\n" + youtube_native_log +
+    "\n\nWebView helper console:\n" + youtube_page_log,
     encoding="utf-8"
 )
 if "ASSISTANT_ENTERED host=www.youtube.com" not in youtube_native_log:
@@ -1631,7 +1631,7 @@ if youtube_playing and youtube_bound:
     capture("23-youtube-mini-player-restored.png")
     (out / "23-youtube-playback-status.txt").write_text(
         "PASS: real youtube.com player reached PLAYING, helper bound to the player, "
-        "down-swipe activated mini-player and up-swipe restored it.\\n",
+        "down-swipe activated mini-player and up-swipe restored it.\n",
         encoding="utf-8"
     )
 else:
@@ -1653,18 +1653,18 @@ else:
         "YouTube IFrame API returned owner/embed restriction 101/150"
     )
     (out / "23-youtube-playback-status.txt").write_text(
-        "SKIPPED (provider restriction): " + reason + "\\n" +
+        "SKIPPED (provider restriction): " + reason + "\n" +
         "Required checks still passed: IFrame API initialized; top-level youtube.com was loaded; "
-        "MainActivity logged ASSISTANT_ENTERED; NQV_YT_MINI_INSTALLED was observed.\\n" +
-        "Generic HTML5 playback/fullscreen/mini-player remains mandatory and is tested separately above.\\n",
+        "MainActivity logged ASSISTANT_ENTERED; NQV_YT_MINI_INSTALLED was observed.\n" +
+        "Generic HTML5 playback/fullscreen/mini-player remains mandatory and is tested separately above.\n",
         encoding="utf-8"
     )
     capture("23-youtube-provider-blocked.png")
 (out / "23-youtube-final-diagnostics.txt").write_text(
-    "Embed/player initialization log:\\n" + youtube_embed_log +
-    "\\n\\nTop-level YouTube native log:\\n" + youtube_native_log +
-    "\\n\\nTop-level YouTube helper log:\\n" + youtube_page_log +
-    "\\n\\nTop-level YouTube UI:\\n" + youtube_page_ui,
+    "Embed/player initialization log:\n" + youtube_embed_log +
+    "\n\nTop-level YouTube native log:\n" + youtube_native_log +
+    "\n\nTop-level YouTube helper log:\n" + youtube_page_log +
+    "\n\nTop-level YouTube UI:\n" + youtube_page_ui,
     encoding="utf-8"
 )
 adb("shell", "input", "keyevent", "4")
