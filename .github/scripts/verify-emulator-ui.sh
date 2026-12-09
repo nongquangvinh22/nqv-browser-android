@@ -148,7 +148,7 @@ def collect_host_diagnostics():
     for command in (
         ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
         ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
-        ["bash", "-lc", "find /tmp/android-runner \u0024HOME/.android/avd -maxdepth 5 -type f \( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \) -printf '%p %s bytes\\n' 2>/dev/null || true"],
+        ["bash", "-lc", r"find /tmp/android-runner $HOME/.android/avd -maxdepth 5 -type f \\( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \\) -printf '%p %s bytes\\n' 2>/dev/null || true"],
     ):
         try:
             result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
@@ -405,19 +405,63 @@ def open_tabs_grid():
     adb("shell", "input", "tap", "740", "2165")
     time.sleep(1.3)
 
+def locate_visible(needle):
+    # WebView accessibility can expose off-screen DOM descendants. Only accept
+    # a control whose own node is visible-to-user and fully inside the physical
+    # display viewport (excluding status/navigation bars).
+    root = ui_tree()
+    size_text = adb("shell", "wm", "size")
+    size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", size_text)
+    if not size_match:
+        raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
+    screen_width, screen_height = map(int, size_match.groups())
+    candidates = []
+    for node in root.iter("node"):
+        parts = [
+            node.attrib.get("content-desc", "").strip(),
+            node.attrib.get("text", "").strip(),
+        ]
+        haystack = " ".join(part for part in parts if part)
+        if needle.casefold() not in haystack.casefold():
+            continue
+        if node.attrib.get("visible-to-user", "false").lower() != "true":
+            continue
+        bounds = [int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        x1, y1, x2, y2 = bounds
+        if (x1 < 0 or y1 < 72 or x2 > screen_width or
+                y2 > screen_height - 110 or x2 <= x1 or y2 <= y1):
+            continue
+        exact = any(part.casefold() == needle.casefold() for part in parts)
+        area = (x2 - x1) * (y2 - y1)
+        candidates.append((not exact, len(haystack), area, x1, y1, x2, y2))
+    if not candidates:
+        return None, ui_text(root), ET.tostring(root, encoding="unicode")
+    _, _, _, x1, y1, x2, y2 = min(candidates)
+    return ((x1 + x2) // 2, (y1 + y2) // 2), ui_text(root), ET.tostring(root, encoding="unicode")
+
+
 def scroll_until_visible(needle, max_swipes=10):
-    # Scroll the WebView in measured increments until the requested HTML/native
-    # control has real accessibility bounds. Never fall back to a guessed tap.
+    # Do not confuse an off-screen WebView DOM node with a visible tap target.
+    # Swipe down the document one measured step at a time and re-check the
+    # node's visible-to-user flag and physical bounds after every gesture.
     for attempt in range(max_swipes + 1):
-        try:
-            locate(needle, attempts=1)
-            return
-        except RuntimeError:
-            if attempt == max_swipes:
-                break
-            adb("shell", "input", "swipe", "540", "1500", "540", "850", "450")
-            time.sleep(0.5)
-    raise RuntimeError("Could not scroll control into view: " + needle)
+        point, visible_text, xml_text = locate_visible(needle)
+        if point is not None:
+            (out / "scroll-target-visible.txt").write_text(
+                f"{needle} visible at {point} after {attempt} swipe(s)\\n" + visible_text,
+                encoding="utf-8"
+            )
+            return point
+        if attempt == max_swipes:
+            (out / "scroll-target-not-visible.txt").write_text(
+                visible_text + "\\n" + xml_text, encoding="utf-8"
+            )
+            break
+        adb("shell", "input", "swipe", "540", "1600", "540", "950", "500")
+        time.sleep(0.7)
+    raise RuntimeError("Could not scroll control into visible viewport: " + needle)
 
 def dismiss_system_anr(max_attempts=8):
     """Recover a wedged emulator HOME process without dismissing app/test failures."""
@@ -775,13 +819,14 @@ tap("Xong")
 enter_url(COOKIE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
 capture("08-cookie-first-load.png")
-scroll_until_visible("Bắt đầu thử phát nền", max_swipes=8)
-tap("Bắt đầu thử phát nền", attempts=3)
+audio_play_point = scroll_until_visible("Bắt đầu thử phát nền", max_swipes=8)
+print("[acceptance] tap visible audio play button at " + repr(audio_play_point), flush=True)
+adb("shell", "input", "tap", str(audio_play_point[0]), str(audio_play_point[1]))
 time.sleep(2)
 audio_ui = ui_text()
 if "ĐANG PHÁT" not in audio_ui:
     audio_probe = adb(
-        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
+        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MiniPlayer:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
         check=False
     )
     (out / "04-audio-playback-failure.txt").write_text(
