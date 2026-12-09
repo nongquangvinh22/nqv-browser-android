@@ -398,6 +398,7 @@ open class MainActivity : android.app.Activity() {
         android.util.Log.i("NQV-AcceptanceFixture", "INTERCEPT url=$uri debug=$debuggable")
         val asset = when (uri.path) {
             "/", "/browser-fixture.html" -> "nqv-browser-fixture.html" to "text/html"
+            "/youtube-embed-test.html" -> "nqv-youtube-embed-test.html" to "text/html"
             "/mini-player-test.mp4" -> "nqv-mini-player-test.mp4" to "video/mp4"
             else -> return WebResourceResponse(
                 "text/plain",
