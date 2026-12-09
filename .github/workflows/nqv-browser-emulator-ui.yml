@@ -79,12 +79,13 @@ jobs:
           target: google_apis
           arch: x86_64
           profile: pixel_2
-          # Keep host memory headroom on ubuntu-24.04 while retaining enough
-          # guest RAM for WebView/video acceptance; the 4G guest was being
-          # killed mid-run (ADB returned "error: closed", device not found).
+          # Keep host memory headroom on ubuntu-24.04. The previous 3G guest
+          # disappeared mid-run during WebView/incognito acceptance with ADB
+          # "error: closed" and no emulator process/device left to reconnect.
+          # A 2G guest matches the Pixel 2 baseline and reduces host OOM risk.
           cores: 2
-          ram-size: 3072M
-          heap-size: 768M
+          ram-size: 2048M
+          heap-size: 512M
           disk-size: 6G
           emulator-boot-timeout: 900
           disable-linux-hw-accel: false
