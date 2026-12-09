@@ -72,9 +72,23 @@ def adb(*args, check=True):
     ).stdout
 
 def ui_tree():
-    adb("shell", "uiautomator", "dump", "/sdcard/nqv-window.xml")
-    adb("pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml")
-    return ET.parse("/tmp/nqv-window.xml").getroot()
+    # Emulator API 37 occasionally drops one uiautomator shell invocation while
+    # the WebView renderer is busy. Retry the accessibility snapshot itself;
+    # do not turn a missing UI tree into a pass or skip any UI assertion.
+    last_error = ""
+    for attempt in range(3):
+        dumped = adb("shell", "uiautomator", "dump", "/sdcard/nqv-window.xml", check=False)
+        try:
+            adb("pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml")
+            root = ET.parse("/tmp/nqv-window.xml").getroot()
+            if root.tag != "hierarchy":
+                raise RuntimeError("Unexpected UIAutomator root: " + root.tag)
+            return root
+        except Exception as error:
+            last_error = str(error) + " | dump=" + dumped[-500:]
+            print(f"[acceptance] UIAutomator snapshot retry {attempt + 1}/3: {last_error}", flush=True)
+            time.sleep(2)
+    raise RuntimeError("Could not obtain a valid Android UI snapshot after 3 attempts: " + last_error)
 
 def locate(needle, attempts=8):
     for _ in range(attempts):
