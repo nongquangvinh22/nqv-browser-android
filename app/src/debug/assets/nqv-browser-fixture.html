@@ -20,6 +20,7 @@ footer{padding:22px;text-align:center;color:#65746b}
 <header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p>
 <button id="jump-to-audio" type="button">Đi tới phát nền</button>
 <button id="jump-to-ad-probe" type="button">Đi tới kiểm tra chặn quảng cáo</button>
+<button id="jump-to-youtube-helper" type="button">Đi tới helper video</button>
 </header>
 <section class="card">
 <h2>Mini player HTML5</h2>
@@ -78,6 +79,11 @@ footer{padding:22px;text-align:center;color:#65746b}
  const jumpToAdProbe=document.getElementById('jump-to-ad-probe');
  if(jumpToAdProbe) jumpToAdProbe.addEventListener('click',()=>{
    const target=document.getElementById('ad-probe-button');
+   if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
+ });
+ const jumpToYoutubeHelper=document.getElementById('jump-to-youtube-helper');
+ if(jumpToYoutubeHelper) jumpToYoutubeHelper.addEventListener('click',()=>{
+   const target=document.getElementById('youtube-helper-play');
    if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
  });
  const key='nqv_acceptance_cookie';
