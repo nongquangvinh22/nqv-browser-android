@@ -535,6 +535,7 @@ open class MainActivity : android.app.Activity() {
                 // Keep the count: subresource callbacks can race onPageStarted.
                 // Per-navigation state is cleared before the main-frame request.
                 tab.url = url
+                tab.thumbnailDirty = true
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                 }
@@ -547,7 +548,8 @@ open class MainActivity : android.app.Activity() {
             override fun onPageFinished(view: WebView, url: String) {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
-                captureTabThumbnail(tab)
+                // Snapshotting is deferred until this tab is left or the tab grid opens.
+                // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                     injectCosmeticRules(view)
@@ -1193,6 +1195,8 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun switchTo(tab: BrowserTab) {
+        // Capture the outgoing visible tab once at low resolution, before it becomes GONE.
+        activeTab?.takeIf { it !== tab }?.let(::captureTabThumbnail)
         activeTab = tab
         if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
@@ -1206,6 +1210,7 @@ open class MainActivity : android.app.Activity() {
     private fun showStartPage(tab: BrowserTab) {
         tab.url = "https://start.nqv.local/"
         tab.title = "NQV Browser"
+        tab.thumbnailDirty = true
         tab.blockedCount = 0
         synchronized(tab) { tab.blockedRequests.clear() }
         setBrowserFullscreen(false)
@@ -1498,6 +1503,9 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun showTabsDialog() {
+        // Only the currently visible page is rendered on demand. Other cards reuse
+        // their cached image captured when they were last switched away from.
+        activeTab?.let(::captureTabThumbnail)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(8), dp(14), dp(8))
@@ -2211,22 +2219,36 @@ open class MainActivity : android.app.Activity() {
 
     private fun captureTabThumbnail(tab: BrowserTab) {
         val web = tab.webView
-        if (web.width <= 0 || web.height <= 0) return
-        web.post {
-            runCatching {
-                val bitmap = Bitmap.createBitmap(480, 270, Bitmap.Config.RGB_565)
-                val canvas = Canvas(bitmap)
-                canvas.drawColor(Color.WHITE)
-                val scale = minOf(480f / web.width, 270f / web.height)
-                canvas.save()
-                canvas.scale(scale, scale)
-                web.draw(canvas)
-                canvas.restore()
-                tab.thumbnail?.recycle()
-                tab.thumbnail = bitmap
-            }.onFailure {
-                android.util.Log.w("NQV-Tabs", "Unable to capture tab preview", it)
-            }
+        // A cached image is retained until the page navigates again.
+        if (!tab.thumbnailDirty && tab.thumbnail != null) return
+        // Never draw an off-screen/hidden WebView: its output can be blank and it
+        // would needlessly wake another renderer.
+        if (activeTab !== tab || web.visibility != View.VISIBLE ||
+            !web.isAttachedToWindow || web.width <= 0 || web.height <= 0
+        ) return
+
+        runCatching {
+            // 192x108 is sufficient for the 96dp tab-card preview and uses about
+            // 6.25x fewer pixels than the former 480x270 snapshot.
+            val bitmap = Bitmap.createBitmap(192, 108, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            val scale = minOf(192f / web.width, 108f / web.height)
+            canvas.save()
+            canvas.scale(scale, scale)
+            web.draw(canvas)
+            canvas.restore()
+
+            val previous = tab.thumbnail
+            tab.thumbnail = bitmap
+            tab.thumbnailDirty = false
+            if (previous !== bitmap) previous?.recycle()
+            android.util.Log.i(
+                "NQV-Tabs",
+                "THUMBNAIL_CAPTURED tab=${tab.id.take(8)} size=192x108"
+            )
+        }.onFailure {
+            android.util.Log.w("NQV-Tabs", "Unable to capture tab preview", it)
         }
     }
 
