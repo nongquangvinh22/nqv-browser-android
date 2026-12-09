@@ -7,7 +7,7 @@ DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-andr
 test -s app/src/debug/assets/nqv-browser-fixture.html
 grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
 curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
-grep -q "NQV Browser 1.3.0 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
+grep -q "NQV Browser 1.3.1 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
 printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
 printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
 
@@ -617,7 +617,7 @@ download_name = next(
     if "nqv-browser-download-test" in line.lower() and line.split()
 )
 download_path = "/sdcard/Download/" + download_name
-expected_payload = "NQV Browser 1.3.0 DownloadManager acceptance fixture"
+expected_payload = "NQV Browser 1.3.1 DownloadManager acceptance fixture"
 downloaded_bytes = b""
 downloaded_content = ""
 # DownloadManager may create the public destination before the transfer is
@@ -892,14 +892,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 1.3.0" not in visible_text:
-    raise AssertionError("About dialog did not expose version 1.3.0")
+if "Phiên bản 1.3.1" not in visible_text:
+    raise AssertionError("About dialog did not expose version 1.3.1")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 subprocess.run(["adb", "exec-out", "screencap", "-p"],
                check=True, stdout=open(out / "07-about-version.png", "wb"))
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 1.3.0 emulator evidence index
+    """NQV Browser 1.3.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
