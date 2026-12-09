@@ -633,6 +633,29 @@ open class MainActivity : android.app.Activity() {
 
             override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
                 showVideoFullscreen(tab, view, callback)
+                // YouTube's inline mini gesture requests fullscreen on the existing
+                // video element. Reuse WebChromeClient's real video surface and
+                // immediately move that same surface into our native mini window.
+                tab.webView.evaluateJavascript(
+                    "(window.__nqvYoutubeMiniPendingFullscreen === true) ? '1' : '0'"
+                ) { pending ->
+                    if (pending?.trim()?.trim('"') == "1") {
+                        tab.webView.evaluateJavascript(
+                            "window.__nqvYoutubeMiniPendingFullscreen=false;" +
+                                "window.__nqvYoutubeMiniPlayerActive=true;",
+                            null
+                        )
+                        window.decorView.post {
+                            if (fullscreenCustomView === view && miniPlayer == null) {
+                                minimizeVideoFullscreen()
+                                android.util.Log.i(
+                                    "NQV-MiniPlayer",
+                                    "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             override fun onHideCustomView() {
@@ -881,6 +904,10 @@ open class MainActivity : android.app.Activity() {
         ))
         setBrowserFullscreen(true)
         android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_EXPANDED")
+        miniPlayerTab?.webView?.evaluateJavascript(
+            "window.__nqvYoutubeMiniPlayerActive=false;window.__nqvYoutubeMiniPendingFullscreen=false;",
+            null
+        )
     }
 
     private fun closeVideoFullscreen() {
@@ -1104,6 +1131,36 @@ open class MainActivity : android.app.Activity() {
                     console.log('NQV_YT_MINI_NOT_PLAYING');
                     return false;
                   }
+
+                  // Prefer the actual WebChromeClient fullscreen surface over a
+                  // CSS-only resize of YouTube's inline player. Android WebView
+                  // may composite the video as a separate surface; shrinking only
+                  // the parent DOM element can leave the video visibly full-size.
+                  window.__nqvYoutubeMiniPendingFullscreen = true;
+                  console.log('NQV_YT_NATIVE_FULLSCREEN_REQUEST');
+                  try {
+                    if (typeof video.requestFullscreen === 'function') {
+                      var fullscreenRequest = video.requestFullscreen();
+                      if (fullscreenRequest && typeof fullscreenRequest.catch === 'function') {
+                        fullscreenRequest.catch(function(error) {
+                          window.__nqvYoutubeMiniPendingFullscreen = false;
+                          console.error('NQV_YT_NATIVE_FULLSCREEN_REJECTED ' +
+                            String(error && error.message || error));
+                        });
+                      }
+                      return true;
+                    }
+                    if (typeof video.webkitEnterFullscreen === 'function') {
+                      video.webkitEnterFullscreen();
+                      return true;
+                    }
+                  } catch (error) {
+                    window.__nqvYoutubeMiniPendingFullscreen = false;
+                    console.error('NQV_YT_NATIVE_FULLSCREEN_ERROR ' +
+                      String(error && error.message || error));
+                  }
+                  window.__nqvYoutubeMiniPendingFullscreen = false;
+                  console.log('NQV_YT_NATIVE_FULLSCREEN_UNAVAILABLE; using DOM fallback');
                   originalAriaLabel = player.getAttribute('aria-label');
                   originalRole = player.getAttribute('role');
                   player.setAttribute('role', 'group');
