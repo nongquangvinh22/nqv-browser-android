@@ -94,7 +94,7 @@ jobs:
           # emulator troubleshooting guide recommends -feature -Vulkan when
           # Chrome/WebView rendering is unstable with Vulkan; the previous QEMU
           # process disappeared during native tab-grid rendering.
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -feature -Vulkan -no-boot-anim -camera-back none -camera-front none -verbose
+          emulator-options: -no-window -no-snapshot -gpu software -feature -Vulkan -no-boot-anim -camera-back none -camera-front none
           pre-emulator-launch-script: |
             test -c /dev/kvm
             "$ANDROID_HOME/emulator/emulator" -accel-check
