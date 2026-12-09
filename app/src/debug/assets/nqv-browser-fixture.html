@@ -24,8 +24,13 @@ footer{padding:22px;text-align:center;color:#65746b}
 <section class="card">
 <h2>Mini player HTML5</h2>
 <button id="mini-play" type="button">Bắt đầu mini player HTML5</button>
-<video id="mini-video" src="/mini-player-test.mp4" controls playsinline muted loop preload="auto" width="100%" style="background:#101820;border-radius:12px;min-height:160px"></video>
-<p>Video mẫu cục bộ chỉ dùng để kiểm tra WebChromeClient fullscreen, thu nhỏ, kéo, vuốt lên và mở lại.</p>
+<div id="youtube-helper-player" class="html5-video-player" role="group" aria-label="YouTube helper player fixture" style="position:relative;width:100%;background:#101820;border-radius:12px;overflow:hidden">
+<video id="mini-video" src="/mini-player-test.mp4" controls playsinline muted loop preload="auto" width="100%" style="display:block;background:#101820;border-radius:12px;min-height:160px"></video>
+</div>
+<button id="youtube-helper-play" type="button">Phát video cho kiểm tra helper</button>
+<div id="youtube-helper-state" class="status">Helper fixture đang chờ</div>
+<p>Video mẫu cục bộ dùng riêng để kiểm tra helper thu nhỏ kiểu YouTube khi YouTube thật bị chặn bởi trang xác minh nhà cung cấp.</p>
+<p>Video này không được xem là bằng chứng phát YouTube thật.</p>
 </section>
 <main>
 <section class="card">
@@ -112,6 +117,23 @@ footer{padding:22px;text-align:center;color:#65746b}
    }
  },250);
  const miniVideo=document.getElementById('mini-video');
+ document.getElementById('youtube-helper-play').addEventListener('click',()=>{
+   const state=document.getElementById('youtube-helper-state');
+   miniVideo.muted=true;
+   try{
+     const playRequest=miniVideo.play();
+     state.textContent='Đã gửi lệnh phát cho helper fixture';
+     if(playRequest && typeof playRequest.catch==='function'){
+       playRequest.catch(e=>{
+         state.textContent='Không phát được: '+String(e && e.message || e);
+         console.error('NQV_YT_HELPER_FIXTURE_PLAY_ERROR '+String(e && e.message || e));
+       });
+     }
+   }catch(e){
+     state.textContent='Không phát được: '+String(e && e.message || e);
+     console.error('NQV_YT_HELPER_FIXTURE_PLAY_ERROR '+String(e && e.message || e));
+   }
+ });
  document.getElementById('mini-play').addEventListener('click',()=>{
    try{
      miniVideo.muted=true;
