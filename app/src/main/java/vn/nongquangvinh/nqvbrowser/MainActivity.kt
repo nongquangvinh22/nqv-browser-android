@@ -718,10 +718,17 @@ open class MainActivity : android.app.Activity() {
         val fullscreen = view.parent as? ViewGroup ?: return
         fullscreen.removeView(view)
         host.removeView(fullscreen)
-        val mini = buildMiniPlayer(view)
+        val screenWidth = resources.displayMetrics.widthPixels
+        // Keep the in-app surface compact on both small emulator displays and
+        // high-density phones. The native mini-player must never exceed 35% width.
+        val width = (screenWidth * 0.34f).toInt()
+            .coerceAtLeast(dp(112))
+            .coerceAtMost((screenWidth * 0.35f).toInt().coerceAtLeast(dp(112)))
+        val videoHeight = (width * 9f / 16f).toInt()
+        val controlsHeight = dp(40)
+        val height = videoHeight + controlsHeight
+        val mini = buildMiniPlayer(view, videoHeight, controlsHeight)
         miniPlayer = mini
-        val width = (resources.displayMetrics.widthPixels * 0.72f).toInt().coerceAtLeast(dp(220))
-        val height = (width * 9f / 16f).toInt() + dp(44)
         val params = FrameLayout.LayoutParams(width, height, Gravity.TOP or Gravity.END).apply {
             topMargin = dp(96)
             marginEnd = dp(12)
@@ -729,15 +736,25 @@ open class MainActivity : android.app.Activity() {
         host.addView(mini, params)
         mini.bringToFront()
         setBrowserFullscreen(false)
-        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_SHOWN width=$width height=$height")
+        mini.contentDescription = "NQV Browser native video mini player"
+        android.util.Log.i(
+            "NQV-MiniPlayer",
+            "MINI_PLAYER_SHOWN width=$width height=$height videoHeight=$videoHeight screenWidth=$screenWidth"
+        )
     }
 
-    private fun buildMiniPlayer(videoSurface: View): FrameLayout {
+    private fun buildMiniPlayer(
+        videoSurface: View,
+        videoHeight: Int,
+        controlsHeight: Int
+    ): FrameLayout {
         val mini = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             elevation = dp(12).toFloat()
             clipToOutline = true
             background = roundedBackground(Color.BLACK, Color.rgb(40, 50, 44), 14)
+            contentDescription = "NQV Browser native video mini player"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         val surface = object : FrameLayout(this) {
             private var downX = 0f
@@ -769,7 +786,9 @@ open class MainActivity : android.app.Activity() {
                         }
                     }
                     MotionEvent.ACTION_UP -> {
-                        val upwardSwipe = downY - event.rawY > dp(60)
+                        // The swipe starts inside the 16:9 video surface; 32dp
+                        // is enough to restore on compact player sizes.
+                        val upwardSwipe = downY - event.rawY > dp(32)
                         if (upwardSwipe || !dragged) expandMiniPlayer()
                         return true
                     }
@@ -777,26 +796,31 @@ open class MainActivity : android.app.Activity() {
                 }
                 return super.dispatchTouchEvent(event)
             }
-        }.apply { tag = "nqv_mini_video_surface" }
+        }.apply {
+            tag = "nqv_mini_video_surface"
+            contentDescription = "NQV Browser native mini player video surface"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
         surface.addView(videoSurface, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
         mini.addView(surface, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
+            videoHeight,
+            Gravity.TOP
         ))
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), 0, dp(6), 0)
+            setPadding(dp(4), 0, dp(4), 0)
             setBackgroundColor(0xCC111111.toInt())
         }
         val playPause = Button(this).apply {
             text = "Ⅱ"
-            textSize = 15f
-            minWidth = dp(42)
-            minimumHeight = dp(38)
+            textSize = 14f
+            minWidth = dp(32)
+            minimumHeight = dp(32)
             setOnClickListener { toggleMiniPlayerPlayback(this) }
             contentDescription = "Tạm dừng hoặc tiếp tục video"
         }
@@ -808,7 +832,7 @@ open class MainActivity : android.app.Activity() {
         val close = Button(this).apply {
             text = "×"
             textSize = 18f
-            minWidth = dp(38)
+            minWidth = dp(32)
             setOnClickListener { closeVideoFullscreen() }
             contentDescription = "Đóng trình phát thu nhỏ"
         }
@@ -816,7 +840,7 @@ open class MainActivity : android.app.Activity() {
         controls.addView(expand, LinearLayout.LayoutParams(0, dp(40), 1f))
         controls.addView(close)
         mini.addView(controls, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, dp(44), Gravity.BOTTOM
+            FrameLayout.LayoutParams.MATCH_PARENT, controlsHeight, Gravity.BOTTOM
         ))
         return mini
     }
@@ -971,14 +995,14 @@ open class MainActivity : android.app.Activity() {
                 if (window.__nqvYoutubeMiniPlayerInstalled) return;
                 window.__nqvYoutubeMiniPlayerInstalled = true;
                 window.__nqvYoutubeMiniPlayerActive = false;
-                var player = null, video = null, closeButton = null, originalAriaLabel;
+                var player = null, video = null, closeButton = null, originalAriaLabel, originalRole;
                 var originalPlayerStyles = null, originalVideoStyles = null;
                 var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
                 var baseTitle = document.title;
                 var playerMiniStyleProps = [
                   'position','left','top','right','bottom','width','height','aspect-ratio',
                   'min-width','min-height','max-width','max-height','margin','z-index',
-                  'transform','translate','border-radius','overflow','box-shadow','background-color'
+                  'transform','translate','touch-action','border-radius','overflow','box-shadow','background-color'
                 ];
                 var videoMiniStyleProps = [
                   'display','width','height','min-width','min-height','max-width','max-height','object-fit'
@@ -1049,6 +1073,12 @@ open class MainActivity : android.app.Activity() {
                   } else {
                     player.removeAttribute('aria-label');
                   }
+                  if (typeof originalRole === 'string' && originalRole.length) {
+                    player.setAttribute('role', originalRole);
+                  } else {
+                    player.removeAttribute('role');
+                  }
+                  originalRole = undefined;
                   player.removeAttribute('data-nqv-mini-player-state');
                   player.removeAttribute('aria-expanded');
                   originalAriaLabel = undefined;
@@ -1056,7 +1086,16 @@ open class MainActivity : android.app.Activity() {
                   closeButton = null;
                   window.__nqvYoutubeMiniPlayerActive = false;
                   document.title = baseTitle;
-                  console.log('NQV_YT_MINI_RESTORED');
+                  var restoredRect = player.getBoundingClientRect();
+                  var restoredStyle = window.getComputedStyle(player);
+                  console.log(
+                    'NQV_YT_MINI_RESTORED rect=' +
+                    [restoredRect.left, restoredRect.top, restoredRect.width, restoredRect.height]
+                      .map(function(value){return Math.round(value);}).join(',') +
+                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
+                    ' position=' + restoredStyle.position +
+                    ' aspect=' + (restoredRect.width / Math.max(1, restoredRect.height)).toFixed(2)
+                  );
                 }
                 function minimize(){
                   player = findPlayer();
@@ -1066,6 +1105,7 @@ open class MainActivity : android.app.Activity() {
                     return false;
                   }
                   originalAriaLabel = player.getAttribute('aria-label');
+                  originalRole = player.getAttribute('role');
                   player.setAttribute('role', 'group');
                   player.setAttribute('aria-label', 'NQV Browser mini player');
                   player.setAttribute('aria-expanded', 'true');
@@ -1092,6 +1132,7 @@ open class MainActivity : android.app.Activity() {
                     'z-index':'2147483646',
                     'transform':'none',
                     'translate':'0px 0px',
+                    'touch-action':'none',
                     'border-radius':'12px',
                     'overflow':'hidden',
                     'box-shadow':'0 8px 28px rgba(0,0,0,.48)',
@@ -1150,6 +1191,9 @@ open class MainActivity : android.app.Activity() {
                     startX = lastX = e.touches[0].clientX;
                     startY = lastY = e.touches[0].clientY;
                     dragging = false;
+                    console.log('NQV_YT_MINI_GESTURE_START active=' +
+                      window.__nqvYoutubeMiniPlayerActive + ' x=' + Math.round(startX) +
+                      ' y=' + Math.round(startY));
                   },{capture:true,passive:true});
                   candidate.addEventListener('touchmove',function(e){
                     if (!window.__nqvYoutubeMiniPlayerActive || !e.touches || !e.touches.length) return;
@@ -1158,20 +1202,27 @@ open class MainActivity : android.app.Activity() {
                     if (Math.abs(lastX-startX)+Math.abs(lastY-startY)>8) dragging=true;
                     if (dragging) {
                       var dx=lastX-startX, dy=lastY-startY;
-                      candidate.style.translate = dx+'px '+dy+'px';
+                      candidate.style.setProperty('translate', dx+'px '+dy+'px', 'important');
                     }
                   },{capture:true,passive:true});
-                  candidate.addEventListener('touchend',function(e){
+                  function finishMiniGesture(e){
                     var endX = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientX : lastX;
                     var endY = e.changedTouches && e.changedTouches.length ? e.changedTouches[0].clientY : lastY;
-                    var dy = endY-startY;
-                    if (!window.__nqvYoutubeMiniPlayerActive && dy>58 && Math.abs(dy)>Math.abs(endX-startX)*1.2) {
+                    var dx = endX-startX, dy = endY-startY;
+                    var active = window.__nqvYoutubeMiniPlayerActive;
+                    console.log('NQV_YT_MINI_GESTURE_END active=' + active +
+                      ' dx=' + Math.round(dx) + ' dy=' + Math.round(dy));
+                    if (!active && dy>58 && Math.abs(dy)>Math.abs(dx)*1.2) {
                       minimize();
-                    } else if (window.__nqvYoutubeMiniPlayerActive && dy < -52) {
-                      candidate.style.translate = '0px 0px';
+                    } else if (active && dy < -28) {
+                      candidate.style.setProperty('translate','0px 0px','important');
                       restore();
+                    } else if (active) {
+                      candidate.style.setProperty('translate','0px 0px','important');
                     }
-                  },{capture:true,passive:true});
+                  }
+                  candidate.addEventListener('touchend',finishMiniGesture,{capture:true,passive:true});
+                  candidate.addEventListener('touchcancel',finishMiniGesture,{capture:true,passive:true});
                   candidate.addEventListener('click',function(e){
                     if (window.__nqvYoutubeMiniPlayerActive &&
                         !e.target.closest('.ytp-chrome-controls,.ytp-control,.nqv-mini-close,button')) {
