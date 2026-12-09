@@ -97,7 +97,7 @@ open class MainActivity : android.app.Activity() {
     private val baseDark = Color.rgb(244, 247, 245)
     private val browserVersion = "1.3.1"
     private val debugAcceptanceDownloadUrl =
-        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/7a5f5aa538d9079d6155ffa74e95dd8e000e9c9a/test-fixtures/download-test.txt"
+        "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
