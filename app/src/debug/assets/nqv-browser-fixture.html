@@ -17,7 +17,9 @@ button,a.action{display:inline-flex;align-items:center;justify-content:center;mi
 footer{padding:22px;text-align:center;color:#65746b}
 </style></head>
 <body>
-<header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p></header>
+<header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p>
+<button id="jump-to-ad-probe" type="button">Đi tới kiểm tra chặn quảng cáo</button>
+</header>
 <section class="card">
 <h2>Mini player HTML5</h2>
 <button id="mini-play" type="button">Bắt đầu mini player HTML5</button>
@@ -62,6 +64,11 @@ footer{padding:22px;text-align:center;color:#65746b}
 <footer>Fixture chỉ dùng cho kiểm thử tự động — © Nông Quang Vinh</footer>
 <script>
 (function(){
+ const jumpToAdProbe=document.getElementById('jump-to-ad-probe');
+ if(jumpToAdProbe) jumpToAdProbe.addEventListener('click',()=>{
+   const target=document.getElementById('ad-probe-button');
+   if(target) target.scrollIntoView({behavior:'auto',block:'center',inline:'nearest'});
+ });
  const key='nqv_acceptance_cookie';
  const had=document.cookie.split(';').some(x=>x.trim().startsWith(key+'='));
  const cookieState=had?'COOKIE_PRESENT':'COOKIE_NEW';
