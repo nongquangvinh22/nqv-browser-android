@@ -651,6 +651,23 @@ tab_grid_text = ui_text(tab_grid)
 for label in ("Biểu tượng trang", "Ảnh xem trước tab", "Đóng tab", "Chuyển đến tab"):
     if label.casefold() not in tab_grid_text.casefold():
         raise AssertionError("Tab grid missing " + label)
+real_preview_nodes = [
+    node.attrib.get("content-desc", "")
+    for node in tab_grid.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Ảnh xem trước tab ")
+]
+thumbnail_log = adb("shell", "logcat", "-d", "-s", "NQV-Tabs:I", check=False)
+(out / "02-tab-thumbnail-capture-log.txt").write_text(thumbnail_log, encoding="utf-8")
+if len(real_preview_nodes) < 2:
+    raise AssertionError(
+        "Tab grid must display actual captured thumbnails for both loaded tabs; "
+        "found " + repr(real_preview_nodes) + "; log=" + thumbnail_log[-2500:]
+    )
+if thumbnail_log.count("THUMBNAIL_CAPTURED") < 2:
+    raise AssertionError(
+        "Expected two real low-resolution thumbnail captures (outgoing + active tab); "
+        "log=" + thumbnail_log[-2500:]
+    )
 # Search by the long fixture title and verify the grid filters down to one tab.
 tap("Tìm tab")
 adb("shell", "input", "text", "Acceptance")
