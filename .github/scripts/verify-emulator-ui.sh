@@ -1815,12 +1815,12 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     mini_aspect = float(mini_state_match.group(8))
     if (
         mini_position != "fixed" or mini_width <= 0 or mini_height <= 0 or
-        mini_width > viewport_width * 0.52 or mini_height > viewport_height * 0.25 or
-        not 1.35 <= mini_aspect <= 2.2
+        mini_width > viewport_width * 0.35 or mini_height > viewport_height * 0.18 or
+        not 1.55 <= mini_aspect <= 2.0
     ):
         capture("23-youtube-helper-fixture-mini-geometry-failed.png")
         raise AssertionError(
-            "Mini-player did not shrink to a fixed 16:9 floating surface: " +
+            "Mini-player did not shrink to a compact fixed 16:9 floating surface (<=35% viewport width): " +
             f"rect={(mini_left, mini_top, mini_width, mini_height)} " +
             f"viewport={(viewport_width, viewport_height)} " +
             f"position={mini_position} aspect={mini_aspect}. " +
@@ -1863,13 +1863,13 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     if (
         x1 < 0 or y1 < 72 or x2 > screen_width or y2 > screen_height - 110 or
         physical_width <= 0 or physical_height <= 0 or
-        physical_width > screen_width * 0.55 or
-        physical_height > screen_height * 0.25 or
-        not 1.35 <= physical_aspect <= 2.2
+        physical_width > screen_width * 0.35 or
+        physical_height > screen_height * 0.18 or
+        not 1.55 <= physical_aspect <= 2.0
     ):
         capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
         raise AssertionError(
-            "Accessibility bounds do not describe a compact visible 16:9 mini-player: " +
+            "Accessibility bounds do not describe a compact visible 16:9 mini-player (<=35% physical screen width): " +
             f"bounds={mini_player_bounds} screen={(screen_width,screen_height)} " +
             f"aspect={physical_aspect:.2f}"
         )

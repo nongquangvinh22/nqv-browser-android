@@ -1008,9 +1008,9 @@ open class MainActivity : android.app.Activity() {
                   style.textContent =
                     '.html5-video-player.nqv-mini-player{' +
                     'position:fixed!important;left:auto!important;top:auto!important;' +
-                    'right:12px!important;bottom:84px!important;width:min(44vw,240px)!important;' +
-                    'height:auto!important;aspect-ratio:16/9!important;min-width:160px!important;' +
-                    'max-width:240px!important;margin:0!important;z-index:2147483646!important;' +
+                    'right:12px!important;bottom:112px!important;width:min(30vw,150px)!important;' +
+                    'height:auto!important;aspect-ratio:16/9!important;min-width:112px!important;' +
+                    'max-width:150px!important;margin:0!important;z-index:2147483646!important;' +
                     'transform:none!important;border-radius:12px!important;overflow:hidden!important;' +
                     'box-shadow:0 8px 28px rgba(0,0,0,.48)!important;background:#000!important;' +
                     '}' +
@@ -1019,9 +1019,9 @@ open class MainActivity : android.app.Activity() {
                     '}' +
                     '.html5-video-player.nqv-mini-player .nqv-mini-close{' +
                     'display:flex!important;align-items:center!important;justify-content:center!important;' +
-                    'position:absolute!important;right:7px!important;top:7px!important;width:32px!important;' +
-                    'height:32px!important;min-width:32px!important;border:0!important;border-radius:18px!important;' +
-                    'background:rgba(0,0,0,.78)!important;color:#fff!important;font-size:22px!important;' +
+                    'position:absolute!important;right:4px!important;top:4px!important;width:26px!important;' +
+                    'height:26px!important;min-width:26px!important;border:0!important;border-radius:16px!important;' +
+                    'background:rgba(0,0,0,.78)!important;color:#fff!important;font-size:18px!important;' +
                     'z-index:2147483647!important;padding:0!important;' +
                     '}';
                   (document.head || document.documentElement).appendChild(style);
@@ -1072,14 +1072,14 @@ open class MainActivity : android.app.Activity() {
                     'left':'auto',
                     'top':'auto',
                     'right':'12px',
-                    'bottom':'84px',
-                    'width':'min(44vw, 240px)',
+                    'bottom':'112px',
+                    'width':'min(30vw, 150px)',
                     'height':'auto',
                     'aspect-ratio':'16 / 9',
-                    'min-width':'160px',
+                    'min-width':'112px',
                     'min-height':'0',
-                    'max-width':'240px',
-                    'max-height':'135px',
+                    'max-width':'150px',
+                    'max-height':'84px',
                     'margin':'0',
                     'z-index':'2147483646',
                     'transform':'none',
