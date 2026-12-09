@@ -963,7 +963,7 @@ open class MainActivity : android.app.Activity() {
                 if (window.__nqvYoutubeMiniPlayerInstalled) return;
                 window.__nqvYoutubeMiniPlayerInstalled = true;
                 window.__nqvYoutubeMiniPlayerActive = false;
-                var player = null, video = null, closeButton = null;
+                var player = null, video = null, closeButton = null, originalAriaLabel;
                 var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
                 var baseTitle = document.title;
                 var style = document.getElementById('__nqv_youtube_mini_style');
@@ -973,9 +973,9 @@ open class MainActivity : android.app.Activity() {
                   style.textContent =
                     '.html5-video-player.nqv-mini-player{' +
                     'position:fixed!important;left:auto!important;top:auto!important;' +
-                    'right:12px!important;bottom:84px!important;width:min(44vw,390px)!important;' +
-                    'height:auto!important;aspect-ratio:16/9!important;min-width:180px!important;' +
-                    'max-width:390px!important;margin:0!important;z-index:2147483646!important;' +
+                    'right:12px!important;bottom:84px!important;width:min(44vw,240px)!important;' +
+                    'height:auto!important;aspect-ratio:16/9!important;min-width:160px!important;' +
+                    'max-width:240px!important;margin:0!important;z-index:2147483646!important;' +
                     'transform:none!important;border-radius:12px!important;overflow:hidden!important;' +
                     'box-shadow:0 8px 28px rgba(0,0,0,.48)!important;background:#000!important;' +
                     '}' +
@@ -998,6 +998,14 @@ open class MainActivity : android.app.Activity() {
                   if (!player) return;
                   player.classList.remove('nqv-mini-player');
                   player.style.translate = '0px 0px';
+                  if (typeof originalAriaLabel === 'string' && originalAriaLabel.length) {
+                    player.setAttribute('aria-label', originalAriaLabel);
+                  } else {
+                    player.removeAttribute('aria-label');
+                  }
+                  player.removeAttribute('data-nqv-mini-player-state');
+                  player.removeAttribute('aria-expanded');
+                  originalAriaLabel = undefined;
                   if (closeButton) closeButton.remove();
                   closeButton = null;
                   window.__nqvYoutubeMiniPlayerActive = false;
@@ -1011,6 +1019,11 @@ open class MainActivity : android.app.Activity() {
                     console.log('NQV_YT_MINI_NOT_PLAYING');
                     return false;
                   }
+                  originalAriaLabel = player.getAttribute('aria-label');
+                  player.setAttribute('role', 'group');
+                  player.setAttribute('aria-label', 'NQV Browser mini player');
+                  player.setAttribute('aria-expanded', 'true');
+                  player.setAttribute('data-nqv-mini-player-state', 'active');
                   player.classList.add('nqv-mini-player');
                   window.__nqvYoutubeMiniPlayerActive = true;
                   if (!closeButton) {
@@ -1025,7 +1038,13 @@ open class MainActivity : android.app.Activity() {
                     player.appendChild(closeButton);
                   }
                   document.title = 'NQV_YOUTUBE_MINI · ' + baseTitle;
-                  console.log('NQV_YT_MINI_ACTIVE');
+                  var miniRect = player.getBoundingClientRect();
+                  console.log(
+                    'NQV_YT_MINI_ACTIVE rect=' +
+                    [miniRect.left, miniRect.top, miniRect.width, miniRect.height]
+                      .map(function(value){return Math.round(value);}).join(',') +
+                    ' dpr=' + window.devicePixelRatio
+                  );
                   return true;
                 }
                 function bind(){

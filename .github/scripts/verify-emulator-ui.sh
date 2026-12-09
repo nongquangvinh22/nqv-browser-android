@@ -405,10 +405,12 @@ def open_tabs_grid():
     adb("shell", "input", "tap", "740", "2165")
     time.sleep(1.3)
 
-def locate_visible(needle):
-    # WebView accessibility can expose off-screen DOM descendants. Only accept
-    # a control whose own node is visible-to-user and fully inside the physical
-    # display viewport (excluding status/navigation bars).
+def locate_visible(needle, allow_explicit_hidden=False):
+    # WebView accessibility can expose off-screen DOM descendants. By default,
+    # only accept a control whose own node is visible-to-user and fully inside
+    # the display. For the CSS-fixed mini-player only, an explicit false flag
+    # may be stale after compositing; physical bounds are still mandatory and
+    # a fresh screenshot plus the JS ACTIVE marker are captured before lookup.
     root = ui_tree()
     size_text = adb("shell", "wm", "size")
     size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
@@ -428,7 +430,8 @@ def locate_visible(needle):
         # attribute entirely. In that case the element's non-zero on-screen
         # bounds are the visibility proof; explicit false is still rejected.
         visible_flag = node.attrib.get("visible-to-user")
-        if visible_flag is not None and visible_flag.lower() != "true":
+        if (visible_flag is not None and visible_flag.lower() != "true"
+                and not allow_explicit_hidden):
             continue
         bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
         if len(bounds) != 4:
@@ -1793,12 +1796,44 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         raise AssertionError("Downward swipe did not activate mini-player: " + helper_console_log[-3000:])
     capture("23-youtube-helper-fixture-mini.png")
 
-    restored_point, restored_ui, restored_xml = locate_visible("YouTube helper player fixture")
-    if restored_point is None:
-        capture("23-youtube-helper-fixture-restore-target-failed.png")
-        raise AssertionError("Player container disappeared after minimizing: " + restored_ui[-1500:])
-    helper_up_y = max(restored_point[1] - 180, 120)
-    adb("shell", "input", "swipe", str(restored_point[0]), str(restored_point[1]), str(restored_point[0]), str(helper_up_y), "650")
+    # CSS fixed-positioning can make Android WebView retain the element in the
+    # accessibility dump while incorrectly marking it visible-to-user=false.
+    # The ACTIVE marker and the just-captured screenshot prove compositing; now
+    # locate the newly labelled overlay while still requiring on-screen bounds.
+    mini_overlay_point, mini_overlay_ui, mini_overlay_xml = locate_visible(
+        "NQV Browser mini player", allow_explicit_hidden=True
+    )
+    mini_overlay_label = "NQV Browser mini player"
+    if mini_overlay_point is None:
+        # The close control is a second stable, labelled child of the same
+        # floating surface and provides a fallback gesture origin.
+        mini_overlay_point, mini_overlay_ui, mini_overlay_xml = locate_visible(
+            "Đóng trình phát thu nhỏ", allow_explicit_hidden=True
+        )
+        mini_overlay_label = "Đóng trình phát thu nhỏ"
+    (out / "23-youtube-helper-fixture-mini-accessibility.txt").write_text(
+        "Mini overlay lookup: " + mini_overlay_label + "\n" + mini_overlay_ui,
+        encoding="utf-8"
+    )
+    (out / "23-youtube-helper-fixture-mini-accessibility.xml").write_text(
+        mini_overlay_xml, encoding="utf-8"
+    )
+    if mini_overlay_point is None:
+        capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
+        raise AssertionError(
+            "Mini-player is active and screenshot was captured, but UIAutomator "
+            "could not provide an on-screen overlay/close-control bound. UI=" +
+            mini_overlay_ui[-1800:]
+        )
+    helper_up_y = max(mini_overlay_point[1] - 180, 120)
+    (out / "23-youtube-helper-fixture-mini-gesture.txt").write_text(
+        "Gesture target: " + mini_overlay_label + "\n"
+        "Swipe origin (screen px): " + repr(mini_overlay_point) + "\n"
+        "Swipe destination (screen px): " + repr((mini_overlay_point[0], helper_up_y)) + "\n"
+        + mini_overlay_ui,
+        encoding="utf-8"
+    )
+    adb("shell", "input", "swipe", str(mini_overlay_point[0]), str(mini_overlay_point[1]), str(mini_overlay_point[0]), str(helper_up_y), "650")
     for _ in range(20):
         helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
         if "NQV_YT_MINI_RESTORED" in helper_console_log:
