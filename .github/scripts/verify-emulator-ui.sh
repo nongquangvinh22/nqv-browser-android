@@ -1410,6 +1410,15 @@ smooth_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 if "SCROLL_DOWN" not in smooth_log or "SCROLL_UP" not in smooth_log:
     raise AssertionError("Repeated scroll fixture did not produce both scroll directions")
 frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
+gpu_renderer_info = {
+    "ro.hardware.egl": adb("shell", "getprop", "ro.hardware.egl", check=False).strip(),
+    "ro.opengles.version": adb("shell", "getprop", "ro.opengles.version", check=False).strip(),
+    "ro.hardware.vulkan": adb("shell", "getprop", "ro.hardware.vulkan", check=False).strip(),
+}
+(out / "21-gpu-renderer-info.txt").write_text(
+    "\\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\\n",
+    encoding="utf-8"
+)
 (out / "21-scroll-smoothness-log.txt").write_text(smooth_log, encoding="utf-8")
 (out / "21-scroll-frame-stats.txt").write_text(frame_stats, encoding="utf-8")
 if "Total frames rendered" not in frame_stats:
@@ -1711,19 +1720,56 @@ if hits:
     encoding="utf-8"
 )
 
-# (19) Capture fresh fullscreen chrome states on the 1.3.1 build; never reuse 1.3.0 screenshots.
+# (19) Verify Chrome-like page chrome auto-hide using a page-controlled scroll target.
+# The top fixture video can consume vertical swipe gestures, so navigate to the
+# known in-page anchor; its click scrolls the document (not the video surface).
+# Then assert native address/header/footer controls are actually absent.
 enter_url(FIXTURE_URL)
-adb("shell", "input", "swipe", "540", "1450", "540", "650", "500")
+tap("Đi tới kiểm tra chặn quảng cáo")
 time.sleep(1)
 hidden_chrome_text = ui_text()
 (out / "26-browser-chrome-hidden-ui.txt").write_text(hidden_chrome_text, encoding="utf-8")
+required_hidden_labels = (
+    "Thanh địa chỉ và tìm kiếm",
+    "Mở trình quản lý tab",
+    "Menu",
+    "Logo NQV Browser",
+)
+still_visible = [label for label in required_hidden_labels if label.casefold() in hidden_chrome_text.casefold()]
+if still_visible:
+    capture("26-browser-chrome-hidden-failed.png")
+    raise AssertionError(
+        "Browser chrome did not fully hide after a real in-page scroll; controls still exposed: " +
+        repr(still_visible) + "; UI=" + hidden_chrome_text[-1800:]
+    )
+hidden_chrome_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+if "SCROLL_DOWN" not in hidden_chrome_log or "CHROME_HIDDEN" not in hidden_chrome_log:
+    raise AssertionError(
+        "Hidden-chrome screenshot was not accompanied by a real WebView scroll transition: " +
+        hidden_chrome_log[-2000:]
+    )
 capture("26-browser-chrome-hidden.png")
-adb("shell", "input", "swipe", "540", "650", "540", "1450", "500")
+
+# Touching the page while the toolbar is hidden must restore it. The separate
+# repeated-scroll section above also verifies SCROLL_UP -> CHROME_SHOWN.
+adb("shell", "input", "tap", "540", "1050")
 time.sleep(1)
 restored_chrome_text = ui_text()
-if "Menu" not in restored_chrome_text:
+(out / "27-browser-chrome-restored-ui.txt").write_text(restored_chrome_text, encoding="utf-8")
+required_restored_labels = ("Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu")
+missing_restored = [label for label in required_restored_labels if label.casefold() not in restored_chrome_text.casefold()]
+if missing_restored:
     capture("27-browser-chrome-restored-failed.png")
-    raise AssertionError("Browser toolbar did not return after upward page scroll")
+    raise AssertionError(
+        "Browser chrome did not return after the page touch: " + repr(missing_restored) +
+        "; UI=" + restored_chrome_text[-1800:]
+    )
+restored_chrome_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+if "TOUCH_REVEAL" not in restored_chrome_log or "CHROME_SHOWN" not in restored_chrome_log:
+    raise AssertionError(
+        "Restored toolbar screenshot is missing the touch-reveal transition: " +
+        restored_chrome_log[-2000:]
+    )
 capture("27-browser-chrome-restored.png")
 # This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
