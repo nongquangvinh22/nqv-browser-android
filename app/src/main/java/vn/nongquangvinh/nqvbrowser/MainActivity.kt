@@ -2319,6 +2319,14 @@ open class MainActivity : android.app.Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (miniPlayer != null) {
+            expandMiniPlayer()
+            return
+        }
+        if (fullscreenCustomView != null) {
+            closeVideoFullscreen()
+            return
+        }
         val web = activeTab?.webView
         if (web?.canGoBack() == true) {
             web.goBack()
