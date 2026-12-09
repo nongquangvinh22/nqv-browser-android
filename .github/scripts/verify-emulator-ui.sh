@@ -148,7 +148,7 @@ def collect_host_diagnostics():
     for command in (
         ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
         ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
-        ["bash", "-lc", r"find /tmp/android-runner $HOME/.android/avd -maxdepth 5 -type f \\( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \\) -printf '%p %s bytes\\n' 2>/dev/null || true"],
+        ["bash", "-lc", r"find /tmp/android-runner $HOME/.android/avd -maxdepth 5 -type f \( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \) -printf '%p %s bytes\n' 2>/dev/null || true"],
     ):
         try:
             result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
@@ -411,7 +411,7 @@ def locate_visible(needle):
     # display viewport (excluding status/navigation bars).
     root = ui_tree()
     size_text = adb("shell", "wm", "size")
-    size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", size_text)
+    size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
     if not size_match:
         raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
     screen_width, screen_height = map(int, size_match.groups())
@@ -426,7 +426,7 @@ def locate_visible(needle):
             continue
         if node.attrib.get("visible-to-user", "false").lower() != "true":
             continue
-        bounds = [int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))]
+        bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
         if len(bounds) != 4:
             continue
         x1, y1, x2, y2 = bounds
@@ -450,13 +450,13 @@ def scroll_until_visible(needle, max_swipes=10):
         point, visible_text, xml_text = locate_visible(needle)
         if point is not None:
             (out / "scroll-target-visible.txt").write_text(
-                f"{needle} visible at {point} after {attempt} swipe(s)\\n" + visible_text,
+                f"{needle} visible at {point} after {attempt} swipe(s)\n" + visible_text,
                 encoding="utf-8"
             )
             return point
         if attempt == max_swipes:
             (out / "scroll-target-not-visible.txt").write_text(
-                visible_text + "\\n" + xml_text, encoding="utf-8"
+                visible_text + "\n" + xml_text, encoding="utf-8"
             )
             break
         adb("shell", "input", "swipe", "540", "1600", "540", "950", "500")
