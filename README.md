@@ -1,4 +1,4 @@
-# NQV Browser 1.3.0
+# NQV Browser 1.3.1
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
@@ -71,6 +71,14 @@ Danh sách lọc được tải từ publisher, không đóng gói nội dung da
 
 NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị request engine đã chặn, không phải số quảng cáo người dùng nhìn thấy.
 
+## Nâng cấp 1.3.1
+
+- Lưới tab bổ sung ảnh xem trước được chụp trực tiếp từ WebView; giữ tiêu đề, favicon, URL và tìm kiếm.
+- Điều chỉnh ngưỡng cử chỉ cuộn để giảm việc ẩn/hiện toolbar liên tục; tăng ưu tiên render phần WebView.
+- Menu bổ sung chia sẻ trang, tìm trong trang, yêu cầu phiên bản desktop và ghim lối tắt.
+- Loại bỏ shortcut và lựa chọn công cụ tìm kiếm mang thương hiệu trình duyệt khác.
+- Mini player YouTube và chất lượng cuộn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
+
 ## Build từ mã nguồn
 
 Yêu cầu:
@@ -92,7 +100,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 1.3.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra 14 nhóm tiêu chí, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 1.3.1 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra 14 nhóm tiêu chí, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
