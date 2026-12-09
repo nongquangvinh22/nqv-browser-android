@@ -538,8 +538,17 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
         time.sleep(0.6)
     if screenshot:
         capture(screenshot)
+    fixture_log = adb(
+        "logcat", "-d", "-v", "time", "-s",
+        "NQV-AcceptanceFixture:I", "NQV-AdblockRust:V",
+        "chromium:E", "System.err:E", check=False
+    )
+    (out / "02-fixture-navigation-debug.txt").write_text(
+        fixture_log, encoding="utf-8"
+    )
     raise AssertionError(
         "WebView tab title did not expose expected fixture state " + repr(markers) +
+        "; fixture/adblock/webview log=" + fixture_log[-5000:] +
         "; visible UI=" + last_text[-1800:]
     )
 
