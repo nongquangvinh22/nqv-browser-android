@@ -1807,6 +1807,81 @@ open class MainActivity : android.app.Activity() {
 
     private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
 
+
+    private fun captureTabThumbnail(tab: BrowserTab) {
+        val web = tab.webView
+        if (web.width <= 0 || web.height <= 0) return
+        web.post {
+            runCatching {
+                val bitmap = Bitmap.createBitmap(480, 270, Bitmap.Config.RGB_565)
+                val canvas = Canvas(bitmap)
+                canvas.drawColor(Color.WHITE)
+                val scale = minOf(480f / web.width, 270f / web.height)
+                canvas.save()
+                canvas.scale(scale, scale)
+                web.draw(canvas)
+                canvas.restore()
+                tab.thumbnail?.recycle()
+                tab.thumbnail = bitmap
+            }.onFailure {
+                android.util.Log.w("NQV-Tabs", "Unable to capture tab preview", it)
+            }
+        }
+    }
+
+    private fun shareCurrentPage() {
+        val tab = activeTab ?: return
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, tab.title)
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        startActivity(Intent.createChooser(share, "Chia sẻ trang"))
+    }
+
+    private fun findInPage() {
+        val tab = activeTab ?: return
+        val field = EditText(this).apply { hint = "Nhập nội dung cần tìm"; setSingleLine(true) }
+        AlertDialog.Builder(this).setTitle("Tìm trong trang").setView(field)
+            .setPositiveButton("Tìm tiếp") { _, _ -> tab.webView.findAllAsync(field.text.toString()) }
+            .setNegativeButton("Đóng", null).show()
+    }
+
+    private fun toggleDesktopSite() {
+        val tab = activeTab ?: return
+        val enabled = !prefs.getBoolean("desktop_site", false)
+        prefs.edit().putBoolean("desktop_site", enabled).apply()
+        tab.webView.settings.userAgentString = if (enabled) {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        } else {
+            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        }
+        tab.webView.settings.useWideViewPort = enabled
+        tab.webView.settings.loadWithOverviewMode = enabled
+        tab.webView.reload()
+        showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
+    }
+
+    private fun pinCurrentPage() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            showToast("Thiết bị chưa hỗ trợ ghim lối tắt.")
+            return
+        }
+        val tab = activeTab ?: return
+        val manager = getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (manager == null) {
+            showToast("Không thể truy cập trình quản lý lối tắt.")
+            return
+        }
+        val shortcut = android.content.pm.ShortcutInfo.Builder(this, "nqv-" + UUID.randomUUID())
+            .setShortLabel(tab.title.take(25).ifBlank { "Trang web" })
+            .setLongLabel(tab.title.ifBlank { tab.url })
+            .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(tab.url)).setClass(this, MainActivity::class.java))
+            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_nqv_browser))
+            .build()
+        manager.requestPinShortcut(shortcut, null)
+    }
+
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
         if (browserChromeVisible == shouldShowChrome) return
