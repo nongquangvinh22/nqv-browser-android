@@ -5,7 +5,7 @@
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **1.3.0** · versionCode **5** |
+| Phiên bản | **1.3.1** · versionCode **6** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
@@ -26,7 +26,7 @@ Thanh trình duyệt tự ẩn khi người dùng cuộn xuống trong trang và
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
 - **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback` có thông báo điều khiển Play/Pause và Stop.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **1.3.0** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **1.3.1** và **© Nông Quang Vinh**.
 
 ## Engine chặn quảng cáo đầy đủ
 
@@ -77,7 +77,9 @@ NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị 
 - Điều chỉnh ngưỡng cử chỉ cuộn để giảm việc ẩn/hiện toolbar liên tục; tăng ưu tiên render phần WebView.
 - Menu bổ sung chia sẻ trang, tìm trong trang, yêu cầu phiên bản desktop và ghim lối tắt.
 - Loại bỏ shortcut và lựa chọn công cụ tìm kiếm mang thương hiệu trình duyệt khác.
-- Mini player YouTube và chất lượng cuộn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
+- Mini player HTML5 dùng trực tiếp custom fullscreen surface của WebView, thu nhỏ thành cửa sổ nổi kéo được; có nút phát/tạm dừng, mở lại và đóng. Cử chỉ vuốt xuống thu nhỏ; vuốt lên hoặc chạm nút mở lại khôi phục fullscreen.
+- YouTube có thể thay đổi hành vi player hoặc không phát sự kiện fullscreen; khi đó mini player chỉ hoạt động với video HTML5 phát qua chế độ fullscreen mà WebView cung cấp. Không tuyên bố hỗ trợ mọi luồng DRM hoặc player tùy biến.
+- Cuộn mượt, mini player, thumbnail tab, menu, rà soát thương hiệu và full màn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
 
 ## Build từ mã nguồn
 
