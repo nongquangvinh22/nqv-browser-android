@@ -915,14 +915,18 @@ enter_url(FIXTURE_URL)
 # small steps and stop as soon as its actual button enters the viewport; three
 # blind swipes could scroll past it on a tall emulator.
 mini_button_visible = False
-for _ in range(8):
+for _ in range(10):
     try:
-        locate("Bắt đầu mini player HTML5", attempts=1)
-        mini_button_visible = True
-        break
+        _, button_center_y = locate("Bắt đầu mini player HTML5", attempts=1)
+        # The native bottom toolbar begins near y=1620; a partially clipped
+        # button can exist in the accessibility tree but its center is untappable.
+        if 300 < button_center_y < 1580:
+            mini_button_visible = True
+            break
     except RuntimeError:
-        adb("shell", "input", "swipe", "540", "1450", "540", "900", "450")
-        time.sleep(0.5)
+        pass
+    adb("shell", "input", "swipe", "540", "1450", "540", "850", "450")
+    time.sleep(0.5)
 if not mini_button_visible:
     capture("22-html5-fixture-button-missing.png")
     (out / "22-html5-fixture-button-missing-ui.txt").write_text(ui_text(), encoding="utf-8")
