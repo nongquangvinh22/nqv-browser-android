@@ -1120,22 +1120,37 @@ capture("19-private-bookmark-visible-in-normal-profile.png")
 (out / "19-normal-bookmarks-ui.txt").write_text(normal_bookmarks, encoding="utf-8")
 dismiss_dialog()
 
-# Verify the YouTube skip watchdog on youtube.com. The explicit query only
-# enables a synthetic ad-DOM self-test in debuggable builds; it does not claim
-# a real ad was served by Google to this emulator.
+# Verify the YouTube skip watchdog using YouTube's official embed endpoint.
+# The mobile home page can stop at a bot-confirmation shell on hosted emulators;
+# the embed endpoint was confirmed to load the actual YouTube HTML5 player.
+# The explicit query only enables a synthetic ad-DOM self-test in debuggable
+# builds; it does not claim a real ad was served by Google to this emulator.
 tap("Trang chủ")
 adb("logcat", "-c")
-enter_url("https://www.youtube.com/?nqv_adblock_test=1")
+enter_url("https://www.youtube.com/embed/aqz-KE-bpKQ?nqv_adblock_test=1&playsinline=1")
+capture("06-youtube-watchdog-page.png")
 result = ""
-for _ in range(30):
+for _ in range(60):
     result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-    if "SYNTHETIC_AD_WATCHDOG=\"PASS\"" in result:
+    if "SYNTHETIC_AD_WATCHDOG=\\"PASS\\"" in result or "SYNTHETIC_AD_WATCHDOG=\\"FAIL\\"" in result:
         break
     time.sleep(1)
-if "SYNTHETIC_AD_WATCHDOG=\"PASS\"" not in result:
-    raise AssertionError("YouTube synthetic ad watchdog test did not pass. Logcat: " + result[-2000:])
-with open(out / "06-youtube-ad-watchdog-test.txt", "w", encoding="utf-8") as f:
-    f.write(result)
+(out / "06-youtube-ad-watchdog-test.txt").write_text(result, encoding="utf-8")
+if "ASSISTANT_ENTERED" not in result:
+    capture("06-youtube-watchdog-not-entered.png")
+    (out / "06-youtube-watchdog-ui.txt").write_text(ui_text(), encoding="utf-8")
+    raise AssertionError(
+        "YouTube embed did not reach WebViewClient.onPageFinished/assistant entry. "
+        "This is a page-load/network issue, not an adblock PASS. Logcat=" + result[-4000:]
+    )
+if "SYNTHETIC_AD_WATCHDOG_SCHEDULED" not in result:
+    raise AssertionError(
+        "YouTube assistant entered but the debug synthetic watchdog was not scheduled "
+        "(check debuggable flag or youtube_ad_skip_enabled). Logcat=" + result[-4000:]
+    )
+if "SYNTHETIC_AD_WATCHDOG=\\"PASS\\"" not in result:
+    capture("06-youtube-watchdog-failed.png")
+    raise AssertionError("YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
 capture("06-youtube-page.png")
 
 # (12) Wait for the native engine to cache all required online filter sources.
