@@ -1794,43 +1794,98 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     if "NQV_YT_MINI_ACTIVE" not in helper_console_log:
         capture("23-youtube-helper-fixture-mini-failed.png")
         raise AssertionError("Downward swipe did not activate mini-player: " + helper_console_log[-3000:])
+    mini_state_match = re.search(
+        r"NQV_YT_MINI_ACTIVE rect=(-?\\d+),(-?\\d+),(\\d+),(\\d+) "
+        r"viewport=(\\d+),(\\d+) position=([a-z-]+) aspect=([\\d.]+)",
+        helper_console_log
+    )
+    (out / "23-youtube-helper-fixture-mini-state.txt").write_text(
+        helper_console_log, encoding="utf-8"
+    )
+    if not mini_state_match:
+        capture("23-youtube-helper-fixture-mini-state-invalid.png")
+        raise AssertionError(
+            "Mini-player activation log did not include computed CSS geometry: " +
+            helper_console_log[-2500:]
+        )
+    mini_left, mini_top, mini_width, mini_height, viewport_width, viewport_height = [
+        int(value) for value in mini_state_match.groups()[:6]
+    ]
+    mini_position = mini_state_match.group(7)
+    mini_aspect = float(mini_state_match.group(8))
+    if (
+        mini_position != "fixed" or mini_width <= 0 or mini_height <= 0 or
+        mini_width > viewport_width * 0.52 or mini_height > viewport_height * 0.25 or
+        not 1.35 <= mini_aspect <= 2.2
+    ):
+        capture("23-youtube-helper-fixture-mini-geometry-failed.png")
+        raise AssertionError(
+            "Mini-player did not shrink to a fixed 16:9 floating surface: " +
+            f"rect={(mini_left, mini_top, mini_width, mini_height)} " +
+            f"viewport={(viewport_width, viewport_height)} " +
+            f"position={mini_position} aspect={mini_aspect}. " +
+            helper_console_log[-1800:]
+        )
     capture("23-youtube-helper-fixture-mini.png")
 
-    # CSS fixed-positioning can make Android WebView retain the element in the
-    # accessibility dump while incorrectly marking it visible-to-user=false.
-    # The ACTIVE marker and the just-captured screenshot prove compositing; now
-    # locate the newly labelled overlay while still requiring on-screen bounds.
-    mini_overlay_point, mini_overlay_ui, mini_overlay_xml = locate_visible(
-        "NQV Browser mini player", allow_explicit_hidden=True
-    )
-    mini_overlay_label = "NQV Browser mini player"
-    if mini_overlay_point is None:
-        # The close control is a second stable, labelled child of the same
-        # floating surface and provides a fallback gesture origin.
-        mini_overlay_point, mini_overlay_ui, mini_overlay_xml = locate_visible(
-            "Đóng trình phát thu nhỏ", allow_explicit_hidden=True
-        )
-        mini_overlay_label = "Đóng trình phát thu nhỏ"
-    (out / "23-youtube-helper-fixture-mini-accessibility.txt").write_text(
-        "Mini overlay lookup: " + mini_overlay_label + "\n" + mini_overlay_ui,
-        encoding="utf-8"
-    )
+    # Parse the parent player accessibility node itself. We intentionally reject
+    # a close-button-only match: the overlay's parent bounds must prove that the
+    # video surface is a compact on-screen mini-player.
+    mini_overlay_ui = ui_text()
+    mini_overlay_xml_root = ui_tree()
+    mini_overlay_xml = ET.tostring(mini_overlay_xml_root, encoding="unicode")
     (out / "23-youtube-helper-fixture-mini-accessibility.xml").write_text(
         mini_overlay_xml, encoding="utf-8"
     )
-    if mini_overlay_point is None:
+    mini_player_node = next((
+        node for node in mini_overlay_xml_root.iter("node")
+        if "NQV Browser mini player".casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
+    ), None)
+    mini_player_bounds = [
+        int(value) for value in re.findall(
+            r"-?\\d+", mini_player_node.attrib.get("bounds", "")
+        )
+    ] if mini_player_node is not None else []
+    wm_size_text = adb("shell", "wm", "size")
+    wm_size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", wm_size_text)
+    if len(mini_player_bounds) != 4 or not wm_size_match:
         capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
         raise AssertionError(
-            "Mini-player is active and screenshot was captured, but UIAutomator "
-            "could not provide an on-screen overlay/close-control bound. UI=" +
-            mini_overlay_ui[-1800:]
+            "Could not resolve the mini-player parent accessibility node and physical screen: " +
+            f"bounds={mini_player_bounds}, wm={wm_size_text}, ui={mini_overlay_ui[-1500:]}"
         )
-    helper_up_y = max(mini_overlay_point[1] - 180, 120)
+    x1, y1, x2, y2 = mini_player_bounds
+    screen_width, screen_height = map(int, wm_size_match.groups())
+    physical_width, physical_height = x2 - x1, y2 - y1
+    physical_aspect = physical_width / max(1, physical_height)
+    if (
+        x1 < 0 or y1 < 72 or x2 > screen_width or y2 > screen_height - 110 or
+        physical_width <= 0 or physical_height <= 0 or
+        physical_width > screen_width * 0.55 or
+        physical_height > screen_height * 0.25 or
+        not 1.35 <= physical_aspect <= 2.2
+    ):
+        capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
+        raise AssertionError(
+            "Accessibility bounds do not describe a compact visible 16:9 mini-player: " +
+            f"bounds={mini_player_bounds} screen={(screen_width,screen_height)} " +
+            f"aspect={physical_aspect:.2f}"
+        )
+    mini_overlay_point = ((x1 + x2) // 2, (y1 + y2) // 2)
+    helper_up_y = max(mini_overlay_point[1] - max(80, physical_height // 2), 120)
+    (out / "23-youtube-helper-fixture-mini-accessibility.txt").write_text(
+        "Mini player parent bounds: " + repr(mini_player_bounds) + "\n" +
+        "Screen bounds: " + repr((screen_width, screen_height)) + "\n" +
+        "Physical aspect ratio: " + f"{physical_aspect:.2f}" + "\n" + mini_overlay_ui,
+        encoding="utf-8"
+    )
     (out / "23-youtube-helper-fixture-mini-gesture.txt").write_text(
-        "Gesture target: " + mini_overlay_label + "\n"
+        "Gesture target: NQV Browser mini player\n"
         "Swipe origin (screen px): " + repr(mini_overlay_point) + "\n"
         "Swipe destination (screen px): " + repr((mini_overlay_point[0], helper_up_y)) + "\n"
-        + mini_overlay_ui,
+        "Mini-player bounds: " + repr(mini_player_bounds) + "\n" + mini_overlay_ui,
         encoding="utf-8"
     )
     adb("shell", "input", "swipe", str(mini_overlay_point[0]), str(mini_overlay_point[1]), str(mini_overlay_point[0]), str(helper_up_y), "650")
@@ -1842,6 +1897,9 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     if "NQV_YT_MINI_RESTORED" not in helper_console_log:
         capture("23-youtube-helper-fixture-restore-failed.png")
         raise AssertionError("Upward swipe did not restore the player: " + helper_console_log[-3000:])
+    (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
+        helper_console_log, encoding="utf-8"
+    )
     capture("23-youtube-helper-fixture-restored.png")
     (out / "23-youtube-playback-status.txt").write_text(
         "REAL YOUTUBE PLAYBACK: SKIPPED (provider restriction: Google/YouTube anti-bot or embed policy).\n"
@@ -1985,7 +2043,7 @@ capture("07-about-version.png")
 13 Version: 07-about-version.png
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
-16 HTML5 mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt
+16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
 18 Full menu: 24-full-menu.png, 24-full-menu-actions.txt
 19 Brand audit: 25-brand-audit.txt

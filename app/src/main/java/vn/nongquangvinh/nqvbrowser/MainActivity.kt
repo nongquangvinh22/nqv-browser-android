@@ -964,8 +964,43 @@ open class MainActivity : android.app.Activity() {
                 window.__nqvYoutubeMiniPlayerInstalled = true;
                 window.__nqvYoutubeMiniPlayerActive = false;
                 var player = null, video = null, closeButton = null, originalAriaLabel;
+                var originalPlayerStyles = null, originalVideoStyles = null;
                 var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
                 var baseTitle = document.title;
+                var playerMiniStyleProps = [
+                  'position','left','top','right','bottom','width','height','aspect-ratio',
+                  'min-width','min-height','max-width','max-height','margin','z-index',
+                  'transform','translate','border-radius','overflow','box-shadow','background-color'
+                ];
+                var videoMiniStyleProps = [
+                  'display','width','height','min-width','min-height','max-width','max-height','object-fit'
+                ];
+                function saveInlineStyles(element, properties) {
+                  var saved = {};
+                  properties.forEach(function(property) {
+                    saved[property] = {
+                      value: element.style.getPropertyValue(property),
+                      priority: element.style.getPropertyPriority(property)
+                    };
+                  });
+                  return saved;
+                }
+                function applyImportantStyles(element, values) {
+                  Object.keys(values).forEach(function(property) {
+                    element.style.setProperty(property, values[property], 'important');
+                  });
+                }
+                function restoreInlineStyles(element, saved) {
+                  if (!element || !saved) return;
+                  Object.keys(saved).forEach(function(property) {
+                    var original = saved[property];
+                    if (original.value) {
+                      element.style.setProperty(property, original.value, original.priority);
+                    } else {
+                      element.style.removeProperty(property);
+                    }
+                  });
+                }
                 var style = document.getElementById('__nqv_youtube_mini_style');
                 if (!style) {
                   style = document.createElement('style');
@@ -997,7 +1032,10 @@ open class MainActivity : android.app.Activity() {
                 function restore(){
                   if (!player) return;
                   player.classList.remove('nqv-mini-player');
-                  player.style.translate = '0px 0px';
+                  restoreInlineStyles(player, originalPlayerStyles);
+                  restoreInlineStyles(video, originalVideoStyles);
+                  originalPlayerStyles = null;
+                  originalVideoStyles = null;
                   if (typeof originalAriaLabel === 'string' && originalAriaLabel.length) {
                     player.setAttribute('aria-label', originalAriaLabel);
                   } else {
@@ -1024,7 +1062,43 @@ open class MainActivity : android.app.Activity() {
                   player.setAttribute('aria-label', 'NQV Browser mini player');
                   player.setAttribute('aria-expanded', 'true');
                   player.setAttribute('data-nqv-mini-player-state', 'active');
+                  originalPlayerStyles = saveInlineStyles(player, playerMiniStyleProps);
+                  originalVideoStyles = saveInlineStyles(video, videoMiniStyleProps);
                   player.classList.add('nqv-mini-player');
+                  // Set the geometry as inline !important so fixture/page ID selectors
+                  // cannot override the mini size after the active class is attached.
+                  applyImportantStyles(player, {
+                    'position':'fixed',
+                    'left':'auto',
+                    'top':'auto',
+                    'right':'12px',
+                    'bottom':'84px',
+                    'width':'min(44vw, 240px)',
+                    'height':'auto',
+                    'aspect-ratio':'16 / 9',
+                    'min-width':'160px',
+                    'min-height':'0',
+                    'max-width':'240px',
+                    'max-height':'135px',
+                    'margin':'0',
+                    'z-index':'2147483646',
+                    'transform':'none',
+                    'translate':'0px 0px',
+                    'border-radius':'12px',
+                    'overflow':'hidden',
+                    'box-shadow':'0 8px 28px rgba(0,0,0,.48)',
+                    'background-color':'#000'
+                  });
+                  applyImportantStyles(video, {
+                    'display':'block',
+                    'width':'100%',
+                    'height':'100%',
+                    'min-width':'0',
+                    'min-height':'0',
+                    'max-width':'100%',
+                    'max-height':'100%',
+                    'object-fit':'contain'
+                  });
                   window.__nqvYoutubeMiniPlayerActive = true;
                   if (!closeButton) {
                     closeButton = document.createElement('button');
@@ -1039,10 +1113,14 @@ open class MainActivity : android.app.Activity() {
                   }
                   document.title = 'NQV_YOUTUBE_MINI · ' + baseTitle;
                   var miniRect = player.getBoundingClientRect();
+                  var miniComputed = window.getComputedStyle(player);
                   console.log(
                     'NQV_YT_MINI_ACTIVE rect=' +
                     [miniRect.left, miniRect.top, miniRect.width, miniRect.height]
                       .map(function(value){return Math.round(value);}).join(',') +
+                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
+                    ' position=' + miniComputed.position +
+                    ' aspect=' + (miniRect.width / Math.max(1, miniRect.height)).toFixed(2) +
                     ' dpr=' + window.devicePixelRatio
                   );
                   return true;
