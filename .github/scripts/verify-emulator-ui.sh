@@ -1326,7 +1326,11 @@ time.sleep(1)
 # using a public, non-age-restricted video. This is separate from the local
 # HTML5 WebChromeClient fixture and must prove a live YouTube video is playing.
 tap("Trang chủ")
-enter_url("https://m.youtube.com/watch?v=aqz-KE-bpKQ&autoplay=1&mute=1")
+# The mobile watch shell showed YouTube's automated "Sign in to confirm
+# you're not a bot" gate on the hosted emulator. Use YouTube's official embed
+# player endpoint (same youtube.com origin, same real HTML5 player) for the
+# playback/mini-player gesture test; do not attempt to bypass the challenge.
+enter_url("https://www.youtube.com/embed/aqz-KE-bpKQ?autoplay=1&mute=1&playsinline=1")
 youtube_log = ""
 for _ in range(90):
     youtube_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
@@ -1351,9 +1355,12 @@ for _ in range(20):
     time.sleep(1)
 if "NQV_YT_VIDEO_PLAYING" not in youtube_log:
     capture("23-youtube-video-not-playing.png")
+    youtube_ui = ui_text()
+    (out / "23-youtube-video-not-playing-ui.txt").write_text(youtube_ui, encoding="utf-8")
     raise AssertionError(
-        "The real YouTube video did not enter playing state after a user tap; log=" +
-        youtube_log[-4000:]
+        "The real YouTube embed video did not enter playing state after autoplay/user tap. "
+        "This is not treated as a mini-player pass; UI=" + youtube_ui[-2200:] +
+        "; log=" + youtube_log[-4000:]
     )
 # Swipe down on the playing YouTube player. The same DOM video must remain
 # playing while the YouTube player container becomes the floating overlay.
