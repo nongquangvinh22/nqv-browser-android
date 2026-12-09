@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: nqv-browser-emulator-ui-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build-and-emulator-ui:
@@ -72,6 +72,7 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
+        timeout-minutes: 25
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
