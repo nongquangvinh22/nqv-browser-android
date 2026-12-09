@@ -1711,7 +1711,16 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             "Native=" + helper_native_log[-3000:] + "; console=" + helper_console_log[-3000:]
         )
     capture("23-youtube-helper-fixture-installed.png")
-    tap("Đi tới helper video")
+    # This route is isolated from the long acceptance document.
+    helper_layout_text = ui_text()
+    if "Mục kiểm tra cuộn" in helper_layout_text or "Cookie profile" in helper_layout_text:
+        capture("23-youtube-helper-fixture-layout-failed.png")
+        raise AssertionError("Dedicated helper route still exposes long-page content: " + helper_layout_text[-1800:])
+    (out / "23-youtube-helper-fixture-layout.txt").write_text(
+        "PASS: isolated single-player route; long-page fixture is hidden.\\n" + helper_layout_text,
+        encoding="utf-8"
+    )
+
     helper_play_point = None
     helper_ui = ""
     helper_xml = ""
@@ -1721,9 +1730,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             break
         time.sleep(0.35)
     if helper_play_point is None:
-        (out / "23-youtube-helper-play-button-not-visible.txt").write_text(
-            helper_ui + "\n" + helper_xml, encoding="utf-8"
-        )
+        (out / "23-youtube-helper-play-button-not-visible.txt").write_text(helper_ui + "\\n" + helper_xml, encoding="utf-8")
         capture("23-youtube-helper-play-button-not-visible.png")
         raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
     adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
@@ -1734,28 +1741,40 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         time.sleep(0.5)
     if "NQV_YT_VIDEO_PLAYING" not in helper_console_log:
         capture("23-youtube-helper-fixture-not-playing.png")
-        raise AssertionError(
-            "YouTube helper fixture video did not reach PLAYING after the explicit tap. " +
-            helper_console_log[-3000:]
-        )
+        raise AssertionError("Helper fixture video did not reach PLAYING: " + helper_console_log[-3000:])
     capture("23-youtube-helper-fixture-playing.png")
+
+    # Swipe on the actual visible .html5-video-player. The HTMLVideoElement may
+    # be composed on a native surface, invalidating an HTML overlay button's bounds.
     helper_player_point = None
     helper_player_ui = ""
     helper_player_xml = ""
     for _ in range(12):
-        helper_player_point, helper_player_ui, helper_player_xml = locate_visible("Vùng player helper")
+        helper_player_point, helper_player_ui, helper_player_xml = locate_visible("YouTube helper player fixture")
         if helper_player_point is not None:
             break
         time.sleep(0.35)
     if helper_player_point is None:
-        (out / "23-youtube-helper-player-not-visible.txt").write_text(
-            helper_player_ui + "\n" + helper_player_xml, encoding="utf-8"
-        )
+        (out / "23-youtube-helper-player-not-visible.txt").write_text(helper_player_ui + "\\n" + helper_player_xml, encoding="utf-8")
         capture("23-youtube-helper-player-not-visible.png")
-        raise AssertionError("Accessible local helper gesture target is not in the viewport: " + helper_player_ui[-1500:])
+        raise AssertionError("Visible player container is not in the viewport: " + helper_player_ui[-1500:])
+
+    helper_root = ET.fromstring(helper_player_xml)
+    helper_node = next((node for node in helper_root.iter("node")
+        if "youtube helper player fixture" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
+    helper_bounds = [int(v) for v in re.findall(r"-?\\d+", helper_node.attrib.get("bounds", ""))] if helper_node is not None else []
+    if len(helper_bounds) != 4 or helper_bounds[2] <= helper_bounds[0] or helper_bounds[3] <= helper_bounds[1]:
+        capture("23-youtube-helper-player-invalid-bounds.png")
+        raise AssertionError("Player container has invalid visible bounds: " + (helper_node.attrib.get("bounds", "missing") if helper_node else "node missing"))
+    helper_player_point = ((helper_bounds[0] + helper_bounds[2]) // 2, (helper_bounds[1] + helper_bounds[3]) // 2)
+    (out / "23-youtube-helper-fixture-gesture-surface.txt").write_text(
+        "Gesture surface: visible YouTube helper player container\\nBounds: " + repr(helper_bounds) +
+        "\\nSwipe origin (screen px): " + repr(helper_player_point) + "\\n" + helper_player_ui,
+        encoding="utf-8"
+    )
+
     helper_down_y = min(helper_player_point[1] + 180, 2200)
-    adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]),
-        str(helper_player_point[0]), str(helper_down_y), "650")
+    adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
     for _ in range(20):
         helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
         if "NQV_YT_MINI_ACTIVE" in helper_console_log:
@@ -1763,15 +1782,15 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         time.sleep(0.5)
     if "NQV_YT_MINI_ACTIVE" not in helper_console_log:
         capture("23-youtube-helper-fixture-mini-failed.png")
-        raise AssertionError(
-            "YouTube helper did not minimize the playing local player fixture. " +
-            helper_console_log[-3000:]
-        )
+        raise AssertionError("Downward swipe did not activate mini-player: " + helper_console_log[-3000:])
     capture("23-youtube-helper-fixture-mini.png")
-    restored_point, _, _ = locate_visible("Vùng player helper")
+
+    restored_point, restored_ui, restored_xml = locate_visible("YouTube helper player fixture")
+    if restored_point is None:
+        capture("23-youtube-helper-fixture-restore-target-failed.png")
+        raise AssertionError("Player container disappeared after minimizing: " + restored_ui[-1500:])
     helper_up_y = max(restored_point[1] - 180, 120)
-    adb("shell", "input", "swipe", str(restored_point[0]), str(restored_point[1]),
-        str(restored_point[0]), str(helper_up_y), "650")
+    adb("shell", "input", "swipe", str(restored_point[0]), str(restored_point[1]), str(restored_point[0]), str(helper_up_y), "650")
     for _ in range(20):
         helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
         if "NQV_YT_MINI_RESTORED" in helper_console_log:
@@ -1779,10 +1798,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         time.sleep(0.5)
     if "NQV_YT_MINI_RESTORED" not in helper_console_log:
         capture("23-youtube-helper-fixture-restore-failed.png")
-        raise AssertionError(
-            "YouTube helper did not restore the playing local player fixture. " +
-            helper_console_log[-3000:]
-        )
+        raise AssertionError("Upward swipe did not restore the player: " + helper_console_log[-3000:])
     capture("23-youtube-helper-fixture-restored.png")
     (out / "23-youtube-playback-status.txt").write_text(
         "REAL YOUTUBE PLAYBACK: SKIPPED (provider restriction: Google/YouTube anti-bot or embed policy).\n"

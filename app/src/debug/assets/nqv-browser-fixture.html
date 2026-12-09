@@ -15,6 +15,14 @@ button,a.action{display:inline-flex;align-items:center;justify-content:center;mi
 .status{font-weight:700;color:#087848;overflow-wrap:anywhere}
 .row{padding:12px 0;border-bottom:1px solid #edf1ee;line-height:1.45}
 footer{padding:22px;text-align:center;color:#65746b}
+body.helper-test-mode{min-height:100vh;display:flex;flex-direction:column;justify-content:center;align-items:stretch;gap:12px;padding:16px;background:#eef3ef}
+body.helper-test-mode>header,body.helper-test-mode>main,body.helper-test-mode>footer{display:none!important}
+body.helper-test-mode #youtube-helper-card{display:block!important;width:min(760px,100%);margin:0 auto;padding:18px;box-shadow:0 8px 28px rgba(28,55,38,.12)}
+body.helper-test-mode #youtube-helper-card #mini-play,body.helper-test-mode #youtube-helper-card>p{display:none!important}
+body.helper-test-mode #youtube-helper-player{display:block!important;width:100%!important;height:min(36vh,340px)!important;min-height:220px!important;margin:0 auto;touch-action:pan-y}
+body.helper-test-mode #youtube-helper-player video{display:block!important;width:100%!important;height:100%!important;min-height:0!important;object-fit:contain!important}
+body.helper-test-mode #youtube-helper-play{display:inline-flex;min-height:52px;margin-top:12px}
+body.helper-test-mode #youtube-helper-state{display:block;min-height:24px;margin-top:8px}
 </style></head>
 <body>
 <header><h1>NQV Browser — Kiểm tra nghiệm thu</h1><p>Fixture HTTPS độc lập cho lịch sử, cookie, tải xuống, phát nền và chặn request.</p>
@@ -22,11 +30,10 @@ footer{padding:22px;text-align:center;color:#65746b}
 <button id="jump-to-ad-probe" type="button">Đi tới kiểm tra chặn quảng cáo</button>
 <button id="jump-to-youtube-helper" type="button">Đi tới helper video</button>
 </header>
-<section class="card">
-<h2>Mini player HTML5</h2>
+<section id="youtube-helper-card" class="card">
+<h2>Trình phát thử nghiệm mini player</h2>
 <button id="mini-play" type="button">Bắt đầu mini player HTML5</button>
 <div id="youtube-helper-player" class="html5-video-player" role="group" aria-label="YouTube helper player fixture" style="position:relative;width:100%;background:#101820;border-radius:12px;overflow:hidden">
-<button id="youtube-helper-gesture-target" type="button" style="position:absolute;left:8px;top:8px;z-index:4;min-height:36px;padding:8px 12px;font-size:12px;background:rgba(0,0,0,.78)">Vùng player helper</button>
 <video id="mini-video" src="/mini-player-test.mp4" controls playsinline muted loop preload="auto" width="100%" style="display:block;background:#101820;border-radius:12px;min-height:160px"></video>
 </div>
 <button id="youtube-helper-play" type="button">Phát video cho kiểm tra helper</button>
@@ -72,6 +79,8 @@ footer{padding:22px;text-align:center;color:#65746b}
 <footer>Fixture chỉ dùng cho kiểm thử tự động — © Nông Quang Vinh</footer>
 <script>
 (function(){
+ const helperTestMode = new URLSearchParams(location.search).get('nqv_youtube_helper_test') === '1';
+ if(helperTestMode) document.body.classList.add('helper-test-mode');
  const jumpToAudio=document.getElementById('jump-to-audio');
  if(jumpToAudio) jumpToAudio.addEventListener('click',()=>{
    const target=document.getElementById('play');
