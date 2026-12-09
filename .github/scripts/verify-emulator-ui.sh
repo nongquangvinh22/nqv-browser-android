@@ -41,12 +41,12 @@ adb() {
   for attempt in 1 2 3; do
     adb_recover || return 1
     if output=$("$ADB_BIN" -s "$ADB_DEVICE" "$@" 2>&1); then
-      [[ -n "$output" ]] && printf '%s\\n' "$output"
+      [[ -n "$output" ]] && printf '%s\n' "$output"
       return 0
     else
       status=$?
     fi
-    printf '%s\\n' "$output" >&2
+    printf '%s\n' "$output" >&2
     case "$output" in
       *"device offline"*|*"not found"*|*"error: closed"*|*"Connection refused"*|*"no devices/emulators found"*)
         echo "[adb-recovery] retrying failed command ($attempt/3): $*" >&2
@@ -58,6 +58,34 @@ adb() {
     esac
   done
   return "$status"
+}
+adb_capture() {
+  local target="$1" attempt status errfile details
+  errfile="$(mktemp)"
+  for attempt in 1 2 3; do
+    adb_recover || { rm -f "$errfile"; return 1; }
+    if "$ADB_BIN" -s "$ADB_DEVICE" exec-out screencap -p > "$target" 2>"$errfile"; then
+      rm -f "$errfile"
+      return 0
+    else
+      status=$?
+    fi
+    details="$(cat "$errfile" 2>/dev/null || true)"
+    case "$details" in
+      *"device offline"*|*"not found"*|*"error: closed"*|*"Connection refused"*|*"no devices/emulators found"*)
+        echo "[adb-recovery] retrying screenshot capture ($attempt/3): $details" >&2
+        sleep 2
+        ;;
+      *)
+        cat "$errfile" >&2
+        rm -f "$errfile"
+        return "$status"
+        ;;
+    esac
+  done
+  cat "$errfile" >&2
+  rm -f "$errfile"
+  return 1
 }
 adb_recover
 test -s app/src/debug/assets/nqv-browser-fixture.html
@@ -78,7 +106,7 @@ adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 sleep 7
-adb exec-out screencap -p > screenshots/00-start-page-before-system-stabilization.png
+adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
 import os
@@ -93,7 +121,7 @@ FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 ADB_TRANSIENT_ERRORS = (
-    "device offline", "device not found", "not found", "error: closed",
+    "device offline", "device not found", "error: closed",
     "connection refused", "no devices/emulators found", "failed to read response",
     "cannot connect to daemon", "more than one device/emulator"
 )
@@ -148,6 +176,42 @@ def wait_for_device():
         f"last_state={last_state!r}; adb devices:\\n{devices}"
     )
 
+def adb_bytes(*args, timeout=30):
+    # Binary transport helper for screenshots; never route PNG bytes through
+    # text-mode subprocess output or shell command substitution.
+    last_error = None
+    last_output = b""
+    for attempt in range(1, 4):
+        wait_for_device()
+        try:
+            result = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, *args], check=False,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout
+            )
+            if result.returncode == 0:
+                return result.stdout
+            last_output = result.stderr
+            is_transport_error = any(marker.encode() in last_output.lower()
+                                     for marker in ADB_TRANSIENT_ERRORS)
+            if not is_transport_error:
+                raise subprocess.CalledProcessError(
+                    result.returncode, ["adb", "-s", ADB_DEVICE, *args],
+                    output=result.stdout, stderr=result.stderr
+                )
+            last_error = last_output.decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired as error:
+            last_error = error
+        print(
+            f"[acceptance][adb-recovery] binary command retry {attempt}/3: "
+            f"{' '.join(args[:4])} · {last_error}",
+            flush=True
+        )
+        time.sleep(2)
+    raise RuntimeError(
+        f"ADB binary command failed after 3 transport retries: {' '.join(args)}; "
+        f"last_error={last_error}"
+    )
+
 def ui_text(root=None):
     root = root if root is not None else ui_tree()
     return " ".join(
@@ -165,8 +229,7 @@ def require_text(needle, attempts=8):
 
 def capture(name):
     target = out / name
-    with target.open("wb") as stream:
-        subprocess.run(["adb", "exec-out", "screencap", "-p"], check=True, stdout=stream, timeout=30)
+    target.write_bytes(adb_bytes("exec-out", "screencap", "-p", timeout=30))
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
 
@@ -644,8 +707,7 @@ if "MediaPlaybackService" not in services:
         "HTML audio is playing but MediaPlaybackService did not start. Diagnostics: " +
         media_log[-4000:] + "\n" + services[-3000:]
     )
-subprocess.run(["adb", "exec-out", "screencap", "-p"],
-               check=True, stdout=open(out / "04-background-foreground.png", "wb"))
+capture("04-background-foreground.png")
 adb("shell", "input", "keyevent", "3")
 time.sleep(4)
 services = adb("shell", "dumpsys", "activity", "services")
@@ -998,8 +1060,7 @@ if "SYNTHETIC_AD_WATCHDOG=\"PASS\"" not in result:
     raise AssertionError("YouTube synthetic ad watchdog test did not pass. Logcat: " + result[-2000:])
 with open(out / "06-youtube-ad-watchdog-test.txt", "w", encoding="utf-8") as f:
     f.write(result)
-subprocess.run(["adb", "exec-out", "screencap", "-p"],
-               check=True, stdout=open(out / "06-youtube-page.png", "wb"))
+capture("06-youtube-page.png")
 
 # (12) Wait for the native engine to cache all required online filter sources.
 # Inspect app-private cache files rather than reading a stale Settings TextView.
@@ -1319,8 +1380,7 @@ if "Phiên bản 1.3.1" not in visible_text:
     raise AssertionError("About dialog did not expose version 1.3.1")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
-subprocess.run(["adb", "exec-out", "screencap", "-p"],
-               check=True, stdout=open(out / "07-about-version.png", "wb"))
+capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 1.3.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
