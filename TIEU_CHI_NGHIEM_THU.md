@@ -87,6 +87,9 @@ Artifact thiếu ảnh do job dừng sớm không phải bằng chứng nghiệm
 
 Ghi chú kiểm thử adblock: fixture bắt đầu với bộ đếm 0 và chỉ phát request `doubleclick.net` sau lần nhấn nút rõ ràng; runner lưu logcat đầy đủ cùng dòng `WEBVIEW_REQUEST matched=true` để tránh false positive do request parser-time.
 
+
+Ghi chú kiểm thử adblock: runner khôi phục thanh trình duyệt bằng thao tác chạm trên vùng chữ không tương tác, rồi xác nhận bộ đếm hiển thị là 0 trước khi phát request thử.
+
 ## Giới hạn phải ghi nhận
 
 - NQV Browser dùng Android WebView, không phải Chromium fork.

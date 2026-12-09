@@ -968,14 +968,35 @@ if ad_probe_point is None:
     "Ad probe visible at " + repr(ad_probe_point) + "\n" + ad_probe_ui,
     encoding="utf-8"
 )
-before_probe_ui = ui_text()
-if not re.search(r"Đã chặn\s+0\s+QC", before_probe_ui):
-    (out / "10-ad-probe-nonzero-baseline.txt").write_text(before_probe_ui, encoding="utf-8")
-    capture("10-ad-probe-nonzero-baseline.png")
-    raise AssertionError("Ad-block counter was not zero before the explicit probe: " + before_probe_ui[-1800:])
-if "Chưa gửi request thử" not in before_probe_ui:
-    raise AssertionError("Fixture did not start in the no-probe state: " + before_probe_ui[-1800:])
+# The in-page jump can auto-hide native browser chrome while scrolling.
+# Tap non-interactive explanatory copy just above the target so the toolbar is
+# visible before reading its counter; then refresh the target bounds.
+reveal_x = ad_probe_point[0]
+reveal_y = max(140, ad_probe_point[1] - 210)
+adb("shell", "input", "tap", str(reveal_x), str(reveal_y))
+time.sleep(0.5)
+chrome_baseline_ui = ui_text()
+(out / "10-ad-probe-toolbar-baseline.txt").write_text(chrome_baseline_ui, encoding="utf-8")
+if not re.search(r"Đã chặn\\s+0\\s+QC", chrome_baseline_ui):
+    capture("10-ad-probe-toolbar-not-restored.png")
+    chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    raise AssertionError("Browser toolbar did not reveal a zero counter before the probe: " + chrome_baseline_ui[-1800:] + " CHROME_LOG " + chrome_log[-2500:])
+if "Chưa gửi request thử" not in chrome_baseline_ui:
+    raise AssertionError("Fixture did not start in the no-probe state: " + chrome_baseline_ui[-1800:])
 
+ad_probe_point = None
+for _ in range(12):
+    ad_probe_point, ad_probe_ui, ad_probe_xml = locate_visible("Kiểm tra chặn quảng cáo")
+    if ad_probe_point is not None:
+        break
+    time.sleep(0.35)
+if ad_probe_point is None:
+    (out / "10-ad-probe-target-after-toolbar.txt").write_text(ad_probe_ui + "\\n" + ad_probe_xml, encoding="utf-8")
+    capture("10-ad-probe-target-after-toolbar-failed.png")
+    raise AssertionError("Ad-probe button moved out of view after browser toolbar reveal: " + ad_probe_ui[-1800:])
+
+before_probe_ui = ui_text()
+(out / "10-ad-probe-nonzero-baseline.txt").write_text(before_probe_ui, encoding="utf-8")
 capture("10-ad-probe-before-tap.png")
 adb("shell", "logcat", "-c")
 adb("shell", "input", "tap", str(ad_probe_point[0]), str(ad_probe_point[1]))
