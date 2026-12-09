@@ -911,10 +911,23 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
 enter_url(FIXTURE_URL)
-for _ in range(3):
-    adb("shell", "input", "swipe", "540", "1450", "540", "650", "500")
-    time.sleep(0.5)
-tap("Bắt đầu mini player HTML5", attempts=15)
+# The mini-player fixture is below the cookie/ad/download cards. Scroll in
+# small steps and stop as soon as its actual button enters the viewport; three
+# blind swipes could scroll past it on a tall emulator.
+mini_button_visible = False
+for _ in range(8):
+    try:
+        locate("Bắt đầu mini player HTML5", attempts=1)
+        mini_button_visible = True
+        break
+    except RuntimeError:
+        adb("shell", "input", "swipe", "540", "1450", "540", "900", "450")
+        time.sleep(0.5)
+if not mini_button_visible:
+    capture("22-html5-fixture-button-missing.png")
+    (out / "22-html5-fixture-button-missing-ui.txt").write_text(ui_text(), encoding="utf-8")
+    raise AssertionError("Could not scroll to the HTML5 mini-player fixture button")
+tap("Bắt đầu mini player HTML5", attempts=2)
 mini_log = ""
 for _ in range(20):
     mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
