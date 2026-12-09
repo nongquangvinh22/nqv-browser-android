@@ -90,7 +90,11 @@ jobs:
           emulator-boot-timeout: 900
           disable-linux-hw-accel: false
           disable-animations: true
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -no-boot-anim -camera-back none -camera-front none
+          # Keep GLES/SwiftShader for WebView while disabling Vulkan. Android's
+          # emulator troubleshooting guide recommends -feature -Vulkan when
+          # Chrome/WebView rendering is unstable with Vulkan; the previous QEMU
+          # process disappeared during native tab-grid rendering.
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -feature -Vulkan -no-boot-anim -camera-back none -camera-front none -verbose
           pre-emulator-launch-script: |
             test -c /dev/kvm
             "$ANDROID_HOME/emulator/emulator" -accel-check
