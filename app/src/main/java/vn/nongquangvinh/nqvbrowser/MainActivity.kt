@@ -272,9 +272,11 @@ open class MainActivity : android.app.Activity() {
         chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(228, 234, 229), 14)
-            clipToOutline = true
-            elevation = dp(1).toFloat()
+            // Avoid clipping the full WebView viewport to a rounded outline; this
+            // forces an extra compositor clip on every scroll frame on some GPUs.
+            setBackgroundColor(Color.WHITE)
+            clipToOutline = false
+            elevation = 0f
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -3390,7 +3392,7 @@ open class MainActivity : android.app.Activity() {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 1000L)
+                        mediaHandler.postDelayed(this, 2000L)
                         return
                     }
 
@@ -3478,12 +3480,11 @@ open class MainActivity : android.app.Activity() {
         if (web?.canGoBack() == true) {
             web.goBack()
         } else if (privateMode) {
-            AlertDialog.Builder(this)
+            showGlassDialog(AlertDialog.Builder(this)
                 .setTitle("Đóng cửa sổ ẩn danh?")
                 .setMessage("Tất cả tab ẩn danh sẽ đóng. Cookie, cache và dữ liệu phiên ẩn danh sẽ được xóa.")
                 .setNegativeButton("Ở lại", null)
-                .setPositiveButton("Đóng phiên") { _, _ -> finish() }
-                .show()
+                .setPositiveButton("Đóng phiên") { _, _ -> finish() })
         } else if (!privateMode && mediaServiceActive && mediaPlaybackTab != null &&
             prefs.getBoolean("background_playback_enabled", false)) {
             moveTaskToBack(true)
@@ -3499,6 +3500,7 @@ open class MainActivity : android.app.Activity() {
             prefs.getBoolean("background_playback_enabled", false)) mediaPlaybackTab?.webView else null
         if (retainedPlaybackWebView == null) {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
+            else MediaPlaybackService.setActiveWebView(null)
         } else {
             (retainedPlaybackWebView.parent as? ViewGroup)?.removeView(retainedPlaybackWebView)
             MediaPlaybackService.setActiveWebView(retainedPlaybackWebView)
