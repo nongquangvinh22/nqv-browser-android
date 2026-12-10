@@ -970,6 +970,32 @@ switch_nodes = [
 ]
 if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
     raise AssertionError("Background playback setting did not become checked after the user toggle")
+
+# Verify desktop/mobile UA is applied in both directions before reload.
+scroll_until_visible("Luôn yêu cầu trang web cho máy tính")
+tap("Luôn yêu cầu trang web cho máy tính")
+time.sleep(2)
+desktop_on_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_UA_APPLIED enabled=true" not in desktop_on_log:
+    raise AssertionError("Desktop-site switch did not apply desktop UA before navigation: " + desktop_on_log[-3000:])
+capture("48-desktop-site-on.png")
+tap("Luôn yêu cầu trang web cho máy tính")
+time.sleep(2)
+desktop_off_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_UA_APPLIED enabled=false" not in desktop_off_log:
+    raise AssertionError("Desktop-site switch did not restore mobile UA: " + desktop_off_log[-3000:])
+capture("47-desktop-site-off.png")
+
+# Exercise the integrated userscript store and its shipped Reader tool.
+scroll_until_visible("Cửa hàng tiện ích")
+tap("Cửa hàng tiện ích")
+userscript_store_text = ui_text()
+if "Cửa hàng tiện ích NQV" not in userscript_store_text or "NQV Chế độ đọc" not in userscript_store_text:
+    raise AssertionError("Userscript store is missing its built-in Reader tool: " + userscript_store_text[-3000:])
+capture("50-extension-store.png")
+tap("Bật userscript NQV Chế độ đọc")
+capture("51-userscript-installed.png")
+tap("Đóng")
 tap("Xong")
 
 # Load a local looping audio fixture, start it with a user tap, and confirm
