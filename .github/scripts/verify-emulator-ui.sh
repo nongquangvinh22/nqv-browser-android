@@ -782,6 +782,27 @@ visible = " ".join(
 for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing NQV browser control: " + label)
+# Verify the five browser controls occupy the upper toolbar region rather than a bottom dock.
+size_text = adb("shell", "wm", "size")
+size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
+if not size_match:
+    raise AssertionError("Could not read emulator dimensions for top-toolbar layout check")
+screen_height = int(size_match.group(2))
+control_nodes = [
+    node for node in tree.iter("node")
+    if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
+           for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu"))
+]
+if len(control_nodes) < 5:
+    raise AssertionError("Not all five browser navigation controls were exposed")
+control_centers = []
+for node in control_nodes:
+    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+    if len(bounds) == 4:
+        control_centers.append((bounds[1] + bounds[3]) / 2)
+if not control_centers or max(control_centers) > screen_height * 0.42:
+    raise AssertionError("Browser controls were not confined to the upper 42% of the viewport: " + repr(control_centers))
+capture("45-top-toolbar.png")
 # Measure browser touch targets in density-independent pixels.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
