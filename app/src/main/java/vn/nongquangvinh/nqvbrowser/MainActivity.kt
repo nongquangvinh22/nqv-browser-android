@@ -1032,13 +1032,16 @@ open class MainActivity : android.app.Activity() {
         resourceType: AdBlockEngine.ResourceType,
         pageUrl: String
     ): Boolean {
-        val pageHost = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
-        val pageIsYoutube = pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") ||
-            pageHost == "youtube-nocookie.com" || pageHost.endsWith(".youtube-nocookie.com")
-        if (!pageIsYoutube) return false
         val uri = request.url
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
         val path = uri.path.orEmpty().lowercase(Locale.ROOT)
+        val requestHostIsYoutube = host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")
+        val pageHost = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        val pageIsYoutube = pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") ||
+            pageHost == "youtube-nocookie.com" || pageHost.endsWith(".youtube-nocookie.com")
+        // The first main-frame request can arrive before onPageStarted updates tab.url.
+        if (!(pageIsYoutube || (request.isForMainFrame && requestHostIsYoutube))) return false
         val trustedCoreHost = host == "youtube.com" || host.endsWith(".youtube.com") || host in setOf(
             "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
             "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com",
