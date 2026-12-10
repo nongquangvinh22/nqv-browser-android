@@ -1217,9 +1217,49 @@ capture("32-home-preserves-tab-grid.png")
     home_grid_text,
     encoding="utf-8"
 )
-tap("Mở tab NQV Browser Acceptance Fixture")
+# The card's accessible label includes the live WebView title. The fixture title
+# intentionally changes as cookies are written (COOKIE_NEW -> COOKIE_PRESENT),
+# so do not guess a static "Mở tab ..." label. Select the retained card by its
+# stable role prefix and invariant fixture identity, then tap its full label.
+home_grid_root = ui_tree()
+home_grid_xml = ET.tostring(home_grid_root, encoding="unicode")
+(out / "32-home-tab-grid-ui.xml").write_text(home_grid_xml, encoding="utf-8")
+retained_tab_node = next((
+    node for node in home_grid_root.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+    and "NQV Browser Acceptance Fixture".casefold() in node.attrib.get("content-desc", "").casefold()
+), None)
+if retained_tab_node is None:
+    (out / "32-home-tab-selector-failed.txt").write_text(
+        "Expected a retained tab-grid card with accessibility role 'Chuyển đến tab' "
+        "and stable fixture identity 'NQV Browser Acceptance Fixture'.\\n\\n" +
+        ui_text(home_grid_root) + "\\n\\n" + home_grid_xml,
+        encoding="utf-8"
+    )
+    capture("32-home-tab-selector-failed.png")
+    raise AssertionError(
+        "Home opened a new tab but the retained fixture card is missing from the "
+        "native tab-grid accessibility tree: " + ui_text(home_grid_root)[-3500:]
+    )
+retained_tab_label = retained_tab_node.attrib["content-desc"]
+(out / "32-home-retained-tab-selector.txt").write_text(
+    "Selected retained tab using its current accessibility label:\\n" +
+    retained_tab_label + "\\n",
+    encoding="utf-8"
+)
+tap(retained_tab_label, attempts=4)
 time.sleep(0.8)
+restored_old_tab_text = require_text("COOKIE_PRESENT", attempts=8)
+if "NQV Browser Acceptance Fixture".casefold() not in restored_old_tab_text.casefold():
+    capture("32-home-restored-old-tab-failed.png")
+    raise AssertionError(
+        "The retained tab card was tapped, but the fixture document was not restored: " +
+        restored_old_tab_text[-2500:]
+    )
 capture("32-home-restored-old-tab.png")
+(out / "32-home-restored-old-tab-ui.txt").write_text(
+    restored_old_tab_text, encoding="utf-8"
+)
 
 # History persistence must be visible both in UI and diagnostic log after returning to the old tab.
 history_log = adb("logcat", "-d", "-s", "NQV-History:I", check=False)
