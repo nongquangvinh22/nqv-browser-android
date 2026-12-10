@@ -529,6 +529,20 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                // Serve the start-page logo from the app resource table. This keeps
+                // WebView file access disabled while allowing the local HTTPS page
+                // to render the user-provided brand asset.
+                val resourceUri = request.url
+                if (resourceUri.scheme.equals("https", ignoreCase = true) &&
+                    resourceUri.host.equals("start.nqv.local", ignoreCase = true) &&
+                    resourceUri.path == "/nqv_logo.png"
+                ) {
+                    return WebResourceResponse(
+                        "image/png",
+                        null,
+                        resources.openRawResource(R.drawable.nqv_logo)
+                    )
+                }
                 debugAcceptanceFixture(request)?.let { return it }
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
@@ -1606,7 +1620,7 @@ open class MainActivity : android.app.Activity() {
             .note{text-align:center;color:#86938b;font-size:10px;margin:23px 0 4px}
             @media(max-width:380px){.brand-name{font-size:21px}.shortcuts{gap:11px 6px}.shortcut .bubble{width:48px;height:48px}}
             </style></head><body><main class="page">
-            <header class="brand"><img class="logo" src="file:///android_res/drawable/nqv_logo.png" alt="Logo NQV Browser trang chủ"><div style="text-align:left">
+            <header class="brand"><img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ"><div style="text-align:left">
             <div class="brand-name">NQV Browser</div><div class="tagline">Lướt web gọn nhẹ mỗi ngày</div></div></header>
             <form class="search" id="search"><span class="glass">⌕</span>
             <input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
