@@ -1007,10 +1007,13 @@ media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-Media
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
 )
+if "MEDIA_BRIDGE_HOOK_INSTALLED result=true" not in media_log:
+    capture("04-media-bridge-hook-missing.png")
+    raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
 if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
     capture("04-media-playing-event-missing.png")
     raise AssertionError(
-        "The real HTMLMediaElement playing event did not promote MediaPlaybackService before HOME. Diagnostics: " +
+        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
 if "MediaPlaybackService" not in services:
