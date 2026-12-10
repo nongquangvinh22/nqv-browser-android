@@ -610,6 +610,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                normalizeYoutubeDesktopViewport(view, url)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -1080,6 +1081,23 @@ open class MainActivity : android.app.Activity() {
         if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
     }
 
+    private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
+        val uri = Uri.parse(pageUrl)
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        if (!(host == "youtube.com" || host.endsWith(".youtube.com"))) return
+        val desktopRequested = prefs.getBoolean("desktop_site", false) ||
+            uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
+        if (!desktopRequested) return
+        val script = "(function(){var meta=document.querySelector('meta[name=\\\"viewport\\\"]');" +
+            "if(!meta){meta=document.createElement('meta');meta.name='viewport';document.head.appendChild(meta);}" +
+            "meta.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
+            "document.documentElement.style.maxWidth='100vw';document.documentElement.style.overflowX='hidden';" +
+            "if(document.body){document.body.style.maxWidth='100vw';document.body.style.minWidth='0';}" +
+            "return 'width='+window.innerWidth+' height='+window.innerHeight+' viewport='+meta.content;})()"
+        web.evaluateJavascript(script) { result ->
+            android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_COMPAT $result url=$pageUrl")
+        }
+    }
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
         val pageUri = Uri.parse(pageUrl)
         val host = pageUri.host.orEmpty().lowercase(Locale.ROOT)
