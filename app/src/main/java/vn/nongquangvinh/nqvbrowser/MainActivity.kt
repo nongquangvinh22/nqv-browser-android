@@ -20,8 +20,10 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.view.FrameMetrics
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Window
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.widget.Button
@@ -70,6 +72,24 @@ open class MainActivity : android.app.Activity() {
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val mediaHandler = Handler(Looper.getMainLooper())
+    private var measuredFrameCount = 0
+    private var frameOver16Ms = 0
+    private var frameOver33Ms = 0
+    private var frameMaxDurationMs = 0.0
+    private val frameMetricsListener = Window.OnFrameMetricsAvailableListener { _, metrics, _ ->
+        val durationNs = metrics.getMetric(FrameMetrics.TOTAL_DURATION)
+        val durationMs = durationNs / 1_000_000.0
+        measuredFrameCount += 1
+        if (durationMs > 16.67) frameOver16Ms += 1
+        if (durationMs > 33.33) frameOver33Ms += 1
+        frameMaxDurationMs = maxOf(frameMaxDurationMs, durationMs)
+        if (measuredFrameCount % 120 == 0) {
+            android.util.Log.i(
+                "NQV-FrameMetrics",
+                "FRAME_SAMPLE frames=$measuredFrameCount over16ms=$frameOver16Ms over33ms=$frameOver33Ms maxMs=$frameMaxDurationMs"
+            )
+        }
+    }
     private val chromeViews = mutableListOf<View>()
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
@@ -430,6 +450,8 @@ open class MainActivity : android.app.Activity() {
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
         web.setBackgroundColor(Color.WHITE)
+        web.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        web.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
@@ -2455,6 +2477,95 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null).show()
     }
 
+    private fun styleGlassDialog(dialog: AlertDialog) {
+        dialog.window?.apply {
+            setBackgroundDrawable(glassBackground(28f, true))
+            setDimAmount(0.34f)
+            val availableWidth = resources.displayMetrics.widthPixels - dp(32)
+            setLayout(minOf(availableWidth, dp(620)), ViewGroup.LayoutParams.WRAP_CONTENT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setBackgroundBlurRadius(dp(24))
+            }
+        }
+    }
+
+    private fun showExtensionStore() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(26f, true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        panel.addView(TextView(this).apply {
+            text = "Chrome Web Store/CRX không được Android System WebView hỗ trợ như Chrome máy tính. NQV Browser cung cấp kho userscript tích hợp: công cụ được cài trong ứng dụng và chạy trên trang web sau khi tải."
+            textSize = 12.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(5), dp(4), dp(5), dp(12))
+        })
+        val installedNow = UserScriptEngine.installedIds(this)
+        UserScriptEngine.catalog.forEach { tool ->
+            val isInstalled = tool.id in installedNow
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBackground(20f, false)
+                setPadding(dp(14), dp(12), dp(14), dp(11))
+            }
+            card.addView(TextView(this).apply {
+                text = tool.name
+                textSize = 15f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+            })
+            card.addView(TextView(this).apply {
+                text = tool.description
+                textSize = 12f
+                setTextColor(textSecondary)
+                setPadding(0, dp(5), 0, dp(8))
+            })
+            val button = actionText(
+                if (isInstalled) "Đã cài · Gỡ công cụ" else "Cài đặt công cụ",
+                emphasized = !isInstalled
+            ).apply {
+                contentDescription = if (isInstalled) "Gỡ công cụ ${tool.name}" else "Cài công cụ ${tool.name}"
+                setOnClickListener {
+                    val nextState = tool.id !in UserScriptEngine.installedIds(this@MainActivity)
+                    val saved = UserScriptEngine.setInstalled(this@MainActivity, tool.id, nextState)
+                    if (!saved) {
+                        showToast("Không lưu được trạng thái công cụ.")
+                        return@setOnClickListener
+                    }
+                    text = if (nextState) "Đã cài · Gỡ công cụ" else "Cài đặt công cụ"
+                    setTextColor(if (nextState) textPrimary else Color.WHITE)
+                    background = if (nextState) glassBackground(14f, false) else GradientDrawable().apply {
+                        setColor(accent)
+                        cornerRadius = dp(18).toFloat()
+                    }
+                    contentDescription = if (nextState) "Gỡ công cụ ${tool.name}" else "Cài công cụ ${tool.name}"
+                    activeTab?.let { UserScriptEngine.injectEnabledScripts(it.webView, it.url, this@MainActivity) }
+                    android.util.Log.i("NQV-Userscript", "STORE_INSTALL id=${tool.id} enabled=$nextState")
+                    showToast(if (nextState) "Đã cài ${tool.name}." else "Đã gỡ ${tool.name}.")
+                }
+            }
+            card.addView(button, LinearLayout.LayoutParams(-1, dp(48)))
+            panel.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(9) })
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            addView(panel)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Cửa hàng tiện ích")
+            .setView(scroll)
+            .setPositiveButton("Đóng", null)
+            .create()
+        dialog.show()
+        styleGlassDialog(dialog)
+        android.util.Log.i(
+            "NQV-Userscript",
+            "STORE_OPEN catalog=${UserScriptEngine.catalog.size} installed=${UserScriptEngine.installedIds(this).size}"
+        )
+    }
+
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3338,11 +3449,25 @@ open class MainActivity : android.app.Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            measuredFrameCount = 0
+            frameOver16Ms = 0
+            frameOver33Ms = 0
+            frameMaxDurationMs = 0.0
+            window.addOnFrameMetricsAvailableListener(frameMetricsListener, uiHandler)
+        }
         tabs.forEach { runCatching { it.webView.onResume() } }
         activeTab?.let { startMediaMonitor(it) }
     }
 
     override fun onPause() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            window.removeOnFrameMetricsAvailableListener(frameMetricsListener)
+            android.util.Log.i(
+                "NQV-FrameMetrics",
+                "FRAME_SUMMARY frames=$measuredFrameCount over16ms=$frameOver16Ms over33ms=$frameOver33Ms maxMs=$frameMaxDurationMs"
+            )
+        }
         flushCookiesAsync()
         // Keep WebView media alive and immediately probe before the Activity loses foreground.
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
