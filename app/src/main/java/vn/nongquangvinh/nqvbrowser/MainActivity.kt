@@ -73,9 +73,9 @@ open class MainActivity : android.app.Activity() {
     private val mediaHandler = Handler(Looper.getMainLooper())
     private val chromeViews = mutableListOf<View>()
     private var mediaMonitor: Runnable? = null
-    private var mediaServiceActive = false
+    @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
-    private var mediaPlaybackTab: BrowserTab? = null
+    @Volatile private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
