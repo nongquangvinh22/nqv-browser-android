@@ -2853,6 +2853,15 @@ visible_text = " ".join(
 )
 if "Phiên bản 2.0.1" not in visible_text:
     raise AssertionError("About dialog did not expose version 2.0.1")
+package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
+if "versionName=2.0.1" not in package_metadata or "versionCode=9" not in package_metadata:
+    (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
+    raise AssertionError("APK package metadata does not match versionName=2.0.1 / versionCode=9")
+(out / "app-metadata.txt").write_text(
+    "Expected versionName=2.0.1, versionCode=9\\n" +
+    "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
+    encoding="utf-8"
+)
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
