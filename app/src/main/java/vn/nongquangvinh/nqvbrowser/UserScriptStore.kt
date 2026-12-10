@@ -2,6 +2,7 @@ package vn.nongquangvinh.nqvbrowser
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
@@ -207,6 +208,7 @@ object UserScriptStore {
             val wrapped = "(function(){try{\n" + item.source +
                 "\n}catch(e){console.error('NQV userscript $escapedId',e);}})();"
             webView.evaluateJavascript(wrapped, null)
+            Log.i("NQV-Userscripts", "INJECTED id=$escapedId host=${page.host.orEmpty()}")
         }
     }
 }
