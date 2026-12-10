@@ -172,14 +172,14 @@ object UserScriptStore {
     }
 
     private fun isValidMatchPattern(pattern: String): Boolean {
-        val regex = Regex("^(\\*|https?)://(\\*\\.)?([A-Za-z0-9.-]+)(/.*)$")
+        val regex = Regex("^(\\*|https?)://(\\*\\.)?(\\*|[A-Za-z0-9.-]+)(/.*)$")
         val match = regex.matchEntire(pattern) ?: return false
         val host = match.groupValues[3]
-        return host.contains('.') && !host.startsWith('.') && !host.endsWith('.')
+        return host == "*" || (host.contains('.') && !host.startsWith('.') && !host.endsWith('.'))
     }
 
     private fun matches(pattern: String, page: Uri): Boolean {
-        val parsed = Regex("^(\\*|https?)://(\\*\\.)?([A-Za-z0-9.-]+)(/.*)$")
+        val parsed = Regex("^(\\*|https?)://(\\*\\.)?(\\*|[A-Za-z0-9.-]+)(/.*)$")
             .matchEntire(pattern) ?: return false
         val schemePattern = parsed.groupValues[1]
         val subdomainWildcard = parsed.groupValues[2].isNotEmpty()
@@ -187,9 +187,11 @@ object UserScriptStore {
         val pathPattern = parsed.groupValues[4]
         val host = page.host?.lowercase() ?: return false
         if (schemePattern != "*" && !schemePattern.equals(page.scheme, true)) return false
-        val hostMatches = if (subdomainWildcard) {
-            host == hostPattern || host.endsWith(".$hostPattern")
-        } else host == hostPattern
+        val hostMatches = when {
+            hostPattern == "*" -> true
+            subdomainWildcard -> host == hostPattern || host.endsWith(".$hostPattern")
+            else -> host == hostPattern
+        }
         if (!hostMatches) return false
         val path = page.path.orEmpty().ifBlank { "/" }
         val pathPrefix = pathPattern.substringBefore('*')
@@ -202,8 +204,8 @@ object UserScriptStore {
             item.enabled && item.match.lineSequence().any { matches(it, page) }
         }.forEach { item ->
             val escapedId = item.id.replace(Regex("[^A-Za-z0-9_-]"), "")
-            val wrapped = "(function(){try{\\n" + item.source +
-                "\\n}catch(e){console.error('NQV userscript $escapedId',e);}})();"
+            val wrapped = "(function(){try{\n" + item.source +
+                "\n}catch(e){console.error('NQV userscript $escapedId',e);}})();"
             webView.evaluateJavascript(wrapped, null)
         }
     }
