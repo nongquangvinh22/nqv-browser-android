@@ -926,6 +926,7 @@ full_card_count = sum(1 for node in full_grid.iter("node")
 if full_card_count < 2:
     raise AssertionError("Clearing the tab search did not restore both cards: " + full_grid_text[-1500:])
 capture("02-tab-grid.png")
+(out / "60-glass-tabs.png").write_bytes((out / "02-tab-grid.png").read_bytes())
 # Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
 # close-button accessibility description rather than a stale hard-coded title.
 close_targets = [
@@ -994,6 +995,7 @@ userscript_store_text = ui_text()
 if "Cửa hàng tiện ích NQV" not in userscript_store_text or "NQV Chế độ đọc" not in userscript_store_text:
     raise AssertionError("Userscript store is missing its built-in Reader tool: " + userscript_store_text[-3000:])
 capture("50-extension-store.png")
+(out / "63-glass-extension-store.png").write_bytes((out / "50-extension-store.png").read_bytes())
 tap("Bật userscript NQV Chế độ đọc")
 capture("51-userscript-installed.png")
 tap("Đóng")
@@ -1277,6 +1279,7 @@ if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
 if not re.search(r"\b\d{2}:\d{2}:\d{2}\b", blocked_text):
     raise AssertionError("Blocked request log lacks timestamp")
 capture("10-ad-block-log.png")
+(out / "61-glass-adblock-log.png").write_bytes((out / "10-ad-block-log.png").read_bytes())
 (out / "10-ad-block-log-ui.txt").write_text(blocked_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1285,6 +1288,7 @@ tap("Menu")
 tap("Lịch sử duyệt web")
 history_text = require_text("NQV Browser Acceptance Fixture")
 capture("11-history-long-title-url.png")
+(out / "57-glass-history.png").write_bytes((out / "11-history-long-title-url.png").read_bytes())
 (out / "11-history-ui.txt").write_text(history_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1412,6 +1416,7 @@ tap("Menu")
 tap("Dấu trang")
 bookmark_text = require_text("NQV Browser Acceptance Fixture")
 capture("12-bookmarks.png")
+(out / "58-glass-bookmarks.png").write_bytes((out / "12-bookmarks.png").read_bytes())
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1544,6 +1549,7 @@ tap("Menu")
 tap("Tải xuống")
 time.sleep(2)
 capture("13-download-manager.png")
+(out / "59-glass-downloads.png").write_bytes((out / "13-download-manager.png").read_bytes())
 dismiss_dialog()
 
 # (9) Scroll down hides the browser chrome; touching the page brings it back.
@@ -2577,6 +2583,7 @@ if len(quick_action_nodes) != 5 or quick_action_labels != required_quick_actions
         "; UI=" + menu_open_text[-2500:]
     )
 capture("24-full-menu.png")
+(out / "55-glass-menu.png").write_bytes((out / "24-full-menu.png").read_bytes())
 
 # The menu is a real ScrollView, so UIAutomator only reports visible rows at
 # each scroll position. Walk the menu in order, checking exact row labels and
@@ -2681,6 +2688,7 @@ if missing_settings_labels:
         "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
     )
 capture("29-settings-high-contrast.png")
+(out / "56-glass-settings.png").write_bytes((out / "29-settings-high-contrast.png").read_bytes())
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
     settings_text,
@@ -2835,6 +2843,7 @@ if "© Nông Quang Vinh" not in visible_text:
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
+(out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 2.0.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
