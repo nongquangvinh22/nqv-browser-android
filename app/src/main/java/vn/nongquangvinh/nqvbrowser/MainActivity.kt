@@ -1154,13 +1154,20 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun installMediaPlaybackHooks(web: WebView) {
-        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return;" +
-            "window.__nqvMediaBridgeInstalled=true;" +
-            "document.addEventListener('playing',function(e){var m=e.target;" +
-            "if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
-            "try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(_){}}},true);" +
-            "})();"
-        web.evaluateJavascript(script, null)
+        // Wrap play() as well as listening for DOM events: sites often create detached
+        // Audio() elements, whose non-bubbling events never reach document.
+        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return !!window.NQVMediaBridge;" +
+            "window.__nqvMediaBridgeInstalled=true;var p=HTMLMediaElement.prototype;var original=p.play;" +
+            "if(original&&!original.__nqvWrapped){var wrapped=function(){var media=this;var result=original.apply(media,arguments);" +
+            "var notify=function(){if(!media.paused&&!media.ended){try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(e){}}};" +
+            "if(result&&typeof result.then==='function'){result.then(notify).catch(function(){});}else{setTimeout(notify,0);}return result;};" +
+            "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
+            "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
+            "try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(e){}}},true);" +
+            "return !!window.NQVMediaBridge;})()"
+        web.evaluateJavascript(script) { result ->
+            android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
+        }
     }
 
     private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
