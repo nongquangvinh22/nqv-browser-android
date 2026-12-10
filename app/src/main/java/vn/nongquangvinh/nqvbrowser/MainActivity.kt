@@ -94,8 +94,9 @@ open class MainActivity : android.app.Activity() {
     private val accent = Color.rgb(8, 135, 81)
     private val textPrimary = Color.rgb(32, 33, 36)
     private val textSecondary = Color.rgb(95, 99, 104)
-    private val baseDark = Color.rgb(244, 247, 245)
-    private val browserVersion = "1.3.1"
+    private val baseDark = Color.rgb(248, 249, 250)
+    private val dividerColor = Color.rgb(218, 220, 224)
+    private val browserVersion = "1.3.2"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -174,8 +175,8 @@ open class MainActivity : android.app.Activity() {
         })
         brand.addView(TextView(this).apply {
             text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
-            setTextColor(Color.rgb(112, 128, 117))
-            textSize = 9f
+            setTextColor(textSecondary)
+            textSize = 10f
             includeFontPadding = false
             letterSpacing = 0.035f
         })
@@ -344,7 +345,8 @@ open class MainActivity : android.app.Activity() {
         val copyright = TextView(this).apply {
             text = "© Nông Quang Vinh"
             textSize = 10f
-            setTextColor(Color.rgb(125, 139, 130))
+            setTextColor(textSecondary)
+            textSize = 11f
             gravity = Gravity.CENTER
             includeFontPadding = false
             setPadding(0, dp(3), 0, 0)
@@ -1793,46 +1795,151 @@ open class MainActivity : android.app.Activity() {
         prefs.edit().putString(key, json.toString()).apply()
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun showMoreMenu(anchor: View) {
-        PopupMenu(this, anchor).apply {
-            val modeAction = if (privateMode) "Chuyển sang tab thường" else "Mở cửa sổ ẩn danh"
-            menu.add(if (privateMode) "Tab ẩn danh mới" else "Tab mới")
-            menu.add(modeAction)
-            if (privateMode) menu.add("Đóng phiên ẩn danh")
-            menu.add("Lịch sử duyệt web")
-            menu.add("Dấu trang")
-            menu.add("Tải xuống")
-            menu.add("Lưu hoặc bỏ dấu trang")
-            menu.add("Chia sẻ trang")
-            menu.add("Tìm trong trang")
-            menu.add(if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính")
-            menu.add("Thêm vào màn hình chính")
-            menu.add("Cài đặt")
-            menu.add("Giới thiệu")
-            menu.add(if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo")
-            menu.add("Cập nhật danh sách chặn")
-            setOnMenuItemClickListener { item ->
-                when (item.title.toString()) {
-                    "Tab mới", "Tab ẩn danh mới" -> createTab()
-                    "Mở cửa sổ ẩn danh" -> openPrivateMode()
-                    "Chuyển sang tab thường" -> switchBrowsingMode()
-                    "Đóng phiên ẩn danh" -> closePrivateSession()
-                    "Lịch sử duyệt web" -> showHistory()
-                    "Dấu trang" -> showBookmarks()
-                    "Tải xuống" -> showDownloads()
-                    "Lưu hoặc bỏ dấu trang" -> toggleBookmark()
-                    "Chia sẻ trang" -> shareCurrentPage()
-                    "Tìm trong trang" -> findInPage()
-                    "Yêu cầu trang web cho máy tính", "Tắt trang web cho máy tính" -> toggleDesktopSite()
-                    "Thêm vào màn hình chính" -> pinCurrentPage()
-                    "Cài đặt" -> showSettings()
-                    "Giới thiệu" -> showAbout()
-                    "Tắt chặn quảng cáo", "Bật chặn quảng cáo" -> toggleAdBlock()
-                    "Cập nhật danh sách chặn" -> refreshFilters()
-                }
-                true
+        val dialog = android.app.Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBackground(Color.WHITE, dividerColor, 22)
+            setPadding(dp(14), dp(8), dp(14), dp(10))
+            clipToOutline = true
+        }
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
+        titles.addView(TextView(this).apply {
+            text = "NQV Browser"; textSize = 17f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary); includeFontPadding = false
+        })
+        titles.addView(TextView(this).apply {
+            text = "Công cụ và cài đặt"; textSize = 11.5f; setTextColor(textSecondary); includeFontPadding = false
+            setPadding(0, dp(3), 0, 0)
+        })
+        header.addView(titles, LinearLayout.LayoutParams(0, dp(48), 1f))
+        header.addView(TextView(this).apply {
+            text = "×"; textSize = 27f; gravity = Gravity.CENTER; setTextColor(textSecondary)
+            contentDescription = "Đóng menu"; isClickable = true; isFocusable = true
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(241, 243, 244)); cornerRadius = dp(22).toFloat()
             }
-            show()
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        sheet.addView(header, LinearLayout.LayoutParams(-1, dp(50)))
+
+        val quick = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(7))
+        }
+        fun quickAction(icon: Int, label: String, action: () -> Unit) {
+            val cell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
+                isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener { dialog.dismiss(); action() }
+            }
+            val circle = FrameLayout(this).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.rgb(241, 243, 244)); setStroke(dp(1), dividerColor); cornerRadius = dp(23).toFloat()
+                }
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textPrimary)
+                    scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Biểu tượng menu: $label"
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                }, FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
+            }
+            cell.addView(circle, LinearLayout.LayoutParams(dp(44), dp(44)))
+            cell.addView(TextView(this@MainActivity).apply {
+                text = label; textSize = 10.5f; gravity = Gravity.CENTER; maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END; setTextColor(textSecondary); includeFontPadding = false
+                setPadding(0, dp(5), 0, 0)
+            }, LinearLayout.LayoutParams(-1, dp(19)))
+            quick.addView(cell, LinearLayout.LayoutParams(0, dp(76), 1f))
+        }
+        quickAction(R.drawable.ic_menu_back, "Quay lại") { activeTab?.webView?.let { if (it.canGoBack()) it.goBack() } }
+        quickAction(R.drawable.ic_menu_forward, "Tiến tới") { activeTab?.webView?.let { if (it.canGoForward()) it.goForward() } }
+        quickAction(R.drawable.ic_menu_bookmark, "Dấu trang") { showBookmarks() }
+        quickAction(R.drawable.ic_menu_download, "Tải xuống") { showDownloads() }
+        quickAction(R.drawable.ic_menu_refresh, "Làm mới") { activeTab?.webView?.reload() }
+        sheet.addView(quick)
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false; clipToPadding = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            contentDescription = "Danh sách công cụ và cài đặt"
+        }
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
+        scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
+        fun divider() {
+            content.addView(View(this).apply {
+                setBackgroundColor(dividerColor); contentDescription = "Đường phân cách nhóm menu"
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            }, LinearLayout.LayoutParams(-1, dp(1)).apply {
+                topMargin = dp(6); bottomMargin = dp(6); marginStart = dp(8); marginEnd = dp(8)
+            })
+        }
+        fun section(label: String) {
+            content.addView(TextView(this).apply {
+                text = label; textSize = 11f; letterSpacing = 0.045f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD); setTextColor(textSecondary)
+                includeFontPadding = false; setPadding(dp(14), dp(10), dp(10), dp(5))
+                contentDescription = "Nhóm menu: $label"
+            }, LinearLayout.LayoutParams(-1, dp(32)))
+        }
+        fun action(icon: Int, label: String, desc: String, run: () -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(52); setPadding(dp(14), 0, dp(12), 0); isClickable = true; isFocusable = true
+                contentDescription = desc; setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener { dialog.dismiss(); run() }
+            }
+            row.addView(ImageView(this).apply {
+                setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)
+                scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Biểu tượng menu: $label"
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            }, LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(17) })
+            row.addView(TextView(this).apply {
+                text = label; textSize = 14.5f; setTextColor(textPrimary); gravity = Gravity.CENTER_VERTICAL
+                includeFontPadding = false; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, -1, 1f))
+            content.addView(row, LinearLayout.LayoutParams(-1, dp(52)))
+        }
+
+        val privateAction = if (privateMode) "Chuyển sang tab thường" else "Tab ẩn danh mới"
+        section("TAB VÀ PHIÊN DUYỆT")
+        action(R.drawable.ic_menu_new_tab, if (privateMode) "Tab ẩn danh mới" else "Tab mới",
+            if (privateMode) "Mở tab ẩn danh mới" else "Tạo tab mới") { createTab() }
+        action(R.drawable.ic_menu_incognito, privateAction,
+            if (privateMode) "Chuyển sang tab thường" else "Mở cửa sổ ẩn danh") {
+            if (privateMode) switchBrowsingMode() else openPrivateMode()
+        }
+        if (privateMode) action(R.drawable.ic_menu_close, "Đóng phiên ẩn danh", "Đóng phiên ẩn danh") { closePrivateSession() }
+
+        divider(); section("LỊCH SỬ VÀ TỆP")
+        action(R.drawable.ic_menu_history, "Lịch sử duyệt web", "Lịch sử duyệt web") { showHistory() }
+        action(R.drawable.ic_menu_bookmark, "Dấu trang", "Dấu trang") { showBookmarks() }
+        action(R.drawable.ic_menu_download, "Tải xuống", "Tải xuống") { showDownloads() }
+        action(R.drawable.ic_menu_bookmark_add, "Lưu hoặc bỏ dấu trang", "Lưu hoặc bỏ dấu trang") { toggleBookmark() }
+
+        divider(); section("CÔNG CỤ TRANG")
+        action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
+        action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
+        val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
+        action(R.drawable.ic_menu_desktop, desktopLabel, "Yêu cầu trang web cho máy tính") { toggleDesktopSite() }
+        action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
+
+        divider(); section("NQV BROWSER")
+        action(R.drawable.ic_menu_settings, "Cài đặt", "Cài đặt") { showSettings() }
+        action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
+        val adLabel = if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo"
+        action(R.drawable.ic_menu_shield, adLabel, adLabel) { toggleAdBlock() }
+        action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
+
+        sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
+        val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.28f }
         }
     }
 
@@ -1933,18 +2040,18 @@ open class MainActivity : android.app.Activity() {
                         tab.privateMode -> "RIÊNG TƯ"
                         else -> "TAB ${index + 1}"
                     }
-                    textSize = 9f
-                    letterSpacing = 0.04f
+                    textSize = 10f
+                    letterSpacing = 0.035f
                     setTextColor(if (tab.privateMode) accent else Color.rgb(91, 112, 98))
                     setPadding(0, dp(7), 0, dp(4))
                 }
                 val url = TextView(this).apply {
                     text = tab.url
-                    textSize = 10f
+                    textSize = 11.5f
                     maxLines = 2
-                    minHeight = dp(34)
+                    minHeight = dp(38)
                     ellipsize = TextUtils.TruncateAt.MIDDLE
-                    setTextColor(Color.rgb(111, 124, 115))
+                    setTextColor(textSecondary)
                 }
                 val actions = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -2090,8 +2197,8 @@ open class MainActivity : android.app.Activity() {
             pages.forEach { page ->
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(16f, false)
-                    setPadding(dp(13), dp(10), dp(13), dp(10))
+                    background = glassBackground(16f, true)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
                     isClickable = true
                     isFocusable = true
                     setOnClickListener {
@@ -2109,7 +2216,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 val pageUrl = TextView(this).apply {
                     text = page.url
-                    textSize = 11f
+                    textSize = 12f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.MIDDLE
                     setTextColor(textSecondary)
@@ -2120,8 +2227,8 @@ open class MainActivity : android.app.Activity() {
                         SimpleDateFormat("dd/MM/yyyy · HH:mm", Locale.getDefault()).format(Date(page.visitedAt))
                     } else safeHost(page.url)
                     text = stamp
-                    textSize = 10f
-                    setTextColor(Color.rgb(144, 177, 202))
+                    textSize = 11f
+                    setTextColor(textSecondary)
                 }
                 card.addView(pageTitle)
                 card.addView(pageUrl)
@@ -2160,24 +2267,105 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun showDownloads() {
-        AlertDialog.Builder(this)
-            .setTitle("Tệp đã tải")
-            .setMessage("Tệp được lưu trong thư mục Download của thiết bị. Android quản lý tiến trình tải và thông báo.")
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 16)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list, FrameLayout.LayoutParams(-1, -2))
+        val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val statuses = DownloadManager.STATUS_PENDING or DownloadManager.STATUS_RUNNING or
+            DownloadManager.STATUS_PAUSED or DownloadManager.STATUS_SUCCESSFUL or DownloadManager.STATUS_FAILED
+        val cursor = runCatching { manager.query(DownloadManager.Query().setFilterByStatus(statuses)) }.getOrNull()
+        var downloadCount = 0
+        cursor?.use { rows ->
+            val idCol = rows.getColumnIndex(DownloadManager.COLUMN_ID)
+            val titleCol = rows.getColumnIndex(DownloadManager.COLUMN_TITLE)
+            val statusCol = rows.getColumnIndex(DownloadManager.COLUMN_STATUS)
+            val totalCol = rows.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+            val doneCol = rows.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+            while (rows.moveToNext()) {
+                downloadCount++
+                val id = if (idCol >= 0) rows.getLong(idCol) else -1L
+                val title = if (titleCol >= 0) rows.getString(titleCol).orEmpty() else "Tệp đã tải"
+                val status = if (statusCol >= 0) rows.getInt(statusCol) else DownloadManager.STATUS_FAILED
+                val total = if (totalCol >= 0) rows.getLong(totalCol) else -1L
+                val done = if (doneCol >= 0) rows.getLong(doneCol) else 0L
+                val state = when (status) {
+                    DownloadManager.STATUS_SUCCESSFUL -> "Đã tải xong"
+                    DownloadManager.STATUS_RUNNING -> "Đang tải"
+                    DownloadManager.STATUS_PENDING -> "Đang chờ"
+                    DownloadManager.STATUS_PAUSED -> "Đang tạm dừng"
+                    else -> "Tải xuống thất bại"
+                }
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBackground(Color.WHITE, dividerColor, 14)
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                }
+                card.addView(ImageView(this).apply {
+                    setImageResource(R.drawable.ic_menu_download)
+                    imageTintList = android.content.res.ColorStateList.valueOf(accent)
+                    contentDescription = "Biểu tượng tệp tải xuống"
+                }, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(11) })
+                val detail = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                detail.addView(TextView(this).apply {
+                    text = title.ifBlank { "Tệp tải xuống" }; textSize = 14f
+                    typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    setTextColor(textPrimary); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                })
+                detail.addView(TextView(this).apply {
+                    text = if (total > 0L) "$state  ·  $done / $total byte" else state
+                    textSize = 12f; setTextColor(textSecondary); setPadding(0, dp(4), 0, 0)
+                })
+                card.addView(detail, LinearLayout.LayoutParams(0, -2, 1f))
+                card.contentDescription = "$title · $state"
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    card.isClickable = true
+                    card.setOnClickListener {
+                        val uri = manager.getUriForDownloadedFile(id)
+                        if (uri != null) runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "*/*")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                        }.onFailure { showToast("Không tìm thấy ứng dụng mở tệp này.") }
+                    }
+                }
+                list.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            }
+        }
+        if (downloadCount == 0) list.addView(TextView(this).apply {
+            text = "Chưa có tệp tải xuống. Các tệp mới sẽ xuất hiện tại đây sau khi tải hoàn tất hoặc đang chờ."
+            textSize = 14f; setTextColor(textSecondary); gravity = Gravity.CENTER
+            setPadding(dp(18), dp(30), dp(18), dp(30))
+        })
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(340)))
+        AlertDialog.Builder(this).setTitle("Tải xuống").setView(panel)
             .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
                 runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
             }
-            .setNegativeButton("Đóng", null)
-            .show()
+            .setNegativeButton("Đóng", null).show()
     }
 
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(8))
+            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 18)
+            setPadding(dp(14), dp(14), dp(14), dp(12))
+        }
+        fun addSwitchCard(toggle: Switch, height: Int) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
+                background = roundedBackground(Color.WHITE, dividerColor, 14)
+                setPadding(dp(14), dp(5), dp(14), dp(5))
+                addView(toggle, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
+            panel.addView(card, LinearLayout.LayoutParams(-1, dp(height)).apply { topMargin = dp(7) })
         }
         val engineLabel = TextView(this).apply {
             text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
-            textSize = 11f
+            textSize = 12f
             setTextColor(textSecondary)
             setTypeface(null, Typeface.BOLD)
         }
@@ -2205,9 +2393,7 @@ open class MainActivity : android.app.Activity() {
                 activeTab?.webView?.reload()
             }
         }
-        panel.addView(adSwitch, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
-        ))
+        addSwitchCard(adSwitch, 60)
 
         val backgroundSwitch = Switch(this).apply {
             text = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
@@ -2236,9 +2422,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        panel.addView(backgroundSwitch, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(62)
-        ))
+        addSwitchCard(backgroundSwitch, 68)
 
         val youtubeSkipSwitch = Switch(this).apply {
             text = "Tự bỏ qua quảng cáo video YouTube"
@@ -2252,9 +2436,7 @@ open class MainActivity : android.app.Activity() {
                 showToast(if (checked) "Đã bật hỗ trợ bỏ qua quảng cáo YouTube." else "Đã tắt hỗ trợ bỏ qua quảng cáo YouTube.")
             }
         }
-        panel.addView(youtubeSkipSwitch, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-        ))
+        addSwitchCard(youtubeSkipSwitch, 60)
 
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
@@ -2268,9 +2450,11 @@ open class MainActivity : android.app.Activity() {
                     "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\n" +
                     "Tự cập nhật hằng ngày khi có mạng; cache dùng được ngoại tuyến."
             }
-            textSize = 11.5f
+            textSize = 12.5f
             setTextColor(textSecondary)
-            setPadding(0, dp(8), 0, dp(7))
+            lineSpacingExtra = dp(2).toFloat()
+            background = roundedBackground(Color.WHITE, dividerColor, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         panel.addView(filterInfo)
         panel.addView(actionText("Cập nhật danh sách lọc ngay", false).apply {
@@ -2279,10 +2463,10 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
         ).apply { topMargin = dp(7) })
         panel.addView(TextView(this).apply {
-            text = "Phiên bản $browserVersion\nAndroid 10 trở lên\n© Nông Quang Vinh"
-            textSize = 11f
-            setTextColor(Color.rgb(112, 125, 116))
-            setPadding(0, dp(14), 0, 0)
+            text = "Phiên bản $browserVersion  ·  Android 10 trở lên\n© Nông Quang Vinh"
+            textSize = 12f
+            setTextColor(textSecondary)
+            setPadding(dp(3), dp(14), dp(3), dp(2))
         })
 
         val scroll = ScrollView(this).apply {
@@ -2842,8 +3026,8 @@ open class MainActivity : android.app.Activity() {
             records.forEach { item ->
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(15f, false)
-                    setPadding(dp(12), dp(9), dp(12), dp(9))
+                    background = glassBackground(15f, true)
+                    setPadding(dp(13), dp(11), dp(13), dp(11))
                 }
                 card.addView(TextView(this).apply {
                     text = item.host.ifBlank { item.url }
@@ -2855,7 +3039,7 @@ open class MainActivity : android.app.Activity() {
                 })
                 card.addView(TextView(this).apply {
                     text = item.url
-                    textSize = 10f
+                    textSize = 11.5f
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.MIDDLE
                     setTextColor(textSecondary)
@@ -2864,7 +3048,7 @@ open class MainActivity : android.app.Activity() {
                 item.rule?.takeIf { it.isNotBlank() }?.let { ruleText ->
                     card.addView(TextView(this).apply {
                         text = "Quy tắc: $ruleText"
-                        textSize = 10f
+                        textSize = 11f
                         maxLines = 2
                         ellipsize = TextUtils.TruncateAt.END
                         setTextColor(Color.rgb(8, 126, 70))
@@ -2874,7 +3058,7 @@ open class MainActivity : android.app.Activity() {
                 card.addView(TextView(this).apply {
                     val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault()).format(Date(item.blockedAt))
                     text = "${item.resourceType}  ·  ${stamp}"
-                    textSize = 10f
+                    textSize = 11f
                     setTextColor(textSecondary)
                 })
                 list.addView(card, LinearLayout.LayoutParams(
