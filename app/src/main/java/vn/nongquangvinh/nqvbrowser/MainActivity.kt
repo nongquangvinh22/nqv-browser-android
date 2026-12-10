@@ -97,7 +97,7 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "1.3.3"
+    private val browserVersion = "2.0"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -488,7 +488,8 @@ open class MainActivity : android.app.Activity() {
             setSupportZoom(true)
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
-            mediaPlaybackRequiresUserGesture = true
+            // Notification controls may resume media after the user initially started it.
+            mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
             allowContentAccess = false
             loadsImagesAutomatically = true
@@ -998,14 +999,19 @@ open class MainActivity : android.app.Activity() {
         val uri = request.url
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
         val path = uri.path.orEmpty().lowercase(Locale.ROOT)
-        val trustedCoreHost = host in setOf(
-            "youtube.com", "www.youtube.com", "m.youtube.com",
-            "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com"
+        val youtubeHost = host == "youtube.com" || host.endsWith(".youtube.com")
+        val trustedCoreHost = youtubeHost || host in setOf(
+            "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
+            "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com"
         )
-        if (!trustedCoreHost) return false
-        // Keep the player shell/API/assets alive, but never exempt known ad/tracking paths.
-        val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll").any { marker -> path.contains(marker) }
+        val googleVideoMedia = (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+            resourceType == AdBlockEngine.ResourceType.MEDIA
+        if (!trustedCoreHost && !googleVideoMedia) return false
+        // Keep player/API/thumbnail and actual media segments alive, but keep ad endpoints filtered.
+        val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll", "/pagead/lvz")
+            .any { marker -> path.contains(marker) }
         if (adPath) return false
+        if (googleVideoMedia) return true
         return request.isForMainFrame || resourceType in setOf(
             AdBlockEngine.ResourceType.SUBDOCUMENT,
             AdBlockEngine.ResourceType.SCRIPT,
@@ -1083,6 +1089,22 @@ open class MainActivity : android.app.Activity() {
         if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
     }
 
+    private fun applyDesktopSiteForUrl(web: WebView, pageUrl: String) {
+        val uri = Uri.parse(pageUrl)
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val youtubeDesktopQuery = (host == "youtube.com" || host.endsWith(".youtube.com")) &&
+            uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
+        val desktopRequested = prefs.getBoolean("desktop_site", false) || youtubeDesktopQuery
+        web.settings.userAgentString = if (desktopRequested) {
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        } else {
+            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        }
+        web.settings.useWideViewPort = true
+        web.settings.loadWithOverviewMode = false
+        android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_UA_APPLIED enabled=$desktopRequested host=$host url=$pageUrl")
+    }
+
     private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
         val uri = Uri.parse(pageUrl)
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
@@ -1090,16 +1112,16 @@ open class MainActivity : android.app.Activity() {
         val desktopRequested = prefs.getBoolean("desktop_site", false) ||
             uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
         if (!desktopRequested) return
-        val script = "(function(){var meta=document.querySelector('meta[name=\\\"viewport\\\"]');" +
-            "if(!meta){meta=document.createElement('meta');meta.name='viewport';document.head.appendChild(meta);}" +
-            "meta.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
-            "document.documentElement.style.maxWidth='100vw';document.documentElement.style.overflowX='hidden';" +
-            "if(document.body){document.body.style.maxWidth='100vw';document.body.style.minWidth='0';}" +
-            "return 'width='+window.innerWidth+' height='+window.innerHeight+' viewport='+meta.content;})()"
-        web.evaluateJavascript(script) { result ->
-            android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_COMPAT $result url=$pageUrl")
+        // Never force 100vw/maxWidth/overflow:hidden: it clips the desktop header.
+        web.evaluateJavascript(
+            "(function(){var m=document.querySelector('meta[name=\\\"viewport\\\"]');" +
+                "return 'innerWidth='+innerWidth+' clientWidth='+document.documentElement.clientWidth+" +
+                "' viewport='+(m?m.content:'<default>')+' ua='+navigator.userAgent;})()"
+        ) { result ->
+            android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_DIAGNOSTIC $result url=$pageUrl")
         }
     }
+
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
         val pageUri = Uri.parse(pageUrl)
         val host = pageUri.host.orEmpty().lowercase(Locale.ROOT)
@@ -1686,6 +1708,7 @@ open class MainActivity : android.app.Activity() {
             tab.blockedRequests.clear()
         }
         updateHeader()
+        applyDesktopSiteForUrl(tab.webView, target)
         tab.webView.loadUrl(target)
     }
 
@@ -2992,14 +3015,19 @@ open class MainActivity : android.app.Activity() {
         val tab = activeTab ?: return
         val enabled = !prefs.getBoolean("desktop_site", false)
         prefs.edit().putBoolean("desktop_site", enabled).apply()
-        tab.webView.settings.userAgentString = if (enabled) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
-        }
-        tab.webView.settings.useWideViewPort = enabled
-        tab.webView.settings.loadWithOverviewMode = enabled
-        tab.webView.reload()
+        val current = Uri.parse(tab.url)
+        val isYoutube = current.host.orEmpty().let { it == "youtube.com" || it.endsWith(".youtube.com") }
+        val target = if (enabled && isYoutube) {
+            current.buildUpon().appendQueryParameter("app", "desktop").build().toString()
+        } else if (!enabled && current.getQueryParameter("app").equals("desktop", true)) {
+            val builder = current.buildUpon().clearQuery()
+            current.queryParameterNames.filterNot { it == "app" }.forEach { key ->
+                current.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
+            }
+            builder.build().toString()
+        } else tab.url
+        applyDesktopSiteForUrl(tab.webView, target)
+        tab.webView.loadUrl(target)
         showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
     }
 
@@ -3206,6 +3234,15 @@ open class MainActivity : android.app.Activity() {
         flushCookiesAsync()
         // Keep WebView media alive and immediately probe before the Activity loses foreground.
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
+        // Promote an already-detected playback owner before the Activity leaves foreground.
+        mediaPlaybackTab?.let { owner ->
+            if (prefs.getBoolean("background_playback_enabled", false) && !privateMode) {
+                MediaPlaybackService.setActiveWebView(owner.webView)
+                if (!mediaServiceActive) {
+                    mediaServiceActive = MediaPlaybackService.start(this, owner.title, owner.url)
+                }
+            }
+        }
         activeTab?.let { startMediaMonitor(it) }
         super.onPause()
     }
