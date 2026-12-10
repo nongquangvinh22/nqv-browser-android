@@ -483,12 +483,10 @@ def tap(needle, attempts=8):
     time.sleep(1.3)
 
 def open_tabs_grid():
-    # Fixed center of the native tab control on the 1080x2400 emulator.
-    # Avoid traversing the entire WebView accessibility subtree while a long
-    # page is loaded; validate the resulting tab grid immediately afterwards.
-    print("[acceptance] open native tab grid by stable control bounds", flush=True)
-    adb("shell", "input", "tap", "740", "2165")
-    time.sleep(1.3)
+    # Resolve the tab button from its live accessibility bounds. It is now in
+    # the top browser toolbar rather than at the bottom of the screen.
+    print("[acceptance] open top-toolbar tab grid through live accessibility bounds", flush=True)
+    tap("Mở trình quản lý tab")
 
 def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
@@ -775,7 +773,7 @@ if "Logo NQV Browser trang chủ" not in start_page_text:
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
 # Check the precise browser chrome requested: shield/counter, omnibox,
-# and all five bottom controls must be exposed to Android accessibility.
+# and all five top-toolbar controls must be exposed to Android accessibility.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
