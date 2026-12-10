@@ -2561,6 +2561,10 @@ capture("07-about-version.png")
 21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
+21 Home preserves tabs: 32-home-preserves-tab-grid.png, 32-home-restored-old-tab.png, 32-home-tab-retention.txt
+22 YouTube desktop: 33-youtube-desktop-page.png, 33-youtube-desktop-layout.txt
+23 History persistence: 11-history-persist-log.txt
+24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
