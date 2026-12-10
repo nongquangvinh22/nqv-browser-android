@@ -24,19 +24,19 @@ object UserScriptEngine {
             id = "reader-clean",
             name = "Chế độ đọc gọn",
             description = "Làm nội dung bài viết dễ đọc hơn, giới hạn chiều rộng và tăng khoảng cách dòng.",
-            javascript = """(function(){try{var s=document.getElementById('nqv-us-reader');if(!s){s=document.createElement('style');s.id='nqv-us-reader';s.textContent='article,main,[role=main]{max-width:860px!important;margin-left:auto!important;margin-right:auto!important;line-height:1.8!important;font-size:1.04em!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvReaderMode='on';console.log('NQV_USERSCRIPT_EXECUTED|reader-clean');}catch(e){}})();"""
+            javascript = """(function(){try{var s=document.getElementById('nqv-us-reader');if(!s){s=document.createElement('style');s.id='nqv-us-reader';s.textContent='article,main,[role=main]{max-width:860px!important;margin-left:auto!important;margin-right:auto!important;line-height:1.8!important;font-size:1.04em!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvReaderMode='on';console.log('NQV_USERSCRIPT_EXECUTED|reader-clean');return 'NQV_USERSCRIPT_EXECUTED|reader-clean';}catch(e){return 'NQV_USERSCRIPT_ERROR|reader-clean';}})();"""
         ),
         Tool(
             id = "night-view",
             name = "Giao diện đọc ban đêm",
             description = "Giảm độ sáng nền trang; đảo màu có hoàn nguyên cho ảnh và video.",
-            javascript = """(function(){try{var s=document.getElementById('nqv-us-night');if(!s){s=document.createElement('style');s.id='nqv-us-night';s.textContent='html{filter:invert(.88) hue-rotate(180deg)!important;background:#111!important}img,video,picture,canvas,svg{filter:invert(1) hue-rotate(180deg)!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvNightView='on';console.log('NQV_USERSCRIPT_EXECUTED|night-view');}catch(e){}})();"""
+            javascript = """(function(){try{var s=document.getElementById('nqv-us-night');if(!s){s=document.createElement('style');s.id='nqv-us-night';s.textContent='html{filter:invert(.88) hue-rotate(180deg)!important;background:#111!important}img,video,picture,canvas,svg{filter:invert(1) hue-rotate(180deg)!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvNightView='on';console.log('NQV_USERSCRIPT_EXECUTED|night-view');return 'NQV_USERSCRIPT_EXECUTED|night-view';}catch(e){return 'NQV_USERSCRIPT_ERROR|night-view';}})();"""
         ),
         Tool(
             id = "reduce-motion",
             name = "Giảm chuyển động",
             description = "Giảm animation và hiệu ứng chuyển cảnh trên trang web.",
-            javascript = """(function(){try{var s=document.getElementById('nqv-us-motion');if(!s){s=document.createElement('style');s.id='nqv-us-motion';s.textContent='*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvReducedMotion='on';console.log('NQV_USERSCRIPT_EXECUTED|reduce-motion');}catch(e){}})();"""
+            javascript = """(function(){try{var s=document.getElementById('nqv-us-motion');if(!s){s=document.createElement('style');s.id='nqv-us-motion';s.textContent='*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}';(document.head||document.documentElement).appendChild(s);}document.documentElement.dataset.nqvReducedMotion='on';console.log('NQV_USERSCRIPT_EXECUTED|reduce-motion');return 'NQV_USERSCRIPT_EXECUTED|reduce-motion';}catch(e){return 'NQV_USERSCRIPT_ERROR|reduce-motion';}})();"""
         )
     )
 
