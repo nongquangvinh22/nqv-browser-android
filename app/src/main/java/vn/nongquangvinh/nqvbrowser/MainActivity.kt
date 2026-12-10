@@ -106,7 +106,7 @@ open class MainActivity : android.app.Activity() {
      * Starts media foreground service at the actual PLAYING event while the Activity is visible.
      * Calls are ignored for private tabs or when the user has disabled background playback.
      */
-    inner class MediaPlaybackBridge(private val ownerTab: BrowserTab) {
+    inner class MediaPlaybackBridge internal constructor(private val ownerTab: BrowserTab) {
         @JavascriptInterface
         fun onMediaPlaying(title: String?, pageUrl: String?) {
             if (privateMode || !prefs.getBoolean("background_playback_enabled", false)) return
