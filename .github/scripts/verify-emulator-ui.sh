@@ -1048,15 +1048,27 @@ if "Acceptance Fixture" not in screen_off_notification and "Đang phát nền" n
     raise AssertionError("Media notification disappeared while screen was off")
 screen_off_session = adb("shell", "dumpsys", "media_session", check=False)
 screen_off_audio = adb("shell", "dumpsys", "audio", check=False)
+screen_off_media_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+screen_off_media_log = "\n".join(
+    line for line in screen_off_media_log.splitlines() if "NQV-MediaPlayback" in line
+)
 session_evidence = screen_off_session + "\n" + screen_off_audio
-if "NQV Browser media" not in session_evidence or not re.search(r"state=3|STATE_PLAYING|state: PLAYING", session_evidence, re.IGNORECASE):
-    raise AssertionError("MediaSession did not report active playback while screen was off: " + session_evidence[-5000:])
 (out / "05-screen-off-media-service.txt").write_text(
     screen_off_services + "\n" + screen_off_notification +
     "\n\nMediaSession while screen off:\n" + screen_off_session +
-    "\n\nAudio service while screen off:\n" + screen_off_audio,
+    "\n\nAudio service while screen off:\n" + screen_off_audio +
+    "\n\nNQV MediaPlayback service log while screen off:\n" + screen_off_media_log,
     encoding="utf-8"
 )
+# Android 15's dumpsys media_session formatting differs by image build. Require the
+# app's own MediaSession STATE_PLAYING publication plus the live foreground service
+# and media notification observed above, rather than parsing unstable dump text.
+if not re.search(r"MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true", screen_off_media_log):
+    raise AssertionError(
+        "NQV MediaSession did not publish active STATE_PLAYING before/during screen-off. "
+        "Session dump:\n" + session_evidence[-5000:] +
+        "\nService log:\n" + screen_off_media_log[-5000:]
+    )
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
