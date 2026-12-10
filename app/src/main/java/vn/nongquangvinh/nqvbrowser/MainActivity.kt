@@ -2218,6 +2218,7 @@ open class MainActivity : android.app.Activity() {
             override fun afterTextChanged(s: Editable?) = Unit
         })
         render()
+        panel.background = glassBackground(26f, true)
         dialog = AlertDialog.Builder(this)
             .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
@@ -2260,11 +2261,10 @@ open class MainActivity : android.app.Activity() {
 
     private fun showHistory() {
         if (privateMode) {
-            AlertDialog.Builder(this)
+            showGlassDialog(AlertDialog.Builder(this)
                 .setTitle("Lịch sử duyệt web")
                 .setMessage("Lịch sử không được lưu trong phiên riêng tư. Các trang bạn xem ở cửa sổ ẩn danh sẽ không xuất hiện trong lịch sử thường.")
-                .setPositiveButton("Đã hiểu", null)
-                .show()
+                .setPositiveButton("Đã hiểu", null))
             return
         }
         val pages = readSavedPages("history")
@@ -2356,6 +2356,7 @@ open class MainActivity : android.app.Activity() {
                 ).apply { bottomMargin = dp(7) })
             }
         }
+        content.background = glassBackground(24f, true)
         content.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
         ))
@@ -3287,6 +3288,7 @@ open class MainActivity : android.app.Activity() {
         val records = synchronized(tab) { tab.blockedRequests.toList().asReversed() }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         val scroll = ScrollView(this)
