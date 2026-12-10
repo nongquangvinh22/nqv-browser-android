@@ -1101,6 +1101,7 @@ if "MediaPlaybackService" not in services:
 capture("04-background-foreground.png")
 adb("shell", "input", "keyevent", "3")
 time.sleep(4)
+capture("40-background-home.png")
 services = adb("shell", "dumpsys", "activity", "services")
 if "MediaPlaybackService" not in services:
     raise AssertionError("MediaPlaybackService stopped when the app went to background")
@@ -1110,6 +1111,7 @@ if "Đang phát nền" not in notification_dump and "Acceptance Fixture" not in 
 adb("shell", "cmd", "statusbar", "expand-notifications", check=False)
 time.sleep(2)
 capture("05-background-notification.png")
+(out / "44-media-notification.png").write_bytes((out / "05-background-notification.png").read_bytes())
 adb("shell", "cmd", "statusbar", "collapse", check=False)
 # Lock the display briefly and verify the service/notification remains alive.
 adb("shell", "input", "keyevent", "26")
@@ -2874,7 +2876,7 @@ capture("07-about-version.png")
 25 Desktop site: 47-desktop-site-off.png, 48-desktop-site-on.png
 26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
 27 Top toolbar: 45-top-toolbar.png, 46-page-viewport.png
-28 Background: 41-background-screen-off.png, 42-background-audio-focus.txt
+28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
