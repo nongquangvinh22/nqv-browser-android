@@ -502,6 +502,7 @@ open class MainActivity : android.app.Activity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
                 if (request.isForMainFrame) {
+                    applyDesktopSiteForUrl(view, uri.toString())
                     // Cover in-page main-frame links that bypass navigate().
                     synchronized(tab) {
                         tab.blockedCount = 0
@@ -1083,6 +1084,23 @@ open class MainActivity : android.app.Activity() {
         if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
     }
 
+    private fun applyDesktopSiteForUrl(web: WebView, pageUrl: String) {
+        val uri = Uri.parse(pageUrl)
+        val desktopRequested = prefs.getBoolean("desktop_site", false) ||
+            uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
+        val mobileUserAgent = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        val chromeVersion = Regex("Chrome/([0-9.]+)").find(mobileUserAgent)
+            ?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+        val desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+        web.settings.userAgentString = if (desktopRequested) desktopUserAgent else mobileUserAgent
+        // Desktop UA and a desktop layout viewport must be applied BEFORE loadUrl().
+        web.settings.useWideViewPort = true
+        web.settings.loadWithOverviewMode = true
+        if (desktopRequested && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_UA_APPLIED ua=${web.settings.userAgentString} url=$pageUrl")
+        }
+    }
     private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
         val uri = Uri.parse(pageUrl)
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
@@ -1092,9 +1110,11 @@ open class MainActivity : android.app.Activity() {
         if (!desktopRequested) return
         val script = "(function(){var meta=document.querySelector('meta[name=\\\"viewport\\\"]');" +
             "if(!meta){meta=document.createElement('meta');meta.name='viewport';document.head.appendChild(meta);}" +
-            "meta.setAttribute('content','width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
-            "document.documentElement.style.maxWidth='100vw';document.documentElement.style.overflowX='hidden';" +
-            "if(document.body){document.body.style.maxWidth='100vw';document.body.style.minWidth='0';}" +
+            // Match Android Chrome desktop-site layout width instead of collapsing it to phone width.
+            "meta.setAttribute('content','width=980, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
+            "document.documentElement.style.minWidth='980px';document.documentElement.style.maxWidth='none';" +
+            "document.documentElement.style.overflowX='auto';" +
+            "if(document.body){document.body.style.minWidth='980px';document.body.style.maxWidth='none';}" +
             "return 'width='+window.innerWidth+' height='+window.innerHeight+' viewport='+meta.content;})()"
         web.evaluateJavascript(script) { result ->
             android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_COMPAT $result url=$pageUrl")
@@ -1686,6 +1706,7 @@ open class MainActivity : android.app.Activity() {
             tab.blockedRequests.clear()
         }
         updateHeader()
+        applyDesktopSiteForUrl(tab.webView, target)
         tab.webView.loadUrl(target)
     }
 
@@ -2992,13 +3013,7 @@ open class MainActivity : android.app.Activity() {
         val tab = activeTab ?: return
         val enabled = !prefs.getBoolean("desktop_site", false)
         prefs.edit().putBoolean("desktop_site", enabled).apply()
-        tab.webView.settings.userAgentString = if (enabled) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
-        }
-        tab.webView.settings.useWideViewPort = enabled
-        tab.webView.settings.loadWithOverviewMode = enabled
+        applyDesktopSiteForUrl(tab.webView, tab.url)
         tab.webView.reload()
         showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
     }
