@@ -2,6 +2,7 @@ package vn.nongquangvinh.nqvbrowser
 
 import android.app.Application
 import android.os.Build
+import android.webkit.CookieManager
 import android.webkit.WebView
 import java.io.File
 
@@ -14,8 +15,31 @@ class NQVBApplication : Application() {
             ""
         }
         if (processName.endsWith(":private")) {
+            // A private process has its own WebView directory and cookie jar.
+            // Set the suffix before touching CookieManager or creating any WebView.
             WebView.setDataDirectorySuffix("nqv_private")
-            File(applicationInfo.dataDir, "app_webview_nqv_private").deleteRecursively()
+            val privateWebViewDirectory = File(applicationInfo.dataDir, "app_webview_nqv_private")
+            val directoryExisted = privateWebViewDirectory.exists()
+            val directoryRemoved = if (directoryExisted) privateWebViewDirectory.deleteRecursively() else true
+            android.util.Log.i(
+                "NQV-PrivateProfile",
+                "INIT process=$processName suffix=nqv_private directoryExisted=$directoryExisted directoryRemoved=$directoryRemoved"
+            )
+            // Explicitly clear cookies in this isolated private store at process start.
+            // Normal-profile CookieManager lives in the other process/data directory.
+            runCatching {
+                val privateCookies = CookieManager.getInstance()
+                privateCookies.setAcceptCookie(true)
+                privateCookies.removeAllCookies { removed ->
+                    runCatching { privateCookies.flush() }
+                    android.util.Log.i(
+                        "NQV-PrivateProfile",
+                        "STARTUP_COOKIES_CLEARED=$removed process=$processName"
+                    )
+                }
+            }.onFailure {
+                android.util.Log.e("NQV-PrivateProfile", "Could not clear startup private cookies", it)
+            }
             runCatching { NativeAdBlockManager.initialize(this) }
                 .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed in private profile", it) }
         } else {

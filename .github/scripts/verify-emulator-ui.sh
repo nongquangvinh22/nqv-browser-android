@@ -684,7 +684,7 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     fixture_log = adb(
         "logcat", "-d", "-v", "time", "-s",
         "NQV-AcceptanceFixture:I", "NQV-AdblockRust:V",
-        "chromium:E", "System.err:E", check=False
+        "NQV-PrivateProfile:I", "chromium:E", "System.err:E", check=False
     )
     (out / "02-fixture-navigation-debug.txt").write_text(
         fixture_log, encoding="utf-8"
