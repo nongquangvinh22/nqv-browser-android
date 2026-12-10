@@ -1928,8 +1928,14 @@ if youtube_helper_injected and "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desk
     raise AssertionError("YouTube desktop document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
 if youtube_helper_injected and "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
     raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
-if youtube_helper_injected and "rootMaxWidth" not in youtube_desktop_viewport_log:
-    raise AssertionError("YouTube desktop layout diagnostic did not report clipping/width controls: " + youtube_desktop_viewport_log[-3000:])
+if youtube_helper_injected and (
+        "rootMinWidth" not in youtube_desktop_viewport_log or
+        "980px" not in youtube_desktop_viewport_log or
+        "rootMaxWidth" not in youtube_desktop_viewport_log or
+        "rootOverflowX" not in youtube_desktop_viewport_log or
+        "auto" not in youtube_desktop_viewport_log
+):
+    raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
 youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
