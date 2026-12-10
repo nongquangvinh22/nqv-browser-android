@@ -233,7 +233,7 @@ open class MainActivity : android.app.Activity() {
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(22f, true)
+            background = glassBackground(28f, true)
             elevation = dp(3).toFloat()
             setPadding(dp(6), dp(3), dp(9), dp(3))
         }
@@ -319,7 +319,7 @@ open class MainActivity : android.app.Activity() {
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = glassBackground(22f, true)
+            background = glassBackground(28f, true)
             elevation = dp(5).toFloat()
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
@@ -340,7 +340,7 @@ open class MainActivity : android.app.Activity() {
             isFocusable = true
             minimumHeight = dp(56)
             contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-            background = glassBackground(18f, false)
+            background = glassBackground(22f, false)
             elevation = dp(1).toFloat()
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_nav_tabs)
@@ -1862,7 +1862,7 @@ open class MainActivity : android.app.Activity() {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.WHITE, dividerColor, 22)
+            background = glassBackground(28f, true)
             setPadding(dp(14), dp(8), dp(14), dp(10))
             clipToOutline = true
         }
@@ -1881,7 +1881,7 @@ open class MainActivity : android.app.Activity() {
             text = "×"; textSize = 27f; gravity = Gravity.CENTER; setTextColor(textSecondary)
             contentDescription = "Đóng menu"; isClickable = true; isFocusable = true
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.rgb(241, 243, 244)); cornerRadius = dp(22).toFloat()
+                setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -1903,12 +1903,12 @@ open class MainActivity : android.app.Activity() {
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
                 isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
-                setBackgroundResource(android.R.drawable.list_selector_background)
+                background = glassBackground(20f, false)
                 setOnClickListener { dismissThenRun(action) }
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(Color.rgb(241, 243, 244)); setStroke(dp(1), dividerColor); cornerRadius = dp(23).toFloat()
+                    setColor(Color.argb(205, 255, 255, 255)); setStroke(dp(1), Color.argb(240, 255, 255, 255)); cornerRadius = dp(24).toFloat()
                 }
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textPrimary)
@@ -2966,7 +2966,7 @@ open class MainActivity : android.app.Activity() {
         textSize = size
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = glassBackground(16f, false)
+        background = glassBackground(20f, false)
         setPadding(dp(5), 0, dp(5), 0)
         minimumHeight = dp(48)
         isClickable = true
@@ -2981,7 +2981,7 @@ open class MainActivity : android.app.Activity() {
         setTextColor(if (emphasized) Color.WHITE else textPrimary)
         background = if (emphasized) GradientDrawable().apply {
             setColor(accent)
-            cornerRadius = dp(14).toFloat()
+            cornerRadius = dp(18).toFloat()
         } else glassBackground(14f, false)
         minimumHeight = dp(48)
         isClickable = true
@@ -2991,8 +2991,8 @@ open class MainActivity : android.app.Activity() {
     private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
         // Frosted-glass surface: translucent fill, bright hairline and soft elevation
         // are applied by the owning control while preserving readable dark text.
-        setColor(if (brighter) Color.argb(238, 255, 255, 255) else Color.argb(226, 235, 244, 238))
-        cornerRadius = dp(radius.toInt()).toFloat()
+        setColor(if (brighter) Color.argb(210, 255, 255, 255) else Color.argb(190, 235, 244, 238))
+        cornerRadius = dp((radius + 2f).toInt()).toFloat()
         setStroke(dp(1), Color.argb(235, 255, 255, 255))
     }
 
