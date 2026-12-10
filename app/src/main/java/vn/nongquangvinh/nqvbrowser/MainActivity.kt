@@ -131,7 +131,7 @@ open class MainActivity : android.app.Activity() {
     private fun buildInterface() {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(243, 247, 244))
+            setBackgroundColor(Color.rgb(248, 249, 250))
             clipToPadding = false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -212,7 +212,7 @@ open class MainActivity : android.app.Activity() {
         }
         blockStatus = TextView(this).apply {
             text = "Đã chặn 0 QC"
-            textSize = 9.5f
+            textSize = 10.5f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(7, 126, 69))
             gravity = Gravity.CENTER
@@ -242,9 +242,9 @@ open class MainActivity : android.app.Activity() {
 
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ web"
-            setHintTextColor(Color.rgb(135, 145, 138))
-            setTextColor(Color.rgb(39, 50, 42))
-            textSize = 13.5f
+            setHintTextColor(textSecondary)
+            setTextColor(Color.rgb(32, 33, 36))
+            textSize = 14.5f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
@@ -1863,7 +1863,7 @@ open class MainActivity : android.app.Activity() {
 
         val scroll = ScrollView(this).apply {
             isFillViewport = false; clipToPadding = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            contentDescription = "Danh sách công cụ và cài đặt"
+            contentDescription = "Danh sách thao tác trong menu"
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))

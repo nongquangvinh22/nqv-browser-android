@@ -489,7 +489,7 @@ def open_tabs_grid():
     adb("shell", "input", "tap", "740", "2165")
     time.sleep(1.3)
 
-def locate_visible(needle, allow_explicit_hidden=False):
+def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
     # only accept a control whose own node is visible-to-user and fully inside
     # the display. For the CSS-fixed mini-player only, an explicit false flag
@@ -508,7 +508,11 @@ def locate_visible(needle, allow_explicit_hidden=False):
             node.attrib.get("text", "").strip(),
         ]
         haystack = " ".join(part for part in parts if part)
-        if needle.casefold() not in haystack.casefold():
+        exact_match = any(part.casefold() == needle.casefold() for part in parts)
+        if exact_only:
+            if not exact_match:
+                continue
+        elif needle.casefold() not in haystack.casefold():
             continue
         # Some Android WebView accessibility providers omit this optional
         # attribute entirely. In that case the element's non-zero on-screen
@@ -533,12 +537,12 @@ def locate_visible(needle, allow_explicit_hidden=False):
     return ((x1 + x2) // 2, (y1 + y2) // 2), ui_text(root), ET.tostring(root, encoding="unicode")
 
 
-def scroll_until_visible(needle, max_swipes=10):
+def scroll_until_visible(needle, max_swipes=10, exact_only=False):
     # Do not confuse an off-screen WebView DOM node with a visible tap target.
     # Swipe down the document one measured step at a time and re-check the
     # node's visible-to-user flag and physical bounds after every gesture.
     for attempt in range(max_swipes + 1):
-        point, visible_text, xml_text = locate_visible(needle)
+        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
         if point is not None:
             (out / "scroll-target-visible.txt").write_text(
                 f"{needle} visible at {point} after {attempt} swipe(s)\n" + visible_text,
@@ -906,7 +910,7 @@ capture("03-tab-switched.png")
 
 # Enable the app's background media feature from Settings.
 tap("Menu")
-scroll_until_visible("Cài đặt")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
 if "adblock-rust" not in settings_text.lower():
@@ -1437,7 +1441,7 @@ capture("06-youtube-page.png")
 # (12) Wait for the native engine to cache all required online filter sources.
 # Inspect app-private cache files rather than reading a stale Settings TextView.
 tap("Menu")
-scroll_until_visible("Cài đặt")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
 for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
@@ -1518,7 +1522,7 @@ if len(cached_filters) < 4:
 
 # Re-open Settings after sync so its displayed counts/last-update time are current.
 tap("Menu")
-scroll_until_visible("Cài đặt")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 engine_text = ui_text()
 list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
@@ -2185,7 +2189,7 @@ capture("24-full-menu.png")
     ET.tostring(menu_root, encoding="unicode"),
     encoding="utf-8"
 )
-scroll_until_visible("Cài đặt")
+scroll_until_visible("Cài đặt", exact_only=True)
 capture("24-full-menu-bottom.png")
 tap("Cài đặt")
 time.sleep(0.8)
@@ -2328,7 +2332,7 @@ capture("27-browser-chrome-restored.png")
 
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
-scroll_until_visible("Giới thiệu")
+scroll_until_visible("Giới thiệu", exact_only=True)
 tap("Giới thiệu")
 root = ui_tree()
 visible_text = " ".join(
