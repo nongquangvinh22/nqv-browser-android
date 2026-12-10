@@ -989,9 +989,10 @@ adb("shell", "input", "tap", str(audio_play_point[0]), str(audio_play_point[1]))
 time.sleep(2)
 audio_ui = ui_text()
 if "ĐANG PHÁT" not in audio_ui:
-    audio_probe = adb(
-        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MiniPlayer:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
-        check=False
+    audio_probe_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    audio_probe = "\n".join(
+        line for line in audio_probe_full.splitlines()
+        if any(tag in line for tag in ("chromium", "WebViewFactory", "NQV-MiniPlayer", "NQV-MediaPlayback"))
     )
     (out / "04-audio-playback-failure.txt").write_text(
         "Audio UI state did not report ĐANG PHÁT.\n\nVisible UI:\n" + audio_ui +
@@ -1002,7 +1003,8 @@ if "ĐANG PHÁT" not in audio_ui:
     raise AssertionError("HTML audio fixture did not enter the playing state after the explicit user tap")
 time.sleep(4)
 services = adb("shell", "dumpsys", "activity", "services")
-media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:W", "NQV-MediaPlayback:E", check=False)
+media_log_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
+media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-MediaPlayback" in line)
 (out / "04-media-service-diagnostics.txt").write_text(
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
