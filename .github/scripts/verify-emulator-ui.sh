@@ -1168,6 +1168,30 @@ capture("11-history-long-title-url.png")
 (out / "11-history-ui.txt").write_text(history_text, encoding="utf-8")
 dismiss_dialog()
 
+# (2b) Home opens a fresh tab without replacing the page already in the tab strip.
+tap("Trang chủ")
+time.sleep(1)
+tap("Mở trình quản lý tab")
+home_grid_text = ui_text()
+if "NQV Browser Acceptance Fixture" not in home_grid_text:
+    capture("32-home-tab-retention-failed.png")
+    raise AssertionError("Pressing Home removed the previously open acceptance tab: " + home_grid_text[-2500:])
+capture("32-home-preserves-tab-grid.png")
+(out / "32-home-tab-retention.txt").write_text(
+    "PASS: Home opened a new tab and the original acceptance fixture remained in the tab grid.\\n" +
+    home_grid_text,
+    encoding="utf-8"
+)
+tap("Mở tab NQV Browser Acceptance Fixture")
+time.sleep(0.8)
+capture("32-home-restored-old-tab.png")
+
+# History persistence must be visible both in UI and diagnostic log after returning to the old tab.
+history_log = adb("logcat", "-d", "-s", "NQV-History:I", check=False)
+if "SAVED" not in history_log or "OPEN count=" not in history_log:
+    raise AssertionError("History persistence/open diagnostics are incomplete: " + history_log[-3000:])
+(out / "11-history-persist-log.txt").write_text(history_log, encoding="utf-8")
+
 # (5) Explicitly save a bookmark in the regular profile.
 tap("Menu")
 tap("Lưu hoặc bỏ dấu trang")
@@ -2357,9 +2381,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 1.3.2")
+scroll_until_visible("Phiên bản 1.3.3")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 1.3.2", "© Nông Quang Vinh"):
+for label in ("Phiên bản 1.3.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2489,15 +2513,15 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 1.3.2" not in visible_text:
-    raise AssertionError("About dialog did not expose version 1.3.2")
+if "Phiên bản 1.3.3" not in visible_text:
+    raise AssertionError("About dialog did not expose version 1.3.3")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 1.3.2 emulator evidence index
+    """NQV Browser 1.3.3 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2510,7 +2534,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (1.3.2)
+13 Version: 07-about-version.png (1.3.3)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
