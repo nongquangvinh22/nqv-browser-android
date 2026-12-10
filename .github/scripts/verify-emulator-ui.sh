@@ -493,7 +493,7 @@ def open_tabs_grid():
         raise RuntimeError("Could not read display size for top toolbar tab control: " + screen)
     width, height = map(int, match.groups())
     x = int(width * 0.685)
-    y = int(height * 0.23)
+    y = int(height * 0.205)
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.0)
     root = ui_tree()
