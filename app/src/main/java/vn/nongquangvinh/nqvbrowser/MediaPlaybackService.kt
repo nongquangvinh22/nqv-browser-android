@@ -103,7 +103,6 @@ class MediaPlaybackService : Service() {
                 hasAudioFocus = true
                 if (resumeAfterFocusGain) {
                     resumeAfterFocusGain = false
-                    requestMediaAudioFocus()
                     playWebMedia()
                     isPlaying = true
                     acquireWakeLock()
@@ -172,23 +171,37 @@ class MediaPlaybackService : Service() {
                 updateNotification()
             }
             ACTION_PLAY -> {
-                requestMediaAudioFocus()
-                playWebMedia()
-                isPlaying = true
-                acquireWakeLock()
+                if (requestMediaAudioFocus()) {
+                    playWebMedia()
+                    isPlaying = true
+                    acquireWakeLock()
+                } else {
+                    pauseWebMedia(resetPosition = false)
+                    isPlaying = false
+                    releaseWakeLock()
+                }
                 publishPlaybackState()
                 updateNotification()
             }
             ACTION_START, null -> {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url").orEmpty()
-                requestMediaAudioFocus()
+                // Android 15 (target SDK 35+) may reject audio-focus requests unless
+                // the app is foregrounded or already running an eligible FGS. Promote
+                // to mediaPlayback foreground before requesting focus.
                 isPlaying = true
-                acquireWakeLock()
                 mediaSession?.isActive = true
                 updateMediaMetadata()
-                publishPlaybackState()
                 startAsForeground(buildNotification())
+                if (requestMediaAudioFocus()) {
+                    acquireWakeLock()
+                } else {
+                    pauseWebMedia(resetPosition = false)
+                    isPlaying = false
+                    releaseWakeLock()
+                }
+                publishPlaybackState()
+                updateNotification()
             }
         }
         return START_STICKY
@@ -202,9 +215,15 @@ class MediaPlaybackService : Service() {
             )
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    playWebMedia()
-                    isPlaying = true
-                    acquireWakeLock()
+                    if (requestMediaAudioFocus()) {
+                        playWebMedia()
+                        isPlaying = true
+                        acquireWakeLock()
+                    } else {
+                        pauseWebMedia(resetPosition = false)
+                        isPlaying = false
+                        releaseWakeLock()
+                    }
                     publishPlaybackState()
                     updateNotification()
                 }
