@@ -141,7 +141,7 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 
 | ID | Tiêu chí | Bằng chứng bắt buộc |
 |---|---|---|
-| 21 | YouTube desktop áp dụng User-Agent máy tính trước request main-frame khi URL có `?app=desktop`; không inject CSS làm co viewport/cắt header; trang có nội dung, không chồng lấn. | `33-youtube-desktop-page.png`, `33-youtube-desktop-layout.txt`, log `DESKTOP_UA_APPLIED` và viewport diagnostic. |
+| 21 | YouTube desktop áp dụng User-Agent máy tính trước request main-frame khi URL có `?app=desktop`; áp dụng layout viewport desktop kiểu Chrome (980 CSS px, cuộn ngang khi cần), không ép 100vw/max-width làm co trang hoặc overflow hidden cắt header; trang có nội dung, không chồng lấn. | `33-youtube-desktop-page.png`, `33-youtube-desktop-layout.txt`, log `DESKTOP_UA_APPLIED` và viewport diagnostic. |
 | 22 | Nhấn Trang chủ mở tab mới; tab cũ còn nguyên; bộ đếm tab mở lưới và có thể quay lại tab cũ. | `32-home-preserves-tab-grid.png`, `32-home-restored-old-tab.png`, `32-home-tab-retention.txt`. |
 | 23 | Lịch sử profile thường mở được và hiển thị title/URL/thời gian; private history không ghi và có thông báo riêng tư rõ. | `11-history-long-title-url.png`, `11-history-persist-log.txt`, `18-private-history-not-saved.png`. |
 | 24 | Media tiếp tục phát khi chuyển app và khóa màn hình; foreground service `mediaPlayback`, MediaSession active, notification có Play/Pause/Stop. | `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt`, logcat FGS/MediaSession. |
