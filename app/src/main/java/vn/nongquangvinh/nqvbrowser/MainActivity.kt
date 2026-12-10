@@ -1116,12 +1116,18 @@ open class MainActivity : android.app.Activity() {
         val desktopRequested = prefs.getBoolean("desktop_site", false) ||
             uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
         if (!desktopRequested) return
-        // Never force 100vw/maxWidth/overflow:hidden: it clips the desktop header.
-        web.evaluateJavascript(
-            "(function(){var m=document.querySelector('meta[name=\\\"viewport\\\"]');" +
-                "return 'innerWidth='+innerWidth+' clientWidth='+document.documentElement.clientWidth+" +
-                "' viewport='+(m?m.content:'<default>')+' ua='+navigator.userAgent;})()"
-        ) { result ->
+        // Do not rewrite YouTube's viewport or force CSS width/overflow values.
+        // Record real layout geometry so CI can distinguish a rendered desktop page
+        // from a blank document or a clipped/overlapping masthead.
+        val script = "(function(){" +
+            "var box=function(s){var e=document.querySelector(s);if(!e)return null;var r=e.getBoundingClientRect();" +
+            "return {x:Math.round(r.x),y:Math.round(r.y),right:Math.round(r.right),bottom:Math.round(r.bottom),width:Math.round(r.width),height:Math.round(r.height)};};" +
+            "var d=document.documentElement,b=document.body;" +
+            "return JSON.stringify({innerWidth:innerWidth,clientWidth:d.clientWidth,scrollWidth:d.scrollWidth," +
+            "rootMaxWidth:d.style.maxWidth,rootOverflowX:d.style.overflowX,bodyMaxWidth:b?b.style.maxWidth:''," +
+            "masthead:box('ytd-masthead'),logo:box('ytd-topbar-logo-renderer'),search:box('#search-icon-legacy'),country:box('#country-code')});" +
+            "})()"
+        web.evaluateJavascript(script) { result ->
             android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_DIAGNOSTIC $result url=$pageUrl")
         }
     }
