@@ -57,6 +57,17 @@ object UserScriptEngine {
     fun injectEnabledScripts(webView: WebView, pageUrl: String, context: Context) {
         if (!(pageUrl.startsWith("https://", true) || pageUrl.startsWith("http://", true))) return
         val enabled = installedIds(context)
+        // Remove styles from tools that were uninstalled while this document was open.
+        catalog.filter { it.id !in enabled }.forEach { tool ->
+            val styleId = when (tool.id) {
+                "reader-clean" -> "nqv-us-reader"
+                "night-view" -> "nqv-us-night"
+                "reduce-motion" -> "nqv-us-motion"
+                else -> return@forEach
+            }
+            val cleanup = "(function(){var s=document.getElementById('$styleId');if(s)s.remove();})()"
+            webView.evaluateJavascript(cleanup, null)
+        }
         catalog.filter { it.id in enabled }.forEach { tool ->
             webView.evaluateJavascript(tool.javascript) { result ->
                 Log.i("NQV-Userscript", "RUN_RESULT id=${tool.id} result=${result ?: "null"} url=${pageUrl.take(180)}")
