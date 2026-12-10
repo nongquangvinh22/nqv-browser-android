@@ -1881,21 +1881,35 @@ refresh_rate = float(refresh_match.group(1)) if refresh_match else 60.0
 frame_budget_ms = 1000.0 / max(refresh_rate, 1.0)
 jank_threshold_ms = frame_budget_ms * 1.5
 
-# Parse Android's per-frame CSV rather than relying on an aggregate frame count.
-# IntendedVsync -> FrameCompleted includes the complete app-frame pipeline.
+# Parse Android's per-frame CSV by header name. Android 13-15 exposes
+# FrameTimelineVsyncId before IntendedVsync, so relying on fixed offsets can
+# silently parse an identifier as a timestamp and produce zero valid samples.
 frametimes_ms = []
 header_seen = False
+intended_vsync_index = None
+frame_completed_index = None
 for row in csv.reader(framestats_raw.splitlines()):
     if not row:
         continue
-    if row[0].strip() == "Flags" and len(row) >= 14:
-        header_seen = True
+    if row[0].strip() == "Flags":
+        columns = {name.strip(): index for index, name in enumerate(row) if name.strip()}
+        intended_vsync_index = columns.get("IntendedVsync")
+        frame_completed_index = columns.get("FrameCompleted")
+        # Keep compatibility with legacy gfxinfo CSV headers whose columns
+        # were unnamed but retained the classic Android column order.
+        if intended_vsync_index is None or frame_completed_index is None:
+            if len(row) >= 17:
+                intended_vsync_index, frame_completed_index = 2, 16
+        header_seen = (
+            intended_vsync_index is not None and
+            frame_completed_index is not None
+        )
         continue
-    if not header_seen or len(row) < 14:
+    if not header_seen or len(row) <= max(intended_vsync_index, frame_completed_index):
         continue
     try:
-        intended = int(row[1])
-        completed = int(row[13])
+        intended = int(row[intended_vsync_index])
+        completed = int(row[frame_completed_index])
         if intended <= 0 or completed <= intended or completed >= 9_000_000_000_000_000_000:
             continue
         duration = (completed - intended) / 1_000_000.0
