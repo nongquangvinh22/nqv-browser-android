@@ -24,18 +24,18 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 - **Ẩn danh:** Activity chạy ở process `:private` với WebView data directory riêng. Lịch sử private không ghi vào lịch sử thường; cookie/cache/WebStorage riêng được dọn khi đóng phiên. Bookmark là thao tác lưu chủ động và được chia sẻ giữa hai profile.
 - **Cookie:** profile thường bật CookieManager và flush cookie để website có thể duy trì phiên. Việc đăng nhập Google/Gmail/YouTube vẫn phụ thuộc chính sách và xác minh của website.
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
-- **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback`, MediaSession, audio focus, notification Play/Pause/Stop, WebView được giữ tham chiếu khi Activity rời task và không bị huỷ khi còn phiên media. Không thể bảo đảm vượt qua Force stop, tắt tiến trình thủ công hoặc chính sách OriginOS giết tiến trình; vẫn cần xác minh trên Vivo.
+- **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback`, MediaSession và notification Play/Pause/Stop. Với HTML media, WebView/Chromium tự quản lý Android AudioFocusDelegate; service không phát sinh AudioFocusRequest thứ hai vì có thể làm Chromium tự mất focus và dừng nhạc. WebView được giữ tham chiếu khi Activity rời task và không bị huỷ khi còn phiên media. Không thể bảo đảm vượt qua Force stop, tắt tiến trình thủ công hoặc chính sách OriginOS giết tiến trình; vẫn cần xác minh trên Vivo.
 - **Desktop site:** công tắc trong menu và Cài đặt; thay User-Agent + viewport trước khi điều hướng, có thể chuyển lại mobile.
 - **Cửa hàng tiện ích:** kho userscript Android tích hợp; cài JavaScript qua HTTPS với metadata @name và @match, bật/tắt/gỡ và chỉ inject trên website được khai báo. Android WebView **không hỗ trợ** gói extension Chrome Web Store hoặc API chrome.*; các API GM_*, extension service worker và quyền Chrome không được mô phỏng.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **2.0** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **2.0.1** và **© Nông Quang Vinh**.
 
 ## Nâng cấp lớn 2.0
 
 - **YouTube desktop:** áp dụng User-Agent máy tính trước khi tải trang khi URL có `?app=desktop` hoặc bật chế độ desktop; áp dụng layout viewport desktop kiểu Chrome (~980 CSS px) và cho phép cuộn ngang khi cần; không ép CSS `100vw`, `max-width` hay `overflow:hidden` làm co/cắt header. Tài nguyên player/API/thumbnail và media segment được xử lý theo host và loại tài nguyên; endpoint quảng cáo/đo lường đã nhận diện vẫn đi qua adblock-rust.
 - **Tab và Trang chủ:** Trang chủ mở tab mới, giữ nguyên trang cũ trong lưới tab để có thể quay lại.
 - **Lịch sử:** ghi đồng bộ vào bộ nhớ cục bộ ở profile thường; phiên ẩn danh không ghi lịch sử và hiển thị thông báo giải thích.
-- **Phát nền:** duy trì foreground service loại `mediaPlayback`, MediaSession, AudioFocusRequest, wake lock và notification điều khiển; giữ WebView renderer còn sống khi task bị loại khỏi Recents. Emulator mô phỏng Home + màn hình tắt; hành vi tiết kiệm pin/khởi động lại tiến trình của OriginOS phải được kiểm tra trên Vivo.
+- **Phát nền:** duy trì foreground service loại `mediaPlayback`, MediaSession, Chromium-managed WebView AudioFocusDelegate, wake lock và notification điều khiển; không tạo AudioFocusRequest thứ hai cạnh tranh với Chromium. Emulator mô phỏng Home + màn hình tắt; hành vi tiết kiệm pin/khởi động lại tiến trình của OriginOS phải được kiểm tra trên Vivo.
 - **Toàn màn hình trình duyệt:** thanh địa chỉ và thanh công cụ ẩn khi vuốt xuống nội dung, hiện lại khi vuốt lên hoặc chạm trang.
 - **Liquid Glass:** menu, Cài đặt, Lịch sử, Dấu trang, Tải xuống, lưới tab, nhật ký chặn, Giới thiệu và hộp thoại dùng nền kính mờ bán trong suốt, blur-behind trên Android 12+, viền sáng và bóng mềm; thiết bị Android 10 dùng nền translucent fallback, chữ vẫn có tương phản cao.
 - Giữ nguyên mọi tính năng, engine, thư viện, bộ lọc, tài nguyên và **© Nông Quang Vinh**. Không cắt thư viện để giảm dung lượng APK.
@@ -43,7 +43,7 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 ## Nâng cấp 2.0.1 · sửa lỗi theo kiểm thử Vivo
 
 - Chuyển toàn bộ hàng điều hướng lên trên WebView, bỏ thanh công cụ cố định phía dưới; WebView dùng vùng chiều cao còn lại.
-- Phát nền: foreground service giữ WebView renderer bằng tham chiếu mạnh trong thời gian phiên phát, không chủ động dừng service khi Activity bị đóng trong khi media đang chạy; AudioFocusRequest xử lý gain/loss/duck và notification có Play/Pause/Stop. Force stop, force-kill tiến trình, thiết bị hết pin hoặc firmware OriginOS cưỡng chế chấm dứt ứng dụng vẫn có thể làm gián đoạn; không tuyên bố vượt qua các giới hạn hệ điều hành.
+- Phát nền: foreground service giữ WebView renderer bằng tham chiếu mạnh trong thời gian phiên phát, không chủ động dừng service khi Activity bị đóng trong khi media đang chạy; Chromium/WebView quản lý focus gain/loss/duck cho HTML media và notification có Play/Pause/Stop. Force stop, force-kill tiến trình, thiết bị hết pin hoặc firmware OriginOS cưỡng chế chấm dứt ứng dụng vẫn có thể làm gián đoạn; không tuyên bố vượt qua các giới hạn hệ điều hành.
 - Desktop site có công tắc riêng trong menu và Cài đặt. Thay UA/viewport trước request chính, lưu lựa chọn cho các tab.
 - Cửa hàng tiện ích NQV hỗ trợ userscript HTTPS có metadata @name và @match, bật/tắt/gỡ và inject sau khi trang tải. Không hỗ trợ Chrome Web Store, API chrome.*, extension service worker hay đầy đủ API Greasemonkey/Tampermonkey.
 - Dialog/panel đồng nhất Liquid Glass; blur-behind dùng khi Android hỗ trợ, có translucent fallback và màu chữ tương phản.
@@ -135,7 +135,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 
 ## GitHub Actions
 
-- **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
+- **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-2.0.1-debug-APK`.
 - **NQV Browser 2.0.1 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.

@@ -1100,9 +1100,32 @@ if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
         "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
-if "AUDIO_FOCUS_REQUEST result=1 granted=true" not in media_log:
-    capture("04-audio-focus-not-granted.png")
-    raise AssertionError("MediaPlaybackService did not obtain Android audio focus after becoming foreground: " + media_log[-4000:])
+# WebView's Chromium AudioFocusDelegate must retain the real Android focus lease.
+# A second AudioFocusRequest from our service used to steal focus from Chromium and
+# caused WebView to pause its own audio immediately after playback began.
+audio_focus_dump = adb("shell", "dumpsys", "audio", check=False)
+if "AudioFocusDelegate" not in audio_focus_dump:
+    (out / "04-audio-focus-owner-missing.txt").write_text(
+        "Chromium AudioFocusDelegate is not present in the Android audio-focus dump.\\n" +
+        audio_focus_dump,
+        encoding="utf-8"
+    )
+    capture("04-audio-focus-owner-missing.png")
+    raise AssertionError(
+        "The WebView/Chromium AudioFocusDelegate does not own Android audio focus: " +
+        audio_focus_dump[-5000:]
+    )
+if "AUDIO_FOCUS_REQUEST" in media_log:
+    raise AssertionError(
+        "MediaPlaybackService still issues a competing Android AudioFocusRequest: " +
+        media_log[-3000:]
+    )
+(out / "42-background-audio-focus.txt").write_text(
+    "PASS: Android audio focus remains owned by WebView Chromium AudioFocusDelegate.\\n" +
+    "MediaPlaybackService does not request a competing focus lease.\\n\\n" +
+    audio_focus_dump,
+    encoding="utf-8"
+)
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
@@ -1158,10 +1181,19 @@ if not re.search(r"MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=tru
         "Session dump:\n" + session_evidence[-5000:] +
         "\nService log:\n" + screen_off_media_log[-5000:]
     )
-if "AUDIO_FOCUS_REQUEST result=1 granted=true" not in screen_off_media_log:
-    raise AssertionError("Audio focus was not granted by the time the screen-off test ran: " + screen_off_media_log[-5000:])
+if "AudioFocusDelegate" not in screen_off_audio:
+    raise AssertionError(
+        "WebView Chromium AudioFocusDelegate lost its Android focus lease while the screen was off: " +
+        screen_off_audio[-5000:]
+    )
+if "AUDIO_FOCUS_REQUEST" in screen_off_media_log:
+    raise AssertionError(
+        "MediaPlaybackService must not issue a competing AudioFocusRequest: " +
+        screen_off_media_log[-3000:]
+    )
 (out / "42-background-audio-focus.txt").write_text(
-    "Audio focus granted before background and remained reported during screen-off.\\n\\n" +
+    "PASS: Chromium AudioFocusDelegate remains in the Android audio-focus stack during screen-off.\\n" +
+    "MediaPlaybackService publishes MediaSession/notification and does not request focus itself.\\n\\n" +
     screen_off_media_log + "\\n\\n" + screen_off_audio,
     encoding="utf-8"
 )
