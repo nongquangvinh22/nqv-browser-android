@@ -294,7 +294,7 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
         ).apply {
             topMargin = dp(7)
-            bottomMargin = dp(8)
+            bottomMargin = dp(5)
         })
         chromeViews += addressCard
 
@@ -350,7 +350,7 @@ open class MainActivity : android.app.Activity() {
             showMoreMenu(topToolbar)
         })
         root.addView(topToolbar, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
         ))
         chromeViews += topToolbar
 
@@ -2117,11 +2117,9 @@ open class MainActivity : android.app.Activity() {
                 val displayTitle = tab.title.ifBlank { "Tab mới" }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = roundedBackground(
-                        if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE,
-                        if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226),
-                        15
-                    )
+                    background = glassBackground(18f, tab === activeTab).apply {
+                        if (tab === activeTab) setStroke(dp(1), accent)
+                    }
                     elevation = dp(2).toFloat()
                     setPadding(dp(11), dp(11), dp(11), dp(10))
                     minimumHeight = dp(184)
@@ -2248,6 +2246,7 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null)
             .create()
         dialog.show()
+        styleGlassDialog(dialog)
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.minHeight = dp(48)
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.minHeight = dp(48)
     }
@@ -2306,6 +2305,7 @@ open class MainActivity : android.app.Activity() {
     ) {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = glassBackground(22f, true)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         val scroll = ScrollView(this)
@@ -2393,6 +2393,7 @@ open class MainActivity : android.app.Activity() {
         }
         dialog = builder.create()
         dialog.show()
+        styleGlassDialog(dialog)
     }
 
     private fun showDownloads() {
@@ -2470,11 +2471,14 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(18), dp(30), dp(18), dp(30))
         })
         panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(340)))
-        AlertDialog.Builder(this).setTitle("Tải xuống").setView(panel)
+        val dialog = AlertDialog.Builder(this).setTitle("Tải xuống").setView(panel)
             .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
                 runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
             }
-            .setNegativeButton("Đóng", null).show()
+            .setNegativeButton("Đóng", null)
+            .create()
+        dialog.show()
+        styleGlassDialog(dialog)
     }
 
     private fun styleGlassDialog(dialog: AlertDialog) {
@@ -2716,11 +2720,13 @@ open class MainActivity : android.app.Activity() {
             isFillViewport = false
             addView(panel)
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Cài đặt NQV Browser")
             .setView(scroll)
             .setPositiveButton("Xong", null)
-            .show()
+            .create()
+        dialog.show()
+        styleGlassDialog(dialog)
     }
 
     private fun showAbout() {
@@ -2752,11 +2758,13 @@ open class MainActivity : android.app.Activity() {
             setLineSpacing(dp(3).toFloat(), 1.0f)
             setPadding(0, dp(12), 0, dp(2))
         }, LinearLayout.LayoutParams(-1, -2))
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Giới thiệu NQV Browser")
             .setView(panel)
             .setPositiveButton("Đóng", null)
-            .show()
+            .create()
+        dialog.show()
+        styleGlassDialog(dialog)
     }
 
     private fun chooseSearchEngine() {
@@ -3281,7 +3289,7 @@ open class MainActivity : android.app.Activity() {
         chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
         (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
             params.topMargin = 0
-            params.bottomMargin = if (shouldShowChrome) dp(7) else 0
+            params.bottomMargin = 0
             webContainer.layoutParams = params
         }
         root.requestLayout()
@@ -3352,7 +3360,7 @@ open class MainActivity : android.app.Activity() {
         panel.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
         ))
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Đã chặn ${records.size} yêu cầu")
             .setView(panel)
             .setNeutralButton("Xóa nhật ký") { _, _ ->
@@ -3363,7 +3371,9 @@ open class MainActivity : android.app.Activity() {
                 updateHeader()
             }
             .setPositiveButton("Đóng", null)
-            .show()
+            .create()
+        dialog.show()
+        styleGlassDialog(dialog)
     }
 
     private fun startMediaMonitor(tab: BrowserTab) {
