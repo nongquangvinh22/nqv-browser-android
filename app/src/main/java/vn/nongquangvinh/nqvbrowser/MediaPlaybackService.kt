@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -27,6 +30,7 @@ import java.lang.ref.WeakReference
  */
 class MediaPlaybackService : Service() {
     companion object {
+        const val ACTION_ARM = "vn.nongquangvinh.nqvbrowser.action.MEDIA_ARM"
         const val ACTION_START = "vn.nongquangvinh.nqvbrowser.action.MEDIA_START"
         const val ACTION_PLAY = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PLAY"
         const val ACTION_PAUSE = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
@@ -38,10 +42,25 @@ class MediaPlaybackService : Service() {
         private const val REQUEST_STOP = 4109
 
         @Volatile
-        private var activeWebView: WeakReference<WebView>? = null
+        private var activeWebView: WebView? = null
+        @Volatile
+        private var publishedPlayingState = false
 
         fun setActiveWebView(webView: WebView?) {
-            activeWebView = webView?.let { WeakReference(it) }
+            activeWebView = webView
+        }
+
+        fun hasActiveWebView(): Boolean = activeWebView != null
+
+        fun isPlaying(): Boolean = publishedPlayingState
+
+        fun arm(context: Context, title: String, pageUrl: String): Boolean {
+            val intent = Intent(context, MediaPlaybackService::class.java).apply {
+                action = ACTION_ARM
+                putExtra("title", title.take(90))
+                putExtra("url", pageUrl.take(180))
+            }
+            return startForegroundRequest(context, intent)
         }
 
         fun start(context: Context, title: String, pageUrl: String): Boolean {
@@ -50,20 +69,24 @@ class MediaPlaybackService : Service() {
                 putExtra("title", title.take(90))
                 putExtra("url", pageUrl.take(180))
             }
-            try {
+            return startForegroundRequest(context, intent)
+        }
+
+        private fun startForegroundRequest(context: Context, intent: Intent): Boolean {
+            return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
                 else context.startService(intent)
-                Log.i("NQV-MediaPlayback", "Foreground media service start requested for ${pageUrl.take(120)}")
-                return true
+                Log.i("NQV-MediaPlayback", "Foreground media service request action=${intent.action}")
+                true
             } catch (error: IllegalStateException) {
                 Log.e("NQV-MediaPlayback", "Foreground media service start rejected by platform", error)
-                return false
+                false
             } catch (error: SecurityException) {
                 Log.e("NQV-MediaPlayback", "Foreground media service start denied by permission/policy", error)
-                return false
+                false
             } catch (error: RuntimeException) {
                 Log.e("NQV-MediaPlayback", "Unexpected foreground media service start failure", error)
-                return false
+                false
             }
         }
 
@@ -84,6 +107,36 @@ class MediaPlaybackService : Service() {
     private var isPlaying = true
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var isArmed = false
+    private var resumeAfterFocusGain = false
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioManager by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                if (resumeAfterFocusGain) {
+                    resumeAfterFocusGain = false
+                    playWebMedia()
+                    isPlaying = true
+                    isArmed = false
+                    acquireWakeLock()
+                    publishPlaybackState()
+                    updateNotification()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                resumeAfterFocusGain = change != AudioManager.AUDIOFOCUS_LOSS && isPlaying
+                if (isPlaying) pauseWebMedia(resetPosition = false)
+                isPlaying = false
+                releaseWakeLock()
+                publishPlaybackState()
+                updateNotification()
+                if (change == AudioManager.AUDIOFOCUS_LOSS) abandonAudioFocus()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -101,33 +154,67 @@ class MediaPlaybackService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 pauseWebMedia(resetPosition = true)
+                isPlaying = false
+                isArmed = false
+                publishedPlayingState = false
                 releaseWakeLock()
+                abandonAudioFocus()
                 mediaSession?.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_ARM -> {
+                mediaTitle = intent.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: "NQV Browser"
+                pageUrl = intent.getStringExtra("url").orEmpty()
+                isPlaying = false
+                isArmed = true
+                releaseWakeLock()
+                abandonAudioFocus()
+                mediaSession?.isActive = true
+                updateMediaMetadata()
+                publishPlaybackState()
+                startAsForeground(buildNotification())
+                Log.i("NQV-MediaPlayback", "MEDIA_SERVICE_ARMED before background transition")
+            }
             ACTION_PAUSE -> {
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
+                isArmed = true
+                resumeAfterFocusGain = false
                 releaseWakeLock()
+                abandonAudioFocus()
                 publishPlaybackState()
                 updateNotification()
             }
             ACTION_PLAY -> {
-                playWebMedia()
-                isPlaying = true
-                acquireWakeLock()
+                if (requestAudioFocus()) {
+                    playWebMedia()
+                    isPlaying = true
+                    isArmed = false
+                    acquireWakeLock()
+                } else {
+                    isPlaying = false
+                    Log.w("NQV-MediaPlayback", "PLAY_REJECTED audio focus unavailable")
+                }
                 publishPlaybackState()
                 updateNotification()
             }
             ACTION_START, null -> {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
-                pageUrl = intent?.getStringExtra("url").orEmpty()
-                isPlaying = true
-                acquireWakeLock()
+                pageUrl = intent?.getStringExtra("url").orEmpty().ifBlank { pageUrl }
                 mediaSession?.isActive = true
+                if (requestAudioFocus()) {
+                    isPlaying = true
+                    isArmed = false
+                    acquireWakeLock()
+                } else {
+                    isPlaying = false
+                    isArmed = true
+                    releaseWakeLock()
+                    Log.w("NQV-MediaPlayback", "MEDIA_START_WITHOUT_AUDIO_FOCUS")
+                }
                 updateMediaMetadata()
                 publishPlaybackState()
                 startAsForeground(buildNotification())
@@ -144,9 +231,15 @@ class MediaPlaybackService : Service() {
             )
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    playWebMedia()
-                    isPlaying = true
-                    acquireWakeLock()
+                    if (requestAudioFocus()) {
+                        playWebMedia()
+                        isPlaying = true
+                        isArmed = false
+                        acquireWakeLock()
+                    } else {
+                        isPlaying = false
+                        Log.w("NQV-MediaPlayback", "MEDIA_SESSION_PLAY_REJECTED no audio focus")
+                    }
                     publishPlaybackState()
                     updateNotification()
                 }
@@ -154,7 +247,10 @@ class MediaPlaybackService : Service() {
                 override fun onPause() {
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
+                    isArmed = true
+                    resumeAfterFocusGain = false
                     releaseWakeLock()
+                    abandonAudioFocus()
                     publishPlaybackState()
                     updateNotification()
                 }
@@ -162,7 +258,10 @@ class MediaPlaybackService : Service() {
                 override fun onStop() {
                     pauseWebMedia(resetPosition = true)
                     isPlaying = false
+                    isArmed = false
+                    publishedPlayingState = false
                     releaseWakeLock()
+                    abandonAudioFocus()
                     publishPlaybackState()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     isForeground = false
@@ -244,7 +343,11 @@ class MediaPlaybackService : Service() {
         builder
             .setSmallIcon(R.drawable.ic_nqv_notification)
             .setContentTitle(mediaTitle.ifBlank { "NQV Browser" })
-            .setContentText(if (isPlaying) "Đang phát nền · NQV Browser" else "Đã tạm dừng · NQV Browser")
+            .setContentText(
+                if (isPlaying) "Đang phát nền · NQV Browser"
+                else if (isArmed) "Sẵn sàng phát nền · NQV Browser"
+                else "Đã tạm dừng · NQV Browser"
+            )
             .setSubText(Uri.parse(pageUrl).host.orEmpty())
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -277,6 +380,7 @@ class MediaPlaybackService : Service() {
 
     private fun publishPlaybackState() {
         val state = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        publishedPlayingState = isPlaying
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
         mediaSession?.setPlaybackState(
@@ -304,7 +408,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun evaluateMedia(script: String) {
-        val webView = activeWebView?.get() ?: return
+        val webView = activeWebView ?: return
         runCatching {
             webView.post {
                 if (!webView.isAttachedToWindow && !webView.isShown) {
@@ -328,6 +432,50 @@ class MediaPlaybackService : Service() {
         )
     }
 
+    private fun requestAudioFocus(): Boolean {
+        return try {
+            val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setWillPauseWhenDucked(true)
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                audioFocusRequest = request
+                audioManager.requestAudioFocus(request)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    audioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN
+                )
+            }
+            val granted = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            Log.i("NQV-MediaPlayback", "AUDIO_FOCUS_REQUEST granted=$granted result=$result")
+            granted
+        } catch (error: RuntimeException) {
+            Log.e("NQV-MediaPlayback", "AUDIO_FOCUS_REQUEST_FAILED", error)
+            false
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(audioFocusListener)
+            }
+        }
+        audioFocusRequest = null
+    }
+
     private fun acquireWakeLock() {
         runCatching {
             wakeLock?.let { if (!it.isHeld) it.acquire() }
@@ -340,15 +488,24 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // A swipe from Recents removes the UI task, not the user's explicit media session.
+        // Keep the foreground media service and its retained WebView alive until Stop or playback end.
+        Log.i("NQV-MediaPlayback", "TASK_REMOVED_KEEP_MEDIA_FGS playing=$isPlaying")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         releaseWakeLock()
+        abandonAudioFocus()
+        publishedPlayingState = false
         mediaSession?.run {
             isActive = false
             release()
         }
         mediaSession = null
         isForeground = false
-        setActiveWebView(null)
+        activeWebView = null
         super.onDestroy()
     }
 
