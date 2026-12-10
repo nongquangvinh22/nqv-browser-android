@@ -74,6 +74,7 @@ open class MainActivity : android.app.Activity() {
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
+    private var mediaPlaybackSeen = false
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
@@ -277,7 +278,7 @@ open class MainActivity : android.app.Activity() {
         })
         chromeViews += addressCard
 
-        // Top browser controls stay together above the web page; there is no topToolbar navigation bar.
+        // Top browser controls stay together above the web page; there is no bottom navigation bar.
         val topToolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -687,6 +688,7 @@ open class MainActivity : android.app.Activity() {
                                 mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
                             )
                             mediaPlaybackTab = tab
+                            mediaPlaybackSeen = true
                             mediaServiceActive = started
                             android.util.Log.i(
                                 "NQV-MediaPlayback",
@@ -2019,8 +2021,8 @@ open class MainActivity : android.app.Activity() {
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
-        val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
-        action(R.drawable.ic_menu_desktop, desktopLabel, "Yêu cầu trang web cho máy tính") { toggleDesktopSite() }
+        action(R.drawable.ic_menu_desktop, "Trang web máy tính", "Trang web máy tính") { toggleDesktopSite() }
+        action(R.drawable.ic_menu_info, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
         action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
 
         divider("NQV BROWSER"); section("NQV BROWSER")
@@ -2047,6 +2049,7 @@ open class MainActivity : android.app.Activity() {
         activeTab?.let(::captureTabThumbnail)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = glassBackground(26f, true)
             setPadding(dp(14), dp(8), dp(14), dp(8))
         }
         val search = EditText(this).apply {
@@ -2373,7 +2376,7 @@ open class MainActivity : android.app.Activity() {
     private fun showDownloads() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 16)
+            background = glassBackground(24f, true)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val scroll = ScrollView(this)
@@ -2406,7 +2409,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = roundedBackground(Color.WHITE, dividerColor, 14)
+                    background = glassBackground(20f, false)
                     setPadding(dp(12), dp(11), dp(12), dp(11))
                 }
                 card.addView(ImageView(this).apply {
@@ -2455,13 +2458,13 @@ open class MainActivity : android.app.Activity() {
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 18)
+            background = glassBackground(28f, true)
             setPadding(dp(14), dp(14), dp(14), dp(12))
         }
         fun addSwitchCard(toggle: Switch, height: Int) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-                background = roundedBackground(Color.WHITE, dividerColor, 14)
+                background = glassBackground(22f, false)
                 setPadding(dp(14), dp(5), dp(14), dp(5))
                 addView(toggle, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
             }
@@ -2512,10 +2515,15 @@ open class MainActivity : android.app.Activity() {
                 tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = !checked }
                 if (!checked) {
                     mediaServiceActive = false
+                    mediaPlaybackSeen = false
                     MediaPlaybackService.stop(this@MainActivity)
                     showToast("Đã tắt phát nền.")
                 } else {
-                    showToast("Đã bật Phát nền. Mở nhạc/video rồi có thể chuyển ứng dụng.")
+                    activeTab?.let { tab ->
+                        MediaPlaybackService.setActiveWebView(tab.webView)
+                        mediaServiceActive = MediaPlaybackService.arm(this@MainActivity, tab.title, tab.url)
+                    }
+                    showToast("Đã bật Phát nền. Dịch vụ media được khởi chạy trước khi chuyển ứng dụng.")
                     activeTab?.let { startMediaMonitor(it) }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                         checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
@@ -2531,6 +2539,18 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(backgroundSwitch, 68)
 
+        val desktopSwitch = Switch(this).apply {
+            text = "Luôn yêu cầu trang web máy tính"
+            setTextColor(textPrimary)
+            textSize = 14f
+            minHeight = dp(52)
+            isChecked = prefs.getBoolean("desktop_site", false)
+            setOnCheckedChangeListener { _, checked ->
+                setDesktopSiteEnabled(checked)
+            }
+        }
+        addSwitchCard(desktopSwitch, 60)
+
         val youtubeSkipSwitch = Switch(this).apply {
             text = "Tự bỏ qua quảng cáo video YouTube"
             setTextColor(textPrimary)
@@ -2544,6 +2564,11 @@ open class MainActivity : android.app.Activity() {
             }
         }
         addSwitchCard(youtubeSkipSwitch, 60)
+
+        panel.addView(actionText("Cửa hàng tiện ích · Userscript tích hợp", false).apply {
+            setOnClickListener { showExtensionStore() }
+            contentDescription = "Mở Cửa hàng tiện ích"
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
 
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
@@ -2560,7 +2585,7 @@ open class MainActivity : android.app.Activity() {
             textSize = 12.5f
             setTextColor(textSecondary)
             setLineSpacing(dp(2).toFloat(), 1.0f)
-            background = roundedBackground(Color.WHITE, dividerColor, 14)
+            background = glassBackground(22f, false)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         panel.addView(filterInfo)
@@ -2591,6 +2616,7 @@ open class MainActivity : android.app.Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            background = glassBackground(26f, true)
             setPadding(dp(20), dp(8), dp(20), dp(8))
         }
         panel.addView(ImageView(this).apply {
@@ -3089,23 +3115,30 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun toggleDesktopSite() {
-        val tab = activeTab ?: return
-        val enabled = !prefs.getBoolean("desktop_site", false)
+        setDesktopSiteEnabled(!prefs.getBoolean("desktop_site", false))
+    }
+
+    private fun setDesktopSiteEnabled(enabled: Boolean) {
+        val tab = activeTab
         prefs.edit().putBoolean("desktop_site", enabled).apply()
-        val current = Uri.parse(tab.url)
-        val isYoutube = current.host.orEmpty().let { it == "youtube.com" || it.endsWith(".youtube.com") }
-        val target = if (enabled && isYoutube) {
-            current.buildUpon().appendQueryParameter("app", "desktop").build().toString()
-        } else if (!enabled && current.getQueryParameter("app").equals("desktop", true)) {
-            val builder = current.buildUpon().clearQuery()
-            current.queryParameterNames.filterNot { it == "app" }.forEach { key ->
-                current.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
-            }
-            builder.build().toString()
-        } else tab.url
-        applyDesktopSiteForUrl(tab.webView, target)
-        tab.webView.loadUrl(target)
-        showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
+        if (tab != null) {
+            val current = Uri.parse(tab.url)
+            val host = current.host.orEmpty().lowercase(Locale.ROOT)
+            val isYoutube = host == "youtube.com" || host.endsWith(".youtube.com")
+            val target = if (enabled && isYoutube && !current.getQueryParameter("app").equals("desktop", true)) {
+                current.buildUpon().appendQueryParameter("app", "desktop").build().toString()
+            } else if (!enabled && current.getQueryParameter("app").equals("desktop", true)) {
+                val builder = current.buildUpon().clearQuery()
+                current.queryParameterNames.filterNot { it == "app" }.forEach { key ->
+                    current.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
+                }
+                builder.build().toString()
+            } else tab.url
+            applyDesktopSiteForUrl(tab.webView, target)
+            if (target.isNotBlank()) tab.webView.loadUrl(target)
+        }
+        showToast(if (enabled) "Đã bật yêu cầu trang web máy tính." else "Đã chuyển về giao diện di động.")
+        android.util.Log.i("NQV-DesktopSite", "DESKTOP_SITE_ENABLED enabled=$enabled")
     }
 
     private fun pinCurrentPage() {
@@ -3148,6 +3181,7 @@ open class MainActivity : android.app.Activity() {
         val records = synchronized(tab) { tab.blockedRequests.toList().asReversed() }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         val scroll = ScrollView(this)
@@ -3246,7 +3280,7 @@ open class MainActivity : android.app.Activity() {
                 fun inspect(index: Int) {
                     if (isFinishing || isDestroyed) return
                     if (index >= candidates.size) {
-                        if (mediaPlaybackTab == null && mediaServiceActive && MediaPlaybackService.isPlaying()) {
+                        if (mediaPlaybackTab == null && mediaPlaybackSeen && mediaServiceActive && MediaPlaybackService.isPlaying()) {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
@@ -3266,6 +3300,7 @@ open class MainActivity : android.app.Activity() {
                         if (result == "true") {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
+                            mediaPlaybackSeen = true
                             mediaNoPlaybackChecks = 0
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner || !MediaPlaybackService.isPlaying()) {
@@ -3351,10 +3386,27 @@ open class MainActivity : android.app.Activity() {
 
     override fun onDestroy() {
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
-        if (mediaServiceActive) MediaPlaybackService.stop(this)
+        val retainedMediaWebView = if (
+            !privateMode &&
+            prefs.getBoolean("background_playback_enabled", false) &&
+            mediaServiceActive &&
+            mediaPlaybackTab != null &&
+            MediaPlaybackService.isPlaying()
+        ) mediaPlaybackTab?.webView else null
+        if (retainedMediaWebView == null && mediaServiceActive) {
+            MediaPlaybackService.stop(this)
+            mediaServiceActive = false
+        }
         flushCookiesAsync()
         activeTab = null
-        mediaPlaybackTab = null
+        if (retainedMediaWebView == null) {
+            mediaPlaybackTab = null
+            mediaPlaybackSeen = false
+        } else {
+            // The foreground media service owns this WebView until playback is explicitly stopped.
+            MediaPlaybackService.setActiveWebView(retainedMediaWebView)
+            android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_DESTROY_RETAINING_MEDIA_WEBVIEW")
+        }
         if (privateMode) {
             tabs.forEach { tab ->
                 runCatching {
@@ -3382,10 +3434,14 @@ open class MainActivity : android.app.Activity() {
             }, 1200)
         } else {
             tabs.forEach { tab ->
-                runCatching {
-                    tab.webView.stopLoading()
-                    tab.webView.removeAllViews()
-                    tab.webView.destroy()
+                if (tab.webView === retainedMediaWebView) {
+                    (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                } else {
+                    runCatching {
+                        tab.webView.stopLoading()
+                        tab.webView.removeAllViews()
+                        tab.webView.destroy()
+                    }
                 }
             }
         }
