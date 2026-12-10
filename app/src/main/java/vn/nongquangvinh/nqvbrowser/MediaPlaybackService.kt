@@ -286,6 +286,10 @@ class MediaPlaybackService : Service() {
                 .build()
         )
         updateMediaMetadata()
+        Log.i(
+            "NQV-MediaPlayback",
+            "MEDIA_SESSION_STATE_PUBLISHED state=$state playing=$isPlaying active=${mediaSession?.isActive} title=$mediaTitle"
+        )
     }
 
     private fun updateMediaMetadata() {
