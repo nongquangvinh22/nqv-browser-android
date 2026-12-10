@@ -489,7 +489,7 @@ def open_tabs_grid():
     adb("shell", "input", "tap", "740", "2165")
     time.sleep(1.3)
 
-def locate_visible(needle, allow_explicit_hidden=False):
+def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
     # only accept a control whose own node is visible-to-user and fully inside
     # the display. For the CSS-fixed mini-player only, an explicit false flag
@@ -497,10 +497,14 @@ def locate_visible(needle, allow_explicit_hidden=False):
     # a fresh screenshot plus the JS ACTIVE marker are captured before lookup.
     root = ui_tree()
     size_text = adb("shell", "wm", "size")
-    size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-    if not size_match:
+    # Android may report both an override and physical panel size. UIAutomator
+    # uses physical screen coordinates, so use the largest reported dimensions
+    # instead of treating controls below a smaller override as off-screen.
+    size_matches = re.findall(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
+    if not size_matches:
         raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
-    screen_width, screen_height = map(int, size_match.groups())
+    screen_width = max(int(width) for width, _ in size_matches)
+    screen_height = max(int(height) for _, height in size_matches)
     candidates = []
     for node in root.iter("node"):
         parts = [
@@ -508,7 +512,11 @@ def locate_visible(needle, allow_explicit_hidden=False):
             node.attrib.get("text", "").strip(),
         ]
         haystack = " ".join(part for part in parts if part)
-        if needle.casefold() not in haystack.casefold():
+        exact_match = any(part.casefold() == needle.casefold() for part in parts)
+        if exact_only:
+            if not exact_match:
+                continue
+        elif needle.casefold() not in haystack.casefold():
             continue
         # Some Android WebView accessibility providers omit this optional
         # attribute entirely. In that case the element's non-zero on-screen
@@ -533,12 +541,12 @@ def locate_visible(needle, allow_explicit_hidden=False):
     return ((x1 + x2) // 2, (y1 + y2) // 2), ui_text(root), ET.tostring(root, encoding="unicode")
 
 
-def scroll_until_visible(needle, max_swipes=10):
+def scroll_until_visible(needle, max_swipes=10, exact_only=False):
     # Do not confuse an off-screen WebView DOM node with a visible tap target.
     # Swipe down the document one measured step at a time and re-check the
     # node's visible-to-user flag and physical bounds after every gesture.
     for attempt in range(max_swipes + 1):
-        point, visible_text, xml_text = locate_visible(needle)
+        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
         if point is not None:
             (out / "scroll-target-visible.txt").write_text(
                 f"{needle} visible at {point} after {attempt} swipe(s)\n" + visible_text,
@@ -750,6 +758,19 @@ dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
 
+# The actual new project logo must be exposed both by the native app chrome
+# and by the HTML start page image, not merely by the app label.
+start_page_tree = ui_tree()
+start_page_text = " ".join(
+    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    for node in start_page_tree.iter("node")
+)
+if "Logo NQV Browser" not in start_page_text:
+    raise AssertionError("New NQV logo is missing from the native browser header")
+if "Logo NQV Browser trang chủ" not in start_page_text:
+    raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
+(out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
+
 # Check the precise browser chrome requested: shield/counter, omnibox,
 # and all five bottom controls must be exposed to Android accessibility.
 tree = ui_tree()
@@ -906,6 +927,7 @@ capture("03-tab-switched.png")
 
 # Enable the app's background media feature from Settings.
 tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
 if "adblock-rust" not in settings_text.lower():
@@ -1436,6 +1458,7 @@ capture("06-youtube-page.png")
 # (12) Wait for the native engine to cache all required online filter sources.
 # Inspect app-private cache files rather than reading a stale Settings TextView.
 tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
 for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
@@ -1516,6 +1539,7 @@ if len(cached_filters) < 4:
 
 # Re-open Settings after sync so its displayed counts/last-update time are current.
 tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 engine_text = ui_text()
 list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
@@ -2142,20 +2166,128 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
 
-# (17) Full menu content and the six 1.3.1 acceptance areas.
+# (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
-menu_root = ui_tree()
-menu_text = ui_text(menu_root)
-menu_items = ("Tab mới", "Mở cửa sổ ẩn danh", "Lịch sử duyệt web", "Dấu trang",
-              "Tải xuống", "Chia sẻ trang", "Tìm trong trang",
-              "Yêu cầu trang web cho máy tính", "Thêm vào màn hình chính", "Cài đặt")
-missing_menu = [item for item in menu_items if item.casefold() not in menu_text.casefold()]
-if missing_menu:
-    raise AssertionError("Menu missing expected actions: " + repr(missing_menu))
+initial_menu_root = ui_tree()
+quick_action_nodes = [
+    node for node in initial_menu_root.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
+]
+quick_action_labels = {
+    node.attrib.get("content-desc", "").replace("Menu nhanh: ", "")
+    for node in quick_action_nodes
+}
+required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
+if quick_action_labels != required_quick_actions:
+    raise AssertionError(
+        "Chrome-style menu quick action row is incomplete: " + repr(sorted(quick_action_labels))
+    )
 capture("24-full-menu.png")
-(out / "24-full-menu-actions.txt").write_text(menu_text, encoding="utf-8")
-adb("shell", "input", "keyevent", "4")
-time.sleep(0.5)
+
+# The menu is a real ScrollView, so UIAutomator only reports visible rows at
+# each scroll position. Walk the menu in order, checking exact row labels and
+# accumulating icon/divider descriptions from each viewport.
+menu_items_in_order = (
+    "Tab mới",
+    "Mở cửa sổ ẩn danh",
+    "Lịch sử duyệt web",
+    "Dấu trang",
+    "Tải xuống",
+    "Lưu hoặc bỏ dấu trang",
+    "Chia sẻ trang",
+    "Tìm trong trang",
+    "Yêu cầu trang web cho máy tính",
+    "Thêm vào màn hình chính",
+    "Cài đặt",
+    "Giới thiệu",
+    "Tắt chặn quảng cáo",
+    "Cập nhật danh sách chặn",
+)
+menu_text_parts = []
+menu_xml_parts = []
+menu_icon_descriptions = set()
+menu_divider_descriptions = set()
+for menu_item in menu_items_in_order:
+    scroll_until_visible(menu_item, exact_only=True)
+    viewport_root = ui_tree()
+    viewport_text = ui_text(viewport_root)
+    if menu_item.casefold() not in viewport_text.casefold():
+        raise AssertionError("Menu item did not become visible after exact scroll: " + menu_item)
+    menu_text_parts.append(viewport_text)
+    menu_xml_parts.append(ET.tostring(viewport_root, encoding="unicode"))
+    menu_icon_descriptions.update(
+        node.attrib.get("content-desc", "")
+        for node in viewport_root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Biểu tượng menu:")
+    )
+    menu_divider_descriptions.update(
+        node.attrib.get("content-desc", "")
+        for node in viewport_root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Đường phân cách nhóm menu:")
+    )
+menu_text_all = "\n--- viewport ---\n".join(menu_text_parts)
+missing_menu = [item for item in menu_items_in_order if item.casefold() not in menu_text_all.casefold()]
+if missing_menu:
+    raise AssertionError("Menu missing expected items after scrolling: " + repr(missing_menu))
+if len(menu_icon_descriptions) < 17 or len(menu_divider_descriptions) != 3:
+    raise AssertionError(
+        "Chrome-style menu is missing icons or group separators: "
+        f"icons={len(menu_icon_descriptions)} dividers={sorted(menu_divider_descriptions)}"
+    )
+(out / "24-full-menu-actions.txt").write_text(menu_text_all, encoding="utf-8")
+(out / "24-menu-hierarchy.txt").write_text(
+    "Quick actions=" + repr(sorted(quick_action_labels)) +
+    "\nDistinct menu icon descriptions=" + repr(sorted(menu_icon_descriptions)) +
+    "\nDistinct group separators=" + repr(sorted(menu_divider_descriptions)) +
+    "\n\n" + "\n--- viewport XML ---\n".join(menu_xml_parts),
+    encoding="utf-8"
+)
+capture("24-full-menu-bottom.png")
+
+# The scroll loop above ended at the bottom of the open sheet, where the
+# Settings row is already exposed in the verified viewport. Select it directly
+# instead of closing/reopening the sheet and resetting its scroll position.
+tap("Cài đặt")
+time.sleep(0.8)
+settings_root = ui_tree()
+settings_text = ui_text(settings_root)
+for label in (
+    "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
+    "Chặn quảng cáo và theo dõi",
+    "Phát nền",
+    "Tự bỏ qua quảng cáo video YouTube",
+):
+    if label.casefold() not in settings_text.casefold():
+        raise AssertionError("High-contrast Settings top section is missing: " + label)
+capture("29-settings-high-contrast.png")
+(out / "29-settings-ui.txt").write_text(
+    "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
+    settings_text,
+    encoding="utf-8"
+)
+
+# Scroll the Settings panel to the engine/licenses, then the version/copyright
+# footer. These checks use the visible TextView, not an off-screen aggregate.
+scroll_until_visible("Brave adblock-rust")
+engine_settings_text = ui_text()
+for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+    if label.casefold() not in engine_settings_text.casefold():
+        raise AssertionError("Settings engine/license details are not visible: " + label)
+capture("30-settings-engine-details.png")
+
+scroll_until_visible("Phiên bản 1.3.2")
+footer_settings_text = ui_text()
+for label in ("Phiên bản 1.3.2", "© Nông Quang Vinh"):
+    if label.casefold() not in footer_settings_text.casefold():
+        raise AssertionError("Settings footer is not visible: " + label)
+capture("31-settings-version-copyright.png")
+(out / "29-settings-ui.txt").write_text(
+    "Material Light; primary #202124; secondary #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
+    "TOP:\n" + settings_text + "\n\nENGINE:\n" + engine_settings_text +
+    "\n\nFOOTER:\n" + footer_settings_text,
+    encoding="utf-8"
+)
+tap("Xong")
 
 # (18) Scan shipped app source/resources/debug fixture for competing browser branding.
 import re as _re
@@ -2268,19 +2400,22 @@ capture("27-browser-chrome-restored.png")
 
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
+scroll_until_visible("Giới thiệu", exact_only=True)
 tap("Giới thiệu")
 root = ui_tree()
 visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 1.3.1" not in visible_text:
-    raise AssertionError("About dialog did not expose version 1.3.1")
+if "Phiên bản 1.3.2" not in visible_text:
+    raise AssertionError("About dialog did not expose version 1.3.2")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
+if "Logo NQV Browser trong Giới thiệu" not in visible_text:
+    raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 1.3.1 emulator evidence index
+    """NQV Browser 1.3.2 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2288,17 +2423,18 @@ capture("07-about-version.png")
 05 Bookmarks: 12-bookmarks.png, 18-private-bookmarks.png, 19-private-bookmark-visible-in-normal-profile.png
 06 Cookie isolation/persistence: 08-cookie-first-load.png, 09-cookie-persisted.png, 17-private-cookie-isolated.png, 18-normal-profile-prefs.txt
 07 Downloads: 13-download-manager.png, 13-download-directory.txt
-08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png
+08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png, 07-about-version.png
 09 Fullscreen chrome: 14-fullscreen-hidden.png, 15-fullscreen-restored.png
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png
+13 Version: 07-about-version.png (1.3.2)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
-18 Full menu: 24-full-menu.png, 24-full-menu-actions.txt
+18 Chrome-style menu: 24-full-menu.png, 24-full-menu-bottom.png, 24-full-menu-actions.txt, 24-menu-hierarchy.txt
+21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.

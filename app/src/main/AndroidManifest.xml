@@ -10,7 +10,8 @@
     <application
         android:name=".NQVBApplication"
         android:allowBackup="false"
-        android:icon="@drawable/ic_nqv_browser"
+        android:icon="@mipmap/ic_nqv_browser"
+        android:roundIcon="@mipmap/ic_nqv_browser"
         android:label="NQV Browser"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
