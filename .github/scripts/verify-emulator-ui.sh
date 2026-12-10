@@ -1007,6 +1007,12 @@ media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-Media
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
 )
+if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
+    capture("04-media-playing-event-missing.png")
+    raise AssertionError(
+        "The real HTMLMediaElement playing event did not promote MediaPlaybackService before HOME. Diagnostics: " +
+        media_log[-4000:]
+    )
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
