@@ -1086,6 +1086,9 @@ if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
         "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
+if "AUDIO_FOCUS_REQUEST result=1 granted=true" not in media_log:
+    capture("04-audio-focus-not-granted.png")
+    raise AssertionError("MediaPlaybackService did not obtain Android audio focus after becoming foreground: " + media_log[-4000:])
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
@@ -1137,6 +1140,19 @@ if not re.search(r"MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=tru
         "Session dump:\n" + session_evidence[-5000:] +
         "\nService log:\n" + screen_off_media_log[-5000:]
     )
+if "AUDIO_FOCUS_REQUEST result=1 granted=true" not in screen_off_media_log:
+    raise AssertionError("Audio focus was not granted by the time the screen-off test ran: " + screen_off_media_log[-5000:])
+(out / "42-background-audio-focus.txt").write_text(
+    "Audio focus granted before background and remained reported during screen-off.\\n\\n" +
+    screen_off_media_log + "\\n\\n" + screen_off_audio,
+    encoding="utf-8"
+)
+(out / "43-background-task-lifecycle.txt").write_text(
+    "Home transition: foreground MediaPlaybackService remained listed.\\n" +
+    "Activity task dismissal and process-kill semantics must be tested on device; force-stop is intentionally not expected to preserve playback.\\n" +
+    screen_off_services + "\\n" + screen_off_media_log,
+    encoding="utf-8"
+)
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
