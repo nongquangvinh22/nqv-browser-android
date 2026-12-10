@@ -1785,6 +1785,16 @@ gpu_renderer_info = {
 (out / "21-scroll-frame-stats.txt").write_text(frame_stats, encoding="utf-8")
 if "Total frames rendered" not in frame_stats:
     raise AssertionError("Android gfxinfo did not report frame statistics for scroll test")
+frame_metrics_log = adb("logcat", "-d", "-s", "NQV-FrameMetrics:I", check=False)
+(out / "21-frame-metrics.txt").write_text(
+    "Emulator frame timing sample; this is not a Vivo device measurement.\n" + frame_metrics_log,
+    encoding="utf-8"
+)
+if "FRAME_SAMPLE" not in frame_metrics_log and "FRAME_SUMMARY" not in frame_metrics_log:
+    raise AssertionError(
+        "Activity FrameMetrics did not publish any measured scroll samples. " +
+        frame_metrics_log[-3000:]
+    )
 capture("21-scroll-smoothness-after.png")
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
@@ -2637,6 +2647,25 @@ capture("31-settings-version-copyright.png")
     encoding="utf-8"
 )
 tap("Xong")
+
+# The desktop-site action must also work from the browser menu, independently
+# of the Settings preference tested above.
+tap("Menu")
+tap("Trang web máy tính")
+time.sleep(1)
+desktop_menu_on_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=true" not in desktop_menu_on_log or "DESKTOP_UA_APPLIED enabled=true" not in desktop_menu_on_log:
+    raise AssertionError("Menu desktop-site action did not enable desktop mode: " + desktop_menu_on_log[-3000:])
+tap("Menu")
+tap("Trang web máy tính")
+time.sleep(1)
+desktop_menu_off_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=false" not in desktop_menu_off_log or "DESKTOP_UA_APPLIED enabled=false" not in desktop_menu_off_log:
+    raise AssertionError("Menu desktop-site action did not disable desktop mode: " + desktop_menu_off_log[-3000:])
+(out / "30-desktop-site-menu.txt").write_text(
+    "MENU_ON:\\n" + desktop_menu_on_log + "\\nMENU_OFF:\\n" + desktop_menu_off_log,
+    encoding="utf-8"
+)
 
 # (18) Scan shipped app source/resources/debug fixture for competing browser branding.
 import re as _re
