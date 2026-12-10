@@ -1842,12 +1842,21 @@ open class MainActivity : android.app.Activity() {
         val quick = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(7))
         }
+        // Dismiss the sheet before presenting another dialog or navigating. Opening
+        // Settings synchronously from the same click could race WindowManager's
+        // removal of the menu window on slower Android/OriginOS builds.
+        fun dismissThenRun(action: () -> Unit) {
+            dialog.dismiss()
+            uiHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) action()
+            }, 180L)
+        }
         fun quickAction(icon: Int, label: String, action: () -> Unit) {
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
                 isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
                 setBackgroundResource(android.R.drawable.list_selector_background)
-                setOnClickListener { dialog.dismiss(); action() }
+                setOnClickListener { dismissThenRun(action) }
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
@@ -1902,7 +1911,7 @@ open class MainActivity : android.app.Activity() {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(52); setPadding(dp(14), 0, dp(12), 0); isClickable = true; isFocusable = true
                 contentDescription = desc; setBackgroundResource(android.R.drawable.list_selector_background)
-                setOnClickListener { dialog.dismiss(); run() }
+                setOnClickListener { dismissThenRun(run) }
             }
             row.addView(ImageView(this).apply {
                 setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)

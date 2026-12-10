@@ -2247,18 +2247,42 @@ capture("24-full-menu-bottom.png")
 # The scroll loop above ended at the bottom of the open sheet, where the
 # Settings row is already exposed in the verified viewport. Select it directly
 # instead of closing/reopening the sheet and resetting its scroll position.
+# Opening a second native dialog follows the menu's dismissal animation, so wait
+# for Settings content to appear in the accessibility hierarchy. If the sheet
+# is still present, retry the Settings row once rather than mistaking the menu
+# hierarchy for the new dialog.
 tap("Cài đặt")
-time.sleep(0.8)
-settings_root = ui_tree()
-settings_text = ui_text(settings_root)
-for label in (
+required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
     "Tự bỏ qua quảng cáo video YouTube",
-):
-    if label.casefold() not in settings_text.casefold():
-        raise AssertionError("High-contrast Settings top section is missing: " + label)
+)
+settings_root = None
+settings_text = ""
+missing_settings_labels = list(required_settings_labels)
+for attempt in range(4):
+    time.sleep(0.65 if attempt == 0 else 0.45)
+    settings_root = ui_tree()
+    settings_text = ui_text(settings_root)
+    missing_settings_labels = [
+        label for label in required_settings_labels
+        if label.casefold() not in settings_text.casefold()
+    ]
+    if not missing_settings_labels:
+        break
+    menu_still_open = "Danh sách thao tác trong menu".casefold() in settings_text.casefold()
+    if menu_still_open and attempt == 0:
+        tap("Cài đặt")
+if missing_settings_labels:
+    settings_xml = ET.tostring(settings_root, encoding="unicode") if settings_root is not None else ""
+    capture("29-settings-open-failed.png")
+    (out / "29-settings-open-failed-ui.txt").write_text(settings_text, encoding="utf-8")
+    (out / "29-settings-open-failed-ui.xml").write_text(settings_xml, encoding="utf-8")
+    raise AssertionError(
+        "High-contrast Settings did not appear after the menu was dismissed; "
+        "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
+    )
 capture("29-settings-high-contrast.png")
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
