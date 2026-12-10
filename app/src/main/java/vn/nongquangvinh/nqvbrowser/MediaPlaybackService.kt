@@ -95,7 +95,6 @@ class MediaPlaybackService : Service() {
     private var isPlaying = true
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
     override fun onCreate() {
         super.onCreate()
         Log.i("NQV-MediaPlayback", "MediaPlaybackService onCreate")
