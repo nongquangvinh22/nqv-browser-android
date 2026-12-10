@@ -1119,6 +1119,8 @@ if "MediaPlaybackService" not in services:
 notification_dump = adb("shell", "dumpsys", "notification", "--noredact", check=False)
 if "Đang phát nền" not in notification_dump and "Acceptance Fixture" not in notification_dump:
     raise AssertionError("Background playback notification was not published")
+if "Tạm dừng" not in notification_dump or "Dừng" not in notification_dump:
+    raise AssertionError("Background playback notification does not expose both Pause and Stop transport actions: " + notification_dump[-4000:])
 adb("shell", "cmd", "statusbar", "expand-notifications", check=False)
 time.sleep(2)
 capture("05-background-notification.png")
