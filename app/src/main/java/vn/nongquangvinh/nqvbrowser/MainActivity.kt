@@ -83,7 +83,7 @@ open class MainActivity : android.app.Activity() {
         if (durationMs > 16.67) frameOver16Ms += 1
         if (durationMs > 33.33) frameOver33Ms += 1
         frameMaxDurationMs = maxOf(frameMaxDurationMs, durationMs)
-        if (measuredFrameCount % 120 == 0) {
+        if (measuredFrameCount % 60 == 0) {
             android.util.Log.i(
                 "NQV-FrameMetrics",
                 "FRAME_SAMPLE frames=$measuredFrameCount over16ms=$frameOver16Ms over33ms=$frameOver33Ms maxMs=$frameMaxDurationMs"
