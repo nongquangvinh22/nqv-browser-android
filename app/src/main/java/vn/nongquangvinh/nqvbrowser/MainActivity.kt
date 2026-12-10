@@ -516,7 +516,7 @@ open class MainActivity : android.app.Activity() {
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             // Notification controls may resume media after the user initially started it.
-            mediaPlaybackRequiresUserGesture = false
+            mediaPlaybackRequiresUserGesture = !prefs.getBoolean("background_playback_enabled", false)
             allowFileAccess = false
             allowContentAccess = false
             loadsImagesAutomatically = true
@@ -2481,6 +2481,9 @@ open class MainActivity : android.app.Activity() {
             isChecked = prefs.getBoolean("background_playback_enabled", false)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("background_playback_enabled", checked).apply()
+                // Keep autoplay gesture-gated by default; relax it only while the user
+                // explicitly enables background media so notification Play can resume.
+                tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = !checked }
                 if (!checked) {
                     mediaServiceActive = false
                     MediaPlaybackService.stop(this@MainActivity)
