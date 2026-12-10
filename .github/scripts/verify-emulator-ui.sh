@@ -906,6 +906,7 @@ capture("03-tab-switched.png")
 
 # Enable the app's background media feature from Settings.
 tap("Menu")
+scroll_until_visible("Cài đặt")
 tap("Cài đặt")
 settings_text = ui_text()
 if "adblock-rust" not in settings_text.lower():
@@ -1436,6 +1437,7 @@ capture("06-youtube-page.png")
 # (12) Wait for the native engine to cache all required online filter sources.
 # Inspect app-private cache files rather than reading a stale Settings TextView.
 tap("Menu")
+scroll_until_visible("Cài đặt")
 tap("Cài đặt")
 settings_text = ui_text()
 for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
@@ -1516,6 +1518,7 @@ if len(cached_filters) < 4:
 
 # Re-open Settings after sync so its displayed counts/last-update time are current.
 tap("Menu")
+scroll_until_visible("Cài đặt")
 tap("Cài đặt")
 engine_text = ui_text()
 list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
@@ -2142,20 +2145,77 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
 
-# (17) Full menu content and the six 1.3.1 acceptance areas.
+# (17) Chrome-style menu, high-contrast settings, and 1.3.2 UI acceptance.
 tap("Menu")
 menu_root = ui_tree()
 menu_text = ui_text(menu_root)
-menu_items = ("Tab mới", "Mở cửa sổ ẩn danh", "Lịch sử duyệt web", "Dấu trang",
-              "Tải xuống", "Chia sẻ trang", "Tìm trong trang",
-              "Yêu cầu trang web cho máy tính", "Thêm vào màn hình chính", "Cài đặt")
+menu_items = (
+    "Tab mới", "Mở cửa sổ ẩn danh", "Lịch sử duyệt web", "Dấu trang",
+    "Tải xuống", "Chia sẻ trang", "Tìm trong trang",
+    "Yêu cầu trang web cho máy tính", "Thêm vào màn hình chính",
+    "Cài đặt", "Giới thiệu", "Tắt chặn quảng cáo", "Cập nhật danh sách chặn",
+    "Quay lại", "Tiến tới", "Làm mới"
+)
 missing_menu = [item for item in menu_items if item.casefold() not in menu_text.casefold()]
 if missing_menu:
-    raise AssertionError("Menu missing expected actions: " + repr(missing_menu))
+    raise AssertionError("Chrome-style menu missing expected actions: " + repr(missing_menu))
+menu_icon_nodes = [
+    node for node in menu_root.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Biểu tượng menu:")
+]
+menu_divider_nodes = [
+    node for node in menu_root.iter("node")
+    if node.attrib.get("content-desc", "") == "Đường phân cách nhóm menu"
+]
+quick_action_nodes = [
+    node for node in menu_root.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
+]
+if len(menu_icon_nodes) < 18 or len(menu_divider_nodes) < 3 or len(quick_action_nodes) != 5:
+    raise AssertionError(
+        "Chrome-style menu visual structure incomplete: "
+        f"icons={len(menu_icon_nodes)} dividers={len(menu_divider_nodes)} "
+        f"quickActions={len(quick_action_nodes)}"
+    )
 capture("24-full-menu.png")
 (out / "24-full-menu-actions.txt").write_text(menu_text, encoding="utf-8")
-adb("shell", "input", "keyevent", "4")
-time.sleep(0.5)
+(out / "24-menu-hierarchy.txt").write_text(
+    f"Quick actions={len(quick_action_nodes)}; icon descriptions={len(menu_icon_nodes)}; "
+    f"section dividers={len(menu_divider_nodes)}\n" +
+    ET.tostring(menu_root, encoding="unicode"),
+    encoding="utf-8"
+)
+scroll_until_visible("Cài đặt")
+capture("24-full-menu-bottom.png")
+tap("Cài đặt")
+time.sleep(0.8)
+settings_root = ui_tree()
+settings_text = ui_text(settings_root)
+for label in (
+    "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
+    "Chặn quảng cáo và theo dõi",
+    "Phát nền",
+    "Tự bỏ qua quảng cáo video YouTube",
+    "adblock-rust",
+    "MPL-2.0",
+    "GPL-3.0",
+    "Phiên bản 1.3.2",
+    "© Nông Quang Vinh"
+):
+    if label.casefold() not in settings_text.casefold():
+        raise AssertionError("High-contrast Settings is missing: " + label)
+capture("29-settings-high-contrast.png")
+(out / "29-settings-ui.txt").write_text(
+    "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
+    settings_text,
+    encoding="utf-8"
+)
+# Capture the filter/license/footer area as a separate screen so it is not
+# accepted merely because off-screen accessibility nodes contain the labels.
+adb("shell", "input", "swipe", "540", "1800", "540", "950", "450")
+time.sleep(0.6)
+capture("30-settings-engine-details.png")
+tap("Xong")
 
 # (18) Scan shipped app source/resources/debug fixture for competing browser branding.
 import re as _re
@@ -2268,19 +2328,20 @@ capture("27-browser-chrome-restored.png")
 
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
+scroll_until_visible("Giới thiệu")
 tap("Giới thiệu")
 root = ui_tree()
 visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 1.3.1" not in visible_text:
-    raise AssertionError("About dialog did not expose version 1.3.1")
+if "Phiên bản 1.3.2" not in visible_text:
+    raise AssertionError("About dialog did not expose version 1.3.2")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 1.3.1 emulator evidence index
+    """NQV Browser 1.3.2 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2293,12 +2354,13 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png
+13 Version: 07-about-version.png (1.3.2)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
-18 Full menu: 24-full-menu.png, 24-full-menu-actions.txt
+18 Chrome-style menu: 24-full-menu.png, 24-full-menu-bottom.png, 24-full-menu-actions.txt, 24-menu-hierarchy.txt
+21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 29-settings-ui.txt
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
