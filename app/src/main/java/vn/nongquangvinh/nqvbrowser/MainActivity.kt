@@ -1867,9 +1867,10 @@ open class MainActivity : android.app.Activity() {
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
-        fun divider() {
+        fun divider(beforeSection: String) {
             content.addView(View(this).apply {
-                setBackgroundColor(dividerColor); contentDescription = "Đường phân cách nhóm menu"
+                setBackgroundColor(dividerColor)
+                contentDescription = "Đường phân cách nhóm menu: $beforeSection"
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             }, LinearLayout.LayoutParams(-1, dp(1)).apply {
                 topMargin = dp(6); bottomMargin = dp(6); marginStart = dp(8); marginEnd = dp(8)
@@ -1912,20 +1913,20 @@ open class MainActivity : android.app.Activity() {
         }
         if (privateMode) action(R.drawable.ic_menu_close, "Đóng phiên ẩn danh", "Đóng phiên ẩn danh") { closePrivateSession() }
 
-        divider(); section("LỊCH SỬ VÀ TỆP")
+        divider("LỊCH SỬ VÀ TỆP"); section("LỊCH SỬ VÀ TỆP")
         action(R.drawable.ic_menu_history, "Lịch sử duyệt web", "Lịch sử duyệt web") { showHistory() }
         action(R.drawable.ic_menu_bookmark, "Dấu trang", "Dấu trang") { showBookmarks() }
         action(R.drawable.ic_menu_download, "Tải xuống", "Tải xuống") { showDownloads() }
         action(R.drawable.ic_menu_bookmark_add, "Lưu hoặc bỏ dấu trang", "Lưu hoặc bỏ dấu trang") { toggleBookmark() }
 
-        divider(); section("CÔNG CỤ TRANG")
+        divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
         val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
         action(R.drawable.ic_menu_desktop, desktopLabel, "Yêu cầu trang web cho máy tính") { toggleDesktopSite() }
         action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
 
-        divider(); section("NQV BROWSER")
+        divider("NQV BROWSER"); section("NQV BROWSER")
         action(R.drawable.ic_menu_settings, "Cài đặt", "Cài đặt") { showSettings() }
         action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
         val adLabel = if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo"

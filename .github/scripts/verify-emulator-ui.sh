@@ -2149,48 +2149,90 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
 
-# (17) Chrome-style menu, high-contrast settings, and 1.3.2 UI acceptance.
+# (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
-menu_root = ui_tree()
-menu_text = ui_text(menu_root)
-menu_items = (
-    "Tab mới", "Mở cửa sổ ẩn danh", "Lịch sử duyệt web", "Dấu trang",
-    "Tải xuống", "Chia sẻ trang", "Tìm trong trang",
-    "Yêu cầu trang web cho máy tính", "Thêm vào màn hình chính",
-    "Cài đặt", "Giới thiệu", "Tắt chặn quảng cáo", "Cập nhật danh sách chặn",
-    "Quay lại", "Tiến tới", "Làm mới"
-)
-missing_menu = [item for item in menu_items if item.casefold() not in menu_text.casefold()]
-if missing_menu:
-    raise AssertionError("Chrome-style menu missing expected actions: " + repr(missing_menu))
-menu_icon_nodes = [
-    node for node in menu_root.iter("node")
-    if node.attrib.get("content-desc", "").startswith("Biểu tượng menu:")
-]
-menu_divider_nodes = [
-    node for node in menu_root.iter("node")
-    if node.attrib.get("content-desc", "") == "Đường phân cách nhóm menu"
-]
+initial_menu_root = ui_tree()
 quick_action_nodes = [
-    node for node in menu_root.iter("node")
+    node for node in initial_menu_root.iter("node")
     if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
 ]
-if len(menu_icon_nodes) < 18 or len(menu_divider_nodes) < 3 or len(quick_action_nodes) != 5:
+quick_action_labels = {
+    node.attrib.get("content-desc", "").replace("Menu nhanh: ", "")
+    for node in quick_action_nodes
+}
+required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
+if quick_action_labels != required_quick_actions:
     raise AssertionError(
-        "Chrome-style menu visual structure incomplete: "
-        f"icons={len(menu_icon_nodes)} dividers={len(menu_divider_nodes)} "
-        f"quickActions={len(quick_action_nodes)}"
+        "Chrome-style menu quick action row is incomplete: " + repr(sorted(quick_action_labels))
     )
 capture("24-full-menu.png")
-(out / "24-full-menu-actions.txt").write_text(menu_text, encoding="utf-8")
+
+# The menu is a real ScrollView, so UIAutomator only reports visible rows at
+# each scroll position. Walk the menu in order, checking exact row labels and
+# accumulating icon/divider descriptions from each viewport.
+menu_items_in_order = (
+    "Tab mới",
+    "Mở cửa sổ ẩn danh",
+    "Lịch sử duyệt web",
+    "Dấu trang",
+    "Tải xuống",
+    "Lưu hoặc bỏ dấu trang",
+    "Chia sẻ trang",
+    "Tìm trong trang",
+    "Yêu cầu trang web cho máy tính",
+    "Thêm vào màn hình chính",
+    "Cài đặt",
+    "Giới thiệu",
+    "Tắt chặn quảng cáo",
+    "Cập nhật danh sách chặn",
+)
+menu_text_parts = []
+menu_xml_parts = []
+menu_icon_descriptions = set()
+menu_divider_descriptions = set()
+for menu_item in menu_items_in_order:
+    scroll_until_visible(menu_item, exact_only=True)
+    viewport_root = ui_tree()
+    viewport_text = ui_text(viewport_root)
+    if menu_item.casefold() not in viewport_text.casefold():
+        raise AssertionError("Menu item did not become visible after exact scroll: " + menu_item)
+    menu_text_parts.append(viewport_text)
+    menu_xml_parts.append(ET.tostring(viewport_root, encoding="unicode"))
+    menu_icon_descriptions.update(
+        node.attrib.get("content-desc", "")
+        for node in viewport_root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Biểu tượng menu:")
+    )
+    menu_divider_descriptions.update(
+        node.attrib.get("content-desc", "")
+        for node in viewport_root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Đường phân cách nhóm menu:")
+    )
+menu_text_all = "\n--- viewport ---\n".join(menu_text_parts)
+missing_menu = [item for item in menu_items_in_order if item.casefold() not in menu_text_all.casefold()]
+if missing_menu:
+    raise AssertionError("Menu missing expected items after scrolling: " + repr(missing_menu))
+if len(menu_icon_descriptions) < 17 or len(menu_divider_descriptions) != 3:
+    raise AssertionError(
+        "Chrome-style menu is missing icons or group separators: "
+        f"icons={len(menu_icon_descriptions)} dividers={sorted(menu_divider_descriptions)}"
+    )
+(out / "24-full-menu-actions.txt").write_text(menu_text_all, encoding="utf-8")
 (out / "24-menu-hierarchy.txt").write_text(
-    f"Quick actions={len(quick_action_nodes)}; icon descriptions={len(menu_icon_nodes)}; "
-    f"section dividers={len(menu_divider_nodes)}\n" +
-    ET.tostring(menu_root, encoding="unicode"),
+    "Quick actions=" + repr(sorted(quick_action_labels)) +
+    "\nDistinct menu icon descriptions=" + repr(sorted(menu_icon_descriptions)) +
+    "\nDistinct group separators=" + repr(sorted(menu_divider_descriptions)) +
+    "\n\n" + "\n--- viewport XML ---\n".join(menu_xml_parts),
     encoding="utf-8"
 )
-scroll_until_visible("Cài đặt", exact_only=True)
 capture("24-full-menu-bottom.png")
+
+# Reopen the menu and navigate to Settings using an exact row match. The
+# container description deliberately does not contain the word 'Cài đặt'.
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.4)
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 time.sleep(0.8)
 settings_root = ui_tree()
@@ -2200,25 +2242,37 @@ for label in (
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
     "Tự bỏ qua quảng cáo video YouTube",
-    "adblock-rust",
-    "MPL-2.0",
-    "GPL-3.0",
-    "Phiên bản 1.3.2",
-    "© Nông Quang Vinh"
 ):
     if label.casefold() not in settings_text.casefold():
-        raise AssertionError("High-contrast Settings is missing: " + label)
+        raise AssertionError("High-contrast Settings top section is missing: " + label)
 capture("29-settings-high-contrast.png")
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
     settings_text,
     encoding="utf-8"
 )
-# Capture the filter/license/footer area as a separate screen so it is not
-# accepted merely because off-screen accessibility nodes contain the labels.
-adb("shell", "input", "swipe", "540", "1800", "540", "950", "450")
-time.sleep(0.6)
+
+# Scroll the Settings panel to the engine/licenses, then the version/copyright
+# footer. These checks use the visible TextView, not an off-screen aggregate.
+scroll_until_visible("Brave adblock-rust")
+engine_settings_text = ui_text()
+for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+    if label.casefold() not in engine_settings_text.casefold():
+        raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
+
+scroll_until_visible("Phiên bản 1.3.2")
+footer_settings_text = ui_text()
+for label in ("Phiên bản 1.3.2", "© Nông Quang Vinh"):
+    if label.casefold() not in footer_settings_text.casefold():
+        raise AssertionError("Settings footer is not visible: " + label)
+capture("31-settings-version-copyright.png")
+(out / "29-settings-ui.txt").write_text(
+    "Material Light; primary #202124; secondary #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
+    "TOP:\n" + settings_text + "\n\nENGINE:\n" + engine_settings_text +
+    "\n\nFOOTER:\n" + footer_settings_text,
+    encoding="utf-8"
+)
 tap("Xong")
 
 # (18) Scan shipped app source/resources/debug fixture for competing browser branding.
@@ -2364,7 +2418,7 @@ capture("07-about-version.png")
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
 18 Chrome-style menu: 24-full-menu.png, 24-full-menu-bottom.png, 24-full-menu-actions.txt, 24-menu-hierarchy.txt
-21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 29-settings-ui.txt
+21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
