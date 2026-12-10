@@ -1897,7 +1897,8 @@ open class MainActivity : android.app.Activity() {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             }, LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(17) })
             row.addView(TextView(this).apply {
-                text = label; textSize = 14.5f; setTextColor(textPrimary); gravity = Gravity.CENTER_VERTICAL
+                text = label; contentDescription = label
+                textSize = 14.5f; setTextColor(textPrimary); gravity = Gravity.CENTER_VERTICAL
                 includeFontPadding = false; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, -1, 1f))
             content.addView(row, LinearLayout.LayoutParams(-1, dp(52)))
