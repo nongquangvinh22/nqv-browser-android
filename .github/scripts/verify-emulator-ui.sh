@@ -804,6 +804,7 @@ for node in control_nodes:
 if not control_centers or max(control_centers) > screen_height * 0.42:
     raise AssertionError("Browser controls were not confined to the upper 42% of the viewport: " + repr(control_centers))
 capture("45-top-toolbar.png")
+(out / "45-top-toolbar-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Measure browser touch targets in density-independent pixels.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
@@ -866,6 +867,7 @@ tap("Tab mới")
 enter_url(FIXTURE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 capture("02-tab-preview-page.png")
+(out / "46-page-viewport.png").write_bytes((out / "02-tab-preview-page.png").read_bytes())
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 open_tabs_grid()
 time.sleep(1)
@@ -987,6 +989,10 @@ desktop_off_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", ch
 if "DESKTOP_UA_APPLIED enabled=false" not in desktop_off_log:
     raise AssertionError("Desktop-site switch did not restore mobile UA: " + desktop_off_log[-3000:])
 capture("47-desktop-site-off.png")
+(out / "49-desktop-site-toggle.txt").write_text(
+    "DESKTOP ON LOG\\n" + desktop_on_log + "\\n\\nDESKTOP OFF LOG\\n" + desktop_off_log,
+    encoding="utf-8"
+)
 
 # Exercise the integrated userscript store and its shipped Reader tool.
 scroll_until_visible("Cửa hàng tiện ích")
@@ -1012,6 +1018,11 @@ if "Bật hoặc tắt chế độ đọc NQV" not in userscript_page_text or "I
     (out / "54-userscript-install-log.txt").write_text(userscript_page_text + "\\n" + userscript_log, encoding="utf-8")
     raise AssertionError("Enabled Reader userscript did not inject into its matching page: " + userscript_log[-2500:])
 capture("52-userscript-reader-tool-injected.png")
+(out / "54-userscript-install-log.txt").write_text(
+    "Userscript DOM visible on matching fixture page.\\n" + userscript_page_text +
+    "\\n\\nNative injection log:\\n" + userscript_log,
+    encoding="utf-8"
+)
 # Disable the floating helper before the remaining media/scroll checks.
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
