@@ -1,19 +1,29 @@
-# NQV Browser 2.0
+# NQV Browser 2.0.1
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **2.0** · versionCode **8** |
+| Phiên bản | **2.0.1** · versionCode **9** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
 | Bản quyền | **© Nông Quang Vinh** |
 
+## Nâng cấp 2.0.1
+
+- **Phát nền:** khi người dùng bật tính năng, foreground service mediaPlayback được khởi chạy khi Activity còn ở foreground; service giữ tham chiếu mạnh tới WebView đang phát, quản lý audio focus, MediaSession, notification Play/Pause/Stop và wake lock chỉ trong lúc phát. Khi Activity bị đóng, WebView phát hiện tại không bị hủy; service giữ session đến khi người dùng dừng hoặc media kết thúc. Service có bộ dò media nền riêng. Điều này khắc phục lỗi vòng đời trong 2.0, nhưng không thể bảo đảm vượt qua mọi cơ chế chấm dứt tiến trình độc quyền của OEM. Vivo X200 Pro/OriginOS vẫn phải được kiểm tra thủ công.
+- **Thanh công cụ trên:** năm nút điều hướng/tab/menu được chuyển lên hàng công cụ ở đầu ứng dụng, ngay dưới thanh địa chỉ. Thanh dưới và footer cố định bị bỏ; khi ẩn thanh trình duyệt, WebView mở rộng vào toàn bộ vùng nội dung.
+- **Desktop site:** có công tắc trong Cài đặt và mục trong menu. User-Agent, wide viewport và yêu cầu layout desktop được đặt trước khi tải lại trang; YouTube có tham số tương thích desktop riêng. Bản thân website vẫn có thể từ chối hoặc không cung cấp desktop layout.
+- **Cửa hàng tiện ích:** Android System WebView không triển khai hệ extension/CRX của Chrome desktop, vì vậy NQV Browser **không cài trực tiếp extension từ Chrome Web Store**. Thay vào đó, app có kho userscript nội bộ, lưu trạng thái cài đặt và thực thi JavaScript/CSS tích hợp trong từng WebView sau khi trang tải. Phiên bản 2.0.1 có các công cụ mẫu: Chế độ đọc gọn, Giao diện đọc ban đêm và Giảm chuyển động. Không thực thi tệp extension nhị phân hoặc mã tùy ý tải từ nguồn không xác thực.
+- **Liquid Glass:** menu, Cài đặt, lưới tab, Lịch sử, Dấu trang, Tải xuống, nhật ký chặn, Giới thiệu và các hộp thoại dùng bề mặt mờ bán trong suốt, viền sáng, góc bo mềm và làm mờ nền trên Android hỗ trợ blur; nền dự phòng vẫn giữ độ tương phản đọc được.
+- **Hiệu năng cuộn:** giảm tần suất thăm dò media trên luồng UI, bật hardware layer cho WebView, bỏ footer/toolbar dưới khỏi vùng nội dung, bổ sung FrameMetrics và thu thập gfxinfo trong acceptance. Chỉ số emulator là dữ liệu CI, không đại diện kết quả trên màn hình Vivo.
+- Giữ nguyên Brave adblock-rust/JNI, toàn bộ bộ lọc và tài nguyên, cookie, ẩn danh, lịch sử, dấu trang, tải xuống, thumbnail tab, mini player, toàn màn hình, logo và **© Nông Quang Vinh**. Không cắt thư viện hoặc bộ lọc để giảm APK.
+
 ## Trải nghiệm trình duyệt
 
-NQV Browser sử dụng giao diện sáng nền trắng-xanh tự nhiên, thanh địa chỉ trắng và khiên xanh **“Đã chặn N QC”**. Thanh điều hướng dưới gồm **Quay lại / Tiến tới / Trang chủ / Tab / Menu**. Logo NQV là vector Android được thiết kế riêng cho ứng dụng.
+NQV Browser sử dụng giao diện sáng nền trắng-xanh tự nhiên, thanh địa chỉ trắng và khiên xanh **“Đã chặn N QC”**. Thanh công cụ gọn nằm ngay dưới thanh địa chỉ ở đầu ứng dụng, gồm **Quay lại / Tiến tới / Trang chủ / Tab / Menu**. Không còn thanh điều hướng cố định dưới màn hình; WebView chiếm phần không gian còn lại. Logo NQV là vector Android được thiết kế riêng cho ứng dụng.
 
 Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại khi cuộn lên hoặc chạm; nút Trang chủ mở tab mới, không ghi đè tab đang xem. Các nút dùng bề mặt kính mờ bán trong suốt, viền sáng và góc bo mềm. Lưới tab hỗ trợ xem tiêu đề, favicon, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
 
@@ -26,9 +36,9 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
 - **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback`, MediaSession, notification Play/Pause/Stop, dò media nhanh hơn và giữ WebView sống khi Activity chuyển nền. Thiết bị thật vẫn cần xác minh chính sách pin/OriginOS.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **2.0** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **2.0.1** và **© Nông Quang Vinh**.
 
-## Nâng cấp lớn 2.0
+## Nền tảng kế thừa 2.0
 
 - **YouTube desktop:** áp dụng User-Agent máy tính trước khi tải trang khi URL có `?app=desktop` hoặc bật chế độ desktop; áp dụng layout viewport desktop kiểu Chrome (~980 CSS px) và cho phép cuộn ngang khi cần; không ép CSS `100vw`, `max-width` hay `overflow:hidden` làm co/cắt header. Tài nguyên player/API/thumbnail và media segment được xử lý theo host và loại tài nguyên; endpoint quảng cáo/đo lường đã nhận diện vẫn đi qua adblock-rust.
 - **Tab và Trang chủ:** Trang chủ mở tab mới, giữ nguyên trang cũ trong lưới tab để có thể quay lại.
@@ -124,7 +134,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 2.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 2.0.1 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
