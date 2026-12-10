@@ -581,7 +581,7 @@ open class MainActivity : android.app.Activity() {
                 debugAcceptanceFixture(request)?.let { return it }
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
-                if (isYoutubeCoreResource(request, resourceType)) {
+                if (isYoutubeCoreResource(request, resourceType, tab.url)) {
                     if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                         Uri.parse(tab.url).host.orEmpty().contains("youtube.com", true)
                     ) android.util.Log.d("NQV-YouTube-WebView", "CORE_ALLOW ${request.url} type=$resourceType")
@@ -1027,23 +1027,36 @@ open class MainActivity : android.app.Activity() {
         android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
     }
 
-    private fun isYoutubeCoreResource(request: WebResourceRequest, resourceType: AdBlockEngine.ResourceType): Boolean {
+    private fun isYoutubeCoreResource(
+        request: WebResourceRequest,
+        resourceType: AdBlockEngine.ResourceType,
+        pageUrl: String
+    ): Boolean {
+        val pageHost = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        val pageIsYoutube = pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") ||
+            pageHost == "youtube-nocookie.com" || pageHost.endsWith(".youtube-nocookie.com")
+        if (!pageIsYoutube) return false
         val uri = request.url
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
         val path = uri.path.orEmpty().lowercase(Locale.ROOT)
-        val youtubeHost = host == "youtube.com" || host.endsWith(".youtube.com")
-        val trustedCoreHost = youtubeHost || host in setOf(
+        val trustedCoreHost = host == "youtube.com" || host.endsWith(".youtube.com") || host in setOf(
             "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
-            "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com"
+            "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com",
+            "fonts.googleapis.com", "fonts.gstatic.com", "www.gstatic.com"
         )
         val googleVideoMedia = (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
             resourceType == AdBlockEngine.ResourceType.MEDIA
         if (!trustedCoreHost && !googleVideoMedia) return false
-        // Keep player/API/thumbnail and actual media segments alive, but keep ad endpoints filtered.
+        // Keep player/API/thumbnail/font and actual media segments alive, but keep ad endpoints filtered.
         val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll", "/pagead/lvz")
             .any { marker -> path.contains(marker) }
         if (adPath) return false
         if (googleVideoMedia) return true
+        if (host == "fonts.googleapis.com") return resourceType == AdBlockEngine.ResourceType.STYLESHEET
+        if (host == "fonts.gstatic.com") return resourceType == AdBlockEngine.ResourceType.FONT
+        if (host == "yt3.ggpht.com" || host == "i.ytimg.com" || host == "s.ytimg.com" || host == "ytimg.com") {
+            return resourceType == AdBlockEngine.ResourceType.IMAGE
+        }
         return request.isForMainFrame || resourceType in setOf(
             AdBlockEngine.ResourceType.SUBDOCUMENT,
             AdBlockEngine.ResourceType.SCRIPT,
