@@ -2502,7 +2502,7 @@ open class MainActivity : android.app.Activity() {
             setLineSpacing(dp(3).toFloat(), 1.0f)
         }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(TextView(this).apply {
-            text = "Phiên bản $browserVersion\\nYêu cầu Android 10 trở lên\\n\\n© Nông Quang Vinh"
+            text = "Phiên bản $browserVersion\nYêu cầu Android 10 trở lên\n\n© Nông Quang Vinh"
             textSize = 13.5f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
