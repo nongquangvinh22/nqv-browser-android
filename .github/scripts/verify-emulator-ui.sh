@@ -1889,8 +1889,10 @@ capture("33-youtube-desktop-page.png")
     "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
     encoding="utf-8"
 )
+if "DESKTOP_UA_APPLIED" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube ?app=desktop did not apply a real desktop User-Agent before navigation: " + youtube_desktop_viewport_log[-3000:])
 if youtube_helper_injected and "DESKTOP_VIEWPORT_COMPAT" not in youtube_desktop_viewport_log:
-    raise AssertionError("YouTube desktop page loaded but responsive viewport compatibility was not applied: " + youtube_desktop_viewport_log[-3000:])
+    raise AssertionError("YouTube desktop page loaded but desktop-width viewport compatibility was not applied: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
 youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
