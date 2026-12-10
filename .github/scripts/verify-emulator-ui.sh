@@ -483,12 +483,33 @@ def tap(needle, attempts=8):
     time.sleep(1.3)
 
 def open_tabs_grid():
-    # Fixed center of the native tab control on the 1080x2400 emulator.
-    # Avoid traversing the entire WebView accessibility subtree while a long
-    # page is loaded; validate the resulting tab grid immediately afterwards.
-    print("[acceptance] open native tab grid by stable control bounds", flush=True)
-    adb("shell", "input", "tap", "740", "2165")
-    time.sleep(1.3)
+    # The tab control moved from the former bottom bar into the top toolbar in
+    # 2.0.1. Compute the tap from the screen dimensions and the top-toolbar
+    # layout instead of retaining the old bottom-bar coordinate.
+    print("[acceptance] open native tab grid from the top toolbar", flush=True)
+    screen = adb("shell", "wm", "size")
+    match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", screen)
+    if not match:
+        raise RuntimeError("Could not read display size for top toolbar tab control: " + screen)
+    width, height = map(int, match.groups())
+    x = int(width * 0.685)
+    y = int(height * 0.205)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(1.0)
+    root = ui_tree()
+    visible = ui_text(root)
+    if "Tab đã mở" not in visible:
+        (out / "02-tab-grid-open-failed.txt").write_text(
+            "Attempted top-toolbar tab tap at " + repr((x, y)) +
+            "\\nScreen=" + repr((width, height)) +
+            "\\nVisible UI=" + visible,
+            encoding="utf-8"
+        )
+        capture("02-tab-grid-open-failed.png")
+        raise AssertionError(
+            "The top-toolbar tab control did not open the native tab grid. " +
+            "tap=" + repr((x, y)) + "; UI=" + visible[-1800:]
+        )
 
 def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
@@ -809,6 +830,38 @@ for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản l
     if width_dp < 47.5 or height_dp < 47.5:
         raise AssertionError(f"Touch target below 48dp: {label} {width_dp:.1f}x{height_dp:.1f}dp")
 (out / "touch-targets.tsv").write_text("\n".join(touch_rows) + "\n", encoding="utf-8")
+# The five browser controls must be in the top browser chrome, not at the bottom.
+screen_text = adb("shell", "wm", "size")
+screen_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", screen_text)
+if not screen_match:
+    raise AssertionError("Could not read screen dimensions for top toolbar geometry: " + screen_text)
+screen_width, screen_height = map(int, screen_match.groups())
+toolbar_rows = ["control\ttop\tbottom\tcenter_y"]
+for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu"):
+    node = next((
+        item for item in tree.iter("node")
+        if label.casefold() in " ".join(item.attrib.get(k, "") for k in ("content-desc", "text")).casefold()
+    ), None)
+    if node is None:
+        raise AssertionError("Missing top toolbar control: " + label)
+    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+    if len(bounds) != 4:
+        raise AssertionError("Could not read top toolbar bounds for " + label)
+    center_y = (bounds[1] + bounds[3]) // 2
+    toolbar_rows.append(f"{label}\t{bounds[1]}\t{bounds[3]}\t{center_y}")
+    if center_y > screen_height * 0.45:
+        raise AssertionError(f"Browser control is not in the top toolbar: {label} centerY={center_y} screenHeight={screen_height}")
+copyright_node = next((
+    item for item in tree.iter("node")
+    if "© Nông Quang Vinh" in (item.attrib.get("text", "") + " " + item.attrib.get("content-desc", ""))
+), None)
+if copyright_node is None:
+    raise AssertionError("Copyright is missing from the main browser chrome")
+copyright_bounds = [int(v) for v in re.findall(r"-?\d+", copyright_node.attrib.get("bounds", ""))]
+if len(copyright_bounds) != 4 or (copyright_bounds[1] + copyright_bounds[3]) // 2 > screen_height * 0.35:
+    raise AssertionError("Copyright should be integrated into the top browser identity row")
+(out / "toolbar-geometry.tsv").write_text("\n".join(toolbar_rows) + "\n", encoding="utf-8")
+capture("01-top-toolbar.png")
 with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
     f.write(visible)
 
@@ -1019,6 +1072,9 @@ if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
         "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
+if "AUDIO_FOCUS_REQUEST granted=true" not in media_log:
+    capture("04-audio-focus-missing.png")
+    raise AssertionError("MediaPlaybackService did not acquire Android audio focus: " + media_log[-5000:])
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
@@ -1750,6 +1806,16 @@ gpu_renderer_info = {
 (out / "21-scroll-frame-stats.txt").write_text(frame_stats, encoding="utf-8")
 if "Total frames rendered" not in frame_stats:
     raise AssertionError("Android gfxinfo did not report frame statistics for scroll test")
+frame_metrics_log = adb("logcat", "-d", "-s", "NQV-FrameMetrics:I", check=False)
+(out / "21-frame-metrics.txt").write_text(
+    "Emulator frame timing sample; this is not a Vivo device measurement.\n" + frame_metrics_log,
+    encoding="utf-8"
+)
+if "FRAME_SAMPLE" not in frame_metrics_log and "FRAME_SUMMARY" not in frame_metrics_log:
+    raise AssertionError(
+        "Activity FrameMetrics did not publish any measured scroll samples. " +
+        frame_metrics_log[-3000:]
+    )
 capture("21-scroll-smoothness-after.png")
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
@@ -2434,7 +2500,8 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ trang",
     "Tìm trong trang",
-    "Yêu cầu trang web cho máy tính",
+    "Trang web máy tính",
+    "Cửa hàng tiện ích",
     "Thêm vào màn hình chính",
     "Cài đặt",
     "Giới thiệu",
@@ -2467,7 +2534,7 @@ menu_text_all = "\n--- viewport ---\n".join(menu_text_parts)
 missing_menu = [item for item in menu_items_in_order if item.casefold() not in menu_text_all.casefold()]
 if missing_menu:
     raise AssertionError("Menu missing expected items after scrolling: " + repr(missing_menu))
-if len(menu_icon_descriptions) < 17 or len(menu_divider_descriptions) != 3:
+if len(menu_icon_descriptions) < 19 or len(menu_divider_descriptions) != 3:
     raise AssertionError(
         "Chrome-style menu is missing icons or group separators: "
         f"icons={len(menu_icon_descriptions)} dividers={sorted(menu_divider_descriptions)}"
@@ -2494,6 +2561,8 @@ required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
+    "Luôn yêu cầu trang web máy tính",
+    "Cửa hàng tiện ích",
     "Tự bỏ qua quảng cáo video YouTube",
 )
 settings_root = None
@@ -2523,10 +2592,59 @@ if missing_settings_labels:
     )
 capture("29-settings-high-contrast.png")
 (out / "29-settings-ui.txt").write_text(
-    "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
+    "Liquid Glass; translucent surface, bright outline, rounded corners, readable primary #202124 and secondary #5F6368.\n" +
     settings_text,
     encoding="utf-8"
 )
+
+# Exercise the integrated userscript store from Settings. The UI must identify the
+# Chrome Web Store/CRX limitation and actually install, execute and remove a script.
+scroll_until_visible("Cửa hàng tiện ích")
+tap("Mở Cửa hàng tiện ích")
+store_text = ui_text()
+for label in ("Chế độ đọc gọn", "Giao diện đọc ban đêm", "Giảm chuyển động", "Chrome Web Store/CRX"):
+    if label.casefold() not in store_text.casefold():
+        raise AssertionError("Userscript store missing required item or limitation: " + label)
+capture("37-extension-store.png")
+(out / "37-extension-store-ui.txt").write_text(store_text, encoding="utf-8")
+tap("Cài đặt công cụ")
+time.sleep(1)
+userscript_log = adb("logcat", "-d", "-s", "NQV-Userscript:I", check=False)
+if "STORE_INSTALL id=reader-clean enabled=true" not in userscript_log:
+    raise AssertionError("Userscript store did not persist the installed script: " + userscript_log[-4000:])
+if "RUN_RESULT id=reader-clean" not in userscript_log or "NQV_USERSCRIPT_EXECUTED|reader-clean" not in userscript_log:
+    raise AssertionError("Installed userscript did not execute in the active WebView: " + userscript_log[-4000:])
+capture("37-userscript-installed.png")
+tap("Đã cài · Gỡ công cụ")
+time.sleep(0.5)
+userscript_log = adb("logcat", "-d", "-s", "NQV-Userscript:I", check=False)
+if "STORE_INSTALL id=reader-clean enabled=false" not in userscript_log:
+    raise AssertionError("Userscript store did not remove the selected tool: " + userscript_log[-4000:])
+(out / "37-userscript-install.txt").write_text(userscript_log, encoding="utf-8")
+tap("Đóng")
+
+# Toggle desktop site in Settings in both directions and verify the native
+# WebView User-Agent/viewport decision that happens before page reload.
+scroll_until_visible("Luôn yêu cầu trang web máy tính")
+tap("Luôn yêu cầu trang web máy tính")
+time.sleep(1)
+desktop_enabled_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=true" not in desktop_enabled_log or "DESKTOP_UA_APPLIED enabled=true" not in desktop_enabled_log:
+    raise AssertionError("Settings desktop-site ON did not apply the desktop UA: " + desktop_enabled_log[-4000:])
+desktop_enabled_tree = ui_tree()
+desktop_enabled_nodes = [
+    n for n in desktop_enabled_tree.iter("node")
+    if "Luôn yêu cầu trang web máy tính" in (n.attrib.get("text", "") + " " + n.attrib.get("content-desc", ""))
+]
+if not any(n.attrib.get("checked", "").lower() == "true" for n in desktop_enabled_nodes):
+    raise AssertionError("Desktop-site Settings switch is not checked after enabling it")
+capture("30-desktop-site-enabled.png")
+tap("Luôn yêu cầu trang web máy tính")
+time.sleep(1)
+desktop_disabled_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=false" not in desktop_disabled_log or "DESKTOP_UA_APPLIED enabled=false" not in desktop_disabled_log:
+    raise AssertionError("Settings desktop-site OFF did not restore the mobile UA: " + desktop_disabled_log[-4000:])
+capture("30-desktop-site-disabled.png")
 
 # Scroll the Settings panel to the engine/licenses, then the version/copyright
 # footer. These checks use the visible TextView, not an off-screen aggregate.
@@ -2537,9 +2655,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0")
+scroll_until_visible("Phiên bản 2.0.1")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.1", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2550,6 +2668,25 @@ capture("31-settings-version-copyright.png")
     encoding="utf-8"
 )
 tap("Xong")
+
+# The desktop-site action must also work from the browser menu, independently
+# of the Settings preference tested above.
+tap("Menu")
+tap("Trang web máy tính")
+time.sleep(1)
+desktop_menu_on_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=true" not in desktop_menu_on_log or "DESKTOP_UA_APPLIED enabled=true" not in desktop_menu_on_log:
+    raise AssertionError("Menu desktop-site action did not enable desktop mode: " + desktop_menu_on_log[-3000:])
+tap("Menu")
+tap("Trang web máy tính")
+time.sleep(1)
+desktop_menu_off_log = adb("logcat", "-d", "-s", "NQV-DesktopSite:I", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_SITE_ENABLED enabled=false" not in desktop_menu_off_log or "DESKTOP_UA_APPLIED enabled=false" not in desktop_menu_off_log:
+    raise AssertionError("Menu desktop-site action did not disable desktop mode: " + desktop_menu_off_log[-3000:])
+(out / "30-desktop-site-menu.txt").write_text(
+    "MENU_ON:\\n" + desktop_menu_on_log + "\\nMENU_OFF:\\n" + desktop_menu_off_log,
+    encoding="utf-8"
+)
 
 # (18) Scan shipped app source/resources/debug fixture for competing browser branding.
 import re as _re
@@ -2669,15 +2806,15 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0")
+if "Phiên bản 2.0.1" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.1")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0 emulator evidence index
+    """NQV Browser 2.0.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2690,13 +2827,13 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0)
+13 Version: 07-about-version.png (2.0.1)
 14 Copyright: 01-start-page.png, 07-about-version.png
-15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
+15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt, 21-frame-metrics.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
 17 Tab preview thumbnails: 02-tab-grid.png, 02-tab-preview-page.png
 18 Chrome-style menu: 24-full-menu.png, 24-full-menu-bottom.png, 24-full-menu-actions.txt, 24-menu-hierarchy.txt
-21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt
+21 Liquid Glass settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt\n22 Desktop site: 30-desktop-site-enabled.png, 30-desktop-site-disabled.png\n23 Integrated utilities: 37-extension-store.png, 37-userscript-installed.png, 37-userscript-install.txt\n24 Top toolbar: 01-top-toolbar.png, toolbar-geometry.tsv
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
 21 Home preserves tabs: 32-home-preserves-tab-grid.png, 32-home-restored-old-tab.png, 32-home-tab-retention.txt
