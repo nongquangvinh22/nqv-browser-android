@@ -2453,6 +2453,7 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ trang",
     "Tìm trong trang",
+    "Cửa hàng tiện ích",
     "Yêu cầu trang web cho máy tính",
     "Thêm vào màn hình chính",
     "Cài đặt",
@@ -2513,6 +2514,8 @@ required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
+    "Luôn yêu cầu trang web cho máy tính",
+    "Cửa hàng tiện ích · Userscript cho Android",
     "Tự bỏ qua quảng cáo video YouTube",
 )
 settings_root = None
@@ -2556,9 +2559,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0")
+scroll_until_visible("Phiên bản 2.0.1")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.1", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2688,15 +2691,15 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0")
+if "Phiên bản 2.0.1" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.1")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0 emulator evidence index
+    """NQV Browser 2.0.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2709,7 +2712,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0)
+13 Version: 07-about-version.png (2.0.1)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
@@ -2722,6 +2725,10 @@ capture("07-about-version.png")
 22 YouTube desktop: 33-youtube-desktop-page.png, 33-youtube-desktop-layout.txt
 23 History persistence: 11-history-persist-log.txt
 24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
+25 Desktop site: 47-desktop-site-off.png, 48-desktop-site-on.png
+26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
+27 Top toolbar: 45-top-toolbar.png, 46-page-viewport.png
+28 Background: 41-background-screen-off.png, 42-background-audio-focus.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
