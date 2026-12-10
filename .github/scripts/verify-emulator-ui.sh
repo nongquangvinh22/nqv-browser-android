@@ -1850,7 +1850,7 @@ else:
 # reCAPTCHA interstitial before the YouTube document/JS context is delivered.
 tap("Trang chủ")
 adb("logcat", "-c")
-enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE")
+enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop")
 youtube_page_log = ""
 youtube_native_log = ""
 youtube_page_ui = ""
@@ -1870,10 +1870,25 @@ for _ in range(60):
         break
     time.sleep(1)
 (out / "23-youtube-helper-install-log.txt").write_text(
-    "Native injection record:\n" + youtube_native_log +
-    "\n\nWebView helper console:\n" + youtube_page_log,
+    "Native injection record:\\n" + youtube_native_log +
+    "\\n\\nWebView helper console:\\n" + youtube_page_log,
     encoding="utf-8"
 )
+# Capture the real top-level YouTube desktop request separately from the synthetic fixture.
+youtube_desktop_ui = ui_text()
+youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
+capture("33-youtube-desktop-page.png")
+(out / "33-youtube-desktop-layout.txt").write_text(
+    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\\n" +
+    "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
+    "\\nViewport compatibility log:\\n" + youtube_desktop_viewport_log +
+    "\\nCore resource decisions:\\n" + youtube_desktop_core_log +
+    "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
+    encoding="utf-8"
+)
+if youtube_helper_injected and "DESKTOP_VIEWPORT_COMPAT" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube desktop page loaded but responsive viewport compatibility was not applied: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
 youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
