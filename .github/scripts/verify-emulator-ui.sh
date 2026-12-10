@@ -1002,6 +1002,28 @@ tap("Xong")
 # that the foreground media service and persistent notification survive HOME.
 enter_url(COOKIE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
+userscript_tree = ui_tree()
+userscript_page_text = ui_text(userscript_tree)
+userscript_log = adb("shell", "logcat", "-d", "-s", "NQV-Userscripts:I", check=False)
+if "Bật hoặc tắt chế độ đọc NQV" not in userscript_page_text or "INJECTED id=nqv-reader-mode" not in userscript_log:
+    (out / "54-userscript-install-log.txt").write_text(userscript_page_text + "\\n" + userscript_log, encoding="utf-8")
+    raise AssertionError("Enabled Reader userscript did not inject into its matching page: " + userscript_log[-2500:])
+capture("52-userscript-reader-tool-injected.png")
+# Disable the floating helper before the remaining media/scroll checks.
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Cửa hàng tiện ích")
+tap("Cửa hàng tiện ích")
+tap("Bật userscript NQV Chế độ đọc")
+tap("Đóng")
+tap("Xong")
+enter_url(COOKIE_URL)
+time.sleep(2)
+userscript_off_text = ui_text()
+if "Bật hoặc tắt chế độ đọc NQV" in userscript_off_text:
+    raise AssertionError("Reader userscript remained on the page after it was disabled and the page reloaded")
+capture("53-userscript-disabled.png")
 capture("08-cookie-first-load.png")
 # The fixture video and audio cards can consume native swipe gestures, and
 # WebView accessibility bounds after touch-scroll may be offset from screen
