@@ -430,7 +430,10 @@ open class MainActivity : android.app.Activity() {
         web.overScrollMode = View.OVER_SCROLL_NEVER
         web.isNestedScrollingEnabled = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+            // Background tabs should retain a bound renderer but must not all pin
+            // themselves at maximum priority. Active media is promoted below and
+            // remains important even when its WebView is no longer visible.
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
         }
         // Use the user touch direction once per completed gesture. Changing the
         // toolbar changes WebView height and therefore scrollY; a scrollY listener
@@ -680,6 +683,9 @@ open class MainActivity : android.app.Activity() {
                     val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
                     uiHandler.post {
                         if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                            }
                             MediaPlaybackService.setActiveWebView(tab.webView)
                             val started = if (!mediaServiceActive) {
                                 MediaPlaybackService.start(
@@ -687,7 +693,12 @@ open class MainActivity : android.app.Activity() {
                                     mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
                                     mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
                                 )
-                            } else true
+                            } else {
+                                if (MediaPlaybackService.isPausedByUser) {
+                                    MediaPlaybackService.resumeFromPage(this@MainActivity)
+                                }
+                                true
+                            }
                             mediaPlaybackTab = tab
                             mediaServiceActive = started
                             android.util.Log.i(
@@ -3371,6 +3382,9 @@ open class MainActivity : android.app.Activity() {
 
                 val backgroundEnabled = prefs.getBoolean("background_playback_enabled", false)
                 if (privateMode || !backgroundEnabled) {
+                    if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
                     mediaPlaybackTab = null
@@ -3409,6 +3423,9 @@ open class MainActivity : android.app.Activity() {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                            }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner) {
                                 mediaServiceActive = MediaPlaybackService.start(
@@ -3418,11 +3435,20 @@ open class MainActivity : android.app.Activity() {
                                 mediaServiceActive = true
                             }
                         } else if (mediaPlaybackTab === candidate) {
-                            mediaNoPlaybackChecks += 1
-                            android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
-                            if (mediaNoPlaybackChecks >= 5) {
-                                mediaPlaybackTab = null
-                                mediaNoPlaybackChecks = 0
+                            if (MediaPlaybackService.isPausedByUser) {
+                                // A notification Pause is an explicit user choice. Keep the
+                                // service, WebView and notification alive until Play or Stop.
+                                android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                            } else {
+                                mediaNoPlaybackChecks += 1
+                                android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
+                                if (mediaNoPlaybackChecks >= 5) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                    }
+                                    mediaPlaybackTab = null
+                                    mediaNoPlaybackChecks = 0
+                                }
                             }
                         }
                         inspect(index + 1)
@@ -3502,6 +3528,9 @@ open class MainActivity : android.app.Activity() {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
             else MediaPlaybackService.setActiveWebView(null)
         } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                retainedPlaybackWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
             (retainedPlaybackWebView.parent as? ViewGroup)?.removeView(retainedPlaybackWebView)
             MediaPlaybackService.setActiveWebView(retainedPlaybackWebView)
             android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_DESTROYED_WEBVIEW_RETAINED_FOR_FOREGROUND_SERVICE")
