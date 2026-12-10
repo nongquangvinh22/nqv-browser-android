@@ -1958,7 +1958,8 @@ open class MainActivity : android.app.Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(52); setPadding(dp(14), 0, dp(12), 0); isClickable = true; isFocusable = true
-                contentDescription = desc; setBackgroundResource(android.R.drawable.list_selector_background)
+                contentDescription = desc; background = glassBackground(20f, false)
+                elevation = dp(1).toFloat()
                 setOnClickListener { dismissThenRun(run) }
             }
             row.addView(ImageView(this).apply {
