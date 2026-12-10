@@ -540,7 +540,7 @@ open class MainActivity : android.app.Activity() {
                     return WebResourceResponse(
                         "image/png",
                         null,
-                        resources.openRawResource(R.drawable.nqv_logo)
+                        resources.openRawResource(R.raw.nqv_logo)
                     )
                 }
                 debugAcceptanceFixture(request)?.let { return it }
