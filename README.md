@@ -1,11 +1,11 @@
-# NQV Browser 1.3.2
+# NQV Browser 1.3.3
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **1.3.2** · versionCode **7** |
+| Phiên bản | **1.3.3** · versionCode **7** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
@@ -15,7 +15,7 @@
 
 NQV Browser sử dụng giao diện sáng nền trắng-xanh tự nhiên, thanh địa chỉ trắng và khiên xanh **“Đã chặn N QC”**. Thanh điều hướng dưới gồm **Quay lại / Tiến tới / Trang chủ / Tab / Menu**. Logo NQV là vector Android được thiết kế riêng cho ứng dụng.
 
-Thanh trình duyệt tự ẩn khi người dùng cuộn xuống trong trang và hiện lại khi cuộn lên hoặc chạm. Lưới tab hỗ trợ xem tiêu đề, favicon, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
+Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại khi cuộn lên hoặc chạm; nút Trang chủ mở tab mới, không ghi đè tab đang xem. Các nút dùng bề mặt kính mờ bán trong suốt, viền sáng và góc bo mềm. Lưới tab hỗ trợ xem tiêu đề, favicon, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
 
 ## Tính năng
 
@@ -24,9 +24,9 @@ Thanh trình duyệt tự ẩn khi người dùng cuộn xuống trong trang và
 - **Ẩn danh:** Activity chạy ở process `:private` với WebView data directory riêng. Lịch sử private không ghi vào lịch sử thường; cookie/cache/WebStorage riêng được dọn khi đóng phiên. Bookmark là thao tác lưu chủ động và được chia sẻ giữa hai profile.
 - **Cookie:** profile thường bật CookieManager và flush cookie để website có thể duy trì phiên. Việc đăng nhập Google/Gmail/YouTube vẫn phụ thuộc chính sách và xác minh của website.
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
-- **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback` có thông báo điều khiển Play/Pause và Stop.
+- **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback`, MediaSession, notification Play/Pause/Stop, dò media nhanh hơn và giữ WebView sống khi Activity chuyển nền. Thiết bị thật vẫn cần xác minh chính sách pin/OriginOS.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **1.3.2** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **1.3.3** và **© Nông Quang Vinh**.
 
 ## Engine chặn quảng cáo đầy đủ
 
@@ -71,7 +71,7 @@ Danh sách lọc được tải từ publisher, không đóng gói nội dung da
 
 NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị request engine đã chặn, không phải số quảng cáo người dùng nhìn thấy.
 
-## Nâng cấp 1.3.2
+## Nâng cấp 1.3.3
 
 - Lưới tab bổ sung ảnh xem trước được chụp trực tiếp từ WebView; giữ tiêu đề, favicon, URL và tìm kiếm.
 - Thanh công cụ đổi trạng thái theo hướng ngón tay ở cuối cử chỉ; không dùng biến động `scrollY` do viewport resize để suy ra người dùng cuộn ngược, tránh ẩn/hiện toolbar liên tục.
@@ -82,7 +82,7 @@ NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị 
 - Emulator có fixture video HTML5 cục bộ để xác minh callback `onShowCustomView` / `onHideCustomView`, cửa sổ nổi, kéo, nút điều khiển, vuốt xuống/ lên và đóng/mở lại. Fixture này xác minh luồng HTML5 chung; YouTube chỉ tương thích khi player phát sự kiện fullscreen mà WebView hỗ trợ.
 - Cuộn mượt, mini player, thumbnail tab, menu, rà soát thương hiệu và full màn phải được xác nhận bằng emulator + Vivo; không đánh dấu đạt chỉ dựa vào build.
 
-## Nâng cấp 1.3.2
+## Nâng cấp 1.3.3
 
 - Menu được thiết kế lại thành bottom sheet phong cách Chrome: năm nút nhanh Quay lại, Tiến tới, Dấu trang, Tải xuống và Làm mới; từng hành động có icon; mục được chia thành nhóm bằng đường kẻ rõ ràng.
 - Menu giữ đầy đủ thao tác: tab mới, tab ẩn danh, lịch sử, dấu trang, tải xuống, lưu/bỏ dấu trang, chia sẻ, tìm trong trang, yêu cầu trang desktop, ghim màn hình chính, Cài đặt, Giới thiệu, bật/tắt adblock và cập nhật danh sách chặn.
@@ -114,7 +114,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 1.3.2 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 1.3.3 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
@@ -127,3 +127,14 @@ Workflow giao diện sử dụng fixture HTTPS cục bộ `https://nqv-fixture.t
 Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần kiểm tra riêng chính sách pin và quyền thông báo khi khóa màn hình, đăng nhập tài khoản do người dùng sở hữu, tải tệp và hành vi cookie sau khi đóng/mở ứng dụng.
 
 **© Nông Quang Vinh**
+
+
+## Nâng cấp 1.3.3
+
+- Nút Trang chủ mở một tab mới và giữ nguyên tab hiện tại, URL, trạng thái cuộn và lịch sử điều hướng.
+- Lịch sử thường được ghi bền vững, có log chẩn đoán và hiển thị tiêu đề/URL/thời gian; tab ẩn danh hiện hộp thoại giải thích rõ lịch sử không được lưu.
+- YouTube giữ các tài nguyên lõi của player/API/thumbnail, đồng thời tiếp tục áp dụng bộ lọc cho host quảng cáo và endpoint theo dõi đã nhận diện. Không tuyên bố chặn mọi quảng cáo YouTube.
+- Phát nền được dò thường xuyên hơn, có khoảng ân hạn trước khi kết luận media đã dừng, khôi phục WebView khi Activity trở lại và duy trì foreground media service/MediaSession.
+- Thanh trình duyệt ẩn sau thao tác cuộn xuống ngay cả ở phần đầu trang; chạm hoặc cuộn lên để hiện lại.
+- Thanh địa chỉ, thanh điều hướng, nút thao tác và thẻ menu sử dụng kính mờ bán trong suốt, viền sáng, bóng mềm và góc bo tròn; giữ tương phản chữ.
+- Giữ nguyên Brave adblock-rust/JNI, toàn bộ bộ lọc/tài nguyên, mini player, thumbnail tab, cookie, tải xuống, ẩn danh, menu Chrome-style và © Nông Quang Vinh.
