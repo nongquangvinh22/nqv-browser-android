@@ -1409,6 +1409,7 @@ private_history_feedback = ui_text()
     encoding="utf-8"
 )
 capture("18-private-history-not-saved.png")
+tap("Đã hiểu")
 tap("Menu")
 tap("Đóng phiên ẩn danh")
 time.sleep(3)
