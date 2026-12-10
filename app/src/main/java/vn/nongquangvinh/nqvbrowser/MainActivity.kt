@@ -72,8 +72,9 @@ open class MainActivity : android.app.Activity() {
     private val mediaHandler = Handler(Looper.getMainLooper())
     private val chromeViews = mutableListOf<View>()
     private var mediaMonitor: Runnable? = null
-    private var mediaServiceActive = false
-    private var mediaPlaybackTab: BrowserTab? = null
+    @Volatile private var mediaServiceActive = false
+    private var mediaNoPlaybackChecks = 0
+    @Volatile private var mediaPlaybackTab: BrowserTab? = null
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -96,7 +97,7 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "1.3.2"
+    private val browserVersion = "2.0"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -206,8 +207,8 @@ open class MainActivity : android.app.Activity() {
         val addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBackground(Color.WHITE, Color.rgb(216, 226, 219), 16)
-            elevation = dp(2).toFloat()
+            background = glassBackground(28f, true)
+            elevation = dp(3).toFloat()
             setPadding(dp(6), dp(3), dp(9), dp(3))
         }
         blockStatus = TextView(this).apply {
@@ -292,8 +293,8 @@ open class MainActivity : android.app.Activity() {
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            background = roundedBackground(Color.WHITE, Color.rgb(220, 229, 222), 16)
-            elevation = dp(3).toFloat()
+            background = glassBackground(28f, true)
+            elevation = dp(5).toFloat()
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
         bottom.addView(navAction(R.drawable.nqv_nav_back, "Quay lại") {
@@ -303,7 +304,8 @@ open class MainActivity : android.app.Activity() {
             activeTab?.webView?.let { if (it.canGoForward()) it.goForward() }
         })
         bottom.addView(navAction(R.drawable.nqv_nav_home, "Trang chủ") {
-            activeTab?.let { showStartPage(it) }
+            // Trang chủ luôn mở trong tab mới; nội dung và lịch sử tab hiện tại được giữ nguyên.
+            createTab()
         })
         tabsButton = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -312,7 +314,8 @@ open class MainActivity : android.app.Activity() {
             isFocusable = true
             minimumHeight = dp(56)
             contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-            setBackgroundResource(android.R.drawable.list_selector_background)
+            background = glassBackground(22f, false)
+            elevation = dp(1).toFloat()
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_nav_tabs)
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
@@ -452,7 +455,7 @@ open class MainActivity : android.app.Activity() {
                             android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
                             setBrowserFullscreen(false)
                         }
-                        fingerDeltaY < -threshold && scrollY > dp(110) && browserChromeVisible -> {
+                        fingerDeltaY < -threshold && browserChromeVisible -> {
                             android.util.Log.d(
                                 "NQV-BrowserChrome",
                                 "SCROLL_DOWN y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
@@ -485,7 +488,8 @@ open class MainActivity : android.app.Activity() {
             setSupportZoom(true)
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
-            mediaPlaybackRequiresUserGesture = true
+            // Notification controls may resume media after the user initially started it.
+            mediaPlaybackRequiresUserGesture = !prefs.getBoolean("background_playback_enabled", false)
             allowFileAccess = false
             allowContentAccess = false
             loadsImagesAutomatically = true
@@ -519,6 +523,10 @@ open class MainActivity : android.app.Activity() {
                     return true
                 }
                 val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                if ((scheme == "http" || scheme == "https") && request.isForMainFrame) {
+                    // Set the correct desktop/mobile UA before WebView issues the navigation request.
+                    applyDesktopSiteForUrl(view, uri.toString())
+                }
                 if (scheme == "http" || scheme == "https" || scheme == "about") return false
                 if (scheme == "intent") {
                     runCatching { startActivity(Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)) }
@@ -546,6 +554,12 @@ open class MainActivity : android.app.Activity() {
                 debugAcceptanceFixture(request)?.let { return it }
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
+                if (isYoutubeCoreResource(request, resourceType, tab.url)) {
+                    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                        Uri.parse(tab.url).host.orEmpty().contains("youtube.com", true)
+                    ) android.util.Log.d("NQV-YouTube-WebView", "CORE_ALLOW ${request.url} type=$resourceType")
+                    return null
+                }
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
@@ -601,6 +615,8 @@ open class MainActivity : android.app.Activity() {
                 }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                normalizeYoutubeDesktopViewport(view, url)
+                installMediaPlaybackHooks(view)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -661,7 +677,31 @@ open class MainActivity : android.app.Activity() {
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
-                android.util.Log.i("NQV-MiniPlayer", "JS ${message.message()} @${message.lineNumber()}")
+                val consoleText = message.message()
+                if (consoleText.startsWith("NQV_MEDIA_PLAYING|")) {
+                    val fields = consoleText.split('|', limit = 3)
+                    val mediaTitle = Uri.decode(fields.getOrElse(1) { "" })
+                    val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
+                    uiHandler.post {
+                        if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
+                            MediaPlaybackService.setActiveWebView(tab.webView)
+                            val started = if (!mediaServiceActive) {
+                                MediaPlaybackService.start(
+                                    this@MainActivity,
+                                    mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
+                                    mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
+                                )
+                            } else true
+                            mediaPlaybackTab = tab
+                            mediaServiceActive = started
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_PLAYING_EVENT serviceStarted=" + started + " url=" + (mediaUrl.ifBlank { tab.url })
+                            )
+                        }
+                    }
+                }
+                android.util.Log.i("NQV-MiniPlayer", "JS $consoleText @${message.lineNumber()}")
                 return true
             }
 
@@ -984,6 +1024,49 @@ open class MainActivity : android.app.Activity() {
         android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
     }
 
+    private fun isYoutubeCoreResource(
+        request: WebResourceRequest,
+        resourceType: AdBlockEngine.ResourceType,
+        pageUrl: String
+    ): Boolean {
+        val uri = request.url
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val path = uri.path.orEmpty().lowercase(Locale.ROOT)
+        val requestHostIsYoutube = host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")
+        val pageHost = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        val pageIsYoutube = pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") ||
+            pageHost == "youtube-nocookie.com" || pageHost.endsWith(".youtube-nocookie.com")
+        // The first main-frame request can arrive before onPageStarted updates tab.url.
+        if (!(pageIsYoutube || (request.isForMainFrame && requestHostIsYoutube))) return false
+        val trustedCoreHost = host == "youtube.com" || host.endsWith(".youtube.com") || host in setOf(
+            "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
+            "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com",
+            "fonts.googleapis.com", "fonts.gstatic.com", "www.gstatic.com"
+        )
+        val googleVideoMedia = (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+            resourceType == AdBlockEngine.ResourceType.MEDIA
+        if (!trustedCoreHost && !googleVideoMedia) return false
+        // Keep player/API/thumbnail/font and actual media segments alive, but keep ad endpoints filtered.
+        val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll", "/pagead/lvz")
+            .any { marker -> path.contains(marker) }
+        if (adPath) return false
+        if (googleVideoMedia) return true
+        if (host == "fonts.googleapis.com") return resourceType == AdBlockEngine.ResourceType.STYLESHEET
+        if (host == "fonts.gstatic.com") return resourceType == AdBlockEngine.ResourceType.FONT
+        if (host == "yt3.ggpht.com" || host == "i.ytimg.com" || host == "s.ytimg.com" || host == "ytimg.com") {
+            return resourceType == AdBlockEngine.ResourceType.IMAGE
+        }
+        return request.isForMainFrame || resourceType in setOf(
+            AdBlockEngine.ResourceType.SUBDOCUMENT,
+            AdBlockEngine.ResourceType.SCRIPT,
+            AdBlockEngine.ResourceType.STYLESHEET,
+            AdBlockEngine.ResourceType.IMAGE,
+            AdBlockEngine.ResourceType.FONT,
+            AdBlockEngine.ResourceType.XHR
+        )
+    }
+
     private fun guessResourceType(request: WebResourceRequest): AdBlockEngine.ResourceType {
         val url = request.url.toString().lowercase(Locale.ROOT)
         val accept = request.requestHeaders.entries.firstOrNull { it.key.equals("accept", true) }?.value.orEmpty()
@@ -1049,6 +1132,73 @@ open class MainActivity : android.app.Activity() {
             )
         }
         if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
+    }
+
+    private fun applyDesktopSiteForUrl(web: WebView, pageUrl: String) {
+        val uri = Uri.parse(pageUrl)
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val youtubeDesktopQuery = (host == "youtube.com" || host.endsWith(".youtube.com")) &&
+            uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
+        val desktopRequested = prefs.getBoolean("desktop_site", false) || youtubeDesktopQuery
+        val mobileUserAgent = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        val chromeVersion = Regex("Chrome/([0-9.]+)").find(mobileUserAgent)
+            ?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+        val desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+        web.settings.userAgentString = if (desktopRequested) desktopUserAgent else mobileUserAgent
+        // Chrome's Android "desktop site" mode uses a wide layout viewport (~980 CSS px).
+        // Set UA + wide viewport before the main-frame request, not after content renders.
+        web.settings.useWideViewPort = true
+        web.settings.loadWithOverviewMode = true
+        android.util.Log.i(
+            "NQV-YouTube-WebView",
+            "DESKTOP_UA_APPLIED enabled=$desktopRequested chrome=$chromeVersion host=$host url=$pageUrl"
+        )
+    }
+
+    private fun installMediaPlaybackHooks(web: WebView) {
+        // The document listener handles attached media; wrapping play() also catches
+        // detached Audio() objects. A unique console event reaches native WebChromeClient.
+        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return true;" +
+            "window.__nqvMediaBridgeInstalled=true;var p=HTMLMediaElement.prototype;var original=p.play;" +
+            "if(original&&!original.__nqvWrapped){var wrapped=function(){var media=this;var result=original.apply(media,arguments);" +
+            "var notify=function(){if(!media.paused&&!media.ended){try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}};" +
+            "if(result&&typeof result.then==='function'){result.then(notify).catch(function(){});}else{setTimeout(notify,0);}return result;};" +
+            "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
+            "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
+            "try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}},true);" +
+            "return true;})()"
+        web.evaluateJavascript(script) { result ->
+            android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
+        }
+    }
+
+    private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
+        val uri = Uri.parse(pageUrl)
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        if (!(host == "youtube.com" || host.endsWith(".youtube.com"))) return
+        val desktopRequested = prefs.getBoolean("desktop_site", false) ||
+            uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
+        if (!desktopRequested) return
+        // Match Chrome Android's desktop layout viewport without the old 100vw/max-width
+        // clamp that collapsed the desktop masthead and caused header controls to overlap.
+        val script = "(function(){" +
+            "var m=document.querySelector('meta[name=\\\"viewport\\\"]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
+            "m.setAttribute('content','width=980, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
+            "var d=document.documentElement,b=document.body;" +
+            "d.style.minWidth='980px';d.style.maxWidth='none';d.style.overflowX='auto';" +
+            "if(b){b.style.minWidth='980px';b.style.maxWidth='none';}" +
+            "var box=function(s){var e=document.querySelector(s);if(!e)return null;var r=e.getBoundingClientRect();" +
+            "return {x:Math.round(r.x),y:Math.round(r.y),right:Math.round(r.right),bottom:Math.round(r.bottom),width:Math.round(r.width),height:Math.round(r.height)};};" +
+            "return JSON.stringify({innerWidth:innerWidth,clientWidth:d.clientWidth,scrollWidth:d.scrollWidth," +
+            "viewport:m.content,rootMinWidth:d.style.minWidth,rootMaxWidth:d.style.maxWidth,rootOverflowX:d.style.overflowX," +
+            "bodyMinWidth:b?b.style.minWidth:'',bodyMaxWidth:b?b.style.maxWidth:''," +
+            "masthead:box('ytd-masthead'),logo:box('ytd-topbar-logo-renderer'),search:box('#search-icon-legacy'),country:box('#country-code')});" +
+            "})()"
+        web.evaluateJavascript(script) { result ->
+            android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_VIEWPORT_DIAGNOSTIC $result url=$pageUrl")
+        }
     }
 
     private fun injectYouTubeAdAssistant(web: WebView, pageUrl: String) {
@@ -1637,6 +1787,7 @@ open class MainActivity : android.app.Activity() {
             tab.blockedRequests.clear()
         }
         updateHeader()
+        applyDesktopSiteForUrl(tab.webView, target)
         tab.webView.loadUrl(target)
     }
 
@@ -1697,11 +1848,13 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun saveHistory(title: String, url: String) {
-        if (url.isBlank() || isInternalStart(url)) return
+        if (privateMode || url.isBlank() || isInternalStart(url) ||
+            !(url.startsWith("https://", true) || url.startsWith("http://", true))) return
         val pages = readSavedPages("history")
         pages.removeAll { it.url == url }
         pages.add(0, SavedPage(title.ifBlank { safeHost(url) }, url, System.currentTimeMillis()))
         writeSavedPages("history", pages.distinctBy { it.url }.take(300))
+        android.util.Log.i("NQV-History", "SAVED url=$url count=${pages.size}")
     }
 
     private fun readSavedPages(key: String): MutableList<SavedPage> {
@@ -1730,7 +1883,8 @@ open class MainActivity : android.app.Activity() {
                     .put("visitedAt", page.visitedAt)
             )
         }
-        prefs.edit().putString(key, json.toString()).apply()
+        val saved = prefs.edit().putString(key, json.toString()).commit()
+        android.util.Log.d("NQV-History", "PERSIST key=$key success=$saved entries=${pages.size}")
     }
 
     @Suppress("UNUSED_PARAMETER")
@@ -1739,7 +1893,7 @@ open class MainActivity : android.app.Activity() {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.WHITE, dividerColor, 22)
+            background = glassBackground(28f, true)
             setPadding(dp(14), dp(8), dp(14), dp(10))
             clipToOutline = true
         }
@@ -1758,7 +1912,7 @@ open class MainActivity : android.app.Activity() {
             text = "×"; textSize = 27f; gravity = Gravity.CENTER; setTextColor(textSecondary)
             contentDescription = "Đóng menu"; isClickable = true; isFocusable = true
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.rgb(241, 243, 244)); cornerRadius = dp(22).toFloat()
+                setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -1780,12 +1934,12 @@ open class MainActivity : android.app.Activity() {
             val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
                 isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
-                setBackgroundResource(android.R.drawable.list_selector_background)
+                background = glassBackground(20f, false)
                 setOnClickListener { dismissThenRun(action) }
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(Color.rgb(241, 243, 244)); setStroke(dp(1), dividerColor); cornerRadius = dp(23).toFloat()
+                    setColor(Color.argb(205, 255, 255, 255)); setStroke(dp(1), Color.argb(240, 255, 255, 255)); cornerRadius = dp(24).toFloat()
                 }
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textPrimary)
@@ -1835,7 +1989,8 @@ open class MainActivity : android.app.Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(52); setPadding(dp(14), 0, dp(12), 0); isClickable = true; isFocusable = true
-                contentDescription = desc; setBackgroundResource(android.R.drawable.list_selector_background)
+                contentDescription = desc; background = glassBackground(20f, false)
+                elevation = dp(1).toFloat()
                 setOnClickListener { dismissThenRun(run) }
             }
             row.addView(ImageView(this).apply {
@@ -2108,10 +2263,16 @@ open class MainActivity : android.app.Activity() {
 
     private fun showHistory() {
         if (privateMode) {
-            showToast("Lịch sử không được lưu trong phiên riêng tư.")
+            AlertDialog.Builder(this)
+                .setTitle("Lịch sử duyệt web")
+                .setMessage("Lịch sử không được lưu trong phiên riêng tư. Các trang bạn xem ở cửa sổ ẩn danh sẽ không xuất hiện trong lịch sử thường.")
+                .setPositiveButton("Đã hiểu", null)
+                .show()
             return
         }
-        showSavedPagesDialog("Lịch sử duyệt web", readSavedPages("history"), allowRemove = false, clearHistory = true)
+        val pages = readSavedPages("history")
+        android.util.Log.i("NQV-History", "OPEN count=${pages.size}")
+        showSavedPagesDialog("Lịch sử duyệt web", pages, allowRemove = false, clearHistory = true)
     }
 
     private fun showBookmarks() {
@@ -2352,6 +2513,9 @@ open class MainActivity : android.app.Activity() {
             isChecked = prefs.getBoolean("background_playback_enabled", false)
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("background_playback_enabled", checked).apply()
+                // Keep autoplay gesture-gated by default; relax it only while the user
+                // explicitly enables background media so notification Play can resume.
+                tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = !checked }
                 if (!checked) {
                     mediaServiceActive = false
                     MediaPlaybackService.stop(this@MainActivity)
@@ -2798,7 +2962,8 @@ open class MainActivity : android.app.Activity() {
             isFocusable = true
             minimumHeight = dp(56)
             contentDescription = label
-            setBackgroundResource(android.R.drawable.list_selector_background)
+            background = glassBackground(18f, false)
+            elevation = dp(1).toFloat()
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(iconRes)
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 66, 55))
@@ -2833,7 +2998,7 @@ open class MainActivity : android.app.Activity() {
         textSize = size
         gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        background = glassBackground(16f, false)
+        background = glassBackground(20f, false)
         setPadding(dp(5), 0, dp(5), 0)
         minimumHeight = dp(48)
         isClickable = true
@@ -2848,7 +3013,7 @@ open class MainActivity : android.app.Activity() {
         setTextColor(if (emphasized) Color.WHITE else textPrimary)
         background = if (emphasized) GradientDrawable().apply {
             setColor(accent)
-            cornerRadius = dp(14).toFloat()
+            cornerRadius = dp(18).toFloat()
         } else glassBackground(14f, false)
         minimumHeight = dp(48)
         isClickable = true
@@ -2856,9 +3021,11 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
-        setColor(if (brighter) Color.WHITE else Color.rgb(241, 245, 242))
-        cornerRadius = dp(radius.toInt()).toFloat()
-        setStroke(dp(1), Color.rgb(216, 226, 219))
+        // Frosted-glass surface: translucent fill, bright hairline and soft elevation
+        // are applied by the owning control while preserving readable dark text.
+        setColor(if (brighter) Color.argb(210, 255, 255, 255) else Color.argb(190, 235, 244, 238))
+        cornerRadius = dp((radius + 2f).toInt()).toFloat()
+        setStroke(dp(1), Color.argb(235, 255, 255, 255))
     }
 
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
@@ -2931,14 +3098,19 @@ open class MainActivity : android.app.Activity() {
         val tab = activeTab ?: return
         val enabled = !prefs.getBoolean("desktop_site", false)
         prefs.edit().putBoolean("desktop_site", enabled).apply()
-        tab.webView.settings.userAgentString = if (enabled) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
-        }
-        tab.webView.settings.useWideViewPort = enabled
-        tab.webView.settings.loadWithOverviewMode = enabled
-        tab.webView.reload()
+        val current = Uri.parse(tab.url)
+        val isYoutube = current.host.orEmpty().let { it == "youtube.com" || it.endsWith(".youtube.com") }
+        val target = if (enabled && isYoutube) {
+            current.buildUpon().appendQueryParameter("app", "desktop").build().toString()
+        } else if (!enabled && current.getQueryParameter("app").equals("desktop", true)) {
+            val builder = current.buildUpon().clearQuery()
+            current.queryParameterNames.filterNot { it == "app" }.forEach { key ->
+                current.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
+            }
+            builder.build().toString()
+        } else tab.url
+        applyDesktopSiteForUrl(tab.webView, target)
+        tab.webView.loadUrl(target)
         showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
     }
 
@@ -3084,7 +3256,7 @@ open class MainActivity : android.app.Activity() {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 900L)
+                        mediaHandler.postDelayed(this, 350L)
                         return
                     }
 
@@ -3100,6 +3272,7 @@ open class MainActivity : android.app.Activity() {
                         if (result == "true") {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
+                            mediaNoPlaybackChecks = 0
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner) {
                                 mediaServiceActive = MediaPlaybackService.start(
@@ -3109,7 +3282,12 @@ open class MainActivity : android.app.Activity() {
                                 mediaServiceActive = true
                             }
                         } else if (mediaPlaybackTab === candidate) {
-                            mediaPlaybackTab = null
+                            mediaNoPlaybackChecks += 1
+                            android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
+                            if (mediaNoPlaybackChecks >= 5) {
+                                mediaPlaybackTab = null
+                                mediaNoPlaybackChecks = 0
+                            }
                         }
                         inspect(index + 1)
                     }
@@ -3131,12 +3309,24 @@ open class MainActivity : android.app.Activity() {
 
     override fun onResume() {
         super.onResume()
+        tabs.forEach { runCatching { it.webView.onResume() } }
         activeTab?.let { startMediaMonitor(it) }
     }
 
     override fun onPause() {
         flushCookiesAsync()
-        // Do not call WebView.onPause(): active page media must remain eligible to play.
+        // Keep WebView media alive and immediately probe before the Activity loses foreground.
+        // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
+        // Promote an already-detected playback owner before the Activity leaves foreground.
+        mediaPlaybackTab?.let { owner ->
+            if (prefs.getBoolean("background_playback_enabled", false) && !privateMode) {
+                MediaPlaybackService.setActiveWebView(owner.webView)
+                if (!mediaServiceActive) {
+                    mediaServiceActive = MediaPlaybackService.start(this, owner.title, owner.url)
+                }
+            }
+        }
+        activeTab?.let { startMediaMonitor(it) }
         super.onPause()
     }
 

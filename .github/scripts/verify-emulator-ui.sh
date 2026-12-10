@@ -110,6 +110,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -757,6 +758,8 @@ def enter_url(url):
 dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
+capture("36-liquid-glass-controls.png")
+(out / "36-liquid-glass-accessibility.txt").write_text(ui_text(), encoding="utf-8")
 
 # The actual new project logo must be exposed both by the native app chrome
 # and by the HTML start page image, not merely by the app label.
@@ -987,9 +990,10 @@ adb("shell", "input", "tap", str(audio_play_point[0]), str(audio_play_point[1]))
 time.sleep(2)
 audio_ui = ui_text()
 if "ĐANG PHÁT" not in audio_ui:
-    audio_probe = adb(
-        "shell", "logcat", "-d", "-s", "chromium:I", "WebViewFactory:I", "NQV-MiniPlayer:I", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:E",
-        check=False
+    audio_probe_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    audio_probe = "\n".join(
+        line for line in audio_probe_full.splitlines()
+        if any(tag in line for tag in ("chromium", "WebViewFactory", "NQV-MiniPlayer", "NQV-MediaPlayback"))
     )
     (out / "04-audio-playback-failure.txt").write_text(
         "Audio UI state did not report ĐANG PHÁT.\n\nVisible UI:\n" + audio_ui +
@@ -1000,11 +1004,21 @@ if "ĐANG PHÁT" not in audio_ui:
     raise AssertionError("HTML audio fixture did not enter the playing state after the explicit user tap")
 time.sleep(4)
 services = adb("shell", "dumpsys", "activity", "services")
-media_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:D", "NQV-MediaPlayback:I", "NQV-MediaPlayback:W", "NQV-MediaPlayback:E", check=False)
+media_log_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
+media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-MediaPlayback" in line)
 (out / "04-media-service-diagnostics.txt").write_text(
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
 )
+if "MEDIA_BRIDGE_HOOK_INSTALLED result=true" not in media_log:
+    capture("04-media-bridge-hook-missing.png")
+    raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
+if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
+    capture("04-media-playing-event-missing.png")
+    raise AssertionError(
+        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
+        media_log[-4000:]
+    )
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
@@ -1033,7 +1047,29 @@ if "MediaPlaybackService" not in screen_off_services:
 screen_off_notification = adb("shell", "dumpsys", "notification", "--noredact", check=False)
 if "Acceptance Fixture" not in screen_off_notification and "Đang phát nền" not in screen_off_notification:
     raise AssertionError("Media notification disappeared while screen was off")
-(out / "05-screen-off-media-service.txt").write_text(screen_off_services + "\n" + screen_off_notification, encoding="utf-8")
+screen_off_session = adb("shell", "dumpsys", "media_session", check=False)
+screen_off_audio = adb("shell", "dumpsys", "audio", check=False)
+screen_off_media_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+screen_off_media_log = "\n".join(
+    line for line in screen_off_media_log.splitlines() if "NQV-MediaPlayback" in line
+)
+session_evidence = screen_off_session + "\n" + screen_off_audio
+(out / "05-screen-off-media-service.txt").write_text(
+    screen_off_services + "\n" + screen_off_notification +
+    "\n\nMediaSession while screen off:\n" + screen_off_session +
+    "\n\nAudio service while screen off:\n" + screen_off_audio +
+    "\n\nNQV MediaPlayback service log while screen off:\n" + screen_off_media_log,
+    encoding="utf-8"
+)
+# Android 15's dumpsys media_session formatting differs by image build. Require the
+# app's own MediaSession STATE_PLAYING publication plus the live foreground service
+# and media notification observed above, rather than parsing unstable dump text.
+if not re.search(r"MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true", screen_off_media_log):
+    raise AssertionError(
+        "NQV MediaSession did not publish active STATE_PLAYING before/during screen-off. "
+        "Session dump:\n" + session_evidence[-5000:] +
+        "\nService log:\n" + screen_off_media_log[-5000:]
+    )
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
@@ -1167,6 +1203,122 @@ history_text = require_text("NQV Browser Acceptance Fixture")
 capture("11-history-long-title-url.png")
 (out / "11-history-ui.txt").write_text(history_text, encoding="utf-8")
 dismiss_dialog()
+
+# (2b) Home opens a fresh tab without replacing the page already in the tab strip.
+tap("Trang chủ")
+time.sleep(1)
+tap("Mở trình quản lý tab")
+home_grid_text = ui_text()
+if "NQV Browser Acceptance Fixture" not in home_grid_text:
+    capture("32-home-tab-retention-failed.png")
+    raise AssertionError("Pressing Home removed the previously open acceptance tab: " + home_grid_text[-2500:])
+capture("32-home-preserves-tab-grid.png")
+(out / "32-home-tab-retention.txt").write_text(
+    "PASS: Home opened a new tab and the original acceptance fixture remained in the tab grid.\\n" +
+    home_grid_text,
+    encoding="utf-8"
+)
+# The card's accessible label includes the live WebView title. The fixture title
+# intentionally changes as cookies are written (COOKIE_NEW -> COOKIE_PRESENT),
+# so do not guess a static "Mở tab ..." label. Select the retained card by its
+# stable role prefix and invariant fixture identity, then tap its full label.
+home_grid_root = ui_tree()
+home_grid_xml = ET.tostring(home_grid_root, encoding="unicode")
+(out / "32-home-tab-grid-ui.xml").write_text(home_grid_xml, encoding="utf-8")
+retained_tab_node = next((
+    node for node in home_grid_root.iter("node")
+    if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+    and "NQV Browser Acceptance Fixture".casefold() in node.attrib.get("content-desc", "").casefold()
+), None)
+if retained_tab_node is None:
+    (out / "32-home-tab-selector-failed.txt").write_text(
+        "Expected a retained tab-grid card with accessibility role 'Chuyển đến tab' "
+        "and stable fixture identity 'NQV Browser Acceptance Fixture'.\\n\\n" +
+        ui_text(home_grid_root) + "\\n\\n" + home_grid_xml,
+        encoding="utf-8"
+    )
+    capture("32-home-tab-selector-failed.png")
+    raise AssertionError(
+        "Home opened a new tab but the retained fixture card is missing from the "
+        "native tab-grid accessibility tree: " + ui_text(home_grid_root)[-3500:]
+    )
+retained_tab_label = retained_tab_node.attrib["content-desc"]
+(out / "32-home-retained-tab-selector.txt").write_text(
+    "Selected retained tab using its current accessibility label:\\n" +
+    retained_tab_label + "\\n",
+    encoding="utf-8"
+)
+tap(retained_tab_label, attempts=4)
+time.sleep(0.8)
+restored_old_tab_text = require_text("COOKIE_PRESENT", attempts=8)
+if "NQV Browser Acceptance Fixture".casefold() not in restored_old_tab_text.casefold():
+    capture("32-home-restored-old-tab-failed.png")
+    raise AssertionError(
+        "The retained tab card was tapped, but the fixture document was not restored: " +
+        restored_old_tab_text[-2500:]
+    )
+capture("32-home-restored-old-tab.png")
+(out / "32-home-restored-old-tab-ui.txt").write_text(
+    restored_old_tab_text, encoding="utf-8"
+)
+
+# The history UI above is populated from SharedPreferences. Validate the actual
+# persisted payload as well as the visible rows. Do not require a historical
+# Log.i("SAVED") line here: the acceptance flow deliberately clears logcat before
+# the ad-block probe, after the fixture pages have already completed navigation.
+history_log = adb("logcat", "-d", "-s", "NQV-History:I", "NQV-History:D", check=False)
+history_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+expected_history_urls = (COOKIE_URL, FIXTURE_URL)
+try:
+    history_xml_root = ET.fromstring(history_prefs)
+    history_node = history_xml_root.find("./string[@name='history']")
+    persisted_history_rows = json.loads(history_node.text or "[]") if history_node is not None else []
+except Exception as error:
+    persisted_history_rows = []
+    history_parse_error = repr(error)
+else:
+    history_parse_error = ""
+persisted_history_urls = {
+    row.get("url", "") for row in persisted_history_rows
+    if isinstance(row, dict)
+}
+missing_history_urls = [
+    url for url in expected_history_urls
+    if url not in history_text or url not in persisted_history_urls
+]
+if missing_history_urls:
+    (out / "11-history-persistence-failed.txt").write_text(
+        "History dialog UI:\\n" + history_text +
+        "\\n\\nParsed persisted history rows:\\n" + repr(persisted_history_rows) +
+        "\\nParse error:\\n" + history_parse_error +
+        "\\n\\nSharedPreferences XML:\\n" + history_prefs +
+        "\\n\\nHistory log:\\n" + history_log,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "History entries were not both visible and persisted in normal-profile "
+        "SharedPreferences. Missing URLs=" + repr(missing_history_urls) +
+        "\\nHistory UI=" + history_text[-2500:] +
+        "\\nParsed rows=" + repr(persisted_history_rows) +
+        "\\nParse error=" + history_parse_error +
+        "\\nPrefs XML=" + history_prefs[-3500:]
+    )
+if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
+    raise AssertionError("History dialog does not contain the acceptance fixture title")
+if "OPEN count=2" not in history_log:
+    raise AssertionError("History dialog did not reopen with two saved rows: " + history_log[-2500:])
+(out / "11-history-persist-log.txt").write_text(
+    "PASS: both fixture URLs are visible in History UI and persisted in the normal-profile SharedPreferences.\\n" +
+    "Visible UI:\\n" + history_text +
+    "\\n\\nParsed persisted history rows:\\n" + json.dumps(persisted_history_rows, ensure_ascii=False, indent=2) +
+    "\\n\\nSharedPreferences XML:\\n" + history_prefs +
+    "\\n\\nCurrent history logcat (may not contain earlier SAVED lines after logcat reset):\\n" +
+    history_log,
+    encoding="utf-8"
+)
 
 # (5) Explicitly save a bookmark in the regular profile.
 tap("Menu")
@@ -1385,6 +1537,7 @@ private_history_feedback = ui_text()
     encoding="utf-8"
 )
 capture("18-private-history-not-saved.png")
+tap("Đã hiểu")
 tap("Menu")
 tap("Đóng phiên ẩn danh")
 time.sleep(3)
@@ -1825,7 +1978,7 @@ else:
 # reCAPTCHA interstitial before the YouTube document/JS context is delivered.
 tap("Trang chủ")
 adb("logcat", "-c")
-enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE")
+enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop")
 youtube_page_log = ""
 youtube_native_log = ""
 youtube_page_ui = ""
@@ -1845,10 +1998,37 @@ for _ in range(60):
         break
     time.sleep(1)
 (out / "23-youtube-helper-install-log.txt").write_text(
-    "Native injection record:\n" + youtube_native_log +
-    "\n\nWebView helper console:\n" + youtube_page_log,
+    "Native injection record:\\n" + youtube_native_log +
+    "\\n\\nWebView helper console:\\n" + youtube_page_log,
     encoding="utf-8"
 )
+# Capture the real top-level YouTube desktop request separately from the synthetic fixture.
+youtube_desktop_ui = ui_text()
+youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
+capture("33-youtube-desktop-page.png")
+(out / "33-youtube-desktop-layout.txt").write_text(
+    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\\n" +
+    "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
+    "\\nViewport compatibility log:\\n" + youtube_desktop_viewport_log +
+    "\\nCore resource decisions:\\n" + youtube_desktop_core_log +
+    "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
+    encoding="utf-8"
+)
+if "DESKTOP_UA_APPLIED enabled=true" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube ?app=desktop did not apply the desktop User-Agent before navigation: " + youtube_desktop_viewport_log[-3000:])
+if youtube_helper_injected and "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube desktop document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
+if youtube_helper_injected and "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
+    raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
+if youtube_helper_injected and (
+        "rootMinWidth" not in youtube_desktop_viewport_log or
+        "980px" not in youtube_desktop_viewport_log or
+        "rootMaxWidth" not in youtube_desktop_viewport_log or
+        "rootOverflowX" not in youtube_desktop_viewport_log or
+        "auto" not in youtube_desktop_viewport_log
+):
+    raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
 youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
@@ -2357,9 +2537,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 1.3.2")
+scroll_until_visible("Phiên bản 2.0")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 1.3.2", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2489,15 +2669,15 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 1.3.2" not in visible_text:
-    raise AssertionError("About dialog did not expose version 1.3.2")
+if "Phiên bản 2.0" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 1.3.2 emulator evidence index
+    """NQV Browser 2.0 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2510,7 +2690,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (1.3.2)
+13 Version: 07-about-version.png (2.0)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
@@ -2519,6 +2699,10 @@ capture("07-about-version.png")
 21 High-contrast settings: 29-settings-high-contrast.png, 30-settings-engine-details.png, 31-settings-version-copyright.png, 29-settings-ui.txt
 19 Brand audit: 25-brand-audit.txt
 20 Fullscreen chrome: 26-browser-chrome-hidden.png, 27-browser-chrome-restored.png, 28-video-fullscreen.png
+21 Home preserves tabs: 32-home-preserves-tab-grid.png, 32-home-restored-old-tab.png, 32-home-tab-retention.txt
+22 YouTube desktop: 33-youtube-desktop-page.png, 33-youtube-desktop-layout.txt
+23 History persistence: 11-history-persist-log.txt
+24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
