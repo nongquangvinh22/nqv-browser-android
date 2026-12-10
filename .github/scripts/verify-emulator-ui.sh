@@ -497,10 +497,14 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # a fresh screenshot plus the JS ACTIVE marker are captured before lookup.
     root = ui_tree()
     size_text = adb("shell", "wm", "size")
-    size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-    if not size_match:
+    # Android may report both an override and physical panel size. UIAutomator
+    # uses physical screen coordinates, so use the largest reported dimensions
+    # instead of treating controls below a smaller override as off-screen.
+    size_matches = re.findall(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
+    if not size_matches:
         raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
-    screen_width, screen_height = map(int, size_match.groups())
+    screen_width = max(int(width) for width, _ in size_matches)
+    screen_height = max(int(height) for _, height in size_matches)
     candidates = []
     for node in root.iter("node"):
         parts = [
@@ -2240,12 +2244,9 @@ if len(menu_icon_descriptions) < 17 or len(menu_divider_descriptions) != 3:
 )
 capture("24-full-menu-bottom.png")
 
-# Reopen the menu and navigate to Settings using an exact row match. The
-# container description deliberately does not contain the word 'Cài đặt'.
-adb("shell", "input", "keyevent", "4")
-time.sleep(0.4)
-tap("Menu")
-scroll_until_visible("Cài đặt", exact_only=True)
+# The scroll loop above ended at the bottom of the open sheet, where the
+# Settings row is already exposed in the verified viewport. Select it directly
+# instead of closing/reopening the sheet and resetting its scroll position.
 tap("Cài đặt")
 time.sleep(0.8)
 settings_root = ui_tree()
