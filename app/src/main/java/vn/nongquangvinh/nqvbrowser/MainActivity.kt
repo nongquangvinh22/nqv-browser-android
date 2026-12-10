@@ -677,7 +677,8 @@ open class MainActivity : android.app.Activity() {
                         tab.webView.evaluateJavascript(
                             "window.__nqvYoutubeMiniPendingFullscreen=false;" +
                                 "window.__nqvYoutubeMiniPlayerActive=true;" +
-                                "window.__nqvYoutubeMiniFullscreenMode='native';",
+                                "window.__nqvYoutubeMiniFullscreenMode='native';" +
+                                "document.getElementById('__nqv_youtube_native_mini_retry')?.remove();",
                             null
                         )
                         window.decorView.post {
@@ -1075,223 +1076,146 @@ open class MainActivity : android.app.Activity() {
                 if (window.__nqvYoutubeMiniPlayerInstalled) return;
                 window.__nqvYoutubeMiniPlayerInstalled = true;
                 window.__nqvYoutubeMiniPlayerActive = false;
-                var player = null, video = null, closeButton = null, originalAriaLabel, originalRole;
-                var originalPlayerStyles = null, originalVideoStyles = null;
-                var startX = 0, startY = 0, lastX = 0, lastY = 0, dragging = false;
+                var player = null, video = null, nativeRetryButton = null;
+                var startX = 0, startY = 0, lastX = 0, lastY = 0;
                 var baseTitle = document.title;
-                var playerMiniStyleProps = [
-                  'position','left','top','right','bottom','width','height','aspect-ratio',
-                  'min-width','min-height','max-width','max-height','margin','z-index',
-                  'transform','translate','touch-action','border-radius','overflow','box-shadow','background-color'
-                ];
-                var videoMiniStyleProps = [
-                  'display','width','height','min-width','min-height','max-width','max-height','object-fit'
-                ];
-                function saveInlineStyles(element, properties) {
-                  var saved = {};
-                  properties.forEach(function(property) {
-                    saved[property] = {
-                      value: element.style.getPropertyValue(property),
-                      priority: element.style.getPropertyPriority(property)
-                    };
-                  });
-                  return saved;
-                }
-                function applyImportantStyles(element, values) {
-                  Object.keys(values).forEach(function(property) {
-                    element.style.setProperty(property, values[property], 'important');
-                  });
-                }
-                function restoreInlineStyles(element, saved) {
-                  if (!element || !saved) return;
-                  Object.keys(saved).forEach(function(property) {
-                    var original = saved[property];
-                    if (original.value) {
-                      element.style.setProperty(property, original.value, original.priority);
-                    } else {
-                      element.style.removeProperty(property);
-                    }
-                  });
-                }
-                var style = document.getElementById('__nqv_youtube_mini_style');
-                if (!style) {
-                  style = document.createElement('style');
-                  style.id = '__nqv_youtube_mini_style';
-                  style.textContent =
-                    '.html5-video-player.nqv-mini-player{' +
-                    'position:fixed!important;left:auto!important;top:auto!important;' +
-                    'right:12px!important;bottom:112px!important;width:min(30vw,150px)!important;' +
-                    'height:auto!important;aspect-ratio:16/9!important;min-width:112px!important;' +
-                    'max-width:150px!important;margin:0!important;z-index:2147483646!important;' +
-                    'transform:none!important;border-radius:12px!important;overflow:hidden!important;' +
-                    'box-shadow:0 8px 28px rgba(0,0,0,.48)!important;background:#000!important;' +
+                var retryStyle = document.getElementById('__nqv_youtube_native_retry_style');
+                if (!retryStyle) {
+                  retryStyle = document.createElement('style');
+                  retryStyle.id = '__nqv_youtube_native_retry_style';
+                  retryStyle.textContent =
+                    '.nqv-youtube-native-mini-retry{' +
+                    'position:fixed!important;right:14px!important;bottom:112px!important;' +
+                    'z-index:2147483647!important;display:flex!important;align-items:center!important;' +
+                    'justify-content:center!important;min-height:48px!important;padding:0 18px!important;' +
+                    'border:0!important;border-radius:14px!important;background:#087848!important;' +
+                    'color:#fff!important;font:600 14px Roboto,Arial,sans-serif!important;' +
+                    'box-shadow:0 6px 22px rgba(0,0,0,.34)!important;touch-action:manipulation!important;' +
                     '}' +
-                    '.html5-video-player.nqv-mini-player video{' +
-                    'width:100%!important;height:100%!important;object-fit:contain!important;' +
-                    '}' +
-                    '.html5-video-player.nqv-mini-player .nqv-mini-close{' +
-                    'display:flex!important;align-items:center!important;justify-content:center!important;' +
-                    'position:absolute!important;right:4px!important;top:4px!important;width:26px!important;' +
-                    'height:26px!important;min-width:26px!important;border:0!important;border-radius:16px!important;' +
-                    'background:rgba(0,0,0,.78)!important;color:#fff!important;font-size:18px!important;' +
-                    'z-index:2147483647!important;padding:0!important;' +
+                    '.nqv-youtube-native-mini-retry:focus{' +
+                    'outline:3px solid #a8e6c4!important;outline-offset:3px!important;' +
                     '}';
-                  (document.head || document.documentElement).appendChild(style);
+                  (document.head || document.documentElement).appendChild(retryStyle);
                 }
                 function findPlayer(){
                   return document.querySelector('.html5-video-player');
                 }
-                function restore(){
-                  if (!player) return;
-                  player.classList.remove('nqv-mini-player');
-                  restoreInlineStyles(player, originalPlayerStyles);
-                  restoreInlineStyles(video, originalVideoStyles);
-                  originalPlayerStyles = null;
-                  originalVideoStyles = null;
-                  if (typeof originalAriaLabel === 'string' && originalAriaLabel.length) {
-                    player.setAttribute('aria-label', originalAriaLabel);
-                  } else {
-                    player.removeAttribute('aria-label');
-                  }
-                  if (typeof originalRole === 'string' && originalRole.length) {
-                    player.setAttribute('role', originalRole);
-                  } else {
-                    player.removeAttribute('role');
-                  }
-                  originalRole = undefined;
-                  player.removeAttribute('data-nqv-mini-player-state');
-                  player.removeAttribute('aria-expanded');
-                  originalAriaLabel = undefined;
-                  if (closeButton) closeButton.remove();
-                  closeButton = null;
-                  window.__nqvYoutubeMiniPlayerActive = false;
-                  window.__nqvYoutubeMiniPendingFullscreen = false;
-                  window.__nqvYoutubeMiniFullscreenMode = 'idle';
-                  document.title = baseTitle;
-                  var restoredRect = player.getBoundingClientRect();
-                  var restoredStyle = window.getComputedStyle(player);
-                  console.log(
-                    'NQV_YT_MINI_RESTORED rect=' +
-                    [restoredRect.left, restoredRect.top, restoredRect.width, restoredRect.height]
-                      .map(function(value){return Math.round(value);}).join(',') +
-                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
-                    ' position=' + restoredStyle.position +
-                    ' aspect=' + (restoredRect.width / Math.max(1, restoredRect.height)).toFixed(2) +
-                    ' playing=' + (!!video && !video.paused && !video.ended)
-                  );
-                }
-                function activateDomMiniPlayer(reason){
-                  if (!player || !video || video.paused || video.ended) {
-                    console.warn('NQV_YT_MINI_FALLBACK_SKIPPED reason=' + reason + ' videoReady=' + !!video);
-                    return false;
-                  }
-                  if (window.__nqvYoutubeMiniPlayerActive) return true;
-                  originalAriaLabel = player.getAttribute('aria-label');
-                  originalRole = player.getAttribute('role');
-                  player.setAttribute('role', 'group');
-                  player.setAttribute('aria-label', 'NQV Browser mini player');
-                  player.setAttribute('aria-expanded', 'true');
-                  player.setAttribute('data-nqv-mini-player-state', 'active');
-                  originalPlayerStyles = saveInlineStyles(player, playerMiniStyleProps);
-                  originalVideoStyles = saveInlineStyles(video, videoMiniStyleProps);
-                  player.classList.add('nqv-mini-player');
-                  // Preserve the playing HTMLVideoElement. This is a real fallback
-                  // when Chromium rejects fullscreen or does not deliver a native callback.
-                  applyImportantStyles(player, {
-                    'position':'fixed','left':'auto','top':'auto','right':'12px','bottom':'112px',
-                    'width':'min(30vw, 150px)','height':'auto','aspect-ratio':'16 / 9',
-                    'min-width':'112px','min-height':'0','max-width':'150px','max-height':'84px',
-                    'margin':'0','z-index':'2147483646','transform':'none','translate':'0px 0px',
-                    'touch-action':'none','border-radius':'12px','overflow':'hidden',
-                    'box-shadow':'0 8px 28px rgba(0,0,0,.48)','background-color':'#000'
-                  });
-                  applyImportantStyles(video, {
-                    'display':'block','width':'100%','height':'100%','min-width':'0','min-height':'0',
-                    'max-width':'100%','max-height':'100%','object-fit':'contain'
-                  });
-                  window.__nqvYoutubeMiniPlayerActive = true;
-                  window.__nqvYoutubeMiniFullscreenMode = 'dom';
-                  if (!closeButton) {
-                    closeButton = document.createElement('button');
-                    closeButton.className = 'nqv-mini-close';
-                    closeButton.type = 'button';
-                    closeButton.textContent = '×';
-                    closeButton.setAttribute('aria-label','Đóng trình phát thu nhỏ');
-                    closeButton.addEventListener('click',function(e){
-                      e.preventDefault(); e.stopPropagation(); restore();
-                    },true);
-                    player.appendChild(closeButton);
-                  }
-                  document.title = 'NQV_YOUTUBE_MINI · ' + baseTitle;
-                  var miniRect = player.getBoundingClientRect();
-                  var miniComputed = window.getComputedStyle(player);
-                  console.log('NQV_YT_MINI_FALLBACK reason=' + reason);
-                  console.log(
-                    'NQV_YT_MINI_ACTIVE rect=' +
-                    [miniRect.left, miniRect.top, miniRect.width, miniRect.height]
-                      .map(function(value){return Math.round(value);}).join(',') +
-                    ' viewport=' + window.innerWidth + ',' + window.innerHeight +
-                    ' position=' + miniComputed.position +
-                    ' aspect=' + (miniRect.width / Math.max(1, miniRect.height)).toFixed(2) +
-                    ' playing=' + (!video.paused && !video.ended)
-                  );
-                  return true;
-                }
-                function scheduleNativeFullscreenFallback(reason){
+                function scheduleNativeCallbackWatchdog(reason){
                   window.setTimeout(function(){
                     if (window.__nqvYoutubeMiniPendingFullscreen &&
                         !window.__nqvYoutubeMiniPlayerActive) {
                       window.__nqvYoutubeMiniPendingFullscreen = false;
-                      console.warn('NQV_YT_NATIVE_FULLSCREEN_CALLBACK_TIMEOUT');
-                      activateDomMiniPlayer(reason || 'native-callback-timeout');
+                      console.warn('NQV_YT_NATIVE_FULLSCREEN_CALLBACK_TIMEOUT reason=' + reason);
+                      offerNativeFullscreenRetry('callback-timeout');
                     }
                   },1200);
                 }
-                function minimize(){
+                function offerNativeFullscreenRetry(reason){
+                  player = findPlayer();
+                  video = player && player.querySelector('video');
+                  if (!player || !video || video.paused || video.ended) {
+                    console.warn('NQV_YT_NATIVE_RETRY_SKIPPED reason=' + reason);
+                    return false;
+                  }
+                  if (!nativeRetryButton || !nativeRetryButton.isConnected) {
+                    nativeRetryButton = document.createElement('button');
+                    nativeRetryButton.id = '__nqv_youtube_native_mini_retry';
+                    nativeRetryButton.className = 'nqv-youtube-native-mini-retry';
+                    nativeRetryButton.type = 'button';
+                    nativeRetryButton.textContent = 'Thu nhỏ video';
+                    nativeRetryButton.setAttribute('aria-label','Thu nhỏ video bằng cửa sổ nổi NQV Browser');
+                    nativeRetryButton.addEventListener('click',function(e){
+                      e.preventDefault();
+                      e.stopPropagation();
+                      player = findPlayer();
+                      video = player && player.querySelector('video');
+                      if (!video || video.paused || video.ended) {
+                        console.warn('NQV_YT_NATIVE_FULLSCREEN_RETRY_NOT_PLAYING');
+                        return;
+                      }
+                      // A user tap is a trusted activation. Invoke requestFullscreen
+                      // synchronously here; only WebChromeClient's real callback counts.
+                      window.__nqvYoutubeMiniPendingFullscreen = true;
+                      console.log('NQV_YT_NATIVE_FULLSCREEN_RETRY_FROM_TAP');
+                      try {
+                        if (typeof video.requestFullscreen !== 'function') {
+                          window.__nqvYoutubeMiniPendingFullscreen = false;
+                          console.error('NQV_YT_NATIVE_FULLSCREEN_RETRY_UNAVAILABLE');
+                          offerNativeFullscreenRetry('retry-unavailable');
+                          return;
+                        }
+                        var retryRequest = video.requestFullscreen();
+                        if (retryRequest && typeof retryRequest.then === 'function') {
+                          retryRequest.then(function(){
+                            console.log('NQV_YT_NATIVE_FULLSCREEN_RETRY_PROMISE_RESOLVED');
+                            scheduleNativeCallbackWatchdog('retry-tap');
+                          }).catch(function(error){
+                            window.__nqvYoutubeMiniPendingFullscreen = false;
+                            console.error('NQV_YT_NATIVE_FULLSCREEN_RETRY_REJECTED ' +
+                              String(error && error.message || error));
+                            offerNativeFullscreenRetry('retry-tap-rejected');
+                          });
+                        } else {
+                          scheduleNativeCallbackWatchdog('retry-tap');
+                        }
+                      } catch(error) {
+                        window.__nqvYoutubeMiniPendingFullscreen = false;
+                        console.error('NQV_YT_NATIVE_FULLSCREEN_RETRY_ERROR ' +
+                          String(error && error.message || error));
+                        offerNativeFullscreenRetry('retry-tap-error');
+                      }
+                    },true);
+                    document.body.appendChild(nativeRetryButton);
+                  }
+                  console.warn('NQV_YT_MINI_NATIVE_RETRY_OFFERED reason=' + reason);
+                  return true;
+                }
+                function requestNativeFullscreen(reason){
                   player = findPlayer();
                   video = player && player.querySelector('video');
                   if (!player || !video || video.paused || video.ended) {
                     console.log('NQV_YT_MINI_NOT_PLAYING');
                     return false;
                   }
-                  // Invoke requestFullscreen synchronously from the trusted gesture.
-                  // Chromium may reject touchend swipes for lack of transient activation;
-                  // on rejection, fall back to the same live video instead of leaving
-                  // the helper permanently inactive.
                   window.__nqvYoutubeMiniPendingFullscreen = true;
-                  console.log('NQV_YT_NATIVE_FULLSCREEN_REQUEST');
+                  console.log('NQV_YT_NATIVE_FULLSCREEN_REQUEST reason=' + reason);
                   try {
                     if (typeof video.requestFullscreen === 'function') {
                       var fullscreenRequest = video.requestFullscreen();
                       if (fullscreenRequest && typeof fullscreenRequest.then === 'function') {
                         fullscreenRequest.then(function(){
-                          console.log('NQV_YT_NATIVE_FULLSCREEN_PROMISE_RESOLVED');
-                          scheduleNativeFullscreenFallback('native-callback-timeout');
-                        }).catch(function(error) {
+                          console.log('NQV_YT_NATIVE_FULLSCREEN_PROMISE_RESOLVED reason=' + reason);
+                          scheduleNativeCallbackWatchdog(reason);
+                        }).catch(function(error){
                           window.__nqvYoutubeMiniPendingFullscreen = false;
                           console.error('NQV_YT_NATIVE_FULLSCREEN_REJECTED ' +
                             String(error && error.message || error));
-                          activateDomMiniPlayer('fullscreen-rejected');
+                          offerNativeFullscreenRetry('fullscreen-rejected');
                         });
                       } else {
-                        scheduleNativeFullscreenFallback('native-callback-timeout');
+                        scheduleNativeCallbackWatchdog(reason);
                       }
                       return true;
                     }
                     if (typeof video.webkitEnterFullscreen === 'function') {
                       video.webkitEnterFullscreen();
-                      scheduleNativeFullscreenFallback('webkit-native-callback-timeout');
+                      scheduleNativeCallbackWatchdog('webkit-' + reason);
                       return true;
                     }
-                  } catch (error) {
+                  } catch(error) {
                     window.__nqvYoutubeMiniPendingFullscreen = false;
                     console.error('NQV_YT_NATIVE_FULLSCREEN_ERROR ' +
                       String(error && error.message || error));
-                    return activateDomMiniPlayer('fullscreen-error');
+                    offerNativeFullscreenRetry('fullscreen-error');
+                    return false;
                   }
                   window.__nqvYoutubeMiniPendingFullscreen = false;
-                  console.log('NQV_YT_NATIVE_FULLSCREEN_UNAVAILABLE; using DOM fallback');
-                  return activateDomMiniPlayer('fullscreen-unavailable');
+                  console.error('NQV_YT_NATIVE_FULLSCREEN_UNAVAILABLE');
+                  offerNativeFullscreenRetry('fullscreen-unavailable');
+                  return false;
+                }
+                function minimize(){
+                  return requestNativeFullscreen('down-swipe');
                 }
                 function bind(){
                   var candidate = findPlayer();
@@ -1333,22 +1257,13 @@ open class MainActivity : android.app.Activity() {
                       ' dx=' + Math.round(dx) + ' dy=' + Math.round(dy));
                     if (!active && dy>58 && Math.abs(dy)>Math.abs(dx)*1.2) {
                       minimize();
-                    } else if (active && dy < -28) {
-                      candidate.style.setProperty('translate','0px 0px','important');
-                      restore();
                     } else if (active) {
-                      candidate.style.setProperty('translate','0px 0px','important');
+                      // Native mini-player drag/restore is handled by Android's
+                      // WebChromeClient custom-view container, not DOM CSS.
                     }
                   }
                   candidate.addEventListener('touchend',finishMiniGesture,{capture:true,passive:true});
                   candidate.addEventListener('touchcancel',finishMiniGesture,{capture:true,passive:true});
-                  candidate.addEventListener('click',function(e){
-                    if (window.__nqvYoutubeMiniPlayerActive &&
-                        !e.target.closest('.ytp-chrome-controls,.ytp-control,.nqv-mini-close,button')) {
-                      candidate.style.translate = '0px 0px';
-                      restore();
-                    }
-                  },true);
                   console.log('NQV_YT_MINI_BOUND');
                 }
                 bind();

@@ -2018,191 +2018,161 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         encoding="utf-8"
     )
 
-    # Chromium may grant transient fullscreen activation or reject the synthetic
-    # touchend swipe. Both outcomes are explicitly tested; section 22 continues
-    # to require the genuine native WebChromeClient fullscreen path.
+    # The swipe must attempt native fullscreen. If Chromium denies transient
+    # activation for the synthetic swipe, the helper must show a visible,
+    # accessible retry button. Tapping it is a trusted click and must deliver
+    # the real WebChromeClient callback. CSS-only shrinking is never accepted.
     helper_down_y = min(helper_player_point[1] + 180, 2200)
     adb("shell", "logcat", "-c")
     adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
+    retry_button_used = False
     for _ in range(30):
         helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log or "NQV_YT_MINI_ACTIVE" in helper_console_log:
+        if (
+            "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log or
+            "NQV_YT_MINI_NATIVE_RETRY_OFFERED" in helper_console_log
+        ):
             break
         time.sleep(0.5)
     if "NQV_YT_NATIVE_FULLSCREEN_REQUEST" not in helper_console_log:
         capture("23-youtube-helper-fixture-mini-failed.png")
-        raise AssertionError("YouTube helper did not request fullscreen from the playing video: " + helper_console_log[-3500:])
+        raise AssertionError("YouTube helper did not request native fullscreen on downward swipe: " + helper_console_log[-3500:])
 
-    native_mini_path = (
-        "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log and
-        "MINI_PLAYER_SHOWN" in helper_console_log
-    )
-    dom_fallback_path = (
-        "NQV_YT_NATIVE_FULLSCREEN_REJECTED" in helper_console_log and
-        "NQV_YT_MINI_FALLBACK reason=fullscreen-rejected" in helper_console_log and
-        "NQV_YT_MINI_ACTIVE" in helper_console_log
-    )
-    if not native_mini_path and not dom_fallback_path:
+    if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log:
+        if (
+            "NQV_YT_NATIVE_FULLSCREEN_REJECTED" not in helper_console_log or
+            "NQV_YT_MINI_NATIVE_RETRY_OFFERED" not in helper_console_log
+        ):
+            capture("23-youtube-helper-native-retry-missing.png")
+            raise AssertionError(
+                "Swipe rejection did not expose the trusted-click native retry action: " +
+                helper_console_log[-4000:]
+            )
+        retry_point, retry_ui, retry_xml = locate_visible("Thu nhỏ video")
+        if retry_point is None:
+            (out / "23-youtube-helper-native-retry-not-visible.txt").write_text(
+                retry_ui + "\n" + retry_xml, encoding="utf-8"
+            )
+            capture("23-youtube-helper-native-retry-not-visible.png")
+            raise AssertionError("Native mini-player retry button is not visible/accessibile: " + retry_ui[-2000:])
+        capture("23-youtube-helper-native-retry-button.png")
+        adb("shell", "input", "tap", str(retry_point[0]), str(retry_point[1]))
+        retry_button_used = True
+        for _ in range(30):
+            helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+            if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log:
+                break
+            time.sleep(0.5)
+
+    if (
+        "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log or
+        "MINI_PLAYER_SHOWN" not in helper_console_log
+    ):
         capture("23-youtube-helper-fixture-mini-failed.png")
         raise AssertionError(
-            "YouTube helper did not reach either native mini surface or explicit DOM fallback: " +
-            helper_console_log[-5000:]
+            "Native WebChromeClient mini surface was not shown after swipe/retry. " +
+            "retryButtonUsed=" + str(retry_button_used) + "; log=" + helper_console_log[-5000:]
         )
+    if retry_button_used and "NQV_YT_NATIVE_FULLSCREEN_RETRY_FROM_TAP" not in helper_console_log:
+        raise AssertionError("Retry action did not invoke requestFullscreen from its trusted click")
+    if "NQV_YT_MINI_ACTIVE" in helper_console_log:
+        raise AssertionError("DOM-only CSS fallback is not accepted as a native mini-player result")
 
     capture("23-youtube-helper-fixture-mini.png")
     mini_overlay_ui = ui_text()
     mini_overlay_xml_root = ui_tree()
     mini_overlay_xml = ET.tostring(mini_overlay_xml_root, encoding="unicode")
     (out / "23-youtube-helper-fixture-mini-accessibility.xml").write_text(mini_overlay_xml, encoding="utf-8")
+    mini_root_node = next((
+        node for node in mini_overlay_xml_root.iter("node")
+        if "NQV Browser native video mini player".casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
+    ), None)
+    mini_surface_node = next((
+        node for node in mini_overlay_xml_root.iter("node")
+        if "NQV Browser native mini player video surface".casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
+    ), None)
+    def node_bounds(node):
+        return [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))] if node is not None else []
+    mini_root_bounds = node_bounds(mini_root_node)
+    mini_surface_bounds = node_bounds(mini_surface_node)
     wm_size_text = adb("shell", "wm", "size")
     wm_size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_size_text)
-    if not wm_size_match:
-        raise AssertionError("Could not read display size for YouTube helper mini-player: " + wm_size_text)
+    native_geometry = re.search(
+        r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
+        helper_console_log
+    )
+    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or not wm_size_match or not native_geometry:
+        capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
+        raise AssertionError(
+            "Native YouTube mini-player evidence is incomplete: " +
+            f"root={mini_root_bounds} surface={mini_surface_bounds} wm={wm_size_text} " +
+            f"log={helper_console_log[-3000:]} ui={mini_overlay_ui[-1200:]}"
+        )
+    root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
+    surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
     screen_width, screen_height = map(int, wm_size_match.groups())
-
-    if native_mini_path:
-        mini_root_node = next((
-            node for node in mini_overlay_xml_root.iter("node")
-            if "NQV Browser native video mini player".casefold() in (
-                node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-            ).casefold()
-        ), None)
-        mini_surface_node = next((
-            node for node in mini_overlay_xml_root.iter("node")
-            if "NQV Browser native mini player video surface".casefold() in (
-                node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-            ).casefold()
-        ), None)
-        def node_bounds(node):
-            return [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))] if node is not None else []
-        mini_root_bounds = node_bounds(mini_root_node)
-        mini_surface_bounds = node_bounds(mini_surface_node)
-        native_geometry = re.search(
-            r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
-            helper_console_log
+    logged_width, logged_height, logged_video_height, logged_screen_width = map(int, native_geometry.groups())
+    surface_width = surface_x2 - surface_x1
+    surface_height = surface_y2 - surface_y1
+    surface_aspect = surface_width / max(1, surface_height)
+    root_width = root_x2 - root_x1
+    if (
+        logged_screen_width != screen_width or
+        root_x1 < 0 or root_y1 < 72 or root_x2 > screen_width or root_y2 > screen_height - 110 or
+        root_width <= 0 or root_width > screen_width * 0.35 or
+        logged_width > screen_width * 0.35 or surface_width <= 0 or surface_height <= 0 or
+        not 1.55 <= surface_aspect <= 2.0
+    ):
+        capture("23-youtube-helper-fixture-mini-geometry-failed.png")
+        raise AssertionError(
+            "Native YouTube mini-player is not compact/visible 16:9: " +
+            f"root={mini_root_bounds} surface={mini_surface_bounds} " +
+            f"logged={(logged_width,logged_height,logged_video_height,logged_screen_width)} " +
+            f"screen={(screen_width,screen_height)} aspect={surface_aspect:.2f}"
         )
-        if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or not native_geometry:
-            capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
-            raise AssertionError("Native YouTube mini-player evidence is incomplete: " + helper_console_log[-3000:])
-        root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
-        surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
-        logged_width, _, _, logged_screen_width = map(int, native_geometry.groups())
-        surface_width = surface_x2 - surface_x1
-        surface_height = surface_y2 - surface_y1
-        surface_aspect = surface_width / max(1, surface_height)
-        root_width = root_x2 - root_x1
-        if (
-            logged_screen_width != screen_width or
-            root_x1 < 0 or root_y1 < 72 or root_x2 > screen_width or root_y2 > screen_height - 110 or
-            root_width <= 0 or root_width > screen_width * 0.35 or
-            logged_width > screen_width * 0.35 or surface_width <= 0 or surface_height <= 0 or
-            not 1.55 <= surface_aspect <= 2.0
-        ):
-            capture("23-youtube-helper-fixture-mini-geometry-failed.png")
-            raise AssertionError(
-                f"Native mini geometry invalid root={mini_root_bounds} surface={mini_surface_bounds} " +
-                f"screen={(screen_width,screen_height)} aspect={surface_aspect:.2f}"
-            )
-        mini_point = ((surface_x1 + surface_x2)//2, (surface_y1 + surface_y2)//2)
-        density_text = adb("shell", "wm", "density")
-        density_match = re.search(r"Physical density:\s*(\d+)", density_text)
-        native_density = int(density_match.group(1))/160.0 if density_match else 2.75
-        up_distance = max(120, int(surface_height * 0.65), int(40 * native_density))
-        up_y = max(80, mini_point[1] - up_distance)
-        adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]), str(mini_point[0]), str(up_y), "500")
-        for _ in range(30):
-            helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "MINI_PLAYER_EXPANDED" in helper_console_log:
-                break
-            time.sleep(0.5)
-        if "MINI_PLAYER_EXPANDED" not in helper_console_log:
-            capture("23-youtube-helper-fixture-restore-failed.png")
-            raise AssertionError("Native mini-player upward swipe did not expand the same surface: " + helper_console_log[-4000:])
-        helper_console_log = assert_expanded_video_host("23-youtube-helper-fixture")
-        restore_mode = "native WebChromeClient custom-view surface"
-    else:
-        active_line = next((line for line in helper_console_log.splitlines() if "NQV_YT_MINI_ACTIVE rect=" in line), "")
-        active_geometry = re.search(
-            r"NQV_YT_MINI_ACTIVE rect=(-?\d+),(-?\d+),(\d+),(\d+) viewport=(\d+),(\d+) position=([^ ]+) aspect=([0-9.]+) playing=(true|false)",
-            active_line
+    mini_point = ((surface_x1 + surface_x2)//2, (surface_y1 + surface_y2)//2)
+    density_text = adb("shell", "wm", "density")
+    density_match = re.search(r"Physical density:\s*(\d+)", density_text)
+    native_density = int(density_match.group(1))/160.0 if density_match else 2.75
+    up_distance = max(120, int(surface_height * 0.65), int(40 * native_density))
+    up_y = max(80, mini_point[1] - up_distance)
+    if mini_point[1] - up_y <= 32 * native_density:
+        raise AssertionError("Upward swipe on the native YouTube mini-player is shorter than 32dp")
+    (out / "23-youtube-helper-fixture-mini-gesture.txt").write_text(
+        "Native mini video surface gesture\n" +
+        "Origin=" + repr(mini_point) + " destination=" + repr((mini_point[0],up_y)) +
+        f" distance={mini_point[1]-up_y}px density={native_density:.2f}\n" +
+        f"root={mini_root_bounds}; surface={mini_surface_bounds}; retryButtonUsed={retry_button_used}",
+        encoding="utf-8"
+    )
+    adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]),
+        str(mini_point[0]), str(up_y), "500")
+    for _ in range(30):
+        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+        if "MINI_PLAYER_EXPANDED" in helper_console_log:
+            break
+        time.sleep(0.5)
+    if "MINI_PLAYER_EXPANDED" not in helper_console_log:
+        capture("23-youtube-helper-fixture-restore-failed.png")
+        raise AssertionError(
+            "Upward swipe on native YouTube mini-player did not expand the same video surface: " +
+            helper_console_log[-4000:]
         )
-        if not active_geometry:
-            capture("23-youtube-helper-fixture-mini-geometry-failed.png")
-            raise AssertionError("DOM mini-player geometry missing: " + active_line)
-        mini_left, mini_top, mini_width, mini_height, viewport_width, viewport_height = [
-            int(value) for value in active_geometry.groups()[:6]
-        ]
-        position, aspect, playing = active_geometry.groups()[6:]
-        mini_node = next((
-            node for node in mini_overlay_xml_root.iter("node")
-            if "NQV Browser mini player".casefold() in (
-                node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-            ).casefold()
-        ), None)
-        mini_bounds = [int(value) for value in re.findall(r"-?\d+", mini_node.attrib.get("bounds", ""))] if mini_node is not None else []
-        if (
-            "NQV_YT_NATIVE_FULLSCREEN_REJECTED" not in helper_console_log or position != "fixed" or
-            playing != "true" or viewport_width <= 0 or viewport_height <= 0 or
-            mini_width <= 0 or mini_height <= 0 or
-            mini_width > viewport_width * 0.35 or mini_height > viewport_height * 0.25 or
-            not 1.55 <= float(aspect) <= 2.0 or len(mini_bounds) != 4
-        ):
-            capture("23-youtube-helper-fixture-mini-geometry-failed.png")
-            raise AssertionError(
-                "DOM fallback must be compact, accessible, 16:9 and still playing: " +
-                f"geometry={(mini_left,mini_top,mini_width,mini_height,viewport_width,viewport_height,position,aspect,playing)} " +
-                f"bounds={mini_bounds}; log={helper_console_log[-3500:]}; UI={mini_overlay_ui[-1400:]}"
-            )
-        mini_x1, mini_y1, mini_x2, mini_y2 = mini_bounds
-        if (
-            mini_x1 < 0 or mini_y1 < 72 or mini_x2 > screen_width or mini_y2 > screen_height - 110 or
-            mini_x2 <= mini_x1 or mini_y2 <= mini_y1
-        ):
-            capture("23-youtube-helper-fixture-mini-geometry-failed.png")
-            raise AssertionError("DOM fallback accessibility bounds are off-screen: " + repr(mini_bounds))
-        mini_point = ((mini_x1 + mini_x2)//2, (mini_y1 + mini_y2)//2)
-        (out / "23-youtube-helper-fixture-mini-accessibility.txt").write_text(
-            f"DOM fallback bounds={mini_bounds}; CSS rect={(mini_left,mini_top,mini_width,mini_height)}; " +
-            f"viewport={(viewport_width,viewport_height)}; aspect={aspect}; playing={playing}\n" + mini_overlay_ui,
-            encoding="utf-8"
-        )
-        pause_count_before = helper_console_log.count("NQV_YT_VIDEO_PAUSED")
-        up_y = max(80, mini_point[1] - max(120, int((mini_y2-mini_y1)*0.65)))
-        adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]), str(mini_point[0]), str(up_y), "500")
-        for _ in range(30):
-            helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "NQV_YT_MINI_RESTORED" in helper_console_log:
-                break
-            time.sleep(0.5)
-        if "NQV_YT_MINI_RESTORED" not in helper_console_log:
-            capture("23-youtube-helper-fixture-restore-failed.png")
-            raise AssertionError("Upward swipe did not restore the same DOM video element: " + helper_console_log[-4000:])
-        restored_line = next((line for line in helper_console_log.splitlines() if "NQV_YT_MINI_RESTORED rect=" in line), "")
-        restored_geometry = re.search(
-            r"NQV_YT_MINI_RESTORED rect=(-?\d+),(-?\d+),(\d+),(\d+) viewport=(\d+),(\d+) position=([^ ]+) aspect=([0-9.]+) playing=(true|false)",
-            restored_line
-        )
-        if not restored_geometry:
-            raise AssertionError("Restored player geometry/playback state missing: " + restored_line)
-        restored_width = int(restored_geometry.group(3))
-        restored_position = restored_geometry.group(7)
-        restored_playing = restored_geometry.group(9)
-        if (
-            restored_width <= mini_width * 1.5 or restored_position == "fixed" or restored_playing != "true" or
-            helper_console_log.count("NQV_YT_VIDEO_PAUSED") > pause_count_before
-        ):
-            capture("23-youtube-helper-fixture-restore-failed.png")
-            raise AssertionError("DOM player did not restore to original size and keep playing: " + restored_line)
-        mini_overlay_ui += "\nRESTORED:\n" + ui_text()
-        restore_mode = "same-video DOM fallback after requestFullscreen rejection"
-
+    helper_console_log = assert_expanded_video_host("23-youtube-helper-fixture")
     capture("23-youtube-helper-fixture-restored.png")
     mini_digest = hashlib.sha256((out / "23-youtube-helper-fixture-mini.png").read_bytes()).hexdigest()
     restored_digest = hashlib.sha256((out / "23-youtube-helper-fixture-restored.png").read_bytes()).hexdigest()
     if mini_digest == restored_digest:
-        raise AssertionError("Mini and restored screenshots are pixel-identical; visual state did not change")
+        raise AssertionError(
+            "Native mini and restored fullscreen screenshots are pixel-identical after layout completion"
+        )
+    restore_mode = "native WebChromeClient custom-view surface; trusted-click retry=" + str(retry_button_used)
     (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
-        "YouTube helper mini-player path: PASS\n" +
+        "YouTube helper native mini-player path: PASS\n" +
         "Path: " + restore_mode + "\n" +
         "Native WebChromeClient HTML5 path: separately mandatory in section 22.\n" +
         f"Mini screenshot SHA-256={mini_digest}\nRestored screenshot SHA-256={restored_digest}\n" +
@@ -2210,9 +2180,10 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     )
     (out / "23-youtube-playback-status.txt").write_text(
         "REAL YOUTUBE PLAYBACK: SKIPPED (provider restriction: Google/YouTube anti-bot or embed policy).\n" +
-        "APP HELPER: PASS on the debug-only local HTML5 player fixture. The same video remains playing " +
-        "in a measured mini-player and restores on upward swipe; native WebChromeClient callback is not claimed " +
-        "when Chromium rejects requestFullscreen. Section 22 separately requires the native WebChromeClient path.\n",
+        "APP HELPER: PASS on the debug-only local HTML5 player fixture. A downward swipe requests native fullscreen; " +
+        "if Chromium rejects activation, an accessible 'Thu nhỏ video' button retries requestFullscreen inside a " +
+        "trusted click. Only a real WebChromeClient custom-view callback counts as success. The native mini surface " +
+        "must meet measured geometry and restore on an upward swipe.\n",
         encoding="utf-8"
     )
 
