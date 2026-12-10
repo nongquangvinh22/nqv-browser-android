@@ -36,6 +36,7 @@ class MediaPlaybackService : Service() {
         const val ACTION_PLAY = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PLAY"
         const val ACTION_PAUSE = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
         const val ACTION_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_STOP"
+        const val ACTION_WEB_PLAYING = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_PLAYING"
 
         private const val CHANNEL_ID = "nqv_media_playback"
         private const val NOTIFICATION_ID = 4107
@@ -45,6 +46,8 @@ class MediaPlaybackService : Service() {
         // Retain the renderer while this foreground service owns active background playback.
         // Activity destruction must not drop the WebView/audio pipeline mid-song.
         @Volatile private var retainedWebView: WebView? = null
+        @Volatile var isPausedByUser: Boolean = false
+            private set
 
         fun setActiveWebView(webView: WebView?) {
             retainedWebView = webView
@@ -72,6 +75,12 @@ class MediaPlaybackService : Service() {
                 Log.e("NQV-MediaPlayback", "Unexpected foreground media service start failure", error)
                 return false
             }
+        }
+
+        fun resumeFromPage(context: Context) {
+            runCatching {
+                context.startService(Intent(context, MediaPlaybackService::class.java).setAction(ACTION_WEB_PLAYING))
+            }.onFailure { Log.e("NQV-MediaPlayback", "Unable to request media resume from page", it) }
         }
 
         fun stop(context: Context) {
@@ -105,6 +114,7 @@ class MediaPlaybackService : Service() {
                     resumeAfterFocusGain = false
                     playWebMedia()
                     isPlaying = true
+                    isPausedByUser = false
                     acquireWakeLock()
                     publishPlaybackState()
                     updateNotification()
@@ -114,6 +124,7 @@ class MediaPlaybackService : Service() {
                 resumeAfterFocusGain = isPlaying
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
+                isPausedByUser = true
                 releaseWakeLock()
                 publishPlaybackState()
                 updateNotification()
@@ -123,6 +134,7 @@ class MediaPlaybackService : Service() {
                 resumeAfterFocusGain = false
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
+                isPausedByUser = false
                 releaseWakeLock()
                 abandonMediaAudioFocus()
                 publishPlaybackState()
@@ -153,6 +165,7 @@ class MediaPlaybackService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 pauseWebMedia(resetPosition = true)
+                isPausedByUser = false
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 abandonMediaAudioFocus()
@@ -165,19 +178,22 @@ class MediaPlaybackService : Service() {
             ACTION_PAUSE -> {
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
+                isPausedByUser = true
                 releaseWakeLock()
                 abandonMediaAudioFocus()
                 publishPlaybackState()
                 updateNotification()
             }
-            ACTION_PLAY -> {
+            ACTION_PLAY, ACTION_WEB_PLAYING -> {
                 if (requestMediaAudioFocus()) {
                     playWebMedia()
                     isPlaying = true
+                    isPausedByUser = false
                     acquireWakeLock()
                 } else {
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
+                    isPausedByUser = true
                     releaseWakeLock()
                 }
                 publishPlaybackState()
@@ -194,10 +210,12 @@ class MediaPlaybackService : Service() {
                 updateMediaMetadata()
                 startAsForeground(buildNotification())
                 if (requestMediaAudioFocus()) {
+                    isPausedByUser = false
                     acquireWakeLock()
                 } else {
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
+                    isPausedByUser = true
                     releaseWakeLock()
                 }
                 publishPlaybackState()
@@ -218,10 +236,12 @@ class MediaPlaybackService : Service() {
                     if (requestMediaAudioFocus()) {
                         playWebMedia()
                         isPlaying = true
+                        isPausedByUser = false
                         acquireWakeLock()
                     } else {
                         pauseWebMedia(resetPosition = false)
                         isPlaying = false
+                        isPausedByUser = true
                         releaseWakeLock()
                     }
                     publishPlaybackState()
@@ -231,6 +251,7 @@ class MediaPlaybackService : Service() {
                 override fun onPause() {
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
+                    isPausedByUser = true
                     releaseWakeLock()
                     abandonMediaAudioFocus()
                     publishPlaybackState()
@@ -240,6 +261,7 @@ class MediaPlaybackService : Service() {
                 override fun onStop() {
                     pauseWebMedia(resetPosition = true)
                     isPlaying = false
+                    isPausedByUser = false
                     releaseWakeLock()
                     abandonMediaAudioFocus()
                     publishPlaybackState()
@@ -477,6 +499,7 @@ class MediaPlaybackService : Service() {
         }
         mediaSession = null
         isForeground = false
+        isPausedByUser = false
         setActiveWebView(null)
         super.onDestroy()
     }
