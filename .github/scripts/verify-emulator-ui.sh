@@ -2229,19 +2229,45 @@ time.sleep(1)
 
 # (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
-initial_menu_root = ui_tree()
-quick_action_nodes = [
-    node for node in initial_menu_root.iter("node")
-    if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
-]
-quick_action_labels = {
-    node.attrib.get("content-desc", "").replace("Menu nhanh: ", "")
-    for node in quick_action_nodes
-}
 required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
-if quick_action_labels != required_quick_actions:
+initial_menu_root = None
+quick_action_nodes = []
+quick_action_labels = set()
+menu_open_text = ""
+menu_open_xml = ""
+# The native sheet has a short enter animation; UIAutomator can snapshot the
+# underlying browser window immediately after the tap. Retry the accessibility
+# snapshot (not the action and not the assertion) until the five visible controls
+# appear or a bounded timeout expires.
+for attempt in range(7):
+    if attempt:
+        time.sleep(0.45)
+    initial_menu_root = ui_tree()
+    menu_open_text = ui_text(initial_menu_root)
+    menu_open_xml = ET.tostring(initial_menu_root, encoding="unicode")
+    quick_action_nodes = [
+        node for node in initial_menu_root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
+    ]
+    quick_action_labels = {
+        node.attrib.get("content-desc", "").replace("Menu nhanh: ", "")
+        for node in quick_action_nodes
+    }
+    if len(quick_action_nodes) == 5 and quick_action_labels == required_quick_actions:
+        break
+if len(quick_action_nodes) != 5 or quick_action_labels != required_quick_actions:
+    (out / "24-menu-quick-actions-failed.txt").write_text(
+        "Expected five quick actions: " + repr(sorted(required_quick_actions)) +
+        "\nObserved nodes=" + repr(sorted(quick_action_labels)) +
+        "\nVisible UI:\n" + menu_open_text +
+        "\n\nAccessibility XML:\n" + menu_open_xml,
+        encoding="utf-8"
+    )
+    capture("24-menu-quick-actions-failed.png")
     raise AssertionError(
-        "Chrome-style menu quick action row is incomplete: " + repr(sorted(quick_action_labels))
+        "Chrome-style menu quick action row did not expose exactly five controls " +
+        "after 7 accessibility snapshots: " + repr(sorted(quick_action_labels)) +
+        "; UI=" + menu_open_text[-2500:]
     )
 capture("24-full-menu.png")
 
