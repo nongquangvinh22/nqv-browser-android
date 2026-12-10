@@ -1,11 +1,11 @@
-# NQV Browser 1.3.3
+# NQV Browser 2.0
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **1.3.3** · versionCode **7** |
+| Phiên bản | **2.0** · versionCode **8** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
@@ -26,7 +26,17 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 - **Tải xuống:** HTTP/HTTPS qua Android DownloadManager, kèm User-Agent, cookie và Referer khi có.
 - **Phát nền:** công tắc trong Cài đặt; foreground service loại `mediaPlayback`, MediaSession, notification Play/Pause/Stop, dò media nhanh hơn và giữ WebView sống khi Activity chuyển nền. Thiết bị thật vẫn cần xác minh chính sách pin/OriginOS.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **1.3.3** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **2.0** và **© Nông Quang Vinh**.
+
+## Nâng cấp lớn 2.0
+
+- **YouTube desktop:** áp dụng User-Agent máy tính trước khi tải trang khi URL có `?app=desktop` hoặc bật chế độ desktop; không ép CSS `100vw`, `max-width` hay `overflow:hidden` làm co/cắt header. Tài nguyên player/API/thumbnail và media segment được xử lý theo host và loại tài nguyên; endpoint quảng cáo/đo lường đã nhận diện vẫn đi qua adblock-rust.
+- **Tab và Trang chủ:** Trang chủ mở tab mới, giữ nguyên trang cũ trong lưới tab để có thể quay lại.
+- **Lịch sử:** ghi đồng bộ vào bộ nhớ cục bộ ở profile thường; phiên ẩn danh không ghi lịch sử và hiển thị thông báo giải thích.
+- **Phát nền:** duy trì foreground service loại `mediaPlayback`, MediaSession và wake lock trong thời gian phát; kiểm tra notification và màn hình tắt bằng emulator, sau đó xác minh riêng trên OriginOS.
+- **Toàn màn hình trình duyệt:** thanh địa chỉ và thanh công cụ ẩn khi vuốt xuống nội dung, hiện lại khi vuốt lên hoặc chạm trang.
+- **Liquid Glass:** nút bo tròn, nền kính mờ bán trong suốt, viền sáng và bóng mềm; chữ và trạng thái vẫn có tương phản cao.
+- Giữ nguyên mọi tính năng, engine, thư viện, bộ lọc, tài nguyên và **© Nông Quang Vinh**. Không cắt thư viện để giảm dung lượng APK.
 
 ## Engine chặn quảng cáo đầy đủ
 
@@ -114,7 +124,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser Android CI:** unit tests, Android Lint, assembleDebug, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-debug-APK`.
-- **NQV Browser 1.3.3 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 2.0 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra đầy đủ ma trận chức năng, menu Chrome-style và độ tương phản, chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 
