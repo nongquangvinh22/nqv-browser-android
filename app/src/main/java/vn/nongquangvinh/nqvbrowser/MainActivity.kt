@@ -36,6 +36,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
+import android.webkit.JavascriptInterface
 import android.webkit.WebViewClient
 import android.webkit.URLUtil
 import android.widget.EditText
@@ -101,6 +102,31 @@ open class MainActivity : android.app.Activity() {
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
+    /**
+     * Starts media foreground service at the actual PLAYING event while the Activity is visible.
+     * Calls are ignored for private tabs or when the user has disabled background playback.
+     */
+    private inner class MediaPlaybackBridge(private val ownerTab: BrowserTab) {
+        @JavascriptInterface
+        fun onMediaPlaying(title: String?, pageUrl: String?) {
+            if (privateMode || !prefs.getBoolean("background_playback_enabled", false)) return
+            if (ownerTab !in tabs) return
+            MediaPlaybackService.setActiveWebView(ownerTab.webView)
+            val started = if (!mediaServiceActive) {
+                MediaPlaybackService.start(
+                    this@MainActivity,
+                    title?.takeIf { it.isNotBlank() } ?: ownerTab.title,
+                    pageUrl?.takeIf { it.isNotBlank() } ?: ownerTab.url
+                )
+            } else true
+            uiHandler.post {
+                mediaPlaybackTab = ownerTab
+                mediaServiceActive = started
+                android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT serviceStarted=" + started + " url=" + (pageUrl ?: ownerTab.url))
+            }
+        }
+    }
+
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
         emptyMap(), ByteArrayInputStream(ByteArray(0))
@@ -433,6 +459,7 @@ open class MainActivity : android.app.Activity() {
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
+        web.addJavascriptInterface(MediaPlaybackBridge(tab), "NQVMediaBridge")
         web.setBackgroundColor(Color.WHITE)
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
@@ -616,6 +643,7 @@ open class MainActivity : android.app.Activity() {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 normalizeYoutubeDesktopViewport(view, url)
+                installMediaPlaybackHooks(view)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -1107,6 +1135,16 @@ open class MainActivity : android.app.Activity() {
         web.settings.useWideViewPort = true
         web.settings.loadWithOverviewMode = !desktopRequested
         android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_UA_APPLIED enabled=$desktopRequested host=$host url=$pageUrl")
+    }
+
+    private fun installMediaPlaybackHooks(web: WebView) {
+        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return;" +
+            "window.__nqvMediaBridgeInstalled=true;" +
+            "document.addEventListener('playing',function(e){var m=e.target;" +
+            "if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
+            "try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(_){}}},true);" +
+            "})();"
+        web.evaluateJavascript(script, null)
     }
 
     private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
