@@ -757,6 +757,8 @@ def enter_url(url):
 dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
+capture("36-liquid-glass-controls.png")
+(out / "36-liquid-glass-accessibility.txt").write_text(ui_text(), encoding="utf-8")
 
 # The actual new project logo must be exposed both by the native app chrome
 # and by the HTML start page image, not merely by the app label.
