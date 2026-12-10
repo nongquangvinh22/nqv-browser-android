@@ -110,6 +110,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -1271,14 +1272,29 @@ history_prefs = adb(
     "cat", "shared_prefs/nqv_browser.xml", check=False
 )
 expected_history_urls = (COOKIE_URL, FIXTURE_URL)
+try:
+    history_xml_root = ET.fromstring(history_prefs)
+    history_node = history_xml_root.find("./string[@name='history']")
+    persisted_history_rows = json.loads(history_node.text or "[]") if history_node is not None else []
+except Exception as error:
+    persisted_history_rows = []
+    history_parse_error = repr(error)
+else:
+    history_parse_error = ""
+persisted_history_urls = {
+    row.get("url", "") for row in persisted_history_rows
+    if isinstance(row, dict)
+}
 missing_history_urls = [
     url for url in expected_history_urls
-    if url not in history_text or url not in history_prefs
+    if url not in history_text or url not in persisted_history_urls
 ]
 if missing_history_urls:
     (out / "11-history-persistence-failed.txt").write_text(
         "History dialog UI:\\n" + history_text +
-        "\\n\\nSharedPreferences:\\n" + history_prefs +
+        "\\n\\nParsed persisted history rows:\\n" + repr(persisted_history_rows) +
+        "\\nParse error:\\n" + history_parse_error +
+        "\\n\\nSharedPreferences XML:\\n" + history_prefs +
         "\\n\\nHistory log:\\n" + history_log,
         encoding="utf-8"
     )
@@ -1286,7 +1302,9 @@ if missing_history_urls:
         "History entries were not both visible and persisted in normal-profile "
         "SharedPreferences. Missing URLs=" + repr(missing_history_urls) +
         "\\nHistory UI=" + history_text[-2500:] +
-        "\\nPrefs=" + history_prefs[-3500:]
+        "\\nParsed rows=" + repr(persisted_history_rows) +
+        "\\nParse error=" + history_parse_error +
+        "\\nPrefs XML=" + history_prefs[-3500:]
     )
 if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
     raise AssertionError("History dialog does not contain the acceptance fixture title")
@@ -1295,7 +1313,8 @@ if "OPEN count=2" not in history_log:
 (out / "11-history-persist-log.txt").write_text(
     "PASS: both fixture URLs are visible in History UI and persisted in the normal-profile SharedPreferences.\\n" +
     "Visible UI:\\n" + history_text +
-    "\\n\\nSharedPreferences:\\n" + history_prefs +
+    "\\n\\nParsed persisted history rows:\\n" + json.dumps(persisted_history_rows, ensure_ascii=False, indent=2) +
+    "\\n\\nSharedPreferences XML:\\n" + history_prefs +
     "\\n\\nCurrent history logcat (may not contain earlier SAVED lines after logcat reset):\\n" +
     history_log,
     encoding="utf-8"
