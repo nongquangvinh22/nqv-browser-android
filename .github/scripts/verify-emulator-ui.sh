@@ -483,12 +483,33 @@ def tap(needle, attempts=8):
     time.sleep(1.3)
 
 def open_tabs_grid():
-    # Fixed center of the native tab control on the 1080x2400 emulator.
-    # Avoid traversing the entire WebView accessibility subtree while a long
-    # page is loaded; validate the resulting tab grid immediately afterwards.
-    print("[acceptance] open native tab grid by stable control bounds", flush=True)
-    adb("shell", "input", "tap", "740", "2165")
-    time.sleep(1.3)
+    # The tab control moved from the former bottom bar into the top toolbar in
+    # 2.0.1. Compute the tap from the screen dimensions and the top-toolbar
+    # layout instead of retaining the old bottom-bar coordinate.
+    print("[acceptance] open native tab grid from the top toolbar", flush=True)
+    screen = adb("shell", "wm", "size")
+    match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", screen)
+    if not match:
+        raise RuntimeError("Could not read display size for top toolbar tab control: " + screen)
+    width, height = map(int, match.groups())
+    x = int(width * 0.685)
+    y = int(height * 0.23)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(1.0)
+    root = ui_tree()
+    visible = ui_text(root)
+    if "Tab đã mở" not in visible:
+        (out / "02-tab-grid-open-failed.txt").write_text(
+            "Attempted top-toolbar tab tap at " + repr((x, y)) +
+            "\\nScreen=" + repr((width, height)) +
+            "\\nVisible UI=" + visible,
+            encoding="utf-8"
+        )
+        capture("02-tab-grid-open-failed.png")
+        raise AssertionError(
+            "The top-toolbar tab control did not open the native tab grid. " +
+            "tap=" + repr((x, y)) + "; UI=" + visible[-1800:]
+        )
 
 def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
