@@ -20,7 +20,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import android.webkit.WebView
-import java.lang.ref.WeakReference
 
 /**
  * Foreground media-playback service for HTML audio/video hosted in the browser WebView.
@@ -104,7 +103,7 @@ class MediaPlaybackService : Service() {
 
     private var mediaTitle = "Đang phát media"
     private var pageUrl = ""
-    private var isPlaying = true
+    private var isPlaying = false
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var isArmed = false
@@ -220,6 +219,7 @@ class MediaPlaybackService : Service() {
                 startAsForeground(buildNotification())
             }
         }
+        schedulePlaybackMonitor()
         return START_STICKY
     }
 
@@ -377,6 +377,52 @@ class MediaPlaybackService : Service() {
     }
 
     private var isForeground = false
+    private val playbackMonitorHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var noPlaybackProbeCount = 0
+    private val playbackMonitor = object : Runnable {
+        override fun run() {
+            if (!isPlaying) return
+            val web = activeWebView
+            if (web == null) {
+                Log.w("NQV-MediaPlayback", "BACKGROUND_PROBE_NO_WEBVIEW")
+                schedulePlaybackMonitor()
+                return
+            }
+            runCatching {
+                web.evaluateJavascript(
+                    "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
+                ) { result ->
+                    if (!isPlaying) return@evaluateJavascript
+                    if (result == "true") {
+                        noPlaybackProbeCount = 0
+                    } else {
+                        noPlaybackProbeCount += 1
+                        Log.d("NQV-MediaPlayback", "BACKGROUND_NO_MEDIA_PROBE count=$noPlaybackProbeCount")
+                        if (noPlaybackProbeCount >= 8) {
+                            Log.i("NQV-MediaPlayback", "BACKGROUND_MEDIA_ENDED_STOPPING_SERVICE")
+                            isPlaying = false
+                            isArmed = false
+                            publishedPlayingState = false
+                            releaseWakeLock()
+                            abandonAudioFocus()
+                            publishPlaybackState()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            isForeground = false
+                            stopSelf()
+                        }
+                    }
+                }
+            }.onFailure {
+                Log.w("NQV-MediaPlayback", "BACKGROUND_MEDIA_PROBE_FAILED", it)
+            }
+            schedulePlaybackMonitor()
+        }
+    }
+
+    private fun schedulePlaybackMonitor() {
+        playbackMonitorHandler.removeCallbacks(playbackMonitor)
+        if (isPlaying) playbackMonitorHandler.postDelayed(playbackMonitor, 1800L)
+    }
 
     private fun publishPlaybackState() {
         val state = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
@@ -496,6 +542,7 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        playbackMonitorHandler.removeCallbacks(playbackMonitor)
         releaseWakeLock()
         abandonAudioFocus()
         publishedPlayingState = false
