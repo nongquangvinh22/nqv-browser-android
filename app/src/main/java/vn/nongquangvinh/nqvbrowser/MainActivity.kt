@@ -998,8 +998,10 @@ open class MainActivity : android.app.Activity() {
         val uri = request.url
         val host = uri.host.orEmpty().lowercase(Locale.ROOT)
         val path = uri.path.orEmpty().lowercase(Locale.ROOT)
-        val trustedCoreHost = host == "youtube.com" || host.endsWith(".youtube.com") ||
-            host == "youtubei.googleapis.com" || host == "ytimg.com" || host.endsWith(".ytimg.com")
+        val trustedCoreHost = host in setOf(
+            "youtube.com", "www.youtube.com", "m.youtube.com",
+            "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com"
+        )
         if (!trustedCoreHost) return false
         // Keep the player shell/API/assets alive, but never exempt known ad/tracking paths.
         val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll").any { marker -> path.contains(marker) }
