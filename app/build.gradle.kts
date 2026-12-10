@@ -23,9 +23,6 @@ android {
                 "proguard-rules.pro"
             )
         }
-        debug {
-            versionNameSuffix = "-debug"
-        }
     }
 
     compileOptions {
