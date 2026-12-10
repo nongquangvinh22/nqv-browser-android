@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 1.3.3
+# Tiêu chí nghiệm thu NQV Browser 2.0
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 1.3.3 · versionCode 7 · Android 10+  
+**Version:** 2.0 · versionCode 8 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -135,3 +135,18 @@ Menu phải được kiểm tra qua accessibility hierarchy cho số nút nhanh,
 | 31 | About, Settings và metadata APK báo versionName 1.3.3; package và copyright không đổi | `07-about-version.png`, `31-settings-version-copyright.png`, `app-metadata.txt` |
 
 Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator hoặc job emulator không SUCCESS. Kiểm tra phát nền trên emulator không thay thế thử nghiệm tắt màn hình trên Vivo X200 Pro/OriginOS.
+
+
+## Nghiệm thu bổ sung bắt buộc cho 2.0
+
+| ID | Tiêu chí | Bằng chứng bắt buộc |
+|---|---|---|
+| 21 | YouTube desktop áp dụng User-Agent máy tính trước request main-frame khi URL có `?app=desktop`; không inject CSS làm co viewport/cắt header; trang có nội dung, không chồng lấn. | `33-youtube-desktop-page.png`, `33-youtube-desktop-layout.txt`, log `DESKTOP_UA_APPLIED` và viewport diagnostic. |
+| 22 | Nhấn Trang chủ mở tab mới; tab cũ còn nguyên; bộ đếm tab mở lưới và có thể quay lại tab cũ. | `32-home-preserves-tab-grid.png`, `32-home-restored-old-tab.png`, `32-home-tab-retention.txt`. |
+| 23 | Lịch sử profile thường mở được và hiển thị title/URL/thời gian; private history không ghi và có thông báo riêng tư rõ. | `11-history-long-title-url.png`, `11-history-persist-log.txt`, `18-private-history-not-saved.png`. |
+| 24 | Media tiếp tục phát khi chuyển app và khóa màn hình; foreground service `mediaPlayback`, MediaSession active, notification có Play/Pause/Stop. | `04-background-foreground.png`, `05-background-notification.png`, `05-screen-off-media-service.txt`, logcat FGS/MediaSession. |
+| 25 | Vuốt xuống nội dung ẩn thanh địa chỉ/công cụ; vuốt lên hoặc chạm hiện lại; không có toolbar che trang. | `26-browser-chrome-hidden.png`, `27-browser-chrome-restored.png`. |
+| 26 | Nút bo tròn mềm, kính mờ, viền sáng, bóng nhẹ; chữ dễ đọc và vùng chạm tối thiểu 48dp. | `36-liquid-glass-controls.png`, `36-liquid-glass-accessibility.txt`, `touch-targets.tsv`. |
+| 27 | About/Cài đặt/README hiển thị version 2.0, versionCode 8; logo và © Nông Quang Vinh còn nguyên; không thiếu engine/thư viện. | `07-about-version.png`, `31-settings-version-copyright.png`, APK dependency report. |
+
+**Quy tắc phát hành:** chỉ đánh dấu hoàn tất khi Android CI và Emulator UI Verification đều SUCCESS trên cùng commit, và artifact có đủ bằng chứng mục 21–27. Nếu YouTube thật bị anti-bot/DRM giới hạn trong CI, phải ghi rõ giới hạn; không dùng ảnh fixture để tuyên bố đã xác minh YouTube thật.
