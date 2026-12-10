@@ -30,7 +30,7 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 
 ## Nâng cấp lớn 2.0
 
-- **YouTube desktop:** áp dụng User-Agent máy tính trước khi tải trang khi URL có `?app=desktop` hoặc bật chế độ desktop; không ép CSS `100vw`, `max-width` hay `overflow:hidden` làm co/cắt header. Tài nguyên player/API/thumbnail và media segment được xử lý theo host và loại tài nguyên; endpoint quảng cáo/đo lường đã nhận diện vẫn đi qua adblock-rust.
+- **YouTube desktop:** áp dụng User-Agent máy tính trước khi tải trang khi URL có `?app=desktop` hoặc bật chế độ desktop; áp dụng layout viewport desktop kiểu Chrome (~980 CSS px) và cho phép cuộn ngang khi cần; không ép CSS `100vw`, `max-width` hay `overflow:hidden` làm co/cắt header. Tài nguyên player/API/thumbnail và media segment được xử lý theo host và loại tài nguyên; endpoint quảng cáo/đo lường đã nhận diện vẫn đi qua adblock-rust.
 - **Tab và Trang chủ:** Trang chủ mở tab mới, giữ nguyên trang cũ trong lưới tab để có thể quay lại.
 - **Lịch sử:** ghi đồng bộ vào bộ nhớ cục bộ ở profile thường; phiên ẩn danh không ghi lịch sử và hiển thị thông báo giải thích.
 - **Phát nền:** duy trì foreground service loại `mediaPlayback`, MediaSession và wake lock trong thời gian phát; kiểm tra notification và màn hình tắt bằng emulator, sau đó xác minh riêng trên OriginOS.
