@@ -97,7 +97,7 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "2.0"
+    private val browserVersion = "2.0.1"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -175,7 +175,7 @@ open class MainActivity : android.app.Activity() {
             maxLines = 1
         })
         brand.addView(TextView(this).apply {
-            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
+            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB  ·  © Nông Quang Vinh"
             setTextColor(textSecondary)
             textSize = 10f
             includeFontPadding = false
@@ -272,9 +272,11 @@ open class MainActivity : android.app.Activity() {
         chromeViews += addressCard
 
         webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(228, 234, 229), 14)
-            clipToOutline = true
-            elevation = dp(1).toFloat()
+            // Avoid clipping the full WebView viewport to a rounded outline; this
+            // forces an extra compositor clip on every scroll frame on some GPUs.
+            setBackgroundColor(Color.WHITE)
+            clipToOutline = false
+            elevation = 0f
         }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -340,24 +342,13 @@ open class MainActivity : android.app.Activity() {
         bottom.addView(navAction(R.drawable.nqv_nav_menu, "Menu") {
             showMoreMenu(bottom)
         })
-        root.addView(bottom, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+        // Keep browser controls above the page, Chrome-style. WebView owns the remaining height.
+        root.addView(bottom, root.indexOfChild(webContainer), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
         ))
         chromeViews += bottom
 
-        val copyright = TextView(this).apply {
-            text = "© Nông Quang Vinh"
-            textSize = 10f
-            setTextColor(textSecondary)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setPadding(0, dp(3), 0, 0)
-        }
-        root.addView(copyright, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
-        ))
-        chromeViews += copyright
+        // Copyright lives in the top identity row; no bottom footer steals web viewport height.
     }
 
     private fun createTab(initialUrl: String? = null) {
@@ -437,6 +428,13 @@ open class MainActivity : android.app.Activity() {
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
         web.overScrollMode = View.OVER_SCROLL_NEVER
+        web.isNestedScrollingEnabled = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Background tabs should retain a bound renderer but must not all pin
+            // themselves at maximum priority. Active media is promoted below and
+            // remains important even when its WebView is no longer visible.
+            web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+        }
         // Use the user touch direction once per completed gesture. Changing the
         // toolbar changes WebView height and therefore scrollY; a scrollY listener
         // can mistake that layout shift for a reverse scroll and flap the bars.
@@ -617,6 +615,7 @@ open class MainActivity : android.app.Activity() {
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 normalizeYoutubeDesktopViewport(view, url)
                 installMediaPlaybackHooks(view)
+                UserScriptStore.inject(this@MainActivity, view, url)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -684,6 +683,9 @@ open class MainActivity : android.app.Activity() {
                     val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
                     uiHandler.post {
                         if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                            }
                             MediaPlaybackService.setActiveWebView(tab.webView)
                             val started = if (!mediaServiceActive) {
                                 MediaPlaybackService.start(
@@ -691,7 +693,12 @@ open class MainActivity : android.app.Activity() {
                                     mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
                                     mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
                                 )
-                            } else true
+                            } else {
+                                if (MediaPlaybackService.isPausedByUser) {
+                                    MediaPlaybackService.resumeFromPage(this@MainActivity)
+                                }
+                                true
+                            }
                             mediaPlaybackTab = tab
                             mediaServiceActive = started
                             android.util.Log.i(
@@ -2025,6 +2032,7 @@ open class MainActivity : android.app.Activity() {
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
+        action(R.drawable.ic_menu_extension, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
         val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
         action(R.drawable.ic_menu_desktop, desktopLabel, "Yêu cầu trang web cho máy tính") { toggleDesktopSite() }
         action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
@@ -2038,6 +2046,7 @@ open class MainActivity : android.app.Activity() {
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
+        applyGlassWindow(dialog)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
@@ -2222,6 +2231,7 @@ open class MainActivity : android.app.Activity() {
             override fun afterTextChanged(s: Editable?) = Unit
         })
         render()
+        panel.background = glassBackground(26f, true)
         dialog = AlertDialog.Builder(this)
             .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
@@ -2229,6 +2239,7 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null)
             .create()
         dialog.show()
+        applyGlassWindow(dialog)
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.minHeight = dp(48)
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.minHeight = dp(48)
     }
@@ -2263,11 +2274,10 @@ open class MainActivity : android.app.Activity() {
 
     private fun showHistory() {
         if (privateMode) {
-            AlertDialog.Builder(this)
+            showGlassDialog(AlertDialog.Builder(this)
                 .setTitle("Lịch sử duyệt web")
                 .setMessage("Lịch sử không được lưu trong phiên riêng tư. Các trang bạn xem ở cửa sổ ẩn danh sẽ không xuất hiện trong lịch sử thường.")
-                .setPositiveButton("Đã hiểu", null)
-                .show()
+                .setPositiveButton("Đã hiểu", null))
             return
         }
         val pages = readSavedPages("history")
@@ -2359,6 +2369,7 @@ open class MainActivity : android.app.Activity() {
                 ).apply { bottomMargin = dp(7) })
             }
         }
+        content.background = glassBackground(24f, true)
         content.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
         ))
@@ -2374,12 +2385,13 @@ open class MainActivity : android.app.Activity() {
         }
         dialog = builder.create()
         dialog.show()
+        applyGlassWindow(dialog)
     }
 
     private fun showDownloads() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 16)
+            background = glassBackground(24f, true)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val scroll = ScrollView(this)
@@ -2412,7 +2424,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = roundedBackground(Color.WHITE, dividerColor, 14)
+                    background = glassBackground(18f, false)
                     setPadding(dp(12), dp(11), dp(12), dp(11))
                 }
                 card.addView(ImageView(this).apply {
@@ -2451,23 +2463,23 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(18), dp(30), dp(18), dp(30))
         })
         panel.addView(scroll, LinearLayout.LayoutParams(-1, dp(340)))
-        AlertDialog.Builder(this).setTitle("Tải xuống").setView(panel)
+        showGlassDialog(AlertDialog.Builder(this).setTitle("Tải xuống").setView(panel)
             .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
                 runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
             }
-            .setNegativeButton("Đóng", null).show()
+            .setNegativeButton("Đóng", null))
     }
 
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBackground(Color.rgb(248, 249, 250), dividerColor, 18)
+            background = glassBackground(28f, true)
             setPadding(dp(14), dp(14), dp(14), dp(12))
         }
         fun addSwitchCard(toggle: Switch, height: Int) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
-                background = roundedBackground(Color.WHITE, dividerColor, 14)
+                background = glassBackground(18f, false)
                 setPadding(dp(14), dp(5), dp(14), dp(5))
                 addView(toggle, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
             }
@@ -2537,6 +2549,26 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(backgroundSwitch, 68)
 
+        val desktopSwitch = Switch(this).apply {
+            text = "Luôn yêu cầu trang web cho máy tính"
+            setTextColor(textPrimary)
+            textSize = 14f
+            minHeight = dp(52)
+            isChecked = prefs.getBoolean("desktop_site", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("desktop_site", checked).apply()
+                activeTab?.let { tab ->
+                    applyDesktopSiteForUrl(tab.webView, tab.url)
+                    tab.webView.loadUrl(tab.url)
+                }
+                showToast(if (checked) "Đã bật chế độ xem trang máy tính." else "Đã chuyển về chế độ xem di động.")
+            }
+        }
+        addSwitchCard(desktopSwitch, 64)
+        panel.addView(actionText("Cửa hàng tiện ích · Userscript cho Android", false).apply {
+            setOnClickListener { showExtensionStore() }
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
+
         val youtubeSkipSwitch = Switch(this).apply {
             text = "Tự bỏ qua quảng cáo video YouTube"
             setTextColor(textPrimary)
@@ -2566,7 +2598,7 @@ open class MainActivity : android.app.Activity() {
             textSize = 12.5f
             setTextColor(textSecondary)
             setLineSpacing(dp(2).toFloat(), 1.0f)
-            background = roundedBackground(Color.WHITE, dividerColor, 14)
+            background = glassBackground(18f, false)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         panel.addView(filterInfo)
@@ -2586,11 +2618,10 @@ open class MainActivity : android.app.Activity() {
             isFillViewport = false
             addView(panel)
         }
-        AlertDialog.Builder(this)
+        showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Cài đặt NQV Browser")
             .setView(scroll)
-            .setPositiveButton("Xong", null)
-            .show()
+            .setPositiveButton("Xong", null))
     }
 
     private fun showAbout() {
@@ -2621,26 +2652,25 @@ open class MainActivity : android.app.Activity() {
             setLineSpacing(dp(3).toFloat(), 1.0f)
             setPadding(0, dp(12), 0, dp(2))
         }, LinearLayout.LayoutParams(-1, -2))
-        AlertDialog.Builder(this)
+        panel.background = glassBackground(24f, true)
+        showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Giới thiệu NQV Browser")
             .setView(panel)
-            .setPositiveButton("Đóng", null)
-            .show()
+            .setPositiveButton("Đóng", null))
     }
 
     private fun chooseSearchEngine() {
         val engines = arrayOf("Google", "Bing", "DuckDuckGo")
         val current = prefs.getString("search_engine", "Google") ?: "Google"
         val selected = engines.indexOf(current).coerceAtLeast(0)
-        AlertDialog.Builder(this)
+        showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Công cụ tìm kiếm")
             .setSingleChoiceItems(engines, selected) { dialog, which ->
                 prefs.edit().putString("search_engine", engines[which]).apply()
                 dialog.dismiss()
                 showToast("Đã chọn ${engines[which]}.")
             }
-            .setNegativeButton("Hủy", null)
-            .show()
+            .setNegativeButton("Hủy", null))
     }
 
     private fun refreshFilters() {
@@ -3028,6 +3058,123 @@ open class MainActivity : android.app.Activity() {
         setStroke(dp(1), Color.argb(235, 255, 255, 255))
     }
 
+    private fun applyGlassWindow(dialog: android.app.Dialog) {
+        dialog.window?.let { window ->
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setDimAmount(0.30f)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    window.setBackgroundBlurRadius(dp(26))
+                    val attributes = window.attributes
+                    attributes.blurBehindRadius = dp(22)
+                    window.attributes = attributes
+                }
+            }
+        }
+    }
+
+    private fun showGlassDialog(builder: AlertDialog.Builder): AlertDialog {
+        val dialog = builder.create()
+        dialog.show()
+        applyGlassWindow(dialog)
+        val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
+        dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { which ->
+            dialog.getButton(which)?.let { button ->
+                button.minHeight = dp(48)
+                button.setTextColor(accent)
+            }
+        }
+        return dialog
+    }
+
+    private fun showExtensionStore() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        panel.addView(TextView(this).apply {
+            text = "WebView Android không chạy tiện ích Chrome Web Store hoặc API chrome.*. NQV hỗ trợ kho userscript riêng: JavaScript có metadata @match, có thể cài, bật/tắt và chạy trên website được khai báo. API GM_* và tiện ích Chrome đầy đủ không được hỗ trợ."
+            textSize = 12.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            background = glassBackground(18f, false)
+            setPadding(dp(13), dp(12), dp(13), dp(12))
+        })
+        panel.addView(actionText("＋  Cài userscript từ URL HTTPS", true).apply {
+            setOnClickListener { promptInstallUserScript() }
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8); bottomMargin = dp(6) })
+        UserScriptStore.all(this).forEach { item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = glassBackground(18f, false)
+                setPadding(dp(12), dp(7), dp(10), dp(7))
+            }
+            val description = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            description.addView(TextView(this).apply {
+                text = item.name; textSize = 14f; setTextColor(textPrimary)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            })
+            description.addView(TextView(this).apply {
+                text = if (item.builtIn) "Công cụ NQV tích hợp" else "Phạm vi: ${item.match}"
+                textSize = 10.5f; setTextColor(textSecondary); maxLines = 2
+            })
+            row.addView(description, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Switch(this).apply {
+                isChecked = item.enabled
+                contentDescription = "Bật userscript ${item.name}"
+                setOnCheckedChangeListener { _, checked ->
+                    UserScriptStore.setEnabled(this@MainActivity, item.id, checked)
+                    showToast(if (checked) "Đã bật ${item.name}. Tải lại trang để áp dụng." else "Đã tắt ${item.name}.")
+                }
+            })
+            if (!item.builtIn) row.addView(actionText("×", false).apply {
+                contentDescription = "Gỡ userscript ${item.name}"
+                setOnClickListener {
+                    UserScriptStore.remove(this@MainActivity, item.id)
+                    showExtensionStore()
+                }
+            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Cửa hàng tiện ích NQV")
+            .setView(panel)
+            .setPositiveButton("Đóng", null))
+    }
+
+    private fun promptInstallUserScript() {
+        val input = EditText(this).apply {
+            hint = "https://example.com/tool.user.js"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Cài userscript")
+            .setMessage("Chỉ cài mã từ nguồn anh tin cậy. Tệp phải có // ==UserScript==, @name và @match. Script chỉ chạy trên website khớp @match.")
+            .setView(input)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Tải và cài", null)).also { dialog ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                    val url = input.text?.toString().orEmpty().trim()
+                    if (!url.startsWith("https://", true)) {
+                        input.error = "Chỉ hỗ trợ URL HTTPS"
+                        return@setOnClickListener
+                    }
+                    dialog.dismiss()
+                    showToast("Đang tải userscript qua HTTPS…")
+                    UserScriptStore.installFromUrl(this, url) { result ->
+                        showToast(result)
+                        showExtensionStore()
+                    }
+                }
+            }
+    }
+
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
 
     private fun safeHost(url: String): String = runCatching { Uri.parse(url).host ?: "NQV Browser" }.getOrDefault("NQV Browser")
@@ -3089,9 +3236,9 @@ open class MainActivity : android.app.Activity() {
     private fun findInPage() {
         val tab = activeTab ?: return
         val field = EditText(this).apply { hint = "Nhập nội dung cần tìm"; setSingleLine(true) }
-        AlertDialog.Builder(this).setTitle("Tìm trong trang").setView(field)
+        showGlassDialog(AlertDialog.Builder(this).setTitle("Tìm trong trang").setView(field)
             .setPositiveButton("Tìm tiếp") { _, _ -> tab.webView.findAllAsync(field.text.toString()) }
-            .setNegativeButton("Đóng", null).show()
+            .setNegativeButton("Đóng", null))
     }
 
     private fun toggleDesktopSite() {
@@ -3154,6 +3301,7 @@ open class MainActivity : android.app.Activity() {
         val records = synchronized(tab) { tab.blockedRequests.toList().asReversed() }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         val scroll = ScrollView(this)
@@ -3213,7 +3361,7 @@ open class MainActivity : android.app.Activity() {
         panel.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
         ))
-        AlertDialog.Builder(this)
+        showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Đã chặn ${records.size} yêu cầu")
             .setView(panel)
             .setNeutralButton("Xóa nhật ký") { _, _ ->
@@ -3223,8 +3371,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 updateHeader()
             }
-            .setPositiveButton("Đóng", null)
-            .show()
+            .setPositiveButton("Đóng", null))
     }
 
     private fun startMediaMonitor(tab: BrowserTab) {
@@ -3235,6 +3382,9 @@ open class MainActivity : android.app.Activity() {
 
                 val backgroundEnabled = prefs.getBoolean("background_playback_enabled", false)
                 if (privateMode || !backgroundEnabled) {
+                    if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
                     mediaPlaybackTab = null
@@ -3256,7 +3406,7 @@ open class MainActivity : android.app.Activity() {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 350L)
+                        mediaHandler.postDelayed(this, 2000L)
                         return
                     }
 
@@ -3273,6 +3423,9 @@ open class MainActivity : android.app.Activity() {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                            }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             if (isNewPlaybackOwner) {
                                 mediaServiceActive = MediaPlaybackService.start(
@@ -3282,11 +3435,20 @@ open class MainActivity : android.app.Activity() {
                                 mediaServiceActive = true
                             }
                         } else if (mediaPlaybackTab === candidate) {
-                            mediaNoPlaybackChecks += 1
-                            android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
-                            if (mediaNoPlaybackChecks >= 5) {
-                                mediaPlaybackTab = null
-                                mediaNoPlaybackChecks = 0
+                            if (MediaPlaybackService.isPausedByUser) {
+                                // A notification Pause is an explicit user choice. Keep the
+                                // service, WebView and notification alive until Play or Stop.
+                                android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                            } else {
+                                mediaNoPlaybackChecks += 1
+                                android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
+                                if (mediaNoPlaybackChecks >= 5) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                    }
+                                    mediaPlaybackTab = null
+                                    mediaNoPlaybackChecks = 0
+                                }
                             }
                         }
                         inspect(index + 1)
@@ -3344,12 +3506,15 @@ open class MainActivity : android.app.Activity() {
         if (web?.canGoBack() == true) {
             web.goBack()
         } else if (privateMode) {
-            AlertDialog.Builder(this)
+            showGlassDialog(AlertDialog.Builder(this)
                 .setTitle("Đóng cửa sổ ẩn danh?")
                 .setMessage("Tất cả tab ẩn danh sẽ đóng. Cookie, cache và dữ liệu phiên ẩn danh sẽ được xóa.")
                 .setNegativeButton("Ở lại", null)
-                .setPositiveButton("Đóng phiên") { _, _ -> finish() }
-                .show()
+                .setPositiveButton("Đóng phiên") { _, _ -> finish() })
+        } else if (!privateMode && mediaServiceActive && mediaPlaybackTab != null &&
+            prefs.getBoolean("background_playback_enabled", false)) {
+            moveTaskToBack(true)
+            showToast("NQV Browser tiếp tục phát nền. Dùng thông báo để điều khiển phát/tạm dừng.")
         } else {
             super.onBackPressed()
         }
@@ -3357,7 +3522,19 @@ open class MainActivity : android.app.Activity() {
 
     override fun onDestroy() {
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
-        if (mediaServiceActive) MediaPlaybackService.stop(this)
+        val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
+            prefs.getBoolean("background_playback_enabled", false)) mediaPlaybackTab?.webView else null
+        if (retainedPlaybackWebView == null) {
+            if (mediaServiceActive) MediaPlaybackService.stop(this)
+            else MediaPlaybackService.setActiveWebView(null)
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                retainedPlaybackWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+            (retainedPlaybackWebView.parent as? ViewGroup)?.removeView(retainedPlaybackWebView)
+            MediaPlaybackService.setActiveWebView(retainedPlaybackWebView)
+            android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_DESTROYED_WEBVIEW_RETAINED_FOR_FOREGROUND_SERVICE")
+        }
         flushCookiesAsync()
         activeTab = null
         mediaPlaybackTab = null
@@ -3388,6 +3565,7 @@ open class MainActivity : android.app.Activity() {
             }, 1200)
         } else {
             tabs.forEach { tab ->
+                if (tab.webView === retainedPlaybackWebView) return@forEach
                 runCatching {
                     tab.webView.stopLoading()
                     tab.webView.removeAllViews()

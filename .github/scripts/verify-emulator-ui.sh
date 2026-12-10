@@ -111,6 +111,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 python3 - <<'PY'
 import hashlib
 import json
+import csv
 import os
 import re
 import subprocess
@@ -483,12 +484,10 @@ def tap(needle, attempts=8):
     time.sleep(1.3)
 
 def open_tabs_grid():
-    # Fixed center of the native tab control on the 1080x2400 emulator.
-    # Avoid traversing the entire WebView accessibility subtree while a long
-    # page is loaded; validate the resulting tab grid immediately afterwards.
-    print("[acceptance] open native tab grid by stable control bounds", flush=True)
-    adb("shell", "input", "tap", "740", "2165")
-    time.sleep(1.3)
+    # Resolve the tab button from its live accessibility bounds. It is now in
+    # the top browser toolbar rather than at the bottom of the screen.
+    print("[acceptance] open top-toolbar tab grid through live accessibility bounds", flush=True)
+    tap("Mở trình quản lý tab")
 
 def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # WebView accessibility can expose off-screen DOM descendants. By default,
@@ -775,7 +774,7 @@ if "Logo NQV Browser trang chủ" not in start_page_text:
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
 # Check the precise browser chrome requested: shield/counter, omnibox,
-# and all five bottom controls must be exposed to Android accessibility.
+# and all five top-toolbar controls must be exposed to Android accessibility.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
@@ -784,6 +783,28 @@ visible = " ".join(
 for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing NQV browser control: " + label)
+# Verify the five browser controls occupy the upper toolbar region rather than a bottom dock.
+size_text = adb("shell", "wm", "size")
+size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
+if not size_match:
+    raise AssertionError("Could not read emulator dimensions for top-toolbar layout check")
+screen_height = int(size_match.group(2))
+control_nodes = [
+    node for node in tree.iter("node")
+    if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
+           for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu"))
+]
+if len(control_nodes) < 5:
+    raise AssertionError("Not all five browser navigation controls were exposed")
+control_centers = []
+for node in control_nodes:
+    bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+    if len(bounds) == 4:
+        control_centers.append((bounds[1] + bounds[3]) / 2)
+if not control_centers or max(control_centers) > screen_height * 0.42:
+    raise AssertionError("Browser controls were not confined to the upper 42% of the viewport: " + repr(control_centers))
+capture("45-top-toolbar.png")
+(out / "45-top-toolbar-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Measure browser touch targets in density-independent pixels.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
@@ -846,6 +867,7 @@ tap("Tab mới")
 enter_url(FIXTURE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 capture("02-tab-preview-page.png")
+(out / "46-page-viewport.png").write_bytes((out / "02-tab-preview-page.png").read_bytes())
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 open_tabs_grid()
 time.sleep(1)
@@ -906,6 +928,7 @@ full_card_count = sum(1 for node in full_grid.iter("node")
 if full_card_count < 2:
     raise AssertionError("Clearing the tab search did not restore both cards: " + full_grid_text[-1500:])
 capture("02-tab-grid.png")
+(out / "60-glass-tabs.png").write_bytes((out / "02-tab-grid.png").read_bytes())
 # Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
 # close-button accessibility description rather than a stale hard-coded title.
 close_targets = [
@@ -951,12 +974,70 @@ switch_nodes = [
 ]
 if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
     raise AssertionError("Background playback setting did not become checked after the user toggle")
+
+# Verify desktop/mobile UA is applied in both directions before reload.
+scroll_until_visible("Luôn yêu cầu trang web cho máy tính")
+tap("Luôn yêu cầu trang web cho máy tính")
+time.sleep(2)
+desktop_on_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_UA_APPLIED enabled=true" not in desktop_on_log:
+    raise AssertionError("Desktop-site switch did not apply desktop UA before navigation: " + desktop_on_log[-3000:])
+capture("48-desktop-site-on.png")
+tap("Luôn yêu cầu trang web cho máy tính")
+time.sleep(2)
+desktop_off_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+if "DESKTOP_UA_APPLIED enabled=false" not in desktop_off_log:
+    raise AssertionError("Desktop-site switch did not restore mobile UA: " + desktop_off_log[-3000:])
+capture("47-desktop-site-off.png")
+(out / "49-desktop-site-toggle.txt").write_text(
+    "DESKTOP ON LOG\\n" + desktop_on_log + "\\n\\nDESKTOP OFF LOG\\n" + desktop_off_log,
+    encoding="utf-8"
+)
+
+# Exercise the integrated userscript store and its shipped Reader tool.
+scroll_until_visible("Cửa hàng tiện ích")
+tap("Cửa hàng tiện ích")
+userscript_store_text = ui_text()
+if "Cửa hàng tiện ích NQV" not in userscript_store_text or "NQV Chế độ đọc" not in userscript_store_text:
+    raise AssertionError("Userscript store is missing its built-in Reader tool: " + userscript_store_text[-3000:])
+capture("50-extension-store.png")
+(out / "63-glass-extension-store.png").write_bytes((out / "50-extension-store.png").read_bytes())
+tap("Bật userscript NQV Chế độ đọc")
+capture("51-userscript-installed.png")
+tap("Đóng")
 tap("Xong")
 
 # Load a local looping audio fixture, start it with a user tap, and confirm
 # that the foreground media service and persistent notification survive HOME.
 enter_url(COOKIE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="08-cookie-first-load-grid.png")
+userscript_tree = ui_tree()
+userscript_page_text = ui_text(userscript_tree)
+userscript_log = adb("shell", "logcat", "-d", "-s", "NQV-Userscripts:I", check=False)
+if "Bật hoặc tắt chế độ đọc NQV" not in userscript_page_text or "INJECTED id=nqv-reader-mode" not in userscript_log:
+    (out / "54-userscript-install-log.txt").write_text(userscript_page_text + "\\n" + userscript_log, encoding="utf-8")
+    raise AssertionError("Enabled Reader userscript did not inject into its matching page: " + userscript_log[-2500:])
+capture("52-userscript-reader-tool-injected.png")
+(out / "54-userscript-install-log.txt").write_text(
+    "Userscript DOM visible on matching fixture page.\\n" + userscript_page_text +
+    "\\n\\nNative injection log:\\n" + userscript_log,
+    encoding="utf-8"
+)
+# Disable the floating helper before the remaining media/scroll checks.
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Cửa hàng tiện ích")
+tap("Cửa hàng tiện ích")
+tap("Bật userscript NQV Chế độ đọc")
+tap("Đóng")
+tap("Xong")
+enter_url(COOKIE_URL)
+time.sleep(2)
+userscript_off_text = ui_text()
+if "Bật hoặc tắt chế độ đọc NQV" in userscript_off_text:
+    raise AssertionError("Reader userscript remained on the page after it was disabled and the page reloaded")
+capture("53-userscript-disabled.png")
 capture("08-cookie-first-load.png")
 # The fixture video and audio cards can consume native swipe gestures, and
 # WebView accessibility bounds after touch-scroll may be offset from screen
@@ -1019,6 +1100,32 @@ if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
         "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
+# WebView's Chromium AudioFocusDelegate must retain the real Android focus lease.
+# A second AudioFocusRequest from our service used to steal focus from Chromium and
+# caused WebView to pause its own audio immediately after playback began.
+audio_focus_dump = adb("shell", "dumpsys", "audio", check=False)
+if "AudioFocusDelegate" not in audio_focus_dump:
+    (out / "04-audio-focus-owner-missing.txt").write_text(
+        "Chromium AudioFocusDelegate is not present in the Android audio-focus dump.\\n" +
+        audio_focus_dump,
+        encoding="utf-8"
+    )
+    capture("04-audio-focus-owner-missing.png")
+    raise AssertionError(
+        "The WebView/Chromium AudioFocusDelegate does not own Android audio focus: " +
+        audio_focus_dump[-5000:]
+    )
+if "AUDIO_FOCUS_REQUEST" in media_log:
+    raise AssertionError(
+        "MediaPlaybackService still issues a competing Android AudioFocusRequest: " +
+        media_log[-3000:]
+    )
+(out / "42-background-audio-focus.txt").write_text(
+    "PASS: Android audio focus remains owned by WebView Chromium AudioFocusDelegate.\\n" +
+    "MediaPlaybackService does not request a competing focus lease.\\n\\n" +
+    audio_focus_dump,
+    encoding="utf-8"
+)
 if "MediaPlaybackService" not in services:
     capture("04-media-service-not-started.png")
     raise AssertionError(
@@ -1028,15 +1135,19 @@ if "MediaPlaybackService" not in services:
 capture("04-background-foreground.png")
 adb("shell", "input", "keyevent", "3")
 time.sleep(4)
+capture("40-background-home.png")
 services = adb("shell", "dumpsys", "activity", "services")
 if "MediaPlaybackService" not in services:
     raise AssertionError("MediaPlaybackService stopped when the app went to background")
 notification_dump = adb("shell", "dumpsys", "notification", "--noredact", check=False)
 if "Đang phát nền" not in notification_dump and "Acceptance Fixture" not in notification_dump:
     raise AssertionError("Background playback notification was not published")
+if "Tạm dừng" not in notification_dump or "Dừng" not in notification_dump:
+    raise AssertionError("Background playback notification does not expose both Pause and Stop transport actions: " + notification_dump[-4000:])
 adb("shell", "cmd", "statusbar", "expand-notifications", check=False)
 time.sleep(2)
 capture("05-background-notification.png")
+(out / "44-media-notification.png").write_bytes((out / "05-background-notification.png").read_bytes())
 adb("shell", "cmd", "statusbar", "collapse", check=False)
 # Lock the display briefly and verify the service/notification remains alive.
 adb("shell", "input", "keyevent", "26")
@@ -1070,6 +1181,28 @@ if not re.search(r"MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=tru
         "Session dump:\n" + session_evidence[-5000:] +
         "\nService log:\n" + screen_off_media_log[-5000:]
     )
+if "AudioFocusDelegate" not in screen_off_audio:
+    raise AssertionError(
+        "WebView Chromium AudioFocusDelegate lost its Android focus lease while the screen was off: " +
+        screen_off_audio[-5000:]
+    )
+if "AUDIO_FOCUS_REQUEST" in screen_off_media_log:
+    raise AssertionError(
+        "MediaPlaybackService must not issue a competing AudioFocusRequest: " +
+        screen_off_media_log[-3000:]
+    )
+(out / "42-background-audio-focus.txt").write_text(
+    "PASS: Chromium AudioFocusDelegate remains in the Android audio-focus stack during screen-off.\\n" +
+    "MediaPlaybackService publishes MediaSession/notification and does not request focus itself.\\n\\n" +
+    screen_off_media_log + "\\n\\n" + screen_off_audio,
+    encoding="utf-8"
+)
+(out / "43-background-task-lifecycle.txt").write_text(
+    "Home transition: foreground MediaPlaybackService remained listed.\\n" +
+    "Activity task dismissal and process-kill semantics must be tested on device; force-stop is intentionally not expected to preserve playback.\\n" +
+    screen_off_services + "\\n" + screen_off_media_log,
+    encoding="utf-8"
+)
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
@@ -1193,6 +1326,7 @@ if "IMAGE" not in blocked_text.upper() and "OTHER" not in blocked_text.upper():
 if not re.search(r"\b\d{2}:\d{2}:\d{2}\b", blocked_text):
     raise AssertionError("Blocked request log lacks timestamp")
 capture("10-ad-block-log.png")
+(out / "61-glass-adblock-log.png").write_bytes((out / "10-ad-block-log.png").read_bytes())
 (out / "10-ad-block-log-ui.txt").write_text(blocked_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1201,6 +1335,7 @@ tap("Menu")
 tap("Lịch sử duyệt web")
 history_text = require_text("NQV Browser Acceptance Fixture")
 capture("11-history-long-title-url.png")
+(out / "57-glass-history.png").write_bytes((out / "11-history-long-title-url.png").read_bytes())
 (out / "11-history-ui.txt").write_text(history_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1328,6 +1463,7 @@ tap("Menu")
 tap("Dấu trang")
 bookmark_text = require_text("NQV Browser Acceptance Fixture")
 capture("12-bookmarks.png")
+(out / "58-glass-bookmarks.png").write_bytes((out / "12-bookmarks.png").read_bytes())
 (out / "12-bookmarks-ui.txt").write_text(bookmark_text, encoding="utf-8")
 dismiss_dialog()
 
@@ -1460,6 +1596,7 @@ tap("Menu")
 tap("Tải xuống")
 time.sleep(2)
 capture("13-download-manager.png")
+(out / "59-glass-downloads.png").write_bytes((out / "13-download-manager.png").read_bytes())
 dismiss_dialog()
 
 # (9) Scroll down hides the browser chrome; touching the page brings it back.
@@ -1737,10 +1874,95 @@ if hidden_transitions < 3 or shown_transitions < 3:
     encoding="utf-8"
 )
 frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
+framestats_raw = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", "framestats", check=False)
+display_info = adb("shell", "dumpsys", "display", check=False)
+refresh_match = re.search(r"(?:refreshRate|mRefreshRate|fps)=([0-9]+(?:\.[0-9]+)?)", display_info, re.IGNORECASE)
+refresh_rate = float(refresh_match.group(1)) if refresh_match else 60.0
+frame_budget_ms = 1000.0 / max(refresh_rate, 1.0)
+jank_threshold_ms = frame_budget_ms * 1.5
+
+# Parse Android's per-frame CSV by header name. Android 13-15 exposes
+# FrameTimelineVsyncId before IntendedVsync, so relying on fixed offsets can
+# silently parse an identifier as a timestamp and produce zero valid samples.
+frametimes_ms = []
+header_seen = False
+intended_vsync_index = None
+frame_completed_index = None
+for row in csv.reader(framestats_raw.splitlines()):
+    if not row:
+        continue
+    if row[0].strip() == "Flags":
+        columns = {name.strip(): index for index, name in enumerate(row) if name.strip()}
+        intended_vsync_index = columns.get("IntendedVsync")
+        frame_completed_index = columns.get("FrameCompleted")
+        # Keep compatibility with legacy gfxinfo CSV headers whose columns
+        # were unnamed but retained the classic Android column order.
+        if intended_vsync_index is None or frame_completed_index is None:
+            if len(row) >= 17:
+                intended_vsync_index, frame_completed_index = 2, 16
+        header_seen = (
+            intended_vsync_index is not None and
+            frame_completed_index is not None
+        )
+        continue
+    if not header_seen or len(row) <= max(intended_vsync_index, frame_completed_index):
+        continue
+    try:
+        intended = int(row[intended_vsync_index])
+        completed = int(row[frame_completed_index])
+        if intended <= 0 or completed <= intended or completed >= 9_000_000_000_000_000_000:
+            continue
+        duration = (completed - intended) / 1_000_000.0
+        if 0.1 <= duration <= 5000.0:
+            frametimes_ms.append(duration)
+    except (ValueError, IndexError):
+        continue
+
+if len(frametimes_ms) < 10:
+    (out / "64-scroll-frame-metrics.txt").write_text(
+        "INSUFFICIENT_FRAME_SAMPLES\n" +
+        f"valid_samples={len(frametimes_ms)}\nrefresh_rate_hz={refresh_rate}\n" +
+        "Could not collect at least 10 valid per-frame samples from dumpsys gfxinfo framestats.\n\n" +
+        framestats_raw,
+        encoding="utf-8"
+    )
+    raise AssertionError("Scroll benchmark did not produce enough per-frame samples: " + str(len(frametimes_ms)))
+
+ordered_frames = sorted(frametimes_ms)
+def percentile(values, p):
+    position = (len(values) - 1) * p
+    lower = int(position)
+    upper = min(lower + 1, len(values) - 1)
+    weight = position - lower
+    return values[lower] * (1.0 - weight) + values[upper] * weight
+
+janky_frames = sum(1 for value in frametimes_ms if value > jank_threshold_ms)
+slow_frames = sum(1 for value in frametimes_ms if value > frame_budget_ms)
+metrics = (
+    "FRAME_METRICS_FROM_ANDROID_GFXINFO\n"
+    f"refresh_rate_hz={refresh_rate:.2f}\n"
+    f"frame_budget_ms={frame_budget_ms:.3f}\n"
+    f"jank_threshold_ms={jank_threshold_ms:.3f}\n"
+    f"sampled_frames={len(frametimes_ms)}\n"
+    f"p50_ms={percentile(ordered_frames, 0.50):.3f}\n"
+    f"p90_ms={percentile(ordered_frames, 0.90):.3f}\n"
+    f"p95_ms={percentile(ordered_frames, 0.95):.3f}\n"
+    f"max_ms={max(frametimes_ms):.3f}\n"
+    f"frames_over_budget={slow_frames} ({slow_frames/len(frametimes_ms)*100:.1f}%)\n"
+    f"janky_frames={janky_frames} ({janky_frames/len(frametimes_ms)*100:.1f}%)\n"
+    "NOTE: Emulator measurements are not representative of Vivo X200 Pro GPU/OriginOS.\n"
+)
+(out / "64-scroll-frame-metrics.txt").write_text(metrics, encoding="utf-8")
+(out / "66-scroll-gfxinfo.txt").write_text(
+    "SUMMARY\n" + frame_stats + "\n\nFRAMESTATS CSV\n" + framestats_raw +
+    "\n\nDISPLAY MODE\n" + display_info,
+    encoding="utf-8"
+)
 gpu_renderer_info = {
     "ro.hardware.egl": adb("shell", "getprop", "ro.hardware.egl", check=False).strip(),
     "ro.opengles.version": adb("shell", "getprop", "ro.opengles.version", check=False).strip(),
     "ro.hardware.vulkan": adb("shell", "getprop", "ro.hardware.vulkan", check=False).strip(),
+    "refresh_rate_hz": str(refresh_rate),
 }
 (out / "21-gpu-renderer-info.txt").write_text(
     "\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\n",
@@ -1751,6 +1973,7 @@ gpu_renderer_info = {
 if "Total frames rendered" not in frame_stats:
     raise AssertionError("Android gfxinfo did not report frame statistics for scroll test")
 capture("21-scroll-smoothness-after.png")
+(out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
@@ -2421,6 +2644,7 @@ if len(quick_action_nodes) != 5 or quick_action_labels != required_quick_actions
         "; UI=" + menu_open_text[-2500:]
     )
 capture("24-full-menu.png")
+(out / "55-glass-menu.png").write_bytes((out / "24-full-menu.png").read_bytes())
 
 # The menu is a real ScrollView, so UIAutomator only reports visible rows at
 # each scroll position. Walk the menu in order, checking exact row labels and
@@ -2434,6 +2658,7 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ trang",
     "Tìm trong trang",
+    "Cửa hàng tiện ích",
     "Yêu cầu trang web cho máy tính",
     "Thêm vào màn hình chính",
     "Cài đặt",
@@ -2494,6 +2719,8 @@ required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
+    "Luôn yêu cầu trang web cho máy tính",
+    "Cửa hàng tiện ích · Userscript cho Android",
     "Tự bỏ qua quảng cáo video YouTube",
 )
 settings_root = None
@@ -2522,6 +2749,7 @@ if missing_settings_labels:
         "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
     )
 capture("29-settings-high-contrast.png")
+(out / "56-glass-settings.png").write_bytes((out / "29-settings-high-contrast.png").read_bytes())
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
     settings_text,
@@ -2537,9 +2765,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0")
+scroll_until_visible("Phiên bản 2.0.1")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.1", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2669,15 +2897,25 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0")
+if "Phiên bản 2.0.1" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.1")
+package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
+if "versionName=2.0.1" not in package_metadata or "versionCode=9" not in package_metadata:
+    (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
+    raise AssertionError("APK package metadata does not match versionName=2.0.1 / versionCode=9")
+(out / "app-metadata.txt").write_text(
+    "Expected versionName=2.0.1, versionCode=9\\n" +
+    "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
+    encoding="utf-8"
+)
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
 if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
+(out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0 emulator evidence index
+    """NQV Browser 2.0.1 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2690,7 +2928,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0)
+13 Version: 07-about-version.png (2.0.1)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
@@ -2703,6 +2941,12 @@ capture("07-about-version.png")
 22 YouTube desktop: 33-youtube-desktop-page.png, 33-youtube-desktop-layout.txt
 23 History persistence: 11-history-persist-log.txt
 24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
+25 Desktop site: 47-desktop-site-off.png, 48-desktop-site-on.png
+26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
+27 Top toolbar: 45-top-toolbar.png, 46-page-viewport.png
+28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
+29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
+30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
