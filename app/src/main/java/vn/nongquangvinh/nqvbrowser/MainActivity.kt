@@ -36,7 +36,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
-import android.webkit.JavascriptInterface
 import android.webkit.WebViewClient
 import android.webkit.URLUtil
 import android.widget.EditText
@@ -102,31 +101,6 @@ open class MainActivity : android.app.Activity() {
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
-    /**
-     * Starts media foreground service at the actual PLAYING event while the Activity is visible.
-     * Calls are ignored for private tabs or when the user has disabled background playback.
-     */
-    inner class MediaPlaybackBridge internal constructor(private val ownerTab: BrowserTab) {
-        @JavascriptInterface
-        fun onMediaPlaying(title: String?, pageUrl: String?) {
-            if (privateMode || !prefs.getBoolean("background_playback_enabled", false)) return
-            if (ownerTab !in tabs) return
-            MediaPlaybackService.setActiveWebView(ownerTab.webView)
-            val started = if (!mediaServiceActive) {
-                MediaPlaybackService.start(
-                    this@MainActivity,
-                    title?.takeIf { it.isNotBlank() } ?: ownerTab.title,
-                    pageUrl?.takeIf { it.isNotBlank() } ?: ownerTab.url
-                )
-            } else true
-            uiHandler.post {
-                mediaPlaybackTab = ownerTab
-                mediaServiceActive = started
-                android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT serviceStarted=" + started + " url=" + (pageUrl ?: ownerTab.url))
-            }
-        }
-    }
-
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
         emptyMap(), ByteArrayInputStream(ByteArray(0))
@@ -459,7 +433,6 @@ open class MainActivity : android.app.Activity() {
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
-        web.addJavascriptInterface(MediaPlaybackBridge(tab), "NQVMediaBridge")
         web.setBackgroundColor(Color.WHITE)
         web.isVerticalScrollBarEnabled = false
         web.isHorizontalScrollBarEnabled = false
@@ -704,7 +677,31 @@ open class MainActivity : android.app.Activity() {
         }
         web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
-                android.util.Log.i("NQV-MiniPlayer", "JS ${message.message()} @${message.lineNumber()}")
+                val consoleText = message.message()
+                if (consoleText.startsWith("NQV_MEDIA_PLAYING|")) {
+                    val fields = consoleText.split('|', limit = 3)
+                    val mediaTitle = Uri.decode(fields.getOrElse(1) { "" })
+                    val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
+                    uiHandler.post {
+                        if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
+                            MediaPlaybackService.setActiveWebView(tab.webView)
+                            val started = if (!mediaServiceActive) {
+                                MediaPlaybackService.start(
+                                    this@MainActivity,
+                                    mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
+                                    mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
+                                )
+                            } else true
+                            mediaPlaybackTab = tab
+                            mediaServiceActive = started
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_PLAYING_EVENT serviceStarted=" + started + " url=" + (mediaUrl.ifBlank { tab.url })
+                            )
+                        }
+                    }
+                }
+                android.util.Log.i("NQV-MiniPlayer", "JS $consoleText @${message.lineNumber()}")
                 return true
             }
 
@@ -1154,17 +1151,17 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun installMediaPlaybackHooks(web: WebView) {
-        // Wrap play() as well as listening for DOM events: sites often create detached
-        // Audio() elements, whose non-bubbling events never reach document.
-        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return !!window.NQVMediaBridge;" +
+        // The document listener handles attached media; wrapping play() also catches
+        // detached Audio() objects. A unique console event reaches native WebChromeClient.
+        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return true;" +
             "window.__nqvMediaBridgeInstalled=true;var p=HTMLMediaElement.prototype;var original=p.play;" +
             "if(original&&!original.__nqvWrapped){var wrapped=function(){var media=this;var result=original.apply(media,arguments);" +
-            "var notify=function(){if(!media.paused&&!media.ended){try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(e){}}};" +
+            "var notify=function(){if(!media.paused&&!media.ended){try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}};" +
             "if(result&&typeof result.then==='function'){result.then(notify).catch(function(){});}else{setTimeout(notify,0);}return result;};" +
             "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
             "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
-            "try{window.NQVMediaBridge.onMediaPlaying(document.title,location.href);}catch(e){}}},true);" +
-            "return !!window.NQVMediaBridge;})()"
+            "try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}},true);" +
+            "return true;})()"
         web.evaluateJavascript(script) { result ->
             android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
         }
