@@ -1140,14 +1140,20 @@ open class MainActivity : android.app.Activity() {
         val youtubeDesktopQuery = (host == "youtube.com" || host.endsWith(".youtube.com")) &&
             uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
         val desktopRequested = prefs.getBoolean("desktop_site", false) || youtubeDesktopQuery
-        web.settings.userAgentString = if (desktopRequested) {
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        } else {
-            WebSettings.getDefaultUserAgent(this).replace("; wv", "")
-        }
+        val mobileUserAgent = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        val chromeVersion = Regex("Chrome/([0-9.]+)").find(mobileUserAgent)
+            ?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+        val desktopUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/$chromeVersion Safari/537.36"
+        web.settings.userAgentString = if (desktopRequested) desktopUserAgent else mobileUserAgent
+        // Chrome's Android "desktop site" mode uses a wide layout viewport (~980 CSS px).
+        // Set UA + wide viewport before the main-frame request, not after content renders.
         web.settings.useWideViewPort = true
-        web.settings.loadWithOverviewMode = !desktopRequested
-        android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_UA_APPLIED enabled=$desktopRequested host=$host url=$pageUrl")
+        web.settings.loadWithOverviewMode = true
+        android.util.Log.i(
+            "NQV-YouTube-WebView",
+            "DESKTOP_UA_APPLIED enabled=$desktopRequested chrome=$chromeVersion host=$host url=$pageUrl"
+        )
     }
 
     private fun installMediaPlaybackHooks(web: WebView) {
@@ -1174,15 +1180,20 @@ open class MainActivity : android.app.Activity() {
         val desktopRequested = prefs.getBoolean("desktop_site", false) ||
             uri.getQueryParameter("app").equals("desktop", ignoreCase = true)
         if (!desktopRequested) return
-        // Do not rewrite YouTube's viewport or force CSS width/overflow values.
-        // Record real layout geometry so CI can distinguish a rendered desktop page
-        // from a blank document or a clipped/overlapping masthead.
+        // Match Chrome Android's desktop layout viewport without the old 100vw/max-width
+        // clamp that collapsed the desktop masthead and caused header controls to overlap.
         val script = "(function(){" +
+            "var m=document.querySelector('meta[name=\\\"viewport\\\"]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
+            "m.setAttribute('content','width=980, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover');" +
+            "var d=document.documentElement,b=document.body;" +
+            "d.style.minWidth='980px';d.style.maxWidth='none';d.style.overflowX='auto';" +
+            "if(b){b.style.minWidth='980px';b.style.maxWidth='none';}" +
             "var box=function(s){var e=document.querySelector(s);if(!e)return null;var r=e.getBoundingClientRect();" +
             "return {x:Math.round(r.x),y:Math.round(r.y),right:Math.round(r.right),bottom:Math.round(r.bottom),width:Math.round(r.width),height:Math.round(r.height)};};" +
-            "var d=document.documentElement,b=document.body;" +
             "return JSON.stringify({innerWidth:innerWidth,clientWidth:d.clientWidth,scrollWidth:d.scrollWidth," +
-            "rootMaxWidth:d.style.maxWidth,rootOverflowX:d.style.overflowX,bodyMaxWidth:b?b.style.maxWidth:''," +
+            "viewport:m.content,rootMinWidth:d.style.minWidth,rootMaxWidth:d.style.maxWidth,rootOverflowX:d.style.overflowX," +
+            "bodyMinWidth:b?b.style.minWidth:'',bodyMaxWidth:b?b.style.maxWidth:''," +
             "masthead:box('ytd-masthead'),logo:box('ytd-topbar-logo-renderer'),search:box('#search-icon-legacy'),country:box('#country-code')});" +
             "})()"
         web.evaluateJavascript(script) { result ->
