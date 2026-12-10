@@ -1829,7 +1829,7 @@ if hidden_transitions < 3 or shown_transitions < 3:
 frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
 framestats_raw = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", "framestats", check=False)
 display_info = adb("shell", "dumpsys", "display", check=False)
-refresh_match = re.search(r"(?:refreshRate|mRefreshRate|fps)=([0-9]+(?:\\.[0-9]+)?)", display_info, re.IGNORECASE)
+refresh_match = re.search(r"(?:refreshRate|mRefreshRate|fps)=([0-9]+(?:\.[0-9]+)?)", display_info, re.IGNORECASE)
 refresh_rate = float(refresh_match.group(1)) if refresh_match else 60.0
 frame_budget_ms = 1000.0 / max(refresh_rate, 1.0)
 jank_threshold_ms = frame_budget_ms * 1.5
@@ -1859,9 +1859,9 @@ for row in csv.reader(framestats_raw.splitlines()):
 
 if len(frametimes_ms) < 10:
     (out / "64-scroll-frame-metrics.txt").write_text(
-        "INSUFFICIENT_FRAME_SAMPLES\\n" +
-        f"valid_samples={len(frametimes_ms)}\\nrefresh_rate_hz={refresh_rate}\\n" +
-        "Could not collect at least 10 valid per-frame samples from dumpsys gfxinfo framestats.\\n\\n" +
+        "INSUFFICIENT_FRAME_SAMPLES\n" +
+        f"valid_samples={len(frametimes_ms)}\nrefresh_rate_hz={refresh_rate}\n" +
+        "Could not collect at least 10 valid per-frame samples from dumpsys gfxinfo framestats.\n\n" +
         framestats_raw,
         encoding="utf-8"
     )
@@ -1878,23 +1878,23 @@ def percentile(values, p):
 janky_frames = sum(1 for value in frametimes_ms if value > jank_threshold_ms)
 slow_frames = sum(1 for value in frametimes_ms if value > frame_budget_ms)
 metrics = (
-    "FRAME_METRICS_FROM_ANDROID_GFXINFO\\n"
-    f"refresh_rate_hz={refresh_rate:.2f}\\n"
-    f"frame_budget_ms={frame_budget_ms:.3f}\\n"
-    f"jank_threshold_ms={jank_threshold_ms:.3f}\\n"
-    f"sampled_frames={len(frametimes_ms)}\\n"
-    f"p50_ms={percentile(ordered_frames, 0.50):.3f}\\n"
-    f"p90_ms={percentile(ordered_frames, 0.90):.3f}\\n"
-    f"p95_ms={percentile(ordered_frames, 0.95):.3f}\\n"
-    f"max_ms={max(frametimes_ms):.3f}\\n"
-    f"frames_over_budget={slow_frames} ({slow_frames/len(frametimes_ms)*100:.1f}%)\\n"
-    f"janky_frames={janky_frames} ({janky_frames/len(frametimes_ms)*100:.1f}%)\\n"
-    "NOTE: Emulator measurements are not representative of Vivo X200 Pro GPU/OriginOS.\\n"
+    "FRAME_METRICS_FROM_ANDROID_GFXINFO\n"
+    f"refresh_rate_hz={refresh_rate:.2f}\n"
+    f"frame_budget_ms={frame_budget_ms:.3f}\n"
+    f"jank_threshold_ms={jank_threshold_ms:.3f}\n"
+    f"sampled_frames={len(frametimes_ms)}\n"
+    f"p50_ms={percentile(ordered_frames, 0.50):.3f}\n"
+    f"p90_ms={percentile(ordered_frames, 0.90):.3f}\n"
+    f"p95_ms={percentile(ordered_frames, 0.95):.3f}\n"
+    f"max_ms={max(frametimes_ms):.3f}\n"
+    f"frames_over_budget={slow_frames} ({slow_frames/len(frametimes_ms)*100:.1f}%)\n"
+    f"janky_frames={janky_frames} ({janky_frames/len(frametimes_ms)*100:.1f}%)\n"
+    "NOTE: Emulator measurements are not representative of Vivo X200 Pro GPU/OriginOS.\n"
 )
 (out / "64-scroll-frame-metrics.txt").write_text(metrics, encoding="utf-8")
 (out / "66-scroll-gfxinfo.txt").write_text(
-    "SUMMARY\\n" + frame_stats + "\\n\\nFRAMESTATS CSV\\n" + framestats_raw +
-    "\\n\\nDISPLAY MODE\\n" + display_info,
+    "SUMMARY\n" + frame_stats + "\n\nFRAMESTATS CSV\n" + framestats_raw +
+    "\n\nDISPLAY MODE\n" + display_info,
     encoding="utf-8"
 )
 gpu_renderer_info = {
@@ -1904,15 +1904,15 @@ gpu_renderer_info = {
     "refresh_rate_hz": str(refresh_rate),
 }
 (out / "21-gpu-renderer-info.txt").write_text(
-    "\\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\\n",
+    "\n".join(f"{key}={value}" for key, value in gpu_renderer_info.items()) + "\n",
     encoding="utf-8"
 )
 (out / "21-scroll-smoothness-log.txt").write_text(smooth_log, encoding="utf-8")
 (out / "21-scroll-frame-stats.txt").write_text(frame_stats, encoding="utf-8")
 if "Total frames rendered" not in frame_stats:
     raise AssertionError("Android gfxinfo did not report frame statistics for scroll test")
-(out / "65-scroll-before-after.png").write_bytes((out / "21-scroll-smoothness-before.png").read_bytes())
 capture("21-scroll-smoothness-after.png")
+(out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # This verifies the same fullscreen callback surface used by compatible video players.
@@ -2875,6 +2875,8 @@ capture("07-about-version.png")
 26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
 27 Top toolbar: 45-top-toolbar.png, 46-page-viewport.png
 28 Background: 41-background-screen-off.png, 42-background-audio-focus.txt
+29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
+30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
