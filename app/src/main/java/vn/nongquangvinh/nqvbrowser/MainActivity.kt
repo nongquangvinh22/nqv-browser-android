@@ -97,7 +97,7 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "2.0"
+    private val browserVersion = "2.0.1"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -177,9 +177,15 @@ open class MainActivity : android.app.Activity() {
         brand.addView(TextView(this).apply {
             text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB"
             setTextColor(textSecondary)
-            textSize = 10f
+            textSize = 9.5f
             includeFontPadding = false
             letterSpacing = 0.035f
+        })
+        brand.addView(TextView(this).apply {
+            text = "© Nông Quang Vinh"
+            setTextColor(textSecondary)
+            textSize = 9f
+            includeFontPadding = false
         })
         header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
 
@@ -271,39 +277,21 @@ open class MainActivity : android.app.Activity() {
         })
         chromeViews += addressCard
 
-        webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(228, 234, 229), 14)
-            clipToOutline = true
-            elevation = dp(1).toFloat()
-        }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            progressTintList = android.content.res.ColorStateList.valueOf(accent)
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
-            visibility = View.GONE
-        }
-        root.addView(webContainer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ).apply {
-            bottomMargin = dp(7)
-        })
-
-        // Five always-visible browser controls; all touch targets exceed 48dp.
-        val bottom = LinearLayout(this).apply {
+        // Top browser controls stay together above the web page; there is no topToolbar navigation bar.
+        val topToolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             background = glassBackground(28f, true)
             elevation = dp(5).toFloat()
             setPadding(dp(3), dp(3), dp(3), dp(3))
         }
-        bottom.addView(navAction(R.drawable.nqv_nav_back, "Quay lại") {
+        topToolbar.addView(navAction(R.drawable.nqv_nav_back, "Quay lại") {
             activeTab?.webView?.let { if (it.canGoBack()) it.goBack() }
         })
-        bottom.addView(navAction(R.drawable.nqv_nav_forward, "Tiến tới") {
+        topToolbar.addView(navAction(R.drawable.nqv_nav_forward, "Tiến tới") {
             activeTab?.webView?.let { if (it.canGoForward()) it.goForward() }
         })
-        bottom.addView(navAction(R.drawable.nqv_nav_home, "Trang chủ") {
+        topToolbar.addView(navAction(R.drawable.nqv_nav_home, "Trang chủ") {
             // Trang chủ luôn mở trong tab mới; nội dung và lịch sử tab hiện tại được giữ nguyên.
             createTab()
         })
@@ -336,28 +324,35 @@ open class MainActivity : android.app.Activity() {
         }.also {
             it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
         }
-        bottom.addView(tabsButton)
-        bottom.addView(navAction(R.drawable.nqv_nav_menu, "Menu") {
-            showMoreMenu(bottom)
+        topToolbar.addView(tabsButton)
+        topToolbar.addView(navAction(R.drawable.nqv_nav_menu, "Menu") {
+            showMoreMenu(topToolbar)
         })
-        root.addView(bottom, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(64)
+        root.addView(topToolbar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
         ))
-        chromeViews += bottom
+        chromeViews += topToolbar
 
-        val copyright = TextView(this).apply {
-            text = "© Nông Quang Vinh"
-            textSize = 10f
-            setTextColor(textSecondary)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-            setPadding(0, dp(3), 0, 0)
+
+
+        webContainer = FrameLayout(this).apply {
+            background = roundedBackground(Color.WHITE, Color.rgb(228, 234, 229), 14)
+            clipToOutline = true
+            elevation = dp(1).toFloat()
         }
-        root.addView(copyright, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(16)
-        ))
-        chromeViews += copyright
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
+            visibility = View.GONE
+        }
+        root.addView(webContainer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ).apply {
+            bottomMargin = 0
+        })
+
     }
 
     private fun createTab(initialUrl: String? = null) {
@@ -374,7 +369,7 @@ open class MainActivity : android.app.Activity() {
         }
         progressBar.bringToFront()
         configureWebView(tab)
-        if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(webView)
+        if (!privateMode && mediaPlaybackTab == null && !MediaPlaybackService.hasActiveWebView()) MediaPlaybackService.setActiveWebView(webView)
         switchTo(tab)
         if (!initialUrl.isNullOrBlank()) navigate(initialUrl) else showStartPage(tab)
     }
@@ -617,6 +612,7 @@ open class MainActivity : android.app.Activity() {
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 normalizeYoutubeDesktopViewport(view, url)
                 installMediaPlaybackHooks(view)
+        UserScriptEngine.injectEnabledScripts(view, url, this@MainActivity)
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -685,13 +681,11 @@ open class MainActivity : android.app.Activity() {
                     uiHandler.post {
                         if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
                             MediaPlaybackService.setActiveWebView(tab.webView)
-                            val started = if (!mediaServiceActive) {
-                                MediaPlaybackService.start(
-                                    this@MainActivity,
-                                    mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
-                                    mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
-                                )
-                            } else true
+                            val started = MediaPlaybackService.start(
+                                this@MainActivity,
+                                mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
+                                mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
+                            )
                             mediaPlaybackTab = tab
                             mediaServiceActive = started
                             android.util.Log.i(
@@ -1623,7 +1617,7 @@ open class MainActivity : android.app.Activity() {
         // Capture the outgoing visible tab once at low resolution, before it becomes GONE.
         activeTab?.takeIf { it !== tab }?.let(::captureTabThumbnail)
         activeTab = tab
-        if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
+        if (!privateMode && mediaPlaybackTab == null && !MediaPlaybackService.hasActiveWebView()) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
         progressBar.visibility = View.GONE
@@ -3238,7 +3232,7 @@ open class MainActivity : android.app.Activity() {
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
                     mediaPlaybackTab = null
-                    mediaHandler.postDelayed(this, 1500L)
+                    mediaHandler.postDelayed(this, 2400L)
                     return
                 }
 
@@ -3252,11 +3246,11 @@ open class MainActivity : android.app.Activity() {
                 fun inspect(index: Int) {
                     if (isFinishing || isDestroyed) return
                     if (index >= candidates.size) {
-                        if (mediaPlaybackTab == null && mediaServiceActive) {
+                        if (mediaPlaybackTab == null && mediaServiceActive && MediaPlaybackService.isPlaying()) {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 350L)
+                        mediaHandler.postDelayed(this, 1200L)
                         return
                     }
 
@@ -3274,7 +3268,7 @@ open class MainActivity : android.app.Activity() {
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
                             MediaPlaybackService.setActiveWebView(candidate.webView)
-                            if (isNewPlaybackOwner) {
+                            if (isNewPlaybackOwner || !MediaPlaybackService.isPlaying()) {
                                 mediaServiceActive = MediaPlaybackService.start(
                                     this@MainActivity, candidate.title, candidate.url
                                 )
