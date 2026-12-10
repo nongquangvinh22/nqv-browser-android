@@ -523,6 +523,10 @@ open class MainActivity : android.app.Activity() {
                     return true
                 }
                 val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                if ((scheme == "http" || scheme == "https") && request.isForMainFrame) {
+                    // Set the correct desktop/mobile UA before WebView issues the navigation request.
+                    applyDesktopSiteForUrl(view, uri.toString())
+                }
                 if (scheme == "http" || scheme == "https" || scheme == "about") return false
                 if (scheme == "intent") {
                     runCatching { startActivity(Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)) }
@@ -1101,7 +1105,7 @@ open class MainActivity : android.app.Activity() {
             WebSettings.getDefaultUserAgent(this).replace("; wv", "")
         }
         web.settings.useWideViewPort = true
-        web.settings.loadWithOverviewMode = false
+        web.settings.loadWithOverviewMode = !desktopRequested
         android.util.Log.i("NQV-YouTube-WebView", "DESKTOP_UA_APPLIED enabled=$desktopRequested host=$host url=$pageUrl")
     }
 
