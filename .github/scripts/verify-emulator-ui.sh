@@ -1261,11 +1261,45 @@ capture("32-home-restored-old-tab.png")
     restored_old_tab_text, encoding="utf-8"
 )
 
-# History persistence must be visible both in UI and diagnostic log after returning to the old tab.
-history_log = adb("logcat", "-d", "-s", "NQV-History:I", check=False)
-if "SAVED" not in history_log or "OPEN count=" not in history_log:
-    raise AssertionError("History persistence/open diagnostics are incomplete: " + history_log[-3000:])
-(out / "11-history-persist-log.txt").write_text(history_log, encoding="utf-8")
+# The history UI above is populated from SharedPreferences. Validate the actual
+# persisted payload as well as the visible rows. Do not require a historical
+# Log.i("SAVED") line here: the acceptance flow deliberately clears logcat before
+# the ad-block probe, after the fixture pages have already completed navigation.
+history_log = adb("logcat", "-d", "-s", "NQV-History:I", "NQV-History:D", check=False)
+history_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+expected_history_urls = (COOKIE_URL, FIXTURE_URL)
+missing_history_urls = [
+    url for url in expected_history_urls
+    if url not in history_text or url not in history_prefs
+]
+if missing_history_urls:
+    (out / "11-history-persistence-failed.txt").write_text(
+        "History dialog UI:\\n" + history_text +
+        "\\n\\nSharedPreferences:\\n" + history_prefs +
+        "\\n\\nHistory log:\\n" + history_log,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "History entries were not both visible and persisted in normal-profile "
+        "SharedPreferences. Missing URLs=" + repr(missing_history_urls) +
+        "\\nHistory UI=" + history_text[-2500:] +
+        "\\nPrefs=" + history_prefs[-3500:]
+    )
+if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
+    raise AssertionError("History dialog does not contain the acceptance fixture title")
+if "OPEN count=2" not in history_log:
+    raise AssertionError("History dialog did not reopen with two saved rows: " + history_log[-2500:])
+(out / "11-history-persist-log.txt").write_text(
+    "PASS: both fixture URLs are visible in History UI and persisted in the normal-profile SharedPreferences.\\n" +
+    "Visible UI:\\n" + history_text +
+    "\\n\\nSharedPreferences:\\n" + history_prefs +
+    "\\n\\nCurrent history logcat (may not contain earlier SAVED lines after logcat reset):\\n" +
+    history_log,
+    encoding="utf-8"
+)
 
 # (5) Explicitly save a bookmark in the regular profile.
 tap("Menu")
