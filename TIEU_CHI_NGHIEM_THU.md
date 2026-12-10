@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 2.0
+# Tiêu chí nghiệm thu NQV Browser 2.0.1
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 2.0 · versionCode 8 · Android 10+  
+**Version:** 2.0.1 · versionCode 9 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -19,9 +19,9 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 08 | Logo NQV mới có mặt ở adaptive launcher icon, thanh đầu trang, trang chủ, About và shortcut ghim; ảnh sắc nét, không còn logo xanh lá cũ | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 | 09 | Trang web dài: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm; không che/cắt nội dung | `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` | Chưa nghiệm thu |
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
-| 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
+| 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, hàng công cụ phía trên WebView đủ 5 nút, không có thanh đáy và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.3 | `07-about-version.png` | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.1 | `07-about-version.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
 ## Nhận diện thương hiệu 1.3.3
@@ -137,7 +137,7 @@ Menu phải được kiểm tra qua accessibility hierarchy cho số nút nhanh,
 Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator hoặc job emulator không SUCCESS. Kiểm tra phát nền trên emulator không thay thế thử nghiệm tắt màn hình trên Vivo X200 Pro/OriginOS.
 
 
-## Nghiệm thu bổ sung bắt buộc cho 2.0
+## Nghiệm thu bổ sung cho 2.0 (lịch sử)
 
 | ID | Tiêu chí | Bằng chứng bắt buộc |
 |---|---|---|
@@ -150,3 +150,19 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 | 27 | About/Cài đặt/README hiển thị version 2.0, versionCode 8; logo và © Nông Quang Vinh còn nguyên; không thiếu engine/thư viện. | `07-about-version.png`, `31-settings-version-copyright.png`, APK dependency report. |
 
 **Quy tắc phát hành:** chỉ đánh dấu hoàn tất khi Android CI và Emulator UI Verification đều SUCCESS trên cùng commit, và artifact có đủ bằng chứng mục 21–27. Nếu YouTube thật bị anti-bot/DRM giới hạn trong CI, phải ghi rõ giới hạn; không dùng ảnh fixture để tuyên bố đã xác minh YouTube thật.
+## Ma trận nghiệm thu phát hành 2.0.1
+
+**Nguyên tắc:** CI và emulator xác minh logic, trạng thái dịch vụ, layout và ảnh chụp trong môi trường mô phỏng. Chúng không được ghi thay cho bài test Vivo X200 Pro/OriginOS; các mục có gắn nhãn thiết bị thật chỉ được xác nhận sau khi cài APK 2.0.1 trên Vivo và lưu log/screenshot tương ứng.
+
+| ID | Tiêu chí bắt buộc 2.0.1 | Bằng chứng emulator/CI | Kiểm chứng thiết bị thật |
+|---|---|---|---|
+| 32 | Phát nền: bật toggle, bắt đầu HTML5 audio/video do người dùng khởi chạy, Home, màn hình tắt; service mediaPlayback còn foreground, MediaSession active, AudioFocus granted, notification có Play/Pause/Stop, âm thanh fixture tiếp tục. Xác minh Activity/task removal không hủy WebView owner. | 40-background-home.png, 41-background-screen-off.png, 42-background-audio-focus.txt, 43-background-task-removed.txt, 44-media-notification.png, log AUDIO_FOCUS_REQUEST, TASK_REMOVED, ACTIVITY_DESTROYED_WEBVIEW_RETAINED_FOR_FOREGROUND_SERVICE. | Bắt buộc: Vivo phát thực tế khi chuyển app, khóa màn hình, quay lại; kiểm tra Pin/Quản lý nền OriginOS. Ghi rõ nếu OriginOS cưỡng chế dừng. Emulator PASS không thay thế mục này. |
+| 33 | Điều khiển trình duyệt chỉ ở đầu trang: back/forward/home/tab/menu nằm phía trên WebView; không có toolbar đáy hoặc copyright footer riêng; WebView chiếm toàn bộ phần còn lại; không chồng mini-player. | 01-start-page.png, 45-top-toolbar.png, 46-page-viewport.png, 45-top-toolbar-ui.xml, bounds của toolbar và WebView. | Đối chiếu trên Vivo với ảnh YouTube 22:53 làm mốc. |
+| 34 | Desktop site công tắc có trong menu và Cài đặt; bật đổi UA desktop trước main-frame request, bật wide viewport; tắt khôi phục UA mobile; lựa chọn tồn tại khi đổi tab. | 47-desktop-site-off.png, 48-desktop-site-on.png, 49-desktop-site-toggle.txt, log DESKTOP_UA_APPLIED enabled=true/false. | Mở cùng website trên Vivo, so sánh layout desktop/mobile. |
+| 35 | Cửa hàng tiện ích NQV mở được; cài userscript HTTPS có metadata, bật/tắt/gỡ; script chạy đúng trang @match và không inject lên host không khớp; lỗi URL/metadata/redirect HTTP được từ chối. Mô tả rõ Chrome Web Store và API chrome.* không được hỗ trợ bởi Android WebView. | 50-extension-store.png, 51-userscript-installed.png, 52-userscript-match-positive.png, 53-userscript-match-negative.png, 54-userscript-install-log.txt. | Thử một userscript do chủ ứng dụng chọn, có @match rõ ràng. Không tuyên bố cài extension Chrome Web Store. |
+| 36 | Liquid Glass áp dụng nhất quán cho menu, Cài đặt, Lịch sử, Dấu trang, Tải xuống, lưới tab, nhật ký chặn, Giới thiệu, tìm kiếm và cài userscript; nền translucent/blur, viền sáng, bo tròn, chữ tương phản. | 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png, accessibility dumps. | So sánh với ảnh tham chiếu menu 22:56 và chỉnh Settings theo cùng ngôn ngữ thị giác. |
+| 37 | Đo cuộn bằng frame metrics trên chuỗi swipe cùng khoảng cách/tốc độ; ghi tổng frame, janky frame và p50/p90/p95 frame time. Không được kết luận mượt nếu chỉ kiểm tra app không crash. | 64-scroll-frame-metrics.txt, 65-scroll-before-after.png, 66-scroll-gfxinfo.txt; ghi rõ emulator model, density, refresh rate và số vòng test. | Bắt buộc đo trên Vivo X200 Pro/OriginOS ở cùng trang dài và cùng thao tác; báo số frame thực tế và so sánh trước/sau. Không suy rộng từ emulator. |
+| 38 | Không mất tính năng 2.0: Brave adblock-rust/JNI + filter resources, mini-player native callback, thumbnail tab, private profile/cookie, history/bookmark, DownloadManager, fullscreen, YouTube helper diagnostics và © Nông Quang Vinh. | Evidence index đủ các ảnh và log từ mục 01–31, APK dependency/report không bỏ thư viện. | Mở các luồng chính trên Vivo; YouTube thực phải ghi rõ anti-bot/DRM nếu provider hạn chế. |
+| 39 | Release metadata: package không đổi; versionName 2.0.1, versionCode 9; About, Settings, README và APK metadata cùng phiên bản; copyright còn nguyên. | 07-about-version.png, 31-settings-version-copyright.png, app-metadata.txt, README. | About hiển thị 2.0.1 trên Vivo. |
+
+**Không được gắn PASS cho phát nền thật hoặc cuộn mượt trên Vivo chỉ bằng emulator.** Báo cáo cuối phải chia rõ CI/emulator PASS, đã thử trên Vivo, và còn cần chủ thiết bị xác nhận. Chỉ merge sau khi cả Android CI và Emulator UI Verification SUCCESS trên cùng commit; artifact phải có đầy đủ ảnh/log 40–66 theo những bài đã chạy. Không dùng synthetic YouTube fixture để tuyên bố đã xem/quảng cáo YouTube thật.
