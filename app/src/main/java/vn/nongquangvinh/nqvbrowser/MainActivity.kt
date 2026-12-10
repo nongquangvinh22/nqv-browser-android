@@ -154,7 +154,7 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(2), 0, dp(2), 0)
         }
         val brandIcon = ImageView(this).apply {
-            setImageResource(R.drawable.ic_nqv_browser)
+            setImageResource(R.drawable.nqv_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser"
         }
@@ -1560,9 +1560,8 @@ open class MainActivity : android.app.Activity() {
             background:#f3f7f4;padding:14px 14px 30px}
             .page{width:min(620px,100%);margin:0 auto}
             .brand{display:flex;align-items:center;justify-content:center;gap:12px;margin:7px 0 16px}
-            .logo{width:62px;height:62px;border-radius:19px;display:flex;align-items:center;justify-content:center;
-            background:#07884b;color:#fff;font-size:18px;font-weight:900;letter-spacing:-.7px;
-            box-shadow:0 3px 9px #123c251c}
+            .logo{width:76px;height:76px;object-fit:contain;display:block;
+            filter:drop-shadow(0 3px 8px #102a4820)}
             .brand-name{font-size:24px;font-weight:700;letter-spacing:-.45px;color:#34453a}
             .tagline{font-size:12px;color:#7a8980;margin-top:3px}
             .search{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #dbe4de;
@@ -1607,7 +1606,7 @@ open class MainActivity : android.app.Activity() {
             .note{text-align:center;color:#86938b;font-size:10px;margin:23px 0 4px}
             @media(max-width:380px){.brand-name{font-size:21px}.shortcuts{gap:11px 6px}.shortcut .bubble{width:48px;height:48px}}
             </style></head><body><main class="page">
-            <header class="brand"><div class="logo">NQV</div><div style="text-align:left">
+            <header class="brand"><img class="logo" src="file:///android_res/drawable/nqv_logo.png" alt="Logo NQV Browser trang chủ"><div style="text-align:left">
             <div class="brand-name">NQV Browser</div><div class="tagline">Lướt web gọn nhẹ mỗi ngày</div></div></header>
             <form class="search" id="search"><span class="glass">⌕</span>
             <input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
@@ -2483,13 +2482,36 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun showAbout() {
-        val message = "Trình duyệt web tiếng Việt, gọn nhẹ và ưu tiên quyền riêng tư.\n\n" +
-            "Phiên bản $browserVersion\n" +
-            "Yêu cầu Android 10 trở lên\n\n" +
-            "© Nông Quang Vinh"
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        panel.addView(ImageView(this).apply {
+            setImageResource(R.drawable.nqv_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Logo NQV Browser trong Giới thiệu"
+        }, LinearLayout.LayoutParams(dp(104), dp(104)).apply {
+            bottomMargin = dp(10)
+        })
+        panel.addView(TextView(this).apply {
+            text = "Trình duyệt web tiếng Việt, ưu tiên trải nghiệm rõ ràng và quyền riêng tư."
+            textSize = 14f
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Phiên bản $browserVersion\\nYêu cầu Android 10 trở lên\\n\\n© Nông Quang Vinh"
+            textSize = 13.5f
+            setTextColor(textSecondary)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+            setPadding(0, dp(12), 0, dp(2))
+        }, LinearLayout.LayoutParams(-1, -2))
         AlertDialog.Builder(this)
             .setTitle("Giới thiệu NQV Browser")
-            .setMessage(message)
+            .setView(panel)
             .setPositiveButton("Đóng", null)
             .show()
     }
@@ -2987,7 +3009,7 @@ open class MainActivity : android.app.Activity() {
             .setShortLabel(tab.title.take(25).ifBlank { "Trang web" })
             .setLongLabel(tab.title.ifBlank { tab.url })
             .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(tab.url)).setClass(this, MainActivity::class.java))
-            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.ic_nqv_browser))
+            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.nqv_logo))
             .build()
         manager.requestPinShortcut(shortcut, null)
     }

@@ -754,6 +754,19 @@ dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
 
+# The actual new project logo must be exposed both by the native app chrome
+# and by the HTML start page image, not merely by the app label.
+start_page_tree = ui_tree()
+start_page_text = " ".join(
+    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    for node in start_page_tree.iter("node")
+)
+if "Logo NQV Browser" not in start_page_text:
+    raise AssertionError("New NQV logo is missing from the native browser header")
+if "Logo NQV Browser trang chủ" not in start_page_text:
+    raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
+(out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
+
 # Check the precise browser chrome requested: shield/counter, omnibox,
 # and all five bottom controls must be exposed to Android accessibility.
 tree = ui_tree()
@@ -2397,6 +2410,8 @@ if "Phiên bản 1.3.2" not in visible_text:
     raise AssertionError("About dialog did not expose version 1.3.2")
 if "© Nông Quang Vinh" not in visible_text:
     raise AssertionError("Copyright was not visible in the About dialog")
+if "Logo NQV Browser trong Giới thiệu" not in visible_text:
+    raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 1.3.2 emulator evidence index
@@ -2407,7 +2422,7 @@ capture("07-about-version.png")
 05 Bookmarks: 12-bookmarks.png, 18-private-bookmarks.png, 19-private-bookmark-visible-in-normal-profile.png
 06 Cookie isolation/persistence: 08-cookie-first-load.png, 09-cookie-persisted.png, 17-private-cookie-isolated.png, 18-normal-profile-prefs.txt
 07 Downloads: 13-download-manager.png, 13-download-directory.txt
-08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png
+08 Launcher/logo: 00-launcher-icon.png, 01-start-page.png, 07-about-version.png
 09 Fullscreen chrome: 14-fullscreen-hidden.png, 15-fullscreen-restored.png
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt

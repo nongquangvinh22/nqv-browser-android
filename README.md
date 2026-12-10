@@ -88,6 +88,8 @@ NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị 
 - Menu giữ đầy đủ thao tác: tab mới, tab ẩn danh, lịch sử, dấu trang, tải xuống, lưu/bỏ dấu trang, chia sẻ, tìm trong trang, yêu cầu trang desktop, ghim màn hình chính, Cài đặt, Giới thiệu, bật/tắt adblock và cập nhật danh sách chặn.
 - Theme hệ thống chuyển sang Material Light. Chữ chính #202124, chữ phụ #5F6368, bề mặt trắng #FFFFFF và nền #F8F9FA; tránh hoàn toàn chữ xám nhạt trên nền tối.
 - Cài đặt được bố trí thành các thẻ trắng, tăng cỡ chữ và khoảng cách; vẫn giữ công tắc phát nền, lựa chọn tìm kiếm, thông tin Brave adblock-rust, các danh sách lọc, số quy tắc, giấy phép và bản quyền.
+- Logo mới do chủ dự án cung cấp (`app/src/main/res/drawable/nqv_logo.png`) được dùng trong thanh đầu trang, trang chủ, Giới thiệu, biểu tượng ghim trang và adaptive launcher icon. Không loại bỏ hoặc thay thế engine/thư viện hiện có.
+- Giao diện menu được triển khai bằng Android Views của dự án; không sao chép mã nguồn Chromium hoặc mã GPL-3.0 vào phần UI. Tham chiếu UX là ảnh mẫu do chủ dự án cung cấp.
 - Lịch sử, dấu trang, tải xuống, nhật ký chặn, lưới tab và Giới thiệu dùng màu chữ tương phản cao hơn. Màn hình Tải xuống có danh sách DownloadManager trong app, hiển thị tên tệp và trạng thái, vẫn giữ liên kết mở trình quản lý của Android.
 - Giữ nguyên WebView, Brave adblock-rust/JNI, mini-player, phát nền, cookie, ẩn danh, tab thumbnail, fullscreen và các tính năng đã có ở 1.3.1. Không loại bỏ thư viện hay bộ lọc để giảm kích thước APK.
 

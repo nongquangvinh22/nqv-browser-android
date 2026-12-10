@@ -16,13 +16,20 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 05 | Dấu trang lưu/mở/bỏ được ở profile thường; có thể lưu chủ động từ private profile và thấy trong profile thường | `12-bookmarks.png`, `18-private-bookmarks.png`, `19-private-bookmark-visible-in-normal-profile.png`, `19-normal-bookmarks-ui.txt` | Chưa nghiệm thu |
 | 06 | Cookie profile thường duy trì qua force-stop/relaunch; cookie profile riêng tư độc lập và dữ liệu không rò vào SharedPreferences/lịch sử thường | `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
 | 07 | Tải tệp HTTPS qua Android DownloadManager và file thật có trong thư mục Download | `13-download-manager.png`, `13-download-directory.txt` | Chưa nghiệm thu |
-| 08 | Logo NQV có mặt ở launcher, màn hình chính và About; giao diện sắc nét, nhất quán | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
+| 08 | Logo NQV mới có mặt ở adaptive launcher icon, thanh đầu trang, trang chủ, About và shortcut ghim; ảnh sắc nét, không còn logo xanh lá cũ | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 | 09 | Trang web dài: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm; không che/cắt nội dung | `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` | Chưa nghiệm thu |
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
 | 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, thanh dưới đủ 5 nút và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
 | 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 1.3.2 | `07-about-version.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
+
+## Nhận diện thương hiệu 1.3.2
+
+- Nguồn logo: `app/src/main/res/drawable/nqv_logo.png` — ảnh do chủ dự án cung cấp trong repository.
+- Manifest dùng `@mipmap/ic_nqv_browser` với adaptive icon XML (Android 10+); cùng bitmap được dùng ở thanh đầu trang, trang chủ WebView, hộp thoại Giới thiệu và shortcut ghim.
+- Emulator phải chụp launcher icon, trang chủ và About; accessibility tree phải chứa nhãn logo trang chủ và logo About. Không đánh dấu đạt nếu chỉ nhìn thấy tên ứng dụng.
+- UI được viết bằng Android Views/HTML nội bộ của NQV Browser; không chép mã Chromium. Các giấy phép MPL-2.0/GPL-3.0 hiện hữu và thư viện adblock-rust tiếp tục được giữ nguyên.
 
 ## Screenshot/evidence từ Emulator UI Verification
 
