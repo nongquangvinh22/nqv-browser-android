@@ -1001,7 +1001,7 @@ open class MainActivity : android.app.Activity() {
             host == "youtubei.googleapis.com" || host == "ytimg.com" || host.endsWith(".ytimg.com")
         if (!trustedCoreHost) return false
         // Keep the player shell/API/assets alive, but never exempt known ad/tracking paths.
-        val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll").any(path::contains)
+        val adPath = listOf("/pagead/", "/ptracking", "/api/stats/ads", "ad_break", "get_midroll").any { marker -> path.contains(marker) }
         if (adPath) return false
         return request.isForMainFrame || resourceType in setOf(
             AdBlockEngine.ResourceType.SUBDOCUMENT,
