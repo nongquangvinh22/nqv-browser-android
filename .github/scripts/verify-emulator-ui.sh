@@ -1035,7 +1035,17 @@ if "MediaPlaybackService" not in screen_off_services:
 screen_off_notification = adb("shell", "dumpsys", "notification", "--noredact", check=False)
 if "Acceptance Fixture" not in screen_off_notification and "Đang phát nền" not in screen_off_notification:
     raise AssertionError("Media notification disappeared while screen was off")
-(out / "05-screen-off-media-service.txt").write_text(screen_off_services + "\n" + screen_off_notification, encoding="utf-8")
+screen_off_session = adb("shell", "dumpsys", "media_session", check=False)
+screen_off_audio = adb("shell", "dumpsys", "audio", check=False)
+session_evidence = screen_off_session + "\n" + screen_off_audio
+if "NQV Browser media" not in session_evidence or not re.search(r"state=3|STATE_PLAYING|state: PLAYING", session_evidence, re.IGNORECASE):
+    raise AssertionError("MediaSession did not report active playback while screen was off: " + session_evidence[-5000:])
+(out / "05-screen-off-media-service.txt").write_text(
+    screen_off_services + "\n" + screen_off_notification +
+    "\n\nMediaSession while screen off:\n" + screen_off_session +
+    "\n\nAudio service while screen off:\n" + screen_off_audio,
+    encoding="utf-8"
+)
 adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
@@ -1889,8 +1899,14 @@ capture("33-youtube-desktop-page.png")
     "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
     encoding="utf-8"
 )
-if youtube_helper_injected and "DESKTOP_VIEWPORT_COMPAT" not in youtube_desktop_viewport_log:
-    raise AssertionError("YouTube desktop page loaded but responsive viewport compatibility was not applied: " + youtube_desktop_viewport_log[-3000:])
+if "DESKTOP_UA_APPLIED enabled=true" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube ?app=desktop did not apply the desktop User-Agent before navigation: " + youtube_desktop_viewport_log[-3000:])
+if youtube_helper_injected and "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube desktop document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
+if youtube_helper_injected and "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
+    raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
+if youtube_helper_injected and "rootMaxWidth" not in youtube_desktop_viewport_log:
+    raise AssertionError("YouTube desktop layout diagnostic did not report clipping/width controls: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
 youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
