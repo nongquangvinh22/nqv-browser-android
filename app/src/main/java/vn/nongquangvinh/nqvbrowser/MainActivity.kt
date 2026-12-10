@@ -2452,7 +2452,7 @@ open class MainActivity : android.app.Activity() {
             }
             textSize = 12.5f
             setTextColor(textSecondary)
-            lineSpacingExtra = dp(2).toFloat()
+            setLineSpacing(dp(2).toFloat(), 1.0f)
             background = roundedBackground(Color.WHITE, dividerColor, 14)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
