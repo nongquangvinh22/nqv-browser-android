@@ -836,6 +836,21 @@ def tap(needle, attempts=8):
         ensure_menu_open()
         return
     if folded in MENU_ACTIONS:
+        # "Cửa hàng tiện ích" also exists as a direct Settings-panel action.
+        # When that dialog is already open, it is not the similarly named Menu
+        # destination; tap the actual Settings control in the current dialog.
+        current_root = ui_tree()
+        current_text = ui_text(current_root)
+        if (
+            folded == "cửa hàng tiện ích"
+            and "Cửa hàng tiện ích · Userscript cho Android" in current_text
+            and "Cài đặt NQV Browser" in current_text
+            and not menu_is_open(current_root)
+        ):
+            x, y = locate(needle, attempts)
+            adb("shell", "input", "tap", str(x), str(y))
+            time.sleep(1.3)
+            return
         tap_menu_action(needle, attempts=attempts)
         return
     if folded.startswith("mở trình quản lý tab"):
