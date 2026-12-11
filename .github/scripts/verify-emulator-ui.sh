@@ -1144,10 +1144,10 @@ media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-Media
 if "MEDIA_BRIDGE_HOOK_INSTALLED result=true" not in media_log:
     capture("04-media-bridge-hook-missing.png")
     raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
-if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
+if "MEDIA_PLAYING_EVENT serviceCommandAccepted=true" not in media_log:
     capture("04-media-playing-event-missing.png")
     raise AssertionError(
-        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
+        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Expected accepted FGS command marker. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
 # WebView's Chromium AudioFocusDelegate must retain the real Android focus lease.
