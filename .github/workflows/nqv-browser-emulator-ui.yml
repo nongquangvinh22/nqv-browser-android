@@ -72,7 +72,12 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        timeout-minutes: 25
+        # The complete 34-section acceptance suite includes on-device translation,
+        # background-service recovery, and screenshot evidence. The 25-minute cap
+        # previously truncated the suite before its final sections. Individual
+        # waits are now monotonic-deadline bounded; this is the full-suite budget,
+        # not a substitute for fixing a stalled assertion.
+        timeout-minutes: 40
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
