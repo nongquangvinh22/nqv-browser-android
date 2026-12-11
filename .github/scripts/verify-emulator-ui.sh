@@ -2257,43 +2257,67 @@ def enter_url(url):
     )
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
 
-    chunk_size = 18
-    for chunk_index, offset in enumerate(range(0, len(url), chunk_size), start=1):
-        chunk = url[offset:offset + chunk_size]
-        shell_safe_chunk = chunk.replace("&", r"\&")
+    # Send one atomic input event instead of several short ADB shell commands.
+    # API 35 emulator shell startup/input injection is slow and can interleave or
+    # drop characters when the URL is split into many independently timed chunks.
+    # A single command prevents cross-chunk focus changes and has one hard deadline.
+    shell_safe_url = url.replace("&", r"\&")
+    input_command = ["shell", "input", "text", shell_safe_url]
+    input_started = time.monotonic()
+    print(
+        f"[acceptance][url-input] atomic command chars={len(url)} state={selected_state}",
+        flush=True
+    )
+    try:
+        wait_for_device()
+        input_result = _adb_raw(input_command, timeout=45)
+        input_elapsed = time.monotonic() - input_started
+        if input_result.returncode != 0:
+            raise RuntimeError(
+                f"adb shell input returned rc={input_result.returncode}: {input_result.stdout[-1200:]}"
+            )
         print(
-            f"[acceptance][url-input] chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}",
+            f"[acceptance][url-input] atomic command completed in {input_elapsed:.2f}s",
             flush=True
         )
-        try:
-            adb("shell", "input", "text", shell_safe_chunk, timeout=12)
-        except Exception as error:
-            failure_tree = ui_tree()
-            failure_text = ui_text(failure_tree)
-            (out / "address-input-failure.txt").write_text(
-                f"URL={url}\nstate={selected_state}\nevidence={selected_evidence}\nerror={error}\n\nUI={failure_text}",
-                encoding="utf-8"
-            )
-            capture("address-input-failure.png")
-            raise RuntimeError(
-                f"Bounded ADB URL input failed at chunk {chunk_index}: {error}; UI={failure_text[-1200:]}"
-            ) from error
-        time.sleep(0.12)
+    except Exception as error:
+        failure_tree = ui_tree()
+        failure_text = ui_text(failure_tree)
+        (out / "address-input-failure.txt").write_text(
+            f"URL={url}\nstate={selected_state}\nevidence={selected_evidence}\n" +
+            f"command=atomic adb shell input text; elapsed={time.monotonic() - input_started:.2f}s\n" +
+            f"error={error}\n\nUI={failure_text}",
+            encoding="utf-8"
+        )
+        capture("address-input-failure.png")
+        raise RuntimeError(
+            f"Bounded atomic ADB URL input failed after {time.monotonic() - input_started:.2f}s: " +
+            f"{error}; UI={failure_text[-1200:]}"
+        ) from error
 
-    typed_tree = ui_tree()
-    typed_ui = ui_text(typed_tree)
-    typed_ok = url in typed_ui
+    typed_tree = None
+    typed_ui = ""
+    typed_ok = False
     typed_input_log = ""
-    if selected_home:
-        expected_echo = "NQV_HOME_SEARCH_INPUT|" + quote(url, safe="-_.!~*'()")
-        for _ in range(24):
+    expected_echo = (
+        "NQV_HOME_SEARCH_INPUT|" + quote(url, safe="-_.!~*'()")
+        if selected_home else ""
+    )
+    # Input acknowledgement is asynchronous on some emulator images. Poll the
+    # live EditText/DOM echo with a monotonic 12s deadline, retaining exact equality.
+    typed_deadline = time.monotonic() + 12.0
+    while time.monotonic() < typed_deadline:
+        typed_tree = ui_tree()
+        typed_ui = ui_text(typed_tree)
+        typed_ok = url in typed_ui
+        if selected_home:
             typed_input_log = adb(
                 "shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False
             )
-            if expected_echo in typed_input_log:
-                typed_ok = True
-                break
-            time.sleep(0.25)
+            typed_ok = typed_ok or expected_echo in typed_input_log
+        if typed_ok:
+            break
+        time.sleep(min(0.5, max(0.0, typed_deadline - time.monotonic())))
     if not typed_ok:
         capture("address-input-value-mismatch.png")
         (out / "address-input-value-mismatch.txt").write_text(
