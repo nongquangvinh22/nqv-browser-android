@@ -819,13 +819,36 @@ open class MainActivity : android.app.Activity() {
                 debugAcceptanceFixture(request)?.let { return it }
                 if (!prefs.getBoolean("adblock_enabled", true)) return null
                 val resourceType = guessResourceType(request)
+                val debugBuild =
+                    (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                val resourceHost = request.url.host.orEmpty().lowercase(Locale.ROOT)
+                val requestReferer = request.requestHeaders.entries
+                    .firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+                val requestRefererHost = Uri.parse(requestReferer).host.orEmpty().lowercase(Locale.ROOT)
+                val youtubeRelatedRequest =
+                    resourceHost == "youtube.com" || resourceHost.endsWith(".youtube.com") ||
+                    resourceHost == "youtube-nocookie.com" || resourceHost.endsWith(".youtube-nocookie.com") ||
+                    resourceHost == "googlevideo.com" || resourceHost.endsWith(".googlevideo.com") ||
+                    resourceHost == "youtubei.googleapis.com" ||
+                    resourceHost == "ytimg.com" || resourceHost.endsWith(".ytimg.com") ||
+                    requestRefererHost == "youtube.com" || requestRefererHost.endsWith(".youtube.com") ||
+                    requestRefererHost == "youtube-nocookie.com" || requestRefererHost.endsWith(".youtube-nocookie.com")
                 if (isYoutubeCoreResource(request, resourceType, tab.url)) {
-                    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                        Uri.parse(tab.url).host.orEmpty().contains("youtube.com", true)
-                    ) android.util.Log.d("NQV-YouTube-WebView", "CORE_ALLOW ${request.url} type=$resourceType")
+                    if (debugBuild && youtubeRelatedRequest) {
+                        android.util.Log.d(
+                            "NQV-YouTube-WebView",
+                            "CORE_ALLOW url=${request.url} type=$resourceType page=${Uri.encode(tab.url)} referer=${Uri.encode(requestReferer)}"
+                        )
+                    }
                     return null
                 }
                 val decision = NativeAdBlockManager.checkRequest(this@MainActivity, request, tab.url)
+                if (debugBuild && youtubeRelatedRequest && decision.matched) {
+                    android.util.Log.w(
+                        "NQV-YouTube-WebView",
+                        "CORE_FILTERED url=${request.url} type=$resourceType page=${Uri.encode(tab.url)} rule=${if (decision.important) "important" else "filter"}"
+                    )
+                }
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     request.url.host?.contains("doubleclick.net", ignoreCase = true) == true
                 ) {
@@ -963,8 +986,41 @@ open class MainActivity : android.app.Activity() {
                         "MAIN_FRAME_ERROR url=${request.url} code=${error.errorCode} description=${error.description}"
                     )
                 }
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    val failedHost = request.url.host.orEmpty().lowercase(Locale.ROOT)
+                    if (failedHost == "youtube.com" || failedHost.endsWith(".youtube.com") ||
+                        failedHost == "youtube-nocookie.com" || failedHost.endsWith(".youtube-nocookie.com") ||
+                        failedHost == "googlevideo.com" || failedHost.endsWith(".googlevideo.com")
+                    ) {
+                        android.util.Log.w(
+                            "NQV-YouTube-WebView",
+                            "RESOURCE_ERROR url=${request.url} mainFrame=${request.isForMainFrame} " +
+                                "code=${error.errorCode} description=${error.description}"
+                        )
+                    }
+                }
                 if (request.isForMainFrame && activeTab === tab) {
                     showToast("Không thể tải trang: ${error.description}")
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: android.webkit.WebResourceResponse
+            ) {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    val failedHost = request.url.host.orEmpty().lowercase(Locale.ROOT)
+                    if (failedHost == "youtube.com" || failedHost.endsWith(".youtube.com") ||
+                        failedHost == "youtube-nocookie.com" || failedHost.endsWith(".youtube-nocookie.com") ||
+                        failedHost == "googlevideo.com" || failedHost.endsWith(".googlevideo.com")
+                    ) {
+                        android.util.Log.w(
+                            "NQV-YouTube-WebView",
+                            "RESOURCE_HTTP_ERROR url=${request.url} mainFrame=${request.isForMainFrame} " +
+                                "status=${errorResponse.statusCode} reason=${errorResponse.reasonPhrase}"
+                        )
+                    }
                 }
             }
         }
@@ -1309,8 +1365,20 @@ open class MainActivity : android.app.Activity() {
         val pageHost = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
         val pageIsYoutube = pageHost == "youtube.com" || pageHost.endsWith(".youtube.com") ||
             pageHost == "youtube-nocookie.com" || pageHost.endsWith(".youtube-nocookie.com")
+        val requestReferer = request.requestHeaders.entries
+            .firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+        val refererHost = Uri.parse(requestReferer).host.orEmpty().lowercase(Locale.ROOT)
+        val refererIsYoutube = refererHost == "youtube.com" || refererHost.endsWith(".youtube.com") ||
+            refererHost == "youtube-nocookie.com" || refererHost.endsWith(".youtube-nocookie.com")
+        // An embedded player lives in a child frame while tab.url remains the
+        // third-party parent URL. Allow only the player document/API bootstrap
+        // from that parent; subsequent player assets are tied to a YouTube Referer.
+        val requestIsYoutubePlayerBootstrap = requestHostIsYoutube &&
+            (path.startsWith("/embed/") || path == "/iframe_api" || refererIsYoutube)
         // The first main-frame request can arrive before onPageStarted updates tab.url.
-        if (!(pageIsYoutube || (request.isForMainFrame && requestHostIsYoutube))) return false
+        if (!(pageIsYoutube || (request.isForMainFrame && requestHostIsYoutube) ||
+                requestIsYoutubePlayerBootstrap || refererIsYoutube)
+        ) return false
         val trustedCoreHost = host == "youtube.com" || host.endsWith(".youtube.com") || host in setOf(
             "youtubei.googleapis.com", "ytimg.com", "i.ytimg.com", "s.ytimg.com",
             "yt3.ggpht.com", "youtube-nocookie.com", "www.youtube-nocookie.com",
