@@ -177,3 +177,4 @@ Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần ki�
 ### Nghiệm thu trường tìm kiếm Trang chủ 2.0.2
 
 Trường tìm kiếm duy nhất của trang tab mới có nhãn truy cập riêng, NQV Browser home search field, gắn trực tiếp với phần tử input. Acceptance ưu tiên node EditText thực tế; khi WebView không xuất node input chưa focus, runner lấy bounds mới của nhãn label for q, chạm vùng input có thể xác minh, nhập URL rồi xác nhận toàn bộ URL xuất hiện trước khi gửi. Không dùng điểm chạm đoán theo tỷ lệ màn hình.
+- **HTML5 video mini-player acceptance:** runner chạm tâm accessibility bounds thật của nút fixture; `NQV_MINI_PLAY_CLICK` và `NQV_MINI_VIDEO_PLAYING` được đọc từ tag `NQV-WebConsole` (JavaScript console của trang), còn `HTML5_FULLSCREEN_SHOWN` được đọc riêng từ `NQV-MiniPlayer` (native WebChromeClient). Hai log channel được xác minh độc lập trước khi tiếp tục test mini-player native.

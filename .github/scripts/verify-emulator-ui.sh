@@ -3928,39 +3928,111 @@ if mini_play_point is None:
         "HTML5 mini-player button was not found inside the visible viewport. UI=" +
         mini_play_ui[-1800:]
     )
+# Preserve the exact accessibility target and display geometry used for the
+# real user tap. UIAutomator bounds are physical display coordinates; do not use
+# a guessed point or JavaScript-triggered click as a substitute for user input.
+mini_button_nodes = [
+    node for node in ET.fromstring(mini_play_xml).iter("node")
+    if (
+        node.attrib.get("text", "").strip().casefold() == "bắt đầu mini player html5"
+        or node.attrib.get("content-desc", "").strip().casefold() == "bắt đầu mini player html5"
+    )
+]
+if len(mini_button_nodes) != 1:
+    raise AssertionError(
+        "Expected exactly one exact HTML5 fixture button accessibility node; "
+        f"found={len(mini_button_nodes)} XML={mini_play_xml[-4000:]}"
+    )
+mini_button_bounds = [
+    int(value) for value in re.findall(r"-?\d+", mini_button_nodes[0].attrib.get("bounds", ""))
+]
+if len(mini_button_bounds) != 4:
+    raise AssertionError("HTML5 fixture button has no valid physical bounds: " + mini_play_xml[-3000:])
+bx1, by1, bx2, by2 = mini_button_bounds
+expected_button_center = ((bx1 + bx2) // 2, (by1 + by2) // 2)
+if expected_button_center != mini_play_point:
+    raise AssertionError(
+        "Tap point differs from the exact button node center: "
+        f"tap={mini_play_point} bounds={mini_button_bounds} center={expected_button_center}"
+    )
+mini_wm_size = adb("shell", "wm", "size")
+mini_screen_size = parse_wm_size(mini_wm_size)
+if mini_screen_size is None or not (
+    0 <= bx1 < bx2 <= mini_screen_size[0] and
+    72 <= by1 < by2 <= mini_screen_size[1] - 110
+):
+    raise AssertionError(
+        "HTML5 fixture button bounds are not inside the physical display: "
+        f"bounds={mini_button_bounds} screen={mini_screen_size} wm={mini_wm_size}"
+    )
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "Mini-player button visible at " + repr(mini_play_point) + "\n" + mini_play_ui,
+    "Mini-player button visible at " + repr(mini_play_point) +
+    "\nExact accessibility bounds=" + repr(mini_button_bounds) +
+    "\nVisibleToUser=" + mini_button_nodes[0].attrib.get("visible-to-user", "<omitted>") +
+    "\nPhysical display=" + repr(mini_screen_size) +
+    "\nwm size output:\n" + mini_wm_size +
+    "\nAccessibility UI:\n" + mini_play_ui +
+    "\nAccessibility XML:\n" + mini_play_xml,
     encoding="utf-8"
 )
-adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
-time.sleep(1)
 
+# The page's click/playing markers are console.log events and are recorded by
+# WebChromeClient.onConsoleMessage under NQV-WebConsole. HTML5_FULLSCREEN_SHOWN
+# is a separate native callback recorded under NQV-MiniPlayer. Read both logs:
+# the old test incorrectly searched for JS markers in the native-only tag.
+adb("logcat", "-c")
+adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
+mini_native_log = ""
+mini_console_log = ""
 mini_log = ""
 for _ in range(30):
-    mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    if "HTML5_FULLSCREEN_SHOWN" in mini_log:
+    mini_native_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    mini_console_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    mini_log = (
+        "===== NQV-WebConsole (HTML fixture JS events) =====\n" + mini_console_log +
+        "\n===== NQV-MiniPlayer (native fullscreen events) =====\n" + mini_native_log
+    )
+    if (
+        "NQV_MINI_PLAY_CLICK" in mini_console_log
+        and "NQV_MINI_VIDEO_PLAYING" in mini_console_log
+        and "HTML5_FULLSCREEN_SHOWN" in mini_native_log
+    ):
         break
     time.sleep(0.5)
+(out / "22-html5-miniplayer-console-log.txt").write_text(mini_console_log, encoding="utf-8")
+(out / "22-html5-miniplayer-native-log.txt").write_text(mini_native_log, encoding="utf-8")
 (out / "22-html5-miniplayer-initial-log.txt").write_text(mini_log, encoding="utf-8")
 capture("22-html5-after-user-tap.png")
-if "NQV_MINI_PLAY_CLICK" not in mini_log:
-    raise AssertionError(
-        "HTML5 fixture button did not receive the user tap; expected NQV_MINI_PLAY_CLICK. Log=" +
-        mini_log[-3000:]
-    )
-if "NQV_MINI_VIDEO_PLAYING" not in mini_log:
-    raise AssertionError(
-        "HTML5 video did not start after the user tap; check media asset/readiness. Log=" +
-        mini_log[-3000:]
-    )
-if "HTML5_FULLSCREEN_SHOWN" not in mini_log:
+
+missing_mini_events = []
+if "NQV_MINI_PLAY_CLICK" not in mini_console_log:
+    missing_mini_events.append("NQV_MINI_PLAY_CLICK [NQV-WebConsole]")
+if "NQV_MINI_VIDEO_PLAYING" not in mini_console_log:
+    missing_mini_events.append("NQV_MINI_VIDEO_PLAYING [NQV-WebConsole]")
+if "HTML5_FULLSCREEN_SHOWN" not in mini_native_log:
+    missing_mini_events.append("HTML5_FULLSCREEN_SHOWN [NQV-MiniPlayer]")
+if missing_mini_events:
     failure_ui = ui_text()
-    (out / "22-html5-miniplayer-failure-ui.txt").write_text(failure_ui, encoding="utf-8")
+    (out / "22-html5-miniplayer-failure-ui.txt").write_text(
+        "Missing events=" + repr(missing_mini_events) +
+        "\nTap point=" + repr(mini_play_point) +
+        "\nButton bounds=" + repr(mini_button_bounds) +
+        "\nScreen=" + repr(mini_screen_size) +
+        "\nUI=" + failure_ui +
+        "\nNative log=" + mini_native_log +
+        "\nWebConsole log=" + mini_console_log,
+        encoding="utf-8"
+    )
     raise AssertionError(
-        "Video playback started, but Android WebChromeClient.onShowCustomView was not invoked. " +
-        "Fullscreen promise diagnostics=" + mini_log[-3000:] + "; UI=" + failure_ui[-1800:]
+        "HTML5 fixture interaction did not satisfy all independent signals: " +
+        repr(missing_mini_events) +
+        f"; tap={mini_play_point} buttonBounds={mini_button_bounds} screen={mini_screen_size}; " +
+        "NQV-WebConsole=" + mini_console_log[-2200:] +
+        "; NQV-MiniPlayer=" + mini_native_log[-2200:] +
+        "; UI=" + failure_ui[-1200:]
     )
 capture("22-html5-video-fullscreen.png")
+
 adb("shell", "input", "swipe", "540", "700", "540", "1250", "500")
 time.sleep(1)
 mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
