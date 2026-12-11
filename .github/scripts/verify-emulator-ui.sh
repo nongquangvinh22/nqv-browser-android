@@ -866,6 +866,25 @@ require_text("Menu")
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
+
+# The initial fixture exposes a visible video on a fresh install. Confirm and
+# dismiss the one-time tutorial here, before any later interaction with dialogs.
+first_video_guide = ""
+for _ in range(20):
+    first_video_guide = ui_text()
+    if "Thanh công cụ video NQV" in first_video_guide:
+        break
+    time.sleep(0.35)
+if "Thanh công cụ video NQV" not in first_video_guide:
+    capture("23-video-tools-guide-missing.png")
+    raise AssertionError("First-run video toolbar tutorial was not shown for the visible HTML5 video: " + first_video_guide[-2500:])
+for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
+    if label.casefold() not in first_video_guide.casefold():
+        capture("23-video-tools-guide-incomplete.png")
+        raise AssertionError("First-run guide does not explain " + label + ": " + first_video_guide[-2500:])
+capture("23-video-tools-first-run-guide.png")
+tap("Tôi đã hiểu")
+
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 page_toolbar_text = ui_text()
 for label in ("Đã chặn", "Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu NQV Browser"):
@@ -2014,22 +2033,6 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
 enter_url(FIXTURE_URL)
-
-video_guide_text = ""
-for _ in range(20):
-    video_guide_text = ui_text()
-    if "Thanh công cụ video NQV" in video_guide_text:
-        break
-    time.sleep(0.35)
-if "Thanh công cụ video NQV" not in video_guide_text:
-    capture("23-video-tools-guide-missing.png")
-    raise AssertionError("First-run video toolbar guide did not appear on a page with a playable video: " + video_guide_text[-2500:])
-for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
-    if label.casefold() not in video_guide_text.casefold():
-        capture("23-video-tools-guide-incomplete.png")
-        raise AssertionError("Video toolbar guide did not explain: " + label + "; UI=" + video_guide_text[-2500:])
-capture("23-video-tools-first-run-guide.png")
-tap("Tôi đã hiểu")
 
 video_toolbar_text = ""
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
