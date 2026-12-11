@@ -322,6 +322,49 @@ def ui_text(root=None):
         for node in root.iter("node")
     )
 
+def native_adblock_counter(root=None):
+    """Read the native shield count from its real clickable toolbar TextView."""
+    root = root if root is not None else ui_tree()
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        raise RuntimeError("Cannot read display bounds for native ad-block shield: " + wm_output)
+    _, screen_height = screen_size
+    candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.widget.TextView":
+            continue
+        description = node.attrib.get("content-desc", "").strip()
+        match = re.search(r"^Đã chặn\s+(\d+)\s+quảng cáo(?:\.|$)", description)
+        if not match:
+            continue
+        if node.attrib.get("clickable", "").lower() != "true":
+            continue
+        if node.attrib.get("visible-to-user", "").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        # This must be the native shield inside the top browser chrome, not a
+        # matching phrase in the WebView's page text or acceptance fixture.
+        if left < 0 or right <= left or bottom <= top or bottom > int(screen_height * 0.20):
+            continue
+        count = int(match.group(1))
+        native_text = node.attrib.get("text", "").strip()
+        if native_text and native_text != str(count):
+            continue
+        candidates.append((top, left, count, bounds, description, native_text))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda row: (row[0], row[1]))
+    _, _, count, bounds, description, native_text = candidates[0]
+    return count, {
+        "bounds": bounds,
+        "description": description,
+        "text": native_text,
+    }
+
 def require_text(needle, attempts=8):
     for _ in range(attempts):
         visible = ui_text()
@@ -1683,12 +1726,27 @@ reveal_x = ad_probe_point[0]
 reveal_y = max(140, ad_probe_point[1] - 210)
 adb("shell", "input", "tap", str(reveal_x), str(reveal_y))
 time.sleep(0.5)
-chrome_baseline_ui = ui_text()
+chrome_baseline_root = ui_tree()
+chrome_baseline_ui = ui_text(chrome_baseline_root)
+zero_counter, zero_shield_node = native_adblock_counter(chrome_baseline_root)
 (out / "10-ad-probe-toolbar-baseline.txt").write_text(chrome_baseline_ui, encoding="utf-8")
-if not re.search(r"Đã chặn\s+0\s+QC", chrome_baseline_ui):
+(out / "10-ad-probe-toolbar-baseline.xml").write_text(
+    ET.tostring(chrome_baseline_root, encoding="unicode"), encoding="utf-8"
+)
+(out / "10-ad-probe-native-shield-baseline.txt").write_text(
+    "Native shield node=" + repr(zero_shield_node) + "\nObserved counter=" + repr(zero_counter) +
+    "\nThe shield must be a visible clickable TextView within the top toolbar bounds.\n",
+    encoding="utf-8"
+)
+if zero_counter != 0:
     capture("10-ad-probe-toolbar-not-restored.png")
     chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-    raise AssertionError("Browser toolbar did not reveal a zero counter before the probe: " + chrome_baseline_ui[-1800:] + " CHROME_LOG " + chrome_log[-2500:])
+    raise AssertionError(
+        "Native browser shield did not expose a zero ad-block count before the explicit probe. " +
+        "This checks the real top-toolbar TextView, not WebView text. " +
+        f"nativeShield={zero_shield_node!r}; visibleUI={chrome_baseline_ui[-1800:]}; " +
+        "CHROME_LOG " + chrome_log[-2500:]
+    )
 if "Chưa gửi request thử" not in chrome_baseline_ui:
     raise AssertionError("Fixture did not start in the no-probe state: " + chrome_baseline_ui[-1800:])
 
@@ -1713,15 +1771,20 @@ deadline = time.time() + 15
 pre_log_ui = ""
 full_adblock_log = ""
 adblock_diagnostics = ""
+post_probe_root = None
+post_probe_counter = None
+post_probe_shield_node = None
 while time.time() < deadline:
-    pre_log_ui = ui_text()
+    post_probe_root = ui_tree()
+    pre_log_ui = ui_text(post_probe_root)
+    post_probe_counter, post_probe_shield_node = native_adblock_counter(post_probe_root)
     full_adblock_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
     adblock_diagnostics = "\n".join(
         line for line in full_adblock_log.splitlines()
         if "NQV-AdblockRust" in line or "NQV-Adblock" in line
     )
     if ("Đã gửi request kiểm tra mới" in pre_log_ui
-            and re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui)
+            and post_probe_counter is not None and post_probe_counter > 0
             and "WEBVIEW_REQUEST" in adblock_diagnostics
             and "matched=true" in adblock_diagnostics
             and "nqv-browser-acceptance-ad-test.png" in adblock_diagnostics):
@@ -1729,21 +1792,29 @@ while time.time() < deadline:
     time.sleep(0.5)
 
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter before explicit probe:\n" + before_probe_ui +
-    "\n\nVisible counter after explicit probe:\n" + pre_log_ui +
+    "Visible native shield counter before explicit probe: " + str(zero_counter) +
+    "\nNative shield node before probe: " + repr(zero_shield_node) +
+    "\n\nVisible native shield counter after explicit probe: " + repr(post_probe_counter) +
+    "\nNative shield node after probe: " + repr(post_probe_shield_node) +
+    "\n\nVisible UI before explicit probe:\n" + before_probe_ui +
+    "\n\nVisible UI after explicit probe:\n" + pre_log_ui +
     "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
+    encoding="utf-8"
+)
+(out / "10-ad-probe-native-shield-after.xml").write_text(
+    ET.tostring(post_probe_root, encoding="unicode") if post_probe_root is not None else "",
     encoding="utf-8"
 )
 (out / "10-adblock-full-logcat.txt").write_text(full_adblock_log, encoding="utf-8")
 if "Đã gửi request kiểm tra mới" not in pre_log_ui:
     capture("10-ad-probe-click-not-fired.png")
     raise AssertionError("The explicit ad-probe button did not fire its click handler: " + pre_log_ui[-1800:])
-if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
+if post_probe_counter is None or post_probe_counter <= 0:
     capture("10-ad-probe-not-blocked.png")
     raise AssertionError(
-        "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
-        pre_log_ui[-1800:] + "\n--- adblock-rust diagnostics ---\n" +
-        adblock_diagnostics[-8000:]
+        "Fresh explicit doubleclick.net image probe did not increment the native top-toolbar shield. " +
+        f"nativeShield={post_probe_shield_node!r}; " + pre_log_ui[-1800:] +
+        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-8000:]
     )
 if ("WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics
         or "nqv-browser-acceptance-ad-test.png" not in adblock_diagnostics):
