@@ -2257,27 +2257,38 @@ def enter_url(url):
     )
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
 
-    # Send one atomic input event instead of several short ADB shell commands.
-    # API 35 emulator shell startup/input injection is slow and can interleave or
-    # drop characters when the URL is split into many independently timed chunks.
-    # A single command prevents cross-chunk focus changes and has one hard deadline.
-    shell_safe_url = url.replace("&", r"\&")
-    input_command = ["shell", "input", "text", shell_safe_url]
+    # Explicitly replace any existing omnibox value. setSelectAllOnFocus is not
+    # sufficient when the native EditText was already focused by a prior visit.
+    # Android's keycombination keeps CTRL held while A is dispatched; this is a
+    # single, deterministic select-all gesture before the atomic URL text event.
     input_started = time.monotonic()
     print(
-        f"[acceptance][url-input] atomic command chars={len(url)} state={selected_state}",
+        f"[acceptance][url-input] select-all then atomic text chars={len(url)} state={selected_state}",
         flush=True
     )
     try:
         wait_for_device()
-        input_result = _adb_raw(input_command, timeout=45)
+        select_all_result = _adb_raw(
+            ["shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A"],
+            timeout=8
+        )
+        if select_all_result.returncode != 0:
+            raise RuntimeError(
+                "adb Ctrl+A selection failed rc=" + str(select_all_result.returncode) +
+                ": " + select_all_result.stdout[-1000:]
+            )
+        shell_safe_url = url.replace("&", r"\&")
+        input_result = _adb_raw(
+            ["shell", "input", "text", shell_safe_url],
+            timeout=45
+        )
         input_elapsed = time.monotonic() - input_started
         if input_result.returncode != 0:
             raise RuntimeError(
                 f"adb shell input returned rc={input_result.returncode}: {input_result.stdout[-1200:]}"
             )
         print(
-            f"[acceptance][url-input] atomic command completed in {input_elapsed:.2f}s",
+            f"[acceptance][url-input] select-all + atomic input completed in {input_elapsed:.2f}s",
             flush=True
         )
     except Exception as error:
@@ -2285,13 +2296,13 @@ def enter_url(url):
         failure_text = ui_text(failure_tree)
         (out / "address-input-failure.txt").write_text(
             f"URL={url}\nstate={selected_state}\nevidence={selected_evidence}\n" +
-            f"command=atomic adb shell input text; elapsed={time.monotonic() - input_started:.2f}s\n" +
+            f"command=Ctrl+A then atomic adb shell input text; elapsed={time.monotonic() - input_started:.2f}s\n" +
             f"error={error}\n\nUI={failure_text}",
             encoding="utf-8"
         )
         capture("address-input-failure.png")
         raise RuntimeError(
-            f"Bounded atomic ADB URL input failed after {time.monotonic() - input_started:.2f}s: " +
+            f"Bounded select-all + atomic ADB URL input failed after {time.monotonic() - input_started:.2f}s: " +
             f"{error}; UI={failure_text[-1200:]}"
         ) from error
 
