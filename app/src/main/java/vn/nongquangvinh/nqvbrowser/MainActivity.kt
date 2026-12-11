@@ -204,7 +204,8 @@ open class MainActivity : android.app.Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.toString()?.let { navigate(it) }
-        if (BuildConfig.DEBUG && intent.getBooleanExtra("nqv.debug.stop_media_service_for_test", false)) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            intent.getBooleanExtra("nqv.debug.stop_media_service_for_test", false)) {
             android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND_RECEIVED")
             val accepted = MediaPlaybackService.requestRecoveryTestStop(this)
             android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND accepted=$accepted")

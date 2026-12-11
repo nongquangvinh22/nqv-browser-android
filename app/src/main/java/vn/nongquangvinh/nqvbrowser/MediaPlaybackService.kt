@@ -110,7 +110,7 @@ class MediaPlaybackService : Service() {
          * allowing the Activity monitor to prove that it can rebuild the service.
          */
         fun requestRecoveryTestStop(context: Context): Boolean {
-            if (!BuildConfig.DEBUG) return false
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
             return try {
                 context.startService(
                     Intent(context, MediaPlaybackService::class.java).setAction(ACTION_TEST_SELF_STOP)
@@ -172,7 +172,7 @@ class MediaPlaybackService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TEST_SELF_STOP -> {
-                if (!BuildConfig.DEBUG) {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
                     Log.w("NQV-MediaPlayback", "RECOVERY_TEST_STOP_IGNORED_IN_RELEASE")
                     return START_NOT_STICKY
                 }
