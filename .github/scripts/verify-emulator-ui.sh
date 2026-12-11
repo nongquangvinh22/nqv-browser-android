@@ -4282,6 +4282,43 @@ embed_bot_gate = any(
 )
 embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
 
+# Prove the fix is exercised by a cold third-party iframe navigation. The
+# embed document and IFrame API bootstrap must pass the app's trusted-core gate
+# before any READY/provider result can be considered.
+youtube_core_allow_lines = [
+    line for line in youtube_embed_log.splitlines()
+    if "NQV-YouTube-WebView" in line and "CORE_ALLOW" in line
+]
+youtube_core_filtered_lines = [
+    line for line in youtube_embed_log.splitlines()
+    if "NQV-YouTube-WebView" in line and "CORE_FILTERED" in line
+]
+youtube_embed_request_allowed = any("/embed/" in line for line in youtube_core_allow_lines)
+youtube_iframe_api_allowed = any("/iframe_api" in line for line in youtube_core_allow_lines)
+youtube_core_resource_evidence = (
+    "YouTube iframe core-resource allowlist evidence\n" +
+    f"embed_request_allowed={youtube_embed_request_allowed}\n" +
+    f"iframe_api_allowed={youtube_iframe_api_allowed}\n\n" +
+    "CORE_ALLOW:\n" + "\n".join(youtube_core_allow_lines) +
+    "\n\nCORE_FILTERED:\n" + "\n".join(youtube_core_filtered_lines) +
+    "\n\nFull captured logs:\n" + youtube_embed_log
+)
+(out / "23-youtube-embed-core-resource-allowlist.txt").write_text(
+    youtube_core_resource_evidence, encoding="utf-8"
+)
+if not youtube_embed_request_allowed or not youtube_iframe_api_allowed:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-core-resource-not-allowed",
+        "The app did not log CORE_ALLOW for both the iframe /embed/ document and /iframe_api bootstrap. " +
+        "The embedded player's core resources may still be reaching adblock-rust.",
+        youtube_core_resource_evidence + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube iframe resource allowlist regression: " +
+        f"embed_allowed={youtube_embed_request_allowed}, api_allowed={youtube_iframe_api_allowed}. " +
+        youtube_core_resource_evidence[-5000:]
+    )
+
 if youtube_embed_api_failed:
     write_youtube_failure_artifacts(
         "23-youtube-embed-api-load-failed",
