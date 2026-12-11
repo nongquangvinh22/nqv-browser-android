@@ -262,9 +262,16 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun classifyAcceptanceDialog(dialog: android.app.Dialog): String {
-        val title = dialog.window?.decorView
-            ?.findViewById<TextView>(android.R.id.alertTitle)
-            ?.text?.toString().orEmpty()
+        // alertTitle is a platform-internal view ID that is intentionally not
+        // exposed as android.R.id.alertTitle in all compile SDK stubs.
+        val alertTitleId = resources.getIdentifier("alertTitle", "id", "android")
+        val title = if (alertTitleId != 0) {
+            dialog.window?.decorView
+                ?.findViewById<TextView>(alertTitleId)
+                ?.text?.toString().orEmpty()
+        } else {
+            ""
+        }
         return when {
             title.contains("Thanh công cụ video", ignoreCase = true) -> "video-guide"
             title.contains("Tải xuống", ignoreCase = true) -> "downloads"
