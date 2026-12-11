@@ -17,20 +17,35 @@ import android.util.Log
  */
 class MediaPlaybackRecoveryTestReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_RECOVERY_TEST_STOP) return
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
             Log.w(TAG, "RECOVERY_TEST_BROADCAST_REJECTED releaseBuild=true")
             return
         }
 
-        Log.i(TAG, "RECOVERY_TEST_BROADCAST_RECEIVED")
-        val accepted = MediaPlaybackService.requestRecoveryTestStop(context.applicationContext)
-        Log.i(TAG, "RECOVERY_TEST_BROADCAST accepted=$accepted")
+        when (intent.action) {
+            ACTION_RECOVERY_TEST_STOP -> {
+                Log.i(TAG, "RECOVERY_TEST_BROADCAST_RECEIVED")
+                val gateEnabled = MainActivity.setRecoveryProbeMediaBridgeSuppressed(context, true)
+                if (!gateEnabled) {
+                    Log.e(TAG, "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION_FAILED")
+                    return
+                }
+                val accepted = MediaPlaybackService.requestRecoveryTestStop(context.applicationContext)
+                Log.i(TAG, "RECOVERY_TEST_BROADCAST accepted=$accepted")
+            }
+            ACTION_RECOVERY_TEST_RELEASE_BRIDGE -> {
+                Log.i(TAG, "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED")
+                val released = MainActivity.setRecoveryProbeMediaBridgeSuppressed(context, false)
+                Log.i(TAG, "RECOVERY_TEST_BRIDGE_RELEASED accepted=$released")
+            }
+        }
     }
 
     companion object {
         const val ACTION_RECOVERY_TEST_STOP =
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP"
+        const val ACTION_RECOVERY_TEST_RELEASE_BRIDGE =
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE"
         private const val TAG = "NQV-MediaPlayback"
     }
 }

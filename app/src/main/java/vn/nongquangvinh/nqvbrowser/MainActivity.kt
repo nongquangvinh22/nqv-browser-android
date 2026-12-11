@@ -67,6 +67,27 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 open class MainActivity : android.app.Activity() {
+    companion object {
+        @Volatile private var recoveryProbeSuppressMediaBridge = false
+
+        /**
+         * Debug-only acceptance control. It suppresses only the JS-to-native
+         * "playing" bridge callback while the monitor-recovery probe is active.
+         * It never pauses HTMLMediaElement or changes Chromium AudioFocus.
+         */
+        @JvmStatic
+        fun setRecoveryProbeMediaBridgeSuppressed(context: Context, suppressed: Boolean): Boolean {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return false
+            }
+            recoveryProbeSuppressMediaBridge = suppressed
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=" + suppressed
+            )
+            return true
+        }
+    }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
     private val tabs = mutableListOf<BrowserTab>()
@@ -1235,12 +1256,24 @@ open class MainActivity : android.app.Activity() {
                 }
             }
             message.startsWith("NQV_MEDIA_PLAYING|") -> {
-                val fields = message.split('|', limit = 3)
-                promoteWebMediaToForeground(
-                    tab,
-                    Uri.decode(fields.getOrElse(1) { "" }),
-                    Uri.decode(fields.getOrElse(2) { "" })
-                )
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    recoveryProbeSuppressMediaBridge
+                ) {
+                    // Leave the page's actual audio/video element and audio focus alone.
+                    // The Debug test must force the periodic Activity monitor to recover
+                    // the missing FGS rather than allowing this bridge callback to do so.
+                    android.util.Log.i(
+                        "NQV-MediaPlayback",
+                        "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED tabActive=" + (activeTab === tab)
+                    )
+                } else {
+                    val fields = message.split('|', limit = 3)
+                    promoteWebMediaToForeground(
+                        tab,
+                        Uri.decode(fields.getOrElse(1) { "" }),
+                        Uri.decode(fields.getOrElse(2) { "" })
+                    )
+                }
             }
             message == "NQV_VIDEO_TOOLS_READY" -> showVideoToolbarGuideOnce()
             message.startsWith("NQV_VIDEO_DOWNLOAD|") -> {

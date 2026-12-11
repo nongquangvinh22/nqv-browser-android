@@ -2283,6 +2283,7 @@ for _ in range(24):
     recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
     service_was_destroyed = (
         "RECOVERY_TEST_BROADCAST_RECEIVED" in recovery_log
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=true" in recovery_log
         and "RECOVERY_TEST_BROADCAST accepted=true" in recovery_log
         and "RECOVERY_TEST_STOP_REQUEST_ACCEPTED" in recovery_log
         and "RECOVERY_TEST_SERVICE_SELF_STOP" in recovery_log
@@ -2290,9 +2291,11 @@ for _ in range(24):
         and "foregroundReset=true" in recovery_log
         and "retainedCleared=true" in recovery_log
     )
-    monitor_detected_loss = "FGS_RECOVERY_REQUIRED" in recovery_log
+    # Latch the event so a later log-ring rotation cannot erase monitor evidence.
+    monitor_detected_loss = monitor_detected_loss or "FGS_RECOVERY_REQUIRED" in recovery_log
     recovered = (
         service_was_destroyed
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED" in recovery_log
         and monitor_detected_loss
         and "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in recovery_log
         and "MediaPlaybackService" in recovery_services
@@ -2324,6 +2327,12 @@ if not service_was_destroyed:
     )
 if not recovered:
     capture("04-background-service-recovery-failed.png")
+    (out / "04-background-service-recovery-failed.txt").write_text(
+        "Bridge suppression release report:\\n" + bridge_release_log +
+        "\\n\\nMonitor detected loss=" + str(monitor_detected_loss) +
+        "\\n\\nRecovery log:\\n" + recovery_log,
+        encoding="utf-8"
+    )
     raise AssertionError(
         "The still-playing WebView did not recreate MediaPlaybackService after the service component "
         "really destroyed itself. Expected Activity monitor FGS_RECOVERY_REQUIRED, a new foreground "
@@ -2333,7 +2342,44 @@ if not recovered:
         "\\nLog=" + recovery_log[-6500:] +
         "\\nServices=" + recovery_services[-3000:]
     )
-capture("04-background-service-recovered.png")
+if recovered:
+    capture("04-background-service-recovered.png")
+
+bridge_release_output = adb(
+    "shell", "am", "broadcast", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver",
+    "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE"
+)
+bridge_release_log = ""
+for _ in range(8):
+    bridge_release_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
+    if (
+        "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED" in bridge_release_log
+        and "RECOVERY_TEST_BRIDGE_RELEASED accepted=true" in bridge_release_log
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=false" in bridge_release_log
+    ):
+        break
+    time.sleep(0.25)
+bridge_released = (
+    "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED" in bridge_release_log
+    and "RECOVERY_TEST_BRIDGE_RELEASED accepted=true" in bridge_release_log
+    and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=false" in bridge_release_log
+)
+(out / "04-background-service-bridge-release.txt").write_text(
+    "Release broadcast:\\n" + bridge_release_output +
+    "\\n\\nBridge released=" + str(bridge_released) +
+    "\\n\\nMedia playback log:\\n" + bridge_release_log,
+    encoding="utf-8"
+)
+if not bridge_released:
+    capture("04-background-service-bridge-release-failed.png")
+    raise AssertionError(
+        "Failed to release the Debug-only media bridge suppression flag after the recovery probe: " +
+        bridge_release_log[-2500:]
+    )
+if not recovered:
+    if recovered:
+    capture("04-background-service-recovered.png")
 notification_after_recovery = adb("shell", "dumpsys", "notification", "--noredact", check=False)
 if "Acceptance Fixture" not in notification_after_recovery and "Đang phát nền" not in notification_after_recovery:
     raise AssertionError("Recovered media FGS did not republish its playback notification")
