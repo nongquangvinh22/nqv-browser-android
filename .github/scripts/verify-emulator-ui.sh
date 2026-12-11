@@ -1688,7 +1688,7 @@ def _navigation_event_records(navigation_log, event_marker):
         if marker_index < 0:
             continue
         payload = line[marker_index + len(event_marker):]
-        fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\\s]+)", payload))
+        fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\s]+)", payload))
         if fields:
             records.append((line, fields))
     return records
