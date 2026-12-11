@@ -116,6 +116,38 @@ open class MainActivity : android.app.Activity() {
             }
             return true
         }
+
+        /**
+         * Deterministic Debug-only input transport for the emulator acceptance suite.
+         * The runner first taps/focuses the genuine visible input. This bridge then
+         * writes and reads back the exact UTF-8 value without shell keyboard loss.
+         */
+        @JvmStatic
+        fun requestAcceptanceInput(
+            context: Context,
+            requestId: String,
+            target: String,
+            value: String
+        ): Boolean {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+                requestId.isBlank() || requestId.length > 80 ||
+                target !in setOf("home", "omnibox") ||
+                value.isBlank() || value.length > 2048 ||
+                value.contains('\n') || value.contains('\r')
+            ) return false
+            val activity = navigationAcceptanceActivity?.get() ?: return false
+            activity.uiHandler.post {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    activity.applyAcceptanceInput(requestId, target, value)
+                } else {
+                    android.util.Log.w(
+                        "NQV-AcceptanceInput",
+                        "INPUT_REJECTED|id=$requestId|reason=activity-not-resumed"
+                    )
+                }
+            }
+            return true
+        }
     }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
@@ -303,6 +335,97 @@ open class MainActivity : android.app.Activity() {
             .put("bottom", if (visible) rect.bottom else 0)
             .put("width", if (visible) rect.width() else 0)
             .put("height", if (visible) rect.height() else 0)
+    }
+
+    /**
+     * Set the selected real browser input and prove its exact value in the same
+     * focused native EditText or WebView DOM input before Enter submits it.
+     */
+    private fun applyAcceptanceInput(requestId: String, target: String, expectedValue: String) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        val tab = activeTab
+        if (tab == null) {
+            android.util.Log.w("NQV-AcceptanceInput",
+                "INPUT_SET|id=$requestId|target=$target|success=false|reason=no-active-tab")
+            return
+        }
+        fun report(success: Boolean, focused: Boolean, actualValue: String, reason: String) {
+            val encoded = android.util.Base64.encodeToString(
+                actualValue.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
+            )
+            android.util.Log.i(
+                "NQV-AcceptanceInput",
+                "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$focused|" +
+                    "length=\${actualValue.length}|valueB64=$encoded|reason=$reason"
+            )
+        }
+        when (target) {
+            "omnibox" -> {
+                val focused = addressInput.hasFocus() && addressInput.isShown && addressInput.isEnabled
+                if (!focused) {
+                    report(false, false, addressInput.text?.toString().orEmpty(), "omnibox-not-focused")
+                    return
+                }
+                addressInput.setText(expectedValue)
+                addressInput.setSelection(addressInput.text?.length ?: 0)
+                val actual = addressInput.text?.toString().orEmpty()
+                report(actual == expectedValue, addressInput.hasFocus(), actual,
+                    if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
+            }
+            "home" -> {
+                if (!isInternalStart(tab.url) || tab.webView.url?.contains("start.nqv.local") != true) {
+                    report(false, false, "", "active-tab-is-not-home")
+                    return
+                }
+                val expectedJson = JSONObject.quote(expectedValue)
+                val script = """
+                    (function(){
+                      try {
+                        var input=document.getElementById('q');
+                        if(!input) return JSON.stringify({ok:false,focused:false,value:'',reason:'home-input-not-found'});
+                        var focusedBefore=document.activeElement===input;
+                        var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+                        if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
+                        else input.value=$expectedJson;
+                        input.dispatchEvent(new Event('input',{bubbles:true}));
+                        input.dispatchEvent(new Event('change',{bubbles:true}));
+                        return JSON.stringify({
+                          ok:input.value===$expectedJson,
+                          focused:focusedBefore && document.activeElement===input,
+                          value:input.value,
+                          length:input.value.length,
+                          reason:focusedBefore?'exact-dom-value-readback':'home-input-not-focused'
+                        });
+                      } catch(e) {
+                        return JSON.stringify({ok:false,focused:false,value:'',reason:String(e)});
+                      }
+                    })()
+                """.trimIndent()
+                tab.webView.evaluateJavascript(script) { rawResult ->
+                    if (activeTab !== tab || isFinishing || isDestroyed) {
+                        report(false, false, "", "active-tab-changed-before-readback")
+                        return@evaluateJavascript
+                    }
+                    val result = runCatching {
+                        val parsed = org.json.JSONTokener(rawResult ?: "null").nextValue()
+                        when (parsed) {
+                            is String -> JSONObject(parsed)
+                            is JSONObject -> parsed
+                            else -> JSONObject()
+                        }
+                    }.getOrDefault(JSONObject())
+                    val actual = result.optString("value", "")
+                    val focused = result.optBoolean("focused", false)
+                    val success = result.optBoolean("ok", false) && focused && actual == expectedValue
+                    report(
+                        success,
+                        focused,
+                        actual,
+                        result.optString("reason", if (success) "exact-dom-value-readback" else "dom-value-mismatch")
+                    )
+                }
+            }
+        }
     }
 
     /**
