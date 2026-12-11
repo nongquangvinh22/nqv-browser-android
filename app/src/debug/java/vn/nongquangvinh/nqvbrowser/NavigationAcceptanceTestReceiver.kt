@@ -7,9 +7,9 @@ import android.content.pm.ApplicationInfo
 import android.util.Log
 
 /**
- * Debug-only state probe for the emulator acceptance runner. It never mutates
- * browser state; it asks the currently resumed MainActivity/PrivateActivity to
- * report its active tab, live WebView URL, native chrome, modal and home DOMRect.
+ * Debug-only acceptance bridge. It reports live browser state and, only when
+ * explicitly requested by the emulator runner, writes an exact URL into the
+ * currently focused real home input or native omnibox before the submit test.
  */
 class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
