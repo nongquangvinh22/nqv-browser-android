@@ -172,3 +172,8 @@ Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần ki�
 - Thanh trình duyệt ẩn sau thao tác cuộn xuống ngay cả ở phần đầu trang; chạm hoặc cuộn lên để hiện lại.
 - Thanh địa chỉ, thanh điều hướng, nút thao tác và thẻ menu sử dụng kính mờ bán trong suốt, viền sáng, bóng mềm và góc bo tròn; giữ tương phản chữ.
 - Giữ nguyên Brave adblock-rust/JNI, toàn bộ bộ lọc/tài nguyên, mini player, thumbnail tab, cookie, tải xuống, ẩn danh, menu Chrome-style và © Nông Quang Vinh.
+
+
+### Nghiệm thu trường tìm kiếm Trang chủ 2.0.2
+
+Trường tìm kiếm duy nhất của trang tab mới có nhãn truy cập riêng, NQV Browser home search field, gắn trực tiếp với phần tử input. Acceptance ưu tiên node EditText thực tế; khi WebView không xuất node input chưa focus, runner lấy bounds mới của nhãn label for q, chạm vùng input có thể xác minh, nhập URL rồi xác nhận toàn bộ URL xuất hiện trước khi gửi. Không dùng điểm chạm đoán theo tỷ lệ màn hình.

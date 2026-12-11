@@ -2099,7 +2099,9 @@ open class MainActivity : android.app.Activity() {
             .search{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid #e0e4eb;
               border-radius:32px;padding:6px 8px 6px 18px;min-height:60px;
               box-shadow:0 5px 18px #26374a12}
-            .search-icon{font-size:21px;color:#697a70}
+            .search-field{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:44px;
+              text-decoration:none;cursor:text}
+            .search-icon{font-size:21px;color:#697a70;flex:0 0 auto}
             input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#27352c;
               font-size:15px;padding:9px 2px}
             input::placeholder{color:#8a958f}
@@ -2154,9 +2156,11 @@ open class MainActivity : android.app.Activity() {
               <div class="tagline">Lướt web gọn gàng · Riêng tư · Nhanh hơn</div>
             </header>
 
-            <form class="search" id="search">
-              <span class="search-icon">⌕</span>
-              <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+            <form class="search" id="search" role="search" aria-label="NQV Browser home search">
+              <label class="search-field" id="search-field" for="q" aria-label="NQV Browser home search field">
+                <span class="search-icon" aria-hidden="true">⌕</span>
+                <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+              </label>
               <button type="submit">Tìm</button>
             </form>
 
@@ -2213,6 +2217,7 @@ open class MainActivity : android.app.Activity() {
             <script>
             (function(){
               var searchInput=document.getElementById('q');
+              var searchField=document.getElementById('search-field');
               var expectedSearchHint='Tìm kiếm hoặc nhập địa chỉ web';
               if(searchInput &&
                  searchInput.getAttribute('placeholder')===expectedSearchHint &&
@@ -2224,6 +2229,16 @@ open class MainActivity : android.app.Activity() {
                 console.error('NQV_HOME_SEARCH_MISSING|placeholder='+(searchInput&&searchInput.getAttribute('placeholder'))+
                   '|ariaLabel='+(searchInput&&searchInput.getAttribute('aria-label'))+
                   '|role='+(searchInput&&searchInput.getAttribute('role')));
+              }
+              if(searchField &&
+                 searchField.tagName==='LABEL' &&
+                 searchField.htmlFor==='q' &&
+                 searchField.getAttribute('aria-label')==='NQV Browser home search field'){
+                console.log('NQV_HOME_SEARCH_A11Y_READY|label=NQV Browser home search field|for=q');
+              }else{
+                console.error('NQV_HOME_SEARCH_A11Y_MISSING|label='+
+                  (searchField&&searchField.getAttribute('aria-label'))+
+                  '|for='+(searchField&&searchField.htmlFor));
               }
               document.getElementById('search').addEventListener('submit',function(e){
                 e.preventDefault();var q=searchInput.value.trim();

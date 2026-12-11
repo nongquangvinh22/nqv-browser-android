@@ -635,19 +635,46 @@ def menu_is_open(root=None):
         or len(quick_actions) >= 5
     )
 
-def start_page_is_active(root=None):
-    root = root if root is not None else ui_tree()
-    visible = ui_text(root)
-    has_search_input = any(
+HOME_SEARCH_ACCESSIBILITY_LABEL = "NQV Browser home search field"
+
+def home_search_accessibility_nodes(root):
+    matches = []
+    for node in root.iter("node"):
+        label = (
+            node.attrib.get("content-desc", "").strip()
+            or node.attrib.get("text", "").strip()
+        )
+        if label.casefold() != HOME_SEARCH_ACCESSIBILITY_LABEL.casefold():
+            continue
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            continue
+        matches.append((node, (left, top, right, bottom)))
+    return matches
+
+def has_home_search_control(root):
+    if any(
         node.attrib.get("class") == "android.widget.EditText"
         and node.attrib.get("visible-to-user", "true").lower() != "false"
         for node in root.iter("node")
-    )
+    ):
+        return True
+    return len(home_search_accessibility_nodes(root)) == 1
+
+def start_page_is_active(root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
     return (
         "Logo NQV Browser trang chủ" in visible
-        and "Tìm kiếm hoặc nhập địa chỉ web" in visible
-        and has_search_input
+        and "NQV Browser" in visible
+        and has_home_search_control(root)
         and "Tab đã mở" not in visible
+        and not menu_is_open(root)
     )
 
 def destination_is_active(label, root=None):
@@ -1081,35 +1108,82 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
     )
 
 def locate_start_page_search(root=None):
-    """Resolve the single in-page search input from the real WebView accessibility bounds."""
-    root = root or ui_tree()
+    """
+    Resolve the unique in-page search control.
+    Prefer the real EditText node. Some WebView accessibility snapshots omit
+    unfocused input nodes, so the page also exposes a labelled <label for=q>
+    whose fresh accessibility bounds cover only the input side of the search row.
+    """
+    root = root if root is not None else ui_tree()
     visible = ui_text(root)
-    if "Logo NQV Browser trang chủ" not in visible or "Tìm" not in visible:
-        raise RuntimeError("Current WebView is not the NQV new-tab page; refusing coordinate fallback")
+    if "Logo NQV Browser trang chủ" not in visible:
+        raise RuntimeError("Current WebView is not the NQV new-tab page; refusing a coordinate fallback")
     screen_text = adb("shell", "wm", "size")
     screen_size = parse_wm_size(screen_text)
     if screen_size is None:
         raise RuntimeError("Could not read screen dimensions for new-tab search target: " + screen_text)
     screen_width, screen_height = screen_size
-    candidates = []
+    web_left, web_top, web_right, web_bottom = webview_bounds(root)
+
+    edit_candidates = []
     for node in root.iter("node"):
         if node.attrib.get("class") != "android.widget.EditText":
             continue
-        bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
         if len(bounds) != 4:
             continue
         left, top, right, bottom = bounds
-        width, height = right - left, bottom - top
-        if (width >= screen_width * 0.35 and height >= 36 and
-                left >= 0 and top >= 0 and right <= screen_width and bottom <= screen_height):
-            candidates.append((left, top, right, bottom))
-    if len(candidates) != 1:
-        raise RuntimeError(
-            "Expected exactly one visible new-tab search EditText with real bounds; found " +
-            repr(candidates) + "; UI=" + visible[-1800:]
+        width, height = right-left, bottom-top
+        if (
+            width >= screen_width * 0.30 and height >= 32
+            and left >= web_left and top >= web_top
+            and right <= min(web_right, screen_width)
+            and bottom <= min(web_bottom, screen_height)
+        ):
+            edit_candidates.append((left, top, right, bottom))
+    if len(edit_candidates) == 1:
+        left, top, right, bottom = edit_candidates[0]
+        print(
+            f"[acceptance][home-search] resolved native WebView EditText bounds={edit_candidates[0]}",
+            flush=True
         )
-    left, top, right, bottom = candidates[0]
-    return (left + right) // 2, (top + bottom) // 2
+        return (left+right)//2, (top+bottom)//2
+    if len(edit_candidates) > 1:
+        raise RuntimeError(
+            "Expected one home search EditText but found multiple visible candidates: " +
+            repr(edit_candidates) + "; UI=" + visible[-1800:]
+        )
+
+    labelled_fields = home_search_accessibility_nodes(root)
+    if len(labelled_fields) != 1:
+        raise RuntimeError(
+            "Home page is visible but its labelled search field is not uniquely accessible; "
+            f"expected label={HOME_SEARCH_ACCESSIBILITY_LABEL!r}, candidates={len(labelled_fields)}; " +
+            visible[-1800:]
+        )
+    node, bounds = labelled_fields[0]
+    left, top, right, bottom = bounds
+    if (
+        right-left < screen_width * 0.30 or bottom-top < 32
+        or left < web_left or top < web_top
+        or right > min(web_right, screen_width)
+        or bottom > min(web_bottom, screen_height)
+    ):
+        raise RuntimeError(
+            "The labelled home search field has invalid/stale bounds: " +
+            repr(bounds) + f"; WebView={(web_left,web_top,web_right,web_bottom)}"
+        )
+    # The label explicitly wraps the input (for=q), while the submit button is
+    # a sibling outside it. Its center therefore targets the text input itself,
+    # not an estimated screen coordinate or the adjacent submit button.
+    x, y = (left+right)//2, (top+bottom)//2
+    print(
+        f"[acceptance][home-search] resolved labelled input region bounds={bounds} tap=({x},{y})",
+        flush=True
+    )
+    return x, y
 
 def webview_bounds(root):
     """Find the real on-screen WebView bounds from the current accessibility hierarchy."""
@@ -1161,20 +1235,17 @@ def visible_accessibility_center(root, label):
 
 
 def current_browser_input(root):
-    """Resolve either the single HTML home search or the visible native omnibox."""
+    """Resolve the one home search field or the currently visible native omnibox."""
     visible_text = ui_text(root)
-    home_ready = (
-        "Logo NQV Browser trang chủ" in visible_text and
-        "Tìm" in visible_text and
-        any(node.attrib.get("class") == "android.widget.EditText" for node in root.iter("node"))
-    )
-    if home_ready:
+    home_marker = "Logo NQV Browser trang chủ" in visible_text
+    if home_marker and has_home_search_control(root):
         return locate_start_page_search(root), True, "home-search"
     address_point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
     if address_point is not None:
         return address_point, False, "native-omnibox"
+    if home_marker:
+        return None, False, "home-search-accessibility-not-ready"
     return None, False, "no-visible-input"
-
 
 def safe_page_tap_point(root):
     """Choose a real point inside visible WebView content that avoids clickable controls."""
@@ -1297,11 +1368,12 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
 
 def enter_url(url):
     """
-    Deterministic input state machine:
-      * Start page -> use its sole HTML search field, only after its DOM is ready.
-      * Website -> use the visible native omnibox.
-      * Hidden chrome -> reverse-scroll the real WebView, then use a safe page tap.
-      * Broken internal page -> fail with a page-render diagnosis, never guess coordinates.
+    State-aware address entry:
+      * On the NQV start page, resolve the unique labelled HTML input region.
+      * On a website, resolve the visible native omnibox.
+      * When website chrome is hidden, restore it with a verified reverse scroll
+        and then a verified safe page tap; never guess a toolbar coordinate.
+      * A menu/dialog is never toggled blindly while entering a URL.
     """
     using_home_search = False
     selected_point = None
@@ -1310,33 +1382,48 @@ def enter_url(url):
     last_text = ""
     restore_swipe_sent = False
     tap_reveal_sent = False
-    start_deadline = time.monotonic() + 16.0
     last_chrome_log = ""
+    start_deadline = time.monotonic() + 30.0
+    last_home_console = ""
 
     while time.monotonic() < start_deadline:
         last_tree = ui_tree()
         last_text = ui_text(last_tree)
+
+        if menu_is_open(last_tree):
+            print("[acceptance][url-state] menu was open; dismissing it before resolving an input", flush=True)
+            adb("shell", "input", "keyevent", "4")
+            wait_for_menu_state(False, timeout=8.0)
+            continue
+
         selected_point, using_home_search, selected_state = current_browser_input(last_tree)
         if selected_point is not None:
             break
 
-        # The internal home intentionally hides the native omnibox. A WebView DNS
-        # error on that reserved origin means the generated home document was lost,
-        # not that the browser toolbar needs a tap.
-        if "Webpage not available" in last_text or "ERR_NAME_NOT_RESOLVED" in last_text:
-            start_log = adb("shell", "logcat", "-d", "-s", "NQV-StartPage:I", check=False)
-            if "DOCUMENT_STORED" in start_log and "RELOAD_INTERCEPTED" not in start_log:
-                time.sleep(0.4)
-                continue
-            capture("enter-url-internal-home-reload-failed.png")
-            (out / "enter-url-internal-home-reload-failed.txt").write_text(
-                last_text + "\n\nStart-page log:\n" + start_log,
-                encoding="utf-8"
+        home_marker = "Logo NQV Browser trang chủ" in last_text
+        if home_marker:
+            last_home_console = adb("shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+            dom_ready = "NQV_HOME_SEARCH_READY|" in last_home_console
+            a11y_ready = "NQV_HOME_SEARCH_A11Y_READY|" in last_home_console
+            print(
+                f"[acceptance][url-state] home page detected DOM_READY={dom_ready} "
+                f"A11Y_DOM_READY={a11y_ready} state={selected_state}",
+                flush=True
             )
-            raise AssertionError(
-                "The internal NQV start page did not restore its HTML search after WebView reload; " +
-                start_log[-2500:] + "; UI=" + last_text[-1600:]
-            )
+            if "Webpage not available" in last_text or "ERR_NAME_NOT_RESOLVED" in last_text:
+                start_log = adb("shell", "logcat", "-d", "-s", "NQV-StartPage:I", check=False)
+                if "DOCUMENT_STORED" not in start_log or "RELOAD_INTERCEPTED" in start_log:
+                    capture("enter-url-internal-home-reload-failed.png")
+                    (out / "enter-url-internal-home-reload-failed.txt").write_text(
+                        last_text + "\n\nStart-page log:\n" + start_log,
+                        encoding="utf-8"
+                    )
+                    raise AssertionError(
+                        "The internal NQV start page did not restore its HTML search after WebView reload; " +
+                        start_log[-2500:] + "; UI=" + last_text[-1600:]
+                    )
+            time.sleep(0.35)
+            continue
 
         last_chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
         hidden_at = last_chrome_log.rfind("CHROME_HIDDEN")
@@ -1349,21 +1436,36 @@ def enter_url(url):
             start_y = int(top + (bottom-top) * 0.28)
             end_y = int(top + (bottom-top) * 0.68)
             print(
-                f"[acceptance] confirmed CHROME_HIDDEN; reverse-scroll WebView "
+                f"[acceptance][url-state] confirmed CHROME_HIDDEN; reverse-scroll actual WebView "
                 f"from ({x},{start_y}) to ({x},{end_y})",
                 flush=True
             )
             adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
             restore_swipe_sent = True
-            time.sleep(0.3)
+            time.sleep(0.35)
             continue
 
         if chrome_hidden and restore_swipe_sent and not tap_reveal_sent:
-            print("[acceptance] reverse scroll did not restore the address field; testing safe page tap", flush=True)
+            print("[acceptance][url-state] reverse-scroll did not expose omnibox; validating page-tap reveal", flush=True)
             tap_webview_gutter_to_reveal("enter-url-toolbar-restored-by-page-tap")
             tap_reveal_sent = True
             continue
 
+        if not chrome_hidden:
+            capture("enter-url-no-input-visible.png")
+            (out / "enter-url-no-input-visible.txt").write_text(
+                f"URL={url}\nstate={selected_state}\nCHROME_HIDDEN=False\n" +
+                "Neither home-search semantics nor the native omnibox is accessible.\n\n" +
+                last_text + "\n\nAccessibility XML:\n" +
+                ET.tostring(last_tree, encoding="unicode") +
+                "\n\nHome WebConsole:\n" + last_home_console,
+                encoding="utf-8"
+            )
+            raise RuntimeError(
+                "Neither the single labelled home search field nor the visible native omnibox "
+                "is accessible while browser chrome is shown; refusing any blind tap. " +
+                last_text[-1800:]
+            )
         time.sleep(0.35)
 
     if selected_point is None:
@@ -1373,24 +1475,42 @@ def enter_url(url):
             "CHROME_HIDDEN=" + str(
                 last_chrome_log.rfind("CHROME_HIDDEN") > last_chrome_log.rfind("CHROME_SHOWN")
             ) + "\n\nUI=" + last_text +
-            "\n\nWebView XML:\n" + ET.tostring(last_tree, encoding="unicode"),
+            "\n\nWebView XML:\n" + ET.tostring(last_tree, encoding="unicode") +
+            "\n\nHome WebConsole:\n" + last_home_console,
             encoding="utf-8"
         )
         raise RuntimeError(
-            "No valid URL input became accessible within 16 seconds; "
+            "No valid URL input became accessible within 30 seconds; " +
             f"state={selected_state}. No arbitrary screen-coordinate fallback was used. " +
             last_text[-1800:]
         )
 
-    x, y = selected_point
-    print(f"[acceptance] URL input resolved state={selected_state} at ({x},{y})", flush=True)
+    # Take one final fresh snapshot and re-resolve the selected field before the
+    # touch. The old bounds are never reused after a UI transition.
+    fresh_tree = ui_tree()
+    fresh_point, fresh_home, fresh_state = current_browser_input(fresh_tree)
+    if fresh_point is None or fresh_home != using_home_search:
+        capture("enter-url-target-changed-before-tap.png")
+        (out / "enter-url-target-changed-before-tap.txt").write_text(
+            f"previous={(selected_point,using_home_search,selected_state)}\n" +
+            f"current={(fresh_point,fresh_home,fresh_state)}\n" + ui_text(fresh_tree),
+            encoding="utf-8"
+        )
+        raise RuntimeError(
+            "URL input state changed before tap; refusing stale bounds. " +
+            f"previous={selected_state} current={fresh_state}"
+        )
+    x, y = fresh_point
+    selected_state = fresh_state
+    print(f"[acceptance][url-state] verified {selected_state} at fresh bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
+
     chunk_size = 18
     for chunk_index, offset in enumerate(range(0, len(url), chunk_size), start=1):
         chunk = url[offset:offset + chunk_size]
         shell_safe_chunk = chunk.replace("&", r"\&")
         print(
-            f"[acceptance] URL input chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}",
+            f"[acceptance][url-input] chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}",
             flush=True
         )
         try:
@@ -1423,7 +1543,7 @@ def enter_url(url):
     if using_home_search:
         capture("01-home-search-url-entry.png")
         (out / "01-home-search-url-entry.txt").write_text(
-            "Entered URL through the single HTML new-tab search field at " +
+            "Entered URL through the labelled single HTML new-tab search field at " +
             repr((x, y)) + "\n" + typed_ui,
             encoding="utf-8"
         )
