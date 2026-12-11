@@ -2158,6 +2158,9 @@ open class MainActivity : android.app.Activity() {
                     showToast("Đã dịch nội dung trang sang tiếng Việt.")
                 }
             }
+        }
+    }
+
     private fun restorePageTranslation(tab: BrowserTab) {
         if (tab !in tabs) return
         tab.webView.evaluateJavascript(
