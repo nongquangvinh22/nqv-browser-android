@@ -2040,7 +2040,7 @@ open class MainActivity : android.app.Activity() {
             }
             </style></head><body><main class="page">
             <header class="brand">
-              <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser">
+              <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
               <div class="brand-name">NQV Browser</div>
               <div class="tagline">Lướt web gọn gàng · Riêng tư · Nhanh hơn</div>
             </header>

@@ -2012,8 +2012,67 @@ capture("21-scroll-smoothness-after.png")
 (out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
-# This verifies the same fullscreen callback surface used by compatible video players.
+# Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
 enter_url(FIXTURE_URL)
+
+video_guide_text = ""
+for _ in range(20):
+    video_guide_text = ui_text()
+    if "Thanh công cụ video NQV" in video_guide_text:
+        break
+    time.sleep(0.35)
+if "Thanh công cụ video NQV" not in video_guide_text:
+    capture("23-video-tools-guide-missing.png")
+    raise AssertionError("First-run video toolbar guide did not appear on a page with a playable video: " + video_guide_text[-2500:])
+for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
+    if label.casefold() not in video_guide_text.casefold():
+        capture("23-video-tools-guide-incomplete.png")
+        raise AssertionError("Video toolbar guide did not explain: " + label + "; UI=" + video_guide_text[-2500:])
+capture("23-video-tools-first-run-guide.png")
+tap("Tôi đã hiểu")
+
+video_toolbar_text = ""
+required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
+for _ in range(20):
+    video_toolbar_text = ui_text()
+    if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
+        break
+    time.sleep(0.35)
+missing_video_actions = [
+    label for label in required_video_actions
+    if label.casefold() not in video_toolbar_text.casefold()
+]
+if missing_video_actions:
+    capture("23-video-tools-missing-actions.png")
+    raise AssertionError(
+        "Floating video toolbar is missing one or more of the four required actions: " +
+        repr(missing_video_actions) + "; UI=" + video_toolbar_text[-3500:]
+    )
+capture("23-video-tools-four-actions.png")
+(out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
+
+# Exercise Cinema on/off through the actual injected control and native console bridge.
+tap("Phim ảnh")
+cinema_log = ""
+for _ in range(20):
+    cinema_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_CINEMA_ON" in cinema_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_CINEMA_ON" not in cinema_log:
+    capture("23-video-cinema-on-failed.png")
+    raise AssertionError("Cinema control did not activate the page mode: " + cinema_log[-2500:])
+tap("Phim ảnh")
+for _ in range(20):
+    cinema_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_CINEMA_OFF" in cinema_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
+    capture("23-video-cinema-off-failed.png")
+    raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
+(out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
 # state changes; a hard-coded coordinate previously landed above the button.
