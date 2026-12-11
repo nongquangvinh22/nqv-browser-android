@@ -1673,15 +1673,31 @@ def visible_accessibility_center(root, label):
     return x, y
 
 
+
+def _navigation_event_records(navigation_log, event_marker):
+    """
+    Return (raw_line, parsed_fields) for every matching navigation event.
+
+    Android log producers may add source/tabId metadata before url=. Parse
+    key/value fields independent of their order so the acceptance contract
+    tracks the event payload rather than a brittle literal substring.
+    """
+    records = []
+    for line in navigation_log.splitlines():
+        marker_index = line.find(event_marker)
+        if marker_index < 0:
+            continue
+        payload = line[marker_index + len(event_marker):]
+        fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\\s]+)", payload))
+        if fields:
+            records.append((line, fields))
+    return records
+
+
 def _last_navigation_event(navigation_log, event_name):
     marker = "ACTIVE_PAGE_" + event_name + "|"
-    lines = [line for line in navigation_log.splitlines() if marker in line]
-    if not lines:
-        return None
-    line = lines[-1]
-    payload = line.split(marker, 1)[1]
-    values = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\s]+)", payload))
-    return values or None
+    records = _navigation_event_records(navigation_log, marker)
+    return records[-1][1] if records else None
 
 
 def request_app_navigation_snapshot(timeout=3.5):
@@ -2496,72 +2512,122 @@ def enter_url(url):
     navigation_before_enter = adb(
         "shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False
     )
-    previous_started_lines = [
-        line for line in navigation_before_enter.splitlines()
-        if "ACTIVE_PAGE_STARTED|" in line
-    ]
-    previous_started_line = previous_started_lines[-1] if previous_started_lines else ""
+    previous_started_records = _navigation_event_records(
+        navigation_before_enter, "ACTIVE_PAGE_STARTED|"
+    )
+    previous_started_lines = [line for line, _ in previous_started_records]
     previous_submit_lines = [
-        line for line in navigation_before_enter.splitlines()
-        if "ADDRESS_SUBMIT_RECEIVED|url=" + expected_navigation_url in line
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "ADDRESS_SUBMIT_RECEIVED|"
+        )
+        if fields.get("url") == expected_navigation_url
     ]
-    previous_submit_line = previous_submit_lines[-1] if previous_submit_lines else ""
+    previous_requested_lines = [
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "NAVIGATION_REQUESTED|"
+        )
+        if fields.get("url") == expected_navigation_url
+    ]
     previous_download_lines = [
-        line for line in navigation_before_enter.splitlines()
-        if "NATIVE_DOWNLOAD_DISPATCHED|url=" + expected_navigation_url in line
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "NATIVE_DOWNLOAD_DISPATCHED|"
+        )
+        if fields.get("url") == expected_navigation_url
     ]
-    previous_download_line = previous_download_lines[-1] if previous_download_lines else ""
+    expected_tab_id = str(selected_evidence.get("tabId") or baseline_snapshot.get("tabId") or "")
     adb("shell", "input", "keyevent", "66")
     navigation_after_enter = ""
     navigation_started = False
+    matching_submit_line = ""
+    matching_requested_line = ""
     matching_start_event = None
     matching_start_line = ""
     matching_download_line = ""
     navigation_submit_deadline = time.monotonic() + 20.0
+    previous_submit_set = set(previous_submit_lines)
+    previous_requested_set = set(previous_requested_lines)
+    previous_started_set = set(previous_started_lines)
+    previous_download_set = set(previous_download_lines)
+
     while time.monotonic() < navigation_submit_deadline:
         navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
-        submit_lines = [
-            line for line in navigation_after_enter.splitlines()
-            if "ADDRESS_SUBMIT_RECEIVED|url=" + expected_navigation_url in line
+
+        submit_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "ADDRESS_SUBMIT_RECEIVED|"
+            )
+            if fields.get("url") == expected_navigation_url
+            and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
         ]
-        latest_submit_line = submit_lines[-1] if submit_lines else ""
-        download_lines = [
-            line for line in navigation_after_enter.splitlines()
-            if "NATIVE_DOWNLOAD_DISPATCHED|url=" + expected_navigation_url in line
+        new_submit_records = [
+            (line, fields) for line, fields in submit_records
+            if line not in previous_submit_set
         ]
-        latest_download_line = download_lines[-1] if download_lines else ""
+
+        requested_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "NAVIGATION_REQUESTED|"
+            )
+            if fields.get("url") == expected_navigation_url
+            and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
+        ]
+        new_requested_records = [
+            (line, fields) for line, fields in requested_records
+            if line not in previous_requested_set
+        ]
+
+        download_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "NATIVE_DOWNLOAD_DISPATCHED|"
+            )
+            if fields.get("url") == expected_navigation_url
+        ]
+        new_download_records = [
+            (line, fields) for line, fields in download_records
+            if line not in previous_download_set
+        ]
+
         if native_download_route:
-            if latest_submit_line and latest_submit_line != previous_submit_line and (
-                latest_download_line and latest_download_line != previous_download_line
-            ):
+            if new_submit_records and new_requested_records and new_download_records:
+                matching_submit_line = new_submit_records[-1][0]
+                matching_requested_line = new_requested_records[-1][0]
+                matching_download_line = new_download_records[-1][0]
                 navigation_started = True
-                matching_download_line = latest_download_line
                 break
         else:
-            start_lines = [
-                line for line in navigation_after_enter.splitlines()
-                if "ACTIVE_PAGE_STARTED|" in line
-            ]
-            started_event = _last_navigation_event(navigation_after_enter, "STARTED")
-            latest_started_line = start_lines[-1] if start_lines else ""
-            if (
-                latest_submit_line
-                and latest_submit_line != previous_submit_line
-                and latest_started_line
-                and latest_started_line != previous_started_line
-                and started_event
-                and started_event.get("url") == expected_navigation_url
-                and started_event.get("internalStart", "").lower() == "false"
-            ):
-                matching_start_event = started_event
-                matching_start_line = latest_started_line
-                navigation_started = True
-                break
+            # The latest PAGE_STARTED must itself be a new, exact main-frame
+            # navigation. A prior visit to the same fixture URL cannot satisfy
+            # this check, and the matching submit/request must belong to the
+            # selected tab whenever the producer exposes tabId.
+            started_records = _navigation_event_records(
+                navigation_after_enter, "ACTIVE_PAGE_STARTED|"
+            )
+            if started_records:
+                latest_started_line, latest_started_event = started_records[-1]
+                started_is_new = latest_started_line not in previous_started_set
+                started_is_exact = (
+                    latest_started_event.get("url") == expected_navigation_url
+                    and latest_started_event.get("internalStart", "").lower() == "false"
+                )
+                started_tab_matches = (
+                    not latest_started_event.get("tabId")
+                    or not expected_tab_id
+                    or latest_started_event.get("tabId") == expected_tab_id
+                )
+                if new_submit_records and new_requested_records and started_is_new and started_is_exact and started_tab_matches:
+                    matching_submit_line = new_submit_records[-1][0]
+                    matching_requested_line = new_requested_records[-1][0]
+                    matching_start_event = latest_started_event
+                    matching_start_line = latest_started_line
+                    navigation_started = True
+                    break
         time.sleep(0.25)
 
     (out / "01-url-navigation-started.txt").write_text(
         f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
         f"BaselinePage={baseline_page_url}\nExpectedPage={expected_navigation_url}\n" +
+        f"Matching submit event={matching_submit_line!r}\n" +
+        f"Matching requested event={matching_requested_line!r}\n" +
         f"Matching PAGE_STARTED event={matching_start_event!r}\n" +
         f"Matching NATIVE_DOWNLOAD_DISPATCHED={matching_download_line!r}\n" +
         "Navigation log:\n" + navigation_after_enter,
