@@ -148,7 +148,7 @@ APK Debug: `app/build/outputs/apk/debug/app-debug.apk`.
 ## GitHub Actions
 
 - **NQV Browser 2.0.2 Android CI:** unit tests, Android Lint, `assembleDebug`, kiểm tra APK/SHA-256 và upload artifact `NQV-Browser-2.0.2-debug-APK`.
-- **NQV Browser 2.0.2 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra ma trận chức năng 2.0.2 (gồm trang tab mới sau reload và vòng lặp toolbar/URL), chụp ảnh bằng `adb screencap` và upload APK + evidence.
+- **NQV Browser 2.0.2 Emulator UI Verification:** build, boot emulator x86_64 có KVM, cài app, chạy Bash acceptance runner, kiểm tra ma trận chức năng 2.0.2 (gồm trang tab mới sau reload, điều phối mọi native toolbar tap và vòng lặp ẩn/hiện), chụp ảnh bằng `adb screencap` và upload APK + evidence.
 - Chỉ xem emulator là đạt nếu workflow kết thúc **SUCCESS** và artifact chứa đủ ảnh/evidence tương ứng; một APK build xanh không chứng minh các tương tác đã chạy.
 - Xem `TIEU_CHI_NGHIEM_THU.md` để đối chiếu ID và file bằng chứng.
 

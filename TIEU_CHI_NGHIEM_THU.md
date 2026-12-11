@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 2.0.1
+# Tiêu chí nghiệm thu NQV Browser 2.0.2
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 2.0.1 · versionCode 9 · Android 10+  
+**Version:** 2.0.2 · versionCode 10 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -21,7 +21,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
 | 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, hàng công cụ phía trên WebView đủ 5 nút, không có thanh đáy và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.1 | `07-about-version.png` | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.2 | `07-about-version.png` | Chờ Emulator 2.0.2 |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
 ## Nhận diện thương hiệu 1.3.3
@@ -192,3 +192,10 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 |---|---|---|
 | 50 | Trang tab mới được dựng từ HTML nội bộ theo từng tab phải hiển thị lại chính xác sau reload/khôi phục WebView; URL nền `start.nqv.local` không được rơi ra DNS mạng hoặc làm mất ô tìm kiếm. Hàm nhập URL phải phân biệt DOM trang chủ với omnibox native; chỉ khôi phục toolbar khi log xác nhận đang ẩn và chờ accessibility bounds trước khi gõ. | `01-start-page.png`, `50-settings-dismissed-before-url.png`, `enter-url-input-state-failed.txt` nếu lỗi, logcat `NQV-StartPage DOCUMENT_STORED/RELOAD_INTERCEPTED/PAGE_FINISHED`. |
 | 51 | Ẩn toolbar bằng cuộn xuống trên trang fixture, sau đó chạm điểm không tương tác nằm trong WebView; Activity phải ghi `TOUCH_UP_OBSERVED insideWeb=true`, `TOUCH_REVEAL`, `CHROME_SHOWN`; native address field phải xuất hiện lại sau animation. | `26-browser-chrome-hidden.png`, `27-browser-chrome-restored-by-page-tap.png`, `27-browser-chrome-restored-by-page-tap.txt`, `27-browser-chrome-restored-ui.txt`. |
+
+
+### Điều phối native toolbar trong nghiệm thu 2.0.2
+
+| ID | Tiêu chí bắt buộc | Bằng chứng emulator |
+|---|---|---|
+| 52 | Mọi thao tác native toolbar phải lấy accessibility bounds mới trước khi bấm. Nếu node vắng và log xác nhận CHROME_HIDDEN, runner dùng một điểm không tương tác nằm trong WebView, chờ TOUCH_UP_OBSERVED → TOUCH_REVEAL → CHROME_SHOWN rồi chờ đúng node xuất hiện; nếu log không xác nhận hidden, phải lưu UI/XML và fail. Không dùng tap tọa độ cố định. Các hành động như Trang chủ phải mở Menu trước. | `02-tab-grid.png`, `32-home-preserves-tab-grid.png`, `10-ad-probe-toolbar-baseline.txt`, `15-fullscreen-touch-log.txt`, `26-browser-chrome-hidden.png`, `27-browser-chrome-restored-by-page-tap.png`. |

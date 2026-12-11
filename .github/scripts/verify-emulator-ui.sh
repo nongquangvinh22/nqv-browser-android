@@ -561,57 +561,65 @@ def locate(needle, attempts=8):
         time.sleep(0.6)
     raise RuntimeError("UI element not found: " + needle)
 
+def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
+    """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
+    root = None
+    for _ in range(attempts):
+        root = ui_tree()
+        point = visible_accessibility_center(root, needle)
+        if point is not None:
+            return point
+        time.sleep(0.2)
+
+    chrome_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    hidden_at = chrome_log.rfind("CHROME_HIDDEN")
+    shown_at = chrome_log.rfind("CHROME_SHOWN")
+    if hidden_at <= shown_at:
+        capture("native-toolbar-target-missing.png")
+        (out / "native-toolbar-target-missing.txt").write_text(
+            f"Requested native target={needle!r}\\n" +
+            "App log does not report a currently hidden toolbar.\\n\\n" +
+            ui_text(root) + "\\n\\nAccessibility XML:\\n" +
+            ET.tostring(root, encoding="unicode") + "\\n\\nChrome log:\\n" + chrome_log,
+            encoding="utf-8"
+        )
+        raise RuntimeError(
+            f"Native toolbar target {needle!r} is absent while app state is not CHROME_HIDDEN. " +
+            "Refusing a coordinate fallback. UI=" + ui_text(root)[-1800:] +
+            " Chrome log=" + chrome_log[-2500:]
+        )
+
+    suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
+    prefix = evidence_prefix or ("native-toolbar-restored-" + suffix)
+    print(f"[acceptance] {needle!r} missing while CHROME_HIDDEN; restoring through a safe WebView touch", flush=True)
+    tap_webview_gutter_to_reveal(prefix, required_label=needle)
+
+    # Fresh accessibility snapshot after animation; never reuse stale coordinates.
+    for _ in range(attempts):
+        root = ui_tree()
+        point = visible_accessibility_center(root, needle)
+        if point is not None:
+            return point
+        time.sleep(0.2)
+    capture(prefix + "-control-disappeared.png")
+    (out / (prefix + "-control-disappeared.txt")).write_text(
+        f"Native target={needle!r} disappeared after reveal.\\n" + ui_text(root) +
+        "\\n\\nChrome log:\\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Native toolbar target {needle!r} disappeared after reveal.")
+
+
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
-    try:
+    native_targets = (
+        "mở trình quản lý tab", "menu", "thanh địa chỉ và tìm kiếm",
+        "đã chặn", "logo nqv browser"
+    )
+    if any(marker in needle.casefold() for marker in native_targets):
+        x, y = ensure_native_toolbar_visible(needle, attempts=max(16, attempts))
+    else:
         x, y = locate(needle, attempts)
-    except RuntimeError as initial_error:
-        # Native chrome controls are intentionally translated off-screen while
-        # scrolling. Do not retry their lookup blindly: only restore chrome when
-        # the app's own transition log confirms CHROME_HIDDEN is the latest state.
-        native_chrome_needles = (
-            "mở trình quản lý tab",
-            "menu",
-            "thanh địa chỉ và tìm kiếm",
-            "đã chặn",
-        )
-        is_native_chrome_target = any(
-            marker in needle.casefold() for marker in native_chrome_needles
-        )
-        if not is_native_chrome_target:
-            raise
-        chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-        hidden_at = chrome_log.rfind("CHROME_HIDDEN")
-        shown_at = chrome_log.rfind("CHROME_SHOWN")
-        if hidden_at <= shown_at:
-            # Missing native controls while the app says chrome is visible is
-            # not an excuse to tap a guessed coordinate. Preserve full evidence.
-            failure_root = ui_tree()
-            failure_ui = ui_text(failure_root)
-            capture("native-toolbar-target-missing.png")
-            (out / "native-toolbar-target-missing.txt").write_text(
-                f"Requested target={needle}\nInitial lookup error={initial_error}\n" +
-                "Latest chrome state is not hidden.\n\nVisible UI:\n" + failure_ui +
-                "\n\nAccessibility XML:\n" + ET.tostring(failure_root, encoding="unicode") +
-                "\n\nChrome log:\n" + chrome_log,
-                encoding="utf-8"
-            )
-            raise RuntimeError(
-                f"Native toolbar target {needle!r} was absent while chrome was not logged hidden. " +
-                "No coordinate fallback was attempted. UI=" + failure_ui[-1800:] +
-                "\nChrome log=" + chrome_log[-2500:]
-            ) from initial_error
-        safe_suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
-        print(
-            f"[acceptance] target {needle!r} missing while CHROME_HIDDEN; "
-            "restoring chrome via a verified in-WebView tap",
-            flush=True
-        )
-        tap_webview_gutter_to_reveal(
-            "native-toolbar-restored-" + safe_suffix,
-            required_label=needle
-        )
-        x, y = locate(needle, attempts=max(attempts, 16))
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
 
@@ -1770,12 +1778,8 @@ if ad_probe_point is None:
     encoding="utf-8"
 )
 # The in-page jump can auto-hide native browser chrome while scrolling.
-# Tap non-interactive explanatory copy just above the target so the toolbar is
-# visible before reading its counter; then refresh the target bounds.
-reveal_x = ad_probe_point[0]
-reveal_y = max(140, ad_probe_point[1] - 210)
-adb("shell", "input", "tap", str(reveal_x), str(reveal_y))
-time.sleep(0.5)
+# Restore the real native shield via the shared gate, never a guessed page point.
+ensure_native_toolbar_visible("Đã chặn", "10-ad-probe-toolbar-baseline")
 chrome_baseline_root = ui_tree()
 chrome_baseline_ui = ui_text(chrome_baseline_root)
 zero_counter, zero_shield_node = native_adblock_counter(chrome_baseline_root)
@@ -1894,6 +1898,8 @@ capture("11-history-long-title-url.png")
 dismiss_dialog()
 
 # (2b) Home opens a fresh tab without replacing the page already in the tab strip.
+# Trang chủ is a menu row, not a standalone toolbar button.
+tap("Menu")
 tap("Trang chủ")
 time.sleep(1)
 tap("Mở trình quản lý tab")
@@ -2183,17 +2189,15 @@ time.sleep(0.25)
 pre_touch_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 if "CHROME_HIDDEN" not in pre_touch_log:
     raise AssertionError("Could not re-hide browser chrome before touch-reveal test: " + pre_touch_log[-1500:])
-adb("logcat", "-c")
-adb("shell", "input", "tap", "540", "1000")
-time.sleep(0.5)
+tap_webview_gutter_to_reveal(
+    "15-fullscreen-restored-by-page-tap",
+    required_label="Menu NQV Browser"
+)
 restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
-if "CHROME_SHOWN" not in restored_log:
-    # The visibility transition may be emitted by scroll-up if the WebView
-    # reports the tap as a tiny gesture; verify the visible native controls too.
-    restored_text = ui_text()
-    if "Menu" not in restored_text:
-        raise AssertionError("Touching the page did not restore browser chrome: " + restored_log[-2500:])
+if ("TOUCH_UP_OBSERVED" not in restored_log or "TOUCH_REVEAL" not in restored_log
+        or "CHROME_SHOWN" not in restored_log):
+    raise AssertionError("Fullscreen page tap missed the full touch-reveal transition: " + restored_log[-2500:])
 require_text("Menu")
 capture("15-fullscreen-restored.png")
 
@@ -3568,6 +3572,7 @@ capture("07-about-version.png")
 28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
+31 Toolbar navigation: live accessibility bounds and shared ensure_native_toolbar_visible gate; no fixed-coordinate fallbacks.
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
