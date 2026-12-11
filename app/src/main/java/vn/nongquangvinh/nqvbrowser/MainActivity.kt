@@ -805,6 +805,62 @@ open class MainActivity : android.app.Activity() {
         }.getOrNull()
     }
 
+    private fun isStaleInternalStartNavigation(tab: BrowserTab, url: String): Boolean {
+        val requestedUrl = tab.lastExplicitNavigationUrl ?: return false
+        return isInternalStart(url) &&
+            !isInternalStart(requestedUrl) &&
+            tab.navigationGeneration > tab.startPageNavigationGeneration
+    }
+
+    /**
+     * A start-page document can still report a main-frame callback after an explicit
+     * address/search navigation was requested. The explicit destination owns that tab:
+     * discard the stale internal callback and reissue the real destination once.
+     */
+    private fun recoverStaleInternalStartNavigation(
+        tab: BrowserTab,
+        view: WebView,
+        url: String,
+        source: String
+    ): Boolean {
+        if (!isStaleInternalStartNavigation(tab, url)) return false
+        val target = tab.lastExplicitNavigationUrl ?: return false
+        val generation = tab.navigationGeneration
+        android.util.Log.w(
+            "NQV-Navigation",
+            "STALE_HOME_NAVIGATION_RECOVERED|source=$source|tabId=${tab.id}|" +
+                "generation=$generation|staleUrl=${Uri.encode(url)}|target=${Uri.encode(target)}"
+        )
+        view.stopLoading()
+        if (tab.recoveredStartNavigationGeneration != generation) {
+            tab.recoveredStartNavigationGeneration = generation
+            uiHandler.post {
+                if (!isFinishing && !isDestroyed && tab in tabs &&
+                    tab.navigationGeneration == generation &&
+                    tab.lastExplicitNavigationUrl == target
+                ) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "STALE_HOME_NAVIGATION_REISSUE|tabId=${tab.id}|generation=$generation|" +
+                            "target=${Uri.encode(target)}"
+                    )
+                    applyDesktopSiteForUrl(view, target)
+                    view.loadUrl(target)
+                }
+            }
+        }
+        return true
+    }
+
+    private fun prepareForHistoryNavigation(tab: BrowserTab) {
+        // Back/Forward is an explicit user action and may legitimately return to a
+        // prior history entry. Release the start-page guard for that history traversal.
+        tab.navigationGeneration += 1L
+        tab.startPageNavigationGeneration = tab.navigationGeneration
+        tab.lastExplicitNavigationUrl = null
+        tab.recoveredStartNavigationGeneration = -1L
+    }
+
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
         val web = tab.webView
@@ -869,6 +925,29 @@ open class MainActivity : android.app.Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
+                val requestUrl = uri.toString()
+                if (request.isForMainFrame && isStaleInternalStartNavigation(tab, requestUrl)) {
+                    android.util.Log.w(
+                        "NQV-Navigation",
+                        "STALE_HOME_NAVIGATION_BLOCKED|source=shouldOverrideUrlLoading|tabId=${tab.id}|" +
+                            "generation=${tab.navigationGeneration}|url=${Uri.encode(requestUrl)}|" +
+                            "target=${Uri.encode(tab.lastExplicitNavigationUrl.orEmpty())}"
+                    )
+                    return true
+                }
+                if (request.isForMainFrame &&
+                    !isInternalStart(requestUrl) &&
+                    (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) &&
+                    tab.lastExplicitNavigationUrl != requestUrl
+                ) {
+                    tab.navigationGeneration += 1L
+                    tab.lastExplicitNavigationUrl = requestUrl
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "MAIN_FRAME_NAVIGATION_RECORDED|tabId=${tab.id}|" +
+                            "generation=${tab.navigationGeneration}|url=${Uri.encode(requestUrl)}"
+                    )
+                }
                 if (request.isForMainFrame) {
                     // Cover in-page main-frame links that bypass navigate().
                     synchronized(tab) {
@@ -1007,6 +1086,7 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if (recoverStaleInternalStartNavigation(tab, view, url, "onPageStarted")) return
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     activeTab === tab
                 ) {
@@ -1032,6 +1112,15 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (isStaleInternalStartNavigation(tab, url)) {
+                    android.util.Log.w(
+                        "NQV-Navigation",
+                        "STALE_HOME_PAGE_FINISH_IGNORED|tabId=${tab.id}|" +
+                            "generation=${tab.navigationGeneration}|url=${Uri.encode(url)}|" +
+                            "target=${Uri.encode(tab.lastExplicitNavigationUrl.orEmpty())}"
+                    )
+                    return
+                }
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     activeTab === tab
                 ) {
@@ -1647,14 +1736,28 @@ open class MainActivity : android.app.Activity() {
             message.startsWith("NQV_HOME_SEARCH|") -> {
                 if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
                     val query = Uri.decode(message.substringAfter('|'))
-                    android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
-                    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                        android.util.Log.i(
-                            "NQV-Navigation",
-                            "ADDRESS_SUBMIT_RECEIVED|url=" + Uri.encode(query)
-                        )
+                    val sourceTabId = tab.id
+                    // console.log is delivered while Chromium is still dispatching the
+                    // form-submit event. Do not call WebView.loadUrl re-entrantly from
+                    // WebChromeClient.onConsoleMessage: enqueue the app navigation after
+                    // preventDefault and the renderer's current event have unwound.
+                    uiHandler.post {
+                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                            android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
+                            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                                android.util.Log.i(
+                                    "NQV-Navigation",
+                                    "ADDRESS_SUBMIT_RECEIVED|source=home-search|tabId=$sourceTabId|url=" + Uri.encode(query)
+                                )
+                            }
+                            navigate(query)
+                        } else {
+                            android.util.Log.w(
+                                "NQV-Navigation",
+                                "HOME_SEARCH_DISPATCH_DROPPED|tabId=$sourceTabId|reason=tab-no-longer-active-home"
+                            )
+                        }
                     }
-                    navigate(query)
                 } else {
                     android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
                 }
@@ -2588,6 +2691,9 @@ open class MainActivity : android.app.Activity() {
 
 
     private fun showStartPage(tab: BrowserTab, continueTab: BrowserTab? = null) {
+        tab.lastExplicitNavigationUrl = null
+        tab.startPageNavigationGeneration = tab.navigationGeneration
+        tab.recoveredStartNavigationGeneration = -1L
         tab.url = "https://start.nqv.local/"
         tab.title = "NQV Browser"
         tab.thumbnailDirty = true
@@ -2785,9 +2891,13 @@ open class MainActivity : android.app.Activity() {
                 });
               }
               document.getElementById('search').addEventListener('submit',function(e){
-                e.preventDefault();var q=searchInput.value.trim();
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                var q=searchInput.value.trim();
+                console.log('NQV_HOME_SEARCH_SUBMIT|defaultPrevented='+e.defaultPrevented);
                 if(q){console.log('NQV_HOME_SEARCH|'+encodeURIComponent(q));}
-              });
+                return false;
+              },true);
               var recentUrl=__CONTINUE_URL__;
               var recentTitle=__CONTINUE_TITLE__;
               var recentPreview=__CONTINUE_PREVIEW__;
@@ -2879,6 +2989,14 @@ open class MainActivity : android.app.Activity() {
             tab.blockedRequests.clear()
         }
         updateHeader()
+        tab.navigationGeneration += 1L
+        tab.lastExplicitNavigationUrl = target
+        tab.webView.stopLoading()
+        android.util.Log.i(
+            "NQV-Navigation",
+            "NAVIGATION_REQUESTED|tabId=${tab.id}|generation=${tab.navigationGeneration}|" +
+                "url=${Uri.encode(target)}"
+        )
         applyDesktopSiteForUrl(tab.webView, target)
         tab.webView.loadUrl(target)
     }
@@ -3042,8 +3160,22 @@ open class MainActivity : android.app.Activity() {
             }, LinearLayout.LayoutParams(-1, dp(19)))
             quick.addView(cell, LinearLayout.LayoutParams(0, dp(76), 1f))
         }
-        quickAction(R.drawable.ic_menu_back, "Quay lại") { activeTab?.webView?.let { if (it.canGoBack()) it.goBack() } }
-        quickAction(R.drawable.ic_menu_forward, "Tiến tới") { activeTab?.webView?.let { if (it.canGoForward()) it.goForward() } }
+        quickAction(R.drawable.ic_menu_back, "Quay lại") {
+            activeTab?.let { tab ->
+                if (tab.webView.canGoBack()) {
+                    prepareForHistoryNavigation(tab)
+                    tab.webView.goBack()
+                }
+            }
+        }
+        quickAction(R.drawable.ic_menu_forward, "Tiến tới") {
+            activeTab?.let { tab ->
+                if (tab.webView.canGoForward()) {
+                    prepareForHistoryNavigation(tab)
+                    tab.webView.goForward()
+                }
+            }
+        }
         quickAction(R.drawable.ic_menu_bookmark, "Dấu trang") { showBookmarks() }
         quickAction(R.drawable.ic_menu_download, "Tải xuống") { showDownloads() }
         quickAction(R.drawable.ic_menu_refresh, "Làm mới") { activeTab?.webView?.reload() }
@@ -3638,6 +3770,9 @@ open class MainActivity : android.app.Activity() {
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("desktop_site", checked).apply()
                 activeTab?.let { tab ->
+                    tab.navigationGeneration += 1L
+                    tab.lastExplicitNavigationUrl = tab.url
+                    tab.webView.stopLoading()
                     applyDesktopSiteForUrl(tab.webView, tab.url)
                     tab.webView.loadUrl(tab.url)
                 }
@@ -4620,6 +4755,9 @@ open class MainActivity : android.app.Activity() {
             }
             builder.build().toString()
         } else tab.url
+        tab.navigationGeneration += 1L
+        tab.lastExplicitNavigationUrl = target
+        tab.webView.stopLoading()
         applyDesktopSiteForUrl(tab.webView, target)
         tab.webView.loadUrl(target)
         showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
@@ -4953,8 +5091,10 @@ open class MainActivity : android.app.Activity() {
             closeVideoFullscreen()
             return
         }
-        val web = activeTab?.webView
+        val tab = activeTab
+        val web = tab?.webView
         if (web?.canGoBack() == true) {
+            tab?.let(::prepareForHistoryNavigation)
             web.goBack()
         } else if (privateMode) {
             showGlassDialog(AlertDialog.Builder(this)
