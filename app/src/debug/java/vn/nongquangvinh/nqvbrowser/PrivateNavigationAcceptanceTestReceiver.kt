@@ -7,12 +7,12 @@ import android.content.pm.ApplicationInfo
 import android.util.Log
 
 /**
- * Debug-only navigation snapshot bridge hosted inside the isolated :private process.
+ * Debug-only navigation/input bridge hosted inside the isolated :private process.
  *
  * PrivateActivity has its own process and therefore its own MainActivity companion
  * state. The regular-process receiver cannot see its live Activity reference. This
- * receiver mirrors the same read-only contract without moving private data into the
- * regular process or shipping any acceptance component in Release.
+ * receiver mirrors the acceptance-only contract without moving private tab data
+ * into the regular process or shipping any receiver in Release.
  */
 class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
