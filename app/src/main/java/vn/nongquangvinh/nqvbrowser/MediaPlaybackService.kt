@@ -33,6 +33,7 @@ class MediaPlaybackService : Service() {
         const val ACTION_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_STOP"
         const val ACTION_WEB_PLAYING = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_PLAYING"
         const val ACTION_ARM = "vn.nongquangvinh.nqvbrowser.action.MEDIA_ARM"
+        private const val ACTION_TEST_SELF_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_TEST_SELF_STOP"
 
         private const val CHANNEL_ID = "nqv_media_playback"
         private const val NOTIFICATION_ID = 4107
@@ -103,6 +104,25 @@ class MediaPlaybackService : Service() {
             }
         }
 
+        /**
+         * Debug-only lifecycle probe: the Activity asks this service to stop itself.
+         * It removes only the FGS component and deliberately leaves HTML media playing,
+         * allowing the Activity monitor to prove that it can rebuild the service.
+         */
+        fun requestRecoveryTestStop(context: Context): Boolean {
+            if (!BuildConfig.DEBUG) return false
+            return try {
+                context.startService(
+                    Intent(context, MediaPlaybackService::class.java).setAction(ACTION_TEST_SELF_STOP)
+                )
+                Log.i("NQV-MediaPlayback", "RECOVERY_TEST_STOP_REQUEST_ACCEPTED")
+                true
+            } catch (error: Exception) {
+                Log.e("NQV-MediaPlayback", "RECOVERY_TEST_STOP_REQUEST_REJECTED", error)
+                false
+            }
+        }
+
         fun stop(context: Context) {
             val intent = Intent(context, MediaPlaybackService::class.java).setAction(ACTION_STOP)
             try {
@@ -149,6 +169,24 @@ class MediaPlaybackService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
                 stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TEST_SELF_STOP -> {
+                if (!BuildConfig.DEBUG) {
+                    Log.w("NQV-MediaPlayback", "RECOVERY_TEST_STOP_IGNORED_IN_RELEASE")
+                    return START_NOT_STICKY
+                }
+                Log.w(
+                    "NQV-MediaPlayback",
+                    "RECOVERY_TEST_SERVICE_SELF_STOP startId=" + startId +
+                        " playing=" + isPlaying + " retained=" + (retainedWebView != null)
+                )
+                // Do not pause/reset HTMLMediaElement: only the service component is removed.
+                releaseWakeLock()
+                mediaSession?.isActive = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                isForeground = false
+                stopSelf(startId)
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
@@ -435,6 +473,8 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        val wasForeground = isForeground
+        val hadRetainedWebView = retainedWebView != null
         releaseWakeLock()
 
         mediaSession?.run {
@@ -446,6 +486,10 @@ class MediaPlaybackService : Service() {
         foregroundActive = false
         isPausedByUser = false
         setActiveWebView(null)
+        Log.i(
+            "NQV-MediaPlayback",
+            "SERVICE_DESTROYED foregroundReset=" + wasForeground + " retainedCleared=" + hadRetainedWebView
+        )
         super.onDestroy()
     }
 

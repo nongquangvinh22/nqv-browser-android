@@ -6,6 +6,7 @@
 - Giữ WebView ở cùng kích thước khi toolbar trượt ẩn/hiện, bo tròn khung trang theo Liquid Glass.
 - Thêm dịch trang sang tiếng Việt qua ML Kit, có thể bật/tắt từ Menu và Cài đặt.
 - Chuyển thiết lập Phát nền mặc định sang ON đối với cài mới/khóa chưa từng lưu; vẫn giữ lựa chọn OFF có chủ ý.
+- Viết lại bài thử phục hồi FGS để hủy thật service component bằng Debug-only self-stop (không dùng `am stopservice` vốn báo Error stopping service với FGS đang hoạt động); xác nhận onDestroy, monitor recovery, MediaSession PLAYING, WebView media còn phát và notification được tái tạo.
 - Củng cố media foreground service và thêm phục hồi khi service bị dừng nhưng Activity/WebView vẫn còn media đang phát; xác nhận MediaSession/notification được khôi phục.\n- Viết lại điều hướng menu nghiệm thu theo trạng thái hiện tại, định vị lại accessibility bounds trước thao tác; không mở/đóng Menu bằng cú chạm lặp không xác định.\n- Bổ sung fixture tiếng Anh Debug để kiểm thử dịch nội dung trang sang tiếng Việt và khôi phục nguyên văn khi tắt.\n- Cải thiện khoảng cách title YouTube, chừa đáy cho mini-player; bổ sung bốn điều khiển video nổi.
 - Thiết kế lại tab mới với logo, một ô tìm kiếm, shortcut, Tiếp tục duyệt, Tin tức và © Nông Quang Vinh.
 - Cập nhật kiểm thử emulator, metadata và tài liệu lên versionName 2.0.2 / versionCode 10.

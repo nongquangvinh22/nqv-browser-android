@@ -2034,46 +2034,73 @@ if "MediaPlaybackService" not in services:
     )
 capture("04-background-foreground.png")
 
-# Stop only the media foreground service while the HTML audio element and
-# Activity remain alive. The active WebView must detect the stale service flag
-# and recreate the mediaPlayback FGS before the app enters HOME.
-service_stop_output = adb(
-    "shell", "am", "stopservice", "-n",
-    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService", check=False
+# Remove only the foreground-service component, without force-stopping the app
+# or pausing the HTMLMediaElement. "am stopservice" cannot reliably stop an
+# Android 15 foreground service (#340 returned "Error stopping service"), so ask
+# the exported singleTop Activity to request an in-process Debug-only self-stop.
+adb("logcat", "-c")
+activity_stop_request = adb(
+    "shell", "am", "start", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MainActivity",
+    "--ez", "nqv.debug.stop_media_service_for_test", "true"
 )
-time.sleep(0.6)
 recovery_log = ""
 recovery_services = ""
 recovered = False
-for _ in range(16):
-    recovery_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+service_was_destroyed = False
+monitor_detected_loss = False
+for _ in range(24):
+    recovery_log_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
     recovery_log = "\\n".join(
-        line for line in recovery_log.splitlines() if "NQV-MediaPlayback" in line
+        line for line in recovery_log_full.splitlines() if "NQV-MediaPlayback" in line
     )
     recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
-    if (
-        "FGS_RECOVERY_REQUIRED" in recovery_log
-        and "MEDIA_OWNER_VERIFIED" in recovery_log
-        and "foreground=true" in recovery_log
+    service_was_destroyed = (
+        "RECOVERY_TEST_ACTIVITY_COMMAND accepted=true" in recovery_log
+        and "RECOVERY_TEST_SERVICE_SELF_STOP" in recovery_log
+        and "SERVICE_DESTROYED foregroundReset=true retainedCleared=true" in recovery_log
+    )
+    monitor_detected_loss = "FGS_RECOVERY_REQUIRED" in recovery_log
+    recovered = (
+        service_was_destroyed
+        and monitor_detected_loss
+        and "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in recovery_log
         and "MediaPlaybackService" in recovery_services
-    ):
-        recovered = True
+        and "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in recovery_log
+        and "probe tabUrl=" in recovery_log
+        and "jsResult=true" in recovery_log
+    )
+    if recovered:
         break
     time.sleep(1)
 (out / "04-background-service-recovery.txt").write_text(
-    "Service stop command:\\n" + service_stop_output +
+    "Debug Activity self-stop request:\\n" + activity_stop_request +
+    "\\n\\nServiceDestroyed=" + str(service_was_destroyed) +
+    "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+    "\\nRecovered=" + str(recovered) +
     "\\n\\nRecovery service dump:\\n" + recovery_services +
     "\\n\\nNQV media recovery log:\\n" + recovery_log,
     encoding="utf-8"
 )
+if not service_was_destroyed:
+    capture("04-background-service-self-stop-failed.png")
+    raise AssertionError(
+        "The Debug recovery probe did not actually destroy the service. Expected Activity command, "
+        "RECOVERY_TEST_SERVICE_SELF_STOP and SERVICE_DESTROYED foregroundReset=true retainedCleared=true. "
+        "Activity output=" + activity_stop_request[-1600:] +
+        "\\nLog=" + recovery_log[-5000:] +
+        "\\nServices=" + recovery_services[-3000:]
+    )
 if not recovered:
     capture("04-background-service-recovery-failed.png")
     raise AssertionError(
-        "The still-playing WebView did not recover MediaPlaybackService after a service-only stop. "
-        "Expected FGS_RECOVERY_REQUIRED, MEDIA_OWNER_VERIFIED foreground=true, and a live service. "
-        "Stop output=" + service_stop_output[-1600:] +
-        "\\nServices=" + recovery_services[-3000:] +
-        "\\nLogs=" + recovery_log[-5000:]
+        "The still-playing WebView did not recreate MediaPlaybackService after the service really "
+        "destroyed itself. Expected Activity monitor FGS_RECOVERY_REQUIRED, a new foreground "
+        "MediaPlaybackService, MediaSession STATE_PLAYING, and WebView media jsResult=true. "
+        "Activity output=" + activity_stop_request[-1600:] +
+        "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+        "\\nLog=" + recovery_log[-6500:] +
+        "\\nServices=" + recovery_services[-3000:]
     )
 capture("04-background-service-recovered.png")
 notification_after_recovery = adb("shell", "dumpsys", "notification", "--noredact", check=False)
