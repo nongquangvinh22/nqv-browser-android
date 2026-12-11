@@ -1,6 +1,7 @@
 package vn.nongquangvinh.nqvbrowser
 
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
 import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
@@ -21,6 +22,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.ViewOutlineProvider
+import android.util.Rational
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
@@ -70,7 +73,6 @@ open class MainActivity : android.app.Activity() {
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val mediaHandler = Handler(Looper.getMainLooper())
-    private val chromeViews = mutableListOf<View>()
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
@@ -82,22 +84,26 @@ open class MainActivity : android.app.Activity() {
     private var miniPlayer: FrameLayout? = null
     private var miniPlayerIsPlaying = true
     private var miniPlayerTab: BrowserTab? = null
+    private var miniPlayerReservedHeight = 0
+    private var pipPendingTabId: String? = null
+    private var pageTranslationEngine: PageTranslationEngine? = null
 
-    private lateinit var root: LinearLayout
+    private lateinit var root: FrameLayout
+    private lateinit var toolbarRoot: LinearLayout
+    private lateinit var addressCard: LinearLayout
     private lateinit var webContainer: FrameLayout
     private lateinit var addressInput: EditText
     private lateinit var blockStatus: TextView
     private lateinit var tabsStatus: TextView
     private lateinit var tabsButton: View
     private lateinit var progressBar: ProgressBar
-    private lateinit var privateStatus: TextView
 
     private val accent = Color.rgb(8, 135, 81)
     private val textPrimary = Color.rgb(32, 33, 36)
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "2.0.1"
+    private val browserVersion = "2.0.2"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -118,6 +124,7 @@ open class MainActivity : android.app.Activity() {
             window.isStatusBarContrastEnforced = false
         }
         NativeAdBlockManager.initialize(this)
+        migratePreferenceDefaults()
         buildInterface()
         createTab(initialUrl = intent?.data?.toString())
         updateHeader()
@@ -129,123 +136,97 @@ open class MainActivity : android.app.Activity() {
         intent.data?.toString()?.let { navigate(it) }
     }
 
+
     private fun buildInterface() {
-        root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(248, 249, 250))
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.rgb(238, 242, 239))
+            clipChildren = false
             clipToPadding = false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                view.setPadding(dp(12), bars.top + dp(6), dp(12), bars.bottom + dp(4))
+                view.setPadding(dp(8), bars.top + dp(5), dp(8), bars.bottom + dp(5))
                 insets
             }
         } else {
             @Suppress("DEPRECATION")
-            root.setPadding(dp(12), dp(10), dp(12), dp(4))
+            root.setPadding(dp(8), dp(10), dp(8), dp(7))
         }
         setContentView(root)
         root.requestApplyInsets()
 
-        // Compact browser identity row, leaving the most room for the omnibox.
-        val header = LinearLayout(this).apply {
+        webContainer = FrameLayout(this).apply {
+            background = roundedBackground(Color.WHITE, Color.rgb(225, 231, 227), 24)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(24).toFloat())
+                }
+            }
+            clipToOutline = true
+            clipChildren = true
+            clipToPadding = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            elevation = dp(1).toFloat()
+        }
+        root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
+            setMargins(dp(2), dp(2), dp(2), dp(2))
+        })
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
+            visibility = View.GONE
+        }
+
+        toolbarRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), 0)
+            background = glassBackground(24f, true)
+            elevation = dp(10).toFloat()
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            clipChildren = false
+            clipToPadding = false
         }
-        val brandIcon = ImageView(this).apply {
+        toolbarRoot.addView(ImageView(this).apply {
             setImageResource(R.drawable.nqv_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser"
-        }
-        header.addView(brandIcon, LinearLayout.LayoutParams(dp(36), dp(36)).apply {
-            marginEnd = dp(8)
-        })
-        val brand = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        brand.addView(TextView(this).apply {
-            text = "NQV Browser"
-            setTextColor(Color.rgb(35, 55, 43))
-            textSize = 16f
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
-            includeFontPadding = false
-            maxLines = 1
-        })
-        brand.addView(TextView(this).apply {
-            text = if (privateMode) "CỬA SỔ ẨN DANH" else "TRÌNH DUYỆT WEB  ·  © Nông Quang Vinh"
-            setTextColor(textSecondary)
-            textSize = 10f
-            includeFontPadding = false
-            letterSpacing = 0.035f
-        })
-        header.addView(brand, LinearLayout.LayoutParams(0, dp(46), 1f))
+            isClickable = true
+            setOnClickListener { createTab() }
+        }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(5) })
 
-        privateStatus = pillText(if (privateMode) "Ẩn danh" else "Thường", 10.5f).apply {
-            contentDescription = if (privateMode) {
-                "Đang ở chế độ riêng tư. Chạm để chuyển sang thường."
-            } else {
-                "Đang ở chế độ thường. Chạm để mở cửa sổ riêng tư."
-            }
-            setOnClickListener { switchBrowsingMode() }
-            background = roundedBackground(Color.WHITE, Color.rgb(219, 229, 222), 16)
-            setTextColor(if (privateMode) accent else Color.rgb(77, 94, 82))
-            minimumHeight = dp(44)
-        }
-        header.addView(privateStatus, LinearLayout.LayoutParams(dp(76), dp(44)).apply {
-            marginStart = dp(8)
-        })
-        root.addView(header, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(50)
-        ))
-        chromeViews += header
-
-        // NQV omnibox: green shield and blocked count sit to the LEFT
-        // of the white address field, rather than being pushed to the trailing edge.
-        val addressCard = LinearLayout(this).apply {
+        addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(28f, true)
-            elevation = dp(3).toFloat()
-            setPadding(dp(6), dp(3), dp(9), dp(3))
+            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 22)
+            setPadding(dp(4), dp(2), dp(7), dp(2))
+            minimumHeight = dp(46)
         }
         blockStatus = TextView(this).apply {
-            text = "Đã chặn 0 QC"
-            textSize = 10.5f
+            text = "0"
+            textSize = 10f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(7, 126, 69))
             gravity = Gravity.CENTER
             includeFontPadding = false
             setCompoundDrawablesWithIntrinsicBounds(R.drawable.nqv_adblock_shield, 0, 0, 0)
-            compoundDrawablePadding = dp(4)
-            background = roundedBackground(
-                Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 12
-            )
-            setPadding(dp(5), 0, dp(5), 0)
-            minimumHeight = dp(48)
+            compoundDrawablePadding = dp(2)
+            background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
+            setPadding(dp(3), 0, dp(3), 0)
+            minimumHeight = dp(40)
             isClickable = true
             isFocusable = true
             contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
             setOnClickListener { showBlockedRequests() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(105), dp(48)).apply {
-            marginEnd = dp(7)
-        })
-
-        val separator = View(this).apply {
-            setBackgroundColor(Color.rgb(230, 235, 231))
-        }
-        addressCard.addView(separator, LinearLayout.LayoutParams(dp(1), dp(24)).apply {
-            marginEnd = dp(8)
-        })
-
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(43), dp(42)).apply { marginEnd = dp(5) })
         addressInput = EditText(this).apply {
-            hint = "Tìm kiếm hoặc nhập địa chỉ web"
+            hint = "Tìm kiếm hoặc nhập địa chỉ"
             setHintTextColor(textSecondary)
             setTextColor(Color.rgb(32, 33, 36))
-            textSize = 14.5f
+            textSize = 14f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
@@ -262,94 +243,64 @@ open class MainActivity : android.app.Activity() {
                 } else false
             }
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
-        root.addView(addressCard, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(56)
-        ).apply {
-            topMargin = dp(7)
-            bottomMargin = dp(8)
-        })
-        chromeViews += addressCard
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(42), 1f))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(5) })
 
-        webContainer = FrameLayout(this).apply {
-            // Avoid clipping the full WebView viewport to a rounded outline; this
-            // forces an extra compositor clip on every scroll frame on some GPUs.
-            setBackgroundColor(Color.WHITE)
-            clipToOutline = false
-            elevation = 0f
-        }
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            progressTintList = android.content.res.ColorStateList.valueOf(accent)
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
-            visibility = View.GONE
-        }
-        root.addView(webContainer, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ).apply {
-            bottomMargin = dp(7)
-        })
-
-        // Five always-visible browser controls; all touch targets exceed 48dp.
-        val bottom = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = glassBackground(28f, true)
-            elevation = dp(5).toFloat()
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-        }
-        bottom.addView(navAction(R.drawable.nqv_nav_back, "Quay lại") {
-            activeTab?.webView?.let { if (it.canGoBack()) it.goBack() }
-        })
-        bottom.addView(navAction(R.drawable.nqv_nav_forward, "Tiến tới") {
-            activeTab?.webView?.let { if (it.canGoForward()) it.goForward() }
-        })
-        bottom.addView(navAction(R.drawable.nqv_nav_home, "Trang chủ") {
-            // Trang chủ luôn mở trong tab mới; nội dung và lịch sử tab hiện tại được giữ nguyên.
-            createTab()
-        })
-        tabsButton = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        tabsButton = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(56)
-            contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-            background = glassBackground(22f, false)
-            elevation = dp(1).toFloat()
+            minimumHeight = dp(46)
+            background = glassBackground(16f, false)
+            contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_nav_tabs)
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, LinearLayout.LayoutParams(dp(23), dp(25)))
+            }, FrameLayout.LayoutParams(dp(22), dp(24), Gravity.CENTER))
             tabsStatus = TextView(this@MainActivity).apply {
                 text = "1"
-                textSize = 10f
+                textSize = 9f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.rgb(83, 101, 89))
+                setTextColor(Color.rgb(41, 60, 48))
                 includeFontPadding = false
+                background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 8)
             }
-            addView(tabsStatus, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(19)
-            ))
+            addView(tabsStatus, FrameLayout.LayoutParams(dp(19), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(1)
+            })
             setOnClickListener { showTabsDialog() }
-        }.also {
-            it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
         }
-        bottom.addView(tabsButton)
-        bottom.addView(navAction(R.drawable.nqv_nav_menu, "Menu") {
-            showMoreMenu(bottom)
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply { marginEnd = dp(4) })
+        toolbarRoot.addView(FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(46)
+            contentDescription = "Menu NQV Browser"
+            background = glassBackground(16f, false)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.nqv_nav_menu)
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            setOnClickListener { showMoreMenu(toolbarRoot) }
+        }, LinearLayout.LayoutParams(dp(44), dp(48)))
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP).apply {
+            leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
-        // Keep browser controls above the page, Chrome-style. WebView owns the remaining height.
-        root.addView(bottom, root.indexOfChild(webContainer), LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(58)
-        ))
-        chromeViews += bottom
-
-        // Copyright lives in the top identity row; no bottom footer steals web viewport height.
     }
+
+
+    private fun migratePreferenceDefaults() {
+        // Absence means no explicit choice. Migrate only the implicit OFF default
+        // used by 2.0.1; preserve a saved false set by the user.
+        if (!prefs.contains("background_playback_enabled")) {
+            prefs.edit().putBoolean("background_playback_enabled", true).apply()
+            android.util.Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATION")
+        }
+    }
+
+    private fun backgroundPlaybackEnabled(): Boolean = prefs.getBoolean("background_playback_enabled", true)
 
     private fun createTab(initialUrl: String? = null) {
         val webView = WebView(this)
@@ -435,43 +386,19 @@ open class MainActivity : android.app.Activity() {
             // remains important even when its WebView is no longer visible.
             web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
         }
-        // Use the user touch direction once per completed gesture. Changing the
-        // toolbar changes WebView height and therefore scrollY; a scrollY listener
-        // can mistake that layout shift for a reverse scroll and flap the bars.
-        var gestureStartY = 0f
-        web.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    gestureStartY = event.rawY
-                }
-                android.view.MotionEvent.ACTION_UP -> {
-                    val fingerDeltaY = event.rawY - gestureStartY
-                    val scrollY = web.scrollY
-                    val threshold = dp(28).toFloat()
-                    when {
-                        kotlin.math.abs(fingerDeltaY) <= threshold && !browserChromeVisible -> {
-                            android.util.Log.d("NQV-BrowserChrome", "TOUCH_REVEAL")
-                            setBrowserFullscreen(false)
-                        }
-                        fingerDeltaY < -threshold && browserChromeVisible -> {
-                            android.util.Log.d(
-                                "NQV-BrowserChrome",
-                                "SCROLL_DOWN y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
-                            )
-                            setBrowserFullscreen(true)
-                        }
-                        fingerDeltaY > threshold && !browserChromeVisible -> {
-                            android.util.Log.d(
-                                "NQV-BrowserChrome",
-                                "SCROLL_UP y=" + scrollY + " delta=" + (-fingerDeltaY.toInt())
-                            )
-                            setBrowserFullscreen(false)
-                        }
-                    }
-                }
+
+        // Only translate the overlay toolbar; WebView measured bounds and scroll range
+        // never change while scrolling, preventing the boundary jump.
+        web.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            if (fullscreenCustomView != null || miniPlayer != null) return@setOnScrollChangeListener
+            val delta = scrollY - oldScrollY
+            when {
+                scrollY <= dp(18) -> setBrowserFullscreen(false)
+                delta > dp(7) -> setBrowserFullscreen(true)
+                delta < -dp(7) -> setBrowserFullscreen(false)
             }
-            false
         }
+        val cookieManager = CookieManager.getInstance()
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
@@ -487,7 +414,7 @@ open class MainActivity : android.app.Activity() {
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
             // Notification controls may resume media after the user initially started it.
-            mediaPlaybackRequiresUserGesture = !prefs.getBoolean("background_playback_enabled", false)
+            mediaPlaybackRequiresUserGesture = !backgroundPlaybackEnabled()
             allowFileAccess = false
             allowContentAccess = false
             loadsImagesAutomatically = true
@@ -682,7 +609,7 @@ open class MainActivity : android.app.Activity() {
                     val mediaTitle = Uri.decode(fields.getOrElse(1) { "" })
                     val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
                     uiHandler.post {
-                        if (!privateMode && prefs.getBoolean("background_playback_enabled", false) && tab in tabs) {
+                        if (!privateMode && backgroundPlaybackEnabled() && tab in tabs) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                             }
@@ -1805,27 +1732,22 @@ open class MainActivity : android.app.Activity() {
         return searchBaseUrl() + URLEncoder.encode(value, "UTF-8")
     }
 
+
     private fun updateHeader() {
         if (!::blockStatus.isInitialized) return
         val enabled = prefs.getBoolean("adblock_enabled", true)
         val count = activeTab?.blockedCount ?: 0
-        blockStatus.text = if (enabled) "Đã chặn $count QC" else "Chặn QC: Tắt"
+        blockStatus.text = count.toString()
         blockStatus.setTextColor(if (enabled) Color.rgb(7, 139, 76) else Color.rgb(115, 122, 117))
         blockStatus.contentDescription = if (enabled) {
-            "Đã chặn $count quảng cáo. Chạm để xem nhật ký."
+            "Đã chặn $count quảng cáo. Chạm để xem nhật ký chặn."
         } else {
-            "Chặn quảng cáo đang tắt. Chạm để xem nhật ký."
+            "Chặn quảng cáo đang tắt. Chạm để xem nhật ký chặn."
         }
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-        privateStatus.text = if (privateMode) "Ẩn danh" else "Thường"
-        privateStatus.setTextColor(if (privateMode) accent else Color.rgb(86, 100, 91))
-        privateStatus.background = roundedBackground(
-            Color.WHITE, Color.rgb(220, 229, 223), 18
-        )
-        privateStatus.contentDescription = if (privateMode) "Đang ở chế độ ẩn danh. Chạm để chuyển sang tab thường."
-            else "Đang ở chế độ thường. Chạm để mở cửa sổ ẩn danh."
+        addressCard.visibility = if (activeTab?.let { isInternalStart(it.url) } == true) View.GONE else View.VISIBLE
     }
 
     private fun toggleAdBlock() {
@@ -2522,7 +2444,7 @@ open class MainActivity : android.app.Activity() {
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
-            isChecked = prefs.getBoolean("background_playback_enabled", false)
+            isChecked = backgroundPlaybackEnabled()
             setOnCheckedChangeListener { _, checked ->
                 prefs.edit().putBoolean("background_playback_enabled", checked).apply()
                 // Keep autoplay gesture-gated by default; relax it only while the user
@@ -3281,19 +3203,27 @@ open class MainActivity : android.app.Activity() {
         manager.requestPinShortcut(shortcut, null)
     }
 
+
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
-        if (browserChromeVisible == shouldShowChrome) return
+        if (browserChromeVisible == shouldShowChrome || !::toolbarRoot.isInitialized) return
         browserChromeVisible = shouldShowChrome
         android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
-        // Browser chrome is kept in the Activity layout; no floating controls cover page content.
-        chromeViews.forEach { it.visibility = if (shouldShowChrome) View.VISIBLE else View.GONE }
-        (webContainer.layoutParams as? LinearLayout.LayoutParams)?.let { params ->
-            params.topMargin = 0
-            params.bottomMargin = if (shouldShowChrome) dp(7) else 0
-            webContainer.layoutParams = params
+        toolbarRoot.animate().cancel()
+        toolbarRoot.isClickable = shouldShowChrome
+        toolbarRoot.importantForAccessibility = if (shouldShowChrome) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
-        root.requestLayout()
+        if (shouldShowChrome) {
+            toolbarRoot.visibility = View.VISIBLE
+            toolbarRoot.animate().translationY(0f).alpha(1f).setDuration(170L).start()
+        } else {
+            val distance = -(toolbarRoot.height.coerceAtLeast(dp(58)) + dp(8)).toFloat()
+            toolbarRoot.animate().translationY(distance).alpha(0.06f).setDuration(170L).start()
+        }
+        // No root remeasure, no WebView LayoutParams mutation during a scroll.
     }
 
     private fun showBlockedRequests() {
@@ -3380,7 +3310,7 @@ open class MainActivity : android.app.Activity() {
             override fun run() {
                 if (isFinishing || isDestroyed || activeTab == null) return
 
-                val backgroundEnabled = prefs.getBoolean("background_playback_enabled", false)
+                val backgroundEnabled = backgroundPlaybackEnabled()
                 if (privateMode || !backgroundEnabled) {
                     if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
@@ -3417,7 +3347,7 @@ open class MainActivity : android.app.Activity() {
                         if (isFinishing || isDestroyed) return@evaluateJavascript
                         android.util.Log.d(
                             "NQV-MediaPlayback",
-                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${prefs.getBoolean("background_playback_enabled", false)}"
+                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
                         )
                         if (result == "true") {
                             val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
@@ -3481,7 +3411,7 @@ open class MainActivity : android.app.Activity() {
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
         // Promote an already-detected playback owner before the Activity leaves foreground.
         mediaPlaybackTab?.let { owner ->
-            if (prefs.getBoolean("background_playback_enabled", false) && !privateMode) {
+            if (backgroundPlaybackEnabled() && !privateMode) {
                 MediaPlaybackService.setActiveWebView(owner.webView)
                 if (!mediaServiceActive) {
                     mediaServiceActive = MediaPlaybackService.start(this, owner.title, owner.url)
@@ -3512,7 +3442,7 @@ open class MainActivity : android.app.Activity() {
                 .setNegativeButton("Ở lại", null)
                 .setPositiveButton("Đóng phiên") { _, _ -> finish() })
         } else if (!privateMode && mediaServiceActive && mediaPlaybackTab != null &&
-            prefs.getBoolean("background_playback_enabled", false)) {
+            backgroundPlaybackEnabled()) {
             moveTaskToBack(true)
             showToast("NQV Browser tiếp tục phát nền. Dùng thông báo để điều khiển phát/tạm dừng.")
         } else {
@@ -3523,7 +3453,7 @@ open class MainActivity : android.app.Activity() {
     override fun onDestroy() {
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
         val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
-            prefs.getBoolean("background_playback_enabled", false)) mediaPlaybackTab?.webView else null
+            backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
         if (retainedPlaybackWebView == null) {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
             else MediaPlaybackService.setActiveWebView(null)
