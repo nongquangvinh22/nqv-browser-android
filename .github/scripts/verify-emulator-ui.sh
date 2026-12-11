@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p screenshots
-FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture"
+FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture&input_probe=a/b:c=d"
 COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
 DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
 
