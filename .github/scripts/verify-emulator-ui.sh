@@ -124,6 +124,7 @@ out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
+video_guide_seen = False
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -531,9 +532,263 @@ def assert_expanded_video_host(evidence_prefix):
     return layout_log
 
 
+VIDEO_TOOL_GUIDE_TITLE = "Thanh công cụ video NQV"
+VIDEO_TOOL_GUIDE_BUTTON = "TÔI ĐÃ HIỂU"
+VIDEO_TOOL_GUIDE_CONTENT = (
+    "Tải video",
+    "Nghe nền audio",
+    "Ghim video",
+    "Chế độ phim ảnh",
+)
+
+
+def video_toolbar_guide_dialog_present(root):
+    return any(
+        node.attrib.get("resource-id", "") == "android:id/alertTitle"
+        and node.attrib.get("text", "").strip().casefold() == VIDEO_TOOL_GUIDE_TITLE.casefold()
+        for node in root.iter("node")
+    )
+
+
+def video_toolbar_guide_button_point(root):
+    """Return bounds only for the visible, enabled AlertDialog positive button."""
+    size_text = adb("shell", "wm", "size")
+    screen = parse_wm_size(size_text)
+    if screen is None:
+        raise RuntimeError("Cannot read display size while resolving the video guide button: " + size_text)
+    screen_width, screen_height = screen
+    candidates = []
+    for node in root.iter("node"):
+        if (
+            node.attrib.get("resource-id", "") != "android:id/button1"
+            or node.attrib.get("class", "") != "android.widget.Button"
+            or node.attrib.get("text", "").strip().casefold() != VIDEO_TOOL_GUIDE_BUTTON.casefold()
+            or node.attrib.get("clickable", "false").lower() != "true"
+            or node.attrib.get("enabled", "false").lower() != "true"
+            or node.attrib.get("visible-to-user", "true").lower() == "false"
+        ):
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        # Dialog buttons sit above the gesture/navigation strip; allow the
+        # native AlertDialog's real bottom inset rather than generic WebView limits.
+        if (
+            left < 0 or top < 72 or right > screen_width or bottom > screen_height - 24
+            or right <= left or bottom <= top
+        ):
+            continue
+        candidates.append((left, top, right, bottom))
+    if len(candidates) != 1:
+        return None, (
+            f"expected exactly one visible clickable android:id/button1 node; found={len(candidates)}; "
+            f"screen={(screen_width, screen_height)}"
+        )
+    left, top, right, bottom = candidates[0]
+    return ((left + right) // 2, (top + bottom) // 2), {
+        "bounds": (left, top, right, bottom),
+        "screen": (screen_width, screen_height),
+        "resource_id": "android:id/button1",
+        "label": VIDEO_TOOL_GUIDE_BUTTON,
+    }
+
+
+def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=False, origin="native-ui"):
+    """
+    Observe and dismiss the real first-run Android AlertDialog.
+
+    This is intentionally separate from app code: it does not suppress the
+    tutorial or change its preference. It records the first display, clicks
+    the dialog's own positive button from a fresh accessibility snapshot, then
+    proves the window closed and the first-run preference was persisted.
+    """
+    global video_guide_seen
+    deadline = time.monotonic() + max(0.0, timeout)
+    last_root = root
+    last_text = ""
+    while True:
+        if last_root is None:
+            last_root = ui_tree()
+        if video_toolbar_guide_dialog_present(last_root):
+            last_text = ui_text(last_root)
+            if video_guide_seen:
+                capture("23-video-tools-guide-unexpected-repeat.png")
+                (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
+                    f"Guide reappeared after it had already been acknowledged. Origin={origin}\n" +
+                    last_text + "\n\nAccessibility XML:\n" +
+                    ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The one-time video toolbar guide reappeared after the first-run acknowledgement. " +
+                    last_text[-1800:]
+                )
+
+            missing = [
+                label for label in VIDEO_TOOL_GUIDE_CONTENT + (VIDEO_TOOL_GUIDE_BUTTON,)
+                if label.casefold() not in last_text.casefold()
+            ]
+            button_point, button_evidence = video_toolbar_guide_button_point(last_root)
+            if missing or button_point is None:
+                capture("23-video-tools-guide-incomplete.png")
+                (out / "23-video-tools-guide-incomplete.txt").write_text(
+                    f"Origin={origin}\nMissing content={missing!r}\nButton={button_evidence!r}\n" +
+                    last_text + "\n\nAccessibility XML:\n" +
+                    ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "First-run video guide is missing explanatory text or its real enabled positive button. " +
+                    f"missing={missing!r}; button={button_evidence!r}; UI={last_text[-1800:]}"
+                )
+
+            # Keep the initial dialog visible as a separate acceptance artifact.
+            capture("23-video-tools-first-run-guide.png")
+            (out / "23-video-tools-first-run-guide.txt").write_text(
+                f"First-run AlertDialog observed. Origin={origin}\n" +
+                f"Positive button evidence={button_evidence!r}\n" + last_text,
+                encoding="utf-8"
+            )
+            (out / "23-video-tools-first-run-guide.xml").write_text(
+                ET.tostring(last_root, encoding="unicode"),
+                encoding="utf-8"
+            )
+
+            # Re-resolve the exact AlertDialog button from a new hierarchy directly
+            # before tapping; never use the older bounds captured above.
+            fresh_root = ui_tree()
+            if not video_toolbar_guide_dialog_present(fresh_root):
+                capture("23-video-tools-guide-disappeared-before-ack.png")
+                raise AssertionError(
+                    "The first-run video guide disappeared before the acceptance runner could acknowledge it."
+                )
+            fresh_point, fresh_evidence = video_toolbar_guide_button_point(fresh_root)
+            if fresh_point is None:
+                capture("23-video-tools-guide-button-inaccessible.png")
+                raise AssertionError(
+                    "The first-run guide is present but its positive button cannot be resolved from fresh bounds: " +
+                    repr(fresh_evidence)
+                )
+            print(
+                "[acceptance][video-guide] first-run dialog observed; acknowledging actual "
+                f"android:id/button1 at {fresh_point}, evidence={fresh_evidence!r}",
+                flush=True
+            )
+            adb("shell", "input", "tap", str(fresh_point[0]), str(fresh_point[1]))
+
+            closed_root = None
+            closed = False
+            for _ in range(8):
+                closed_root = ui_tree()
+                if not video_toolbar_guide_dialog_present(closed_root):
+                    closed = True
+                    break
+                time.sleep(0.25)
+            if not closed:
+                capture("23-video-tools-guide-dismiss-failed.png")
+                (out / "23-video-tools-guide-dismiss-failed.txt").write_text(
+                    ui_text(closed_root) + "\n\nAccessibility XML:\n" +
+                    ET.tostring(closed_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The native video toolbar guide remained open after tapping its positive button. " +
+                    ui_text(closed_root)[-1800:]
+                )
+
+            prefs_dump = adb(
+                "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                "cat", "shared_prefs/nqv_browser.xml", check=False
+            )
+            if not re.search(
+                r'<boolean\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"',
+                prefs_dump
+            ):
+                (out / "23-video-tools-guide-preference-failed.txt").write_text(
+                    "The app did not persist video_toolbar_guide_shown=true after displaying the real guide.\n" +
+                    prefs_dump,
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The first-run video guide closed, but its one-time preference was not persisted as true: " +
+                    prefs_dump[-1200:]
+                )
+
+            video_guide_seen = True
+            capture("23-video-tools-guide-dismissed.png")
+            (out / "23-video-tools-guide-dismissed.txt").write_text(
+                "PASS: the first-run guide was visibly presented and acknowledged through its native " +
+                "android:id/button1. The dialog window is absent from a fresh accessibility hierarchy.\n" +
+                f"Button={fresh_evidence!r}\nPreference:\n{prefs_dump}\n" +
+                "Remaining UI:\n" + ui_text(closed_root),
+                encoding="utf-8"
+            )
+            print("[acceptance][video-guide] first-run dialog dismissed and preference persisted", flush=True)
+            return True
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+        last_root = None
+
+    if required:
+        capture("23-video-tools-guide-missing.png")
+        (out / "23-video-tools-guide-missing.txt").write_text(
+            f"Expected first-run guide was not observed. Origin={origin}\n" +
+            ui_text(last_root) + "\n\nAccessibility XML:\n" +
+            ET.tostring(last_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "First-run video toolbar guide did not appear within the expected player transition. " +
+            ui_text(last_root)[-1800:]
+        )
+    return False
+
+
+def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-video-visit"):
+    """Prove the one-time guide stays dismissed on a later real fixture navigation."""
+    if not video_guide_seen:
+        raise AssertionError("Cannot test guide non-repetition before the first-run guide was acknowledged.")
+    deadline = time.monotonic() + timeout
+    observations = []
+    while True:
+        root = ui_tree()
+        visible = ui_text(root)
+        observations.append(visible)
+        if video_toolbar_guide_dialog_present(root):
+            capture("23-video-tools-guide-unexpected-repeat.png")
+            (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
+                f"Guide reappeared on {origin}.\n" + visible +
+                "\n\nAccessibility XML:\n" + ET.tostring(root, encoding="unicode"),
+                encoding="utf-8"
+            )
+            raise AssertionError(
+                "The video toolbar guide appeared again on a subsequent fixture visit. " +
+                visible[-1600:]
+            )
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.35)
+    capture("23-video-tools-guide-not-repeated.png")
+    (out / "23-video-tools-guide-not-repeated.txt").write_text(
+        f"PASS: no native AlertDialog titled {VIDEO_TOOL_GUIDE_TITLE!r} appeared during {timeout:.1f}s " +
+        f"of fresh UI snapshots on {origin}.\nObservations={len(observations)}\nLast UI:\n" +
+        observations[-1],
+        encoding="utf-8"
+    )
+    return observations[-1]
+
+
 def locate(needle, attempts=8):
     for _ in range(attempts):
         root = ui_tree()
+        if dismiss_video_toolbar_guide_if_present(
+            root=root, timeout=0.0, origin="generic-control-lookup:" + needle
+        ):
+            time.sleep(0.15)
+            continue
         candidates = []
         for node in root.iter("node"):
             parts = [
@@ -567,6 +822,11 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     root = None
     for _ in range(attempts):
         root = ui_tree()
+        if dismiss_video_toolbar_guide_if_present(
+            root=root, timeout=0.0, origin="native-toolbar:" + needle
+        ):
+            time.sleep(0.15)
+            continue
         point = visible_accessibility_center(root, needle)
         if point is not None:
             return point
@@ -1987,22 +2247,16 @@ require_text("Menu")
 
 
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
-video_guide_seen = False
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 
-# The fixture can expose its video below the initial fold. If the first-run
-# guide appears now, record/dismiss it; otherwise the later video test will do so.
-first_video_guide = ui_text()
-if "Thanh công cụ video NQV" in first_video_guide:
-    for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
-        if label.casefold() not in first_video_guide.casefold():
-            capture("23-video-tools-guide-incomplete.png")
-            raise AssertionError("First-run guide does not explain " + label + ": " + first_video_guide[-2500:])
-    capture("23-video-tools-first-run-guide.png")
-    tap("Tôi đã hiểu")
-    video_guide_seen = True
+# The first-run guide may appear asynchronously after WebView commits the fixture.
+# Observe it for a short window here; ensure_native_toolbar_visible() and locate()
+# also run the same modal-aware handler if it appears a little later.
+dismiss_video_toolbar_guide_if_present(
+    timeout=1.0, required=False, origin="first-fixture-navigation"
+)
 
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 page_toolbar_text = ui_text()
@@ -3369,28 +3623,29 @@ capture("21-scroll-smoothness-after.png")
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
+guide_was_seen_before_video_visit = video_guide_seen
 enter_url(FIXTURE_URL)
 
 if not video_guide_seen:
-    video_guide_text = ""
-    for _ in range(20):
-        video_guide_text = ui_text()
-        if "Thanh công cụ video NQV" in video_guide_text:
-            break
-        time.sleep(0.35)
-    if "Thanh công cụ video NQV" not in video_guide_text:
-        capture("23-video-tools-guide-missing.png")
-        raise AssertionError("First-run video toolbar guide did not appear on the visible HTML5 video: " + video_guide_text[-2500:])
-    for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
-        if label.casefold() not in video_guide_text.casefold():
-            capture("23-video-tools-guide-incomplete.png")
-            raise AssertionError("Video toolbar guide did not explain: " + label + "; UI=" + video_guide_text[-2500:])
-    capture("23-video-tools-first-run-guide.png")
-    tap("Tôi đã hiểu")
-    video_guide_seen = True
+    dismiss_video_toolbar_guide_if_present(
+        timeout=10.0, required=True, origin="dedicated-html5-video-first-run-test"
+    )
+else:
+    assert_video_toolbar_guide_not_repeated(
+        timeout=4.0, origin="subsequent-html5-video-fixture-navigation"
+    )
 
 if not video_guide_seen:
-    raise AssertionError("The one-time video toolbar guide was never shown by the app")
+    raise AssertionError("The one-time video toolbar guide was never shown and acknowledged by the app")
+
+# If the dedicated player test was the first place where the guide appeared,
+# revisit the fixture after acknowledgement and prove the persisted preference
+# prevents a second display. Otherwise the navigation above already proved it.
+if not guide_was_seen_before_video_visit:
+    enter_url(FIXTURE_URL)
+    assert_video_toolbar_guide_not_repeated(
+        timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
+    )
 
 video_toolbar_text = ""
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
