@@ -1044,7 +1044,8 @@ if "adblock-rust" not in settings_text.lower():
     raise AssertionError("Settings do not identify Brave adblock-rust")
 if "GPL-3.0" not in settings_text or "MPL-2.0" not in settings_text:
     raise AssertionError("Settings do not show both Rust wrapper/resource licences")
-tap("Phát nền")
+# Do not tap the switch before reading it: tapping a Switch toggles its
+# state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
 settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
@@ -1059,10 +1060,25 @@ def background_switch_checked():
         if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
     ]
     return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
+media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
+if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
+    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    raise AssertionError(
+        "Fresh install migration did not explicitly persist background playback ON: " +
+        media_default_log[-3000:]
+    )
 if not background_switch_checked():
-    raise AssertionError("Fresh install did not default background playback to ON")
+    capture("04-background-default-switch-off.png")
+    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    raise AssertionError(
+        "Fresh install preference migration logged ON but Settings switch is not checked. UI=" +
+        ui_text()[-2500:]
+    )
+capture("04-background-default-switch-on.png")
+(out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
 (out / "04-background-default-preference.txt").write_text(
-    "PASS: fresh install defaults background playback to ON.\n", encoding="utf-8"
+    "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
+    encoding="utf-8"
 )
 tap("Phát nền")
 if background_switch_checked():
