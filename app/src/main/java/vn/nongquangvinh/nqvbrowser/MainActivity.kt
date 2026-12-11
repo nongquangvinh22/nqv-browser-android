@@ -356,7 +356,7 @@ open class MainActivity : android.app.Activity() {
             android.util.Log.i(
                 "NQV-AcceptanceInput",
                 "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$focused|" +
-                    "length=\${actualValue.length}|valueB64=$encoded|reason=$reason"
+                    "length=${actualValue.length}|valueB64=$encoded|reason=$reason"
             )
         }
         when (target) {
@@ -373,7 +373,10 @@ open class MainActivity : android.app.Activity() {
                     if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
             }
             "home" -> {
-                if (!isInternalStart(tab.url) || tab.webView.url?.contains("start.nqv.local") != true) {
+                val homeWebUrl = tab.webView.url.orEmpty()
+                val isHomeTab = isInternalStart(tab.url) || isInternalStart(homeWebUrl) ||
+                    (!tab.startPageHtml.isNullOrBlank() && homeWebUrl.contains("start.nqv.local"))
+                if (!isHomeTab) {
                     report(false, false, "", "active-tab-is-not-home")
                     return
                 }
