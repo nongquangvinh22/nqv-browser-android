@@ -420,6 +420,39 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+
+        // Scrolling down hides the chrome, but a simple tap on page content must
+        // bring it back. Observe only a short, stationary tap; never consume the
+        // MotionEvent so links, media controls, form fields and page scripts still
+        // receive their original click. A drag/swipe remains the WebView's gesture.
+        var chromeTouchDownX = 0f
+        var chromeTouchDownY = 0f
+        web.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    chromeTouchDownX = event.rawX
+                    chromeTouchDownY = event.rawY
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = kotlin.math.abs(event.rawX - chromeTouchDownX)
+                    val dy = kotlin.math.abs(event.rawY - chromeTouchDownY)
+                    if (browserChromeVisible.not() &&
+                        fullscreenCustomView == null &&
+                        miniPlayer == null &&
+                        dx <= dp(10) &&
+                        dy <= dp(10)
+                    ) {
+                        android.util.Log.d(
+                            "NQV-BrowserChrome",
+                            "TOUCH_REVEAL x=${event.rawX.toInt()} y=${event.rawY.toInt()}"
+                        )
+                        setBrowserFullscreen(false)
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> Unit
+            }
+            false
+        }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
