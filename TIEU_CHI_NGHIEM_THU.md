@@ -199,3 +199,14 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 | ID | Tiêu chí bắt buộc | Bằng chứng emulator |
 |---|---|---|
 | 52 | Mọi thao tác native toolbar phải lấy accessibility bounds mới trước khi bấm. Nếu node vắng và log xác nhận CHROME_HIDDEN, runner dùng một điểm không tương tác nằm trong WebView, chờ TOUCH_UP_OBSERVED → TOUCH_REVEAL → CHROME_SHOWN rồi chờ đúng node xuất hiện; nếu log không xác nhận hidden, phải lưu UI/XML và fail. Không dùng tap tọa độ cố định. Các hành động như Trang chủ phải mở Menu trước. | `02-tab-grid.png`, `32-home-preserves-tab-grid.png`, `10-ad-probe-toolbar-baseline.txt`, `15-fullscreen-touch-log.txt`, `26-browser-chrome-hidden.png`, `27-browser-chrome-restored-by-page-tap.png`. |
+
+
+## Bổ sung nghiệm thu khắc phục 2.0.2 — điều hướng và phục hồi media
+
+| ID | Tiêu chí nghiệm thu | Bằng chứng bắt buộc | Trạng thái |
+|---|---|---|---|
+| 52 | Menu là thao tác idempotent: nếu sheet đang mở thì dùng lại; nếu đóng thì chỉ mở sau khi xác nhận toolbar hiện diện. Mỗi mục được tìm trong cây accessibility mới, hỗ trợ cuộn lên/xuống và xác nhận menu đóng/screen đích sau thao tác. Nếu đã ở trang chủ/tab đích thì không tạo thao tác điều hướng trùng. Không bỏ bất kỳ ca tab, lịch sử, ẩn danh, cài đặt hoặc YouTube nào. | `24-menu-idempotency.txt`, `32-home-tab-retention.txt`, `acceptance-evidence-index.txt`, log `[acceptance][state]` / `[acceptance][menu-tap]` | Chưa nghiệm thu |
+| 53 | Dịch trang thực tế: tải fixture tiếng Anh, kiểm tra `TRANSLATION_APPLIED source=en`, xác nhận câu tiếng Anh đổi thành tiếng Việt; công tắc Cài đặt phản ánh ON; tắt dịch phải khôi phục nguyên văn tiếng Anh. | `67-translation-source-english.png`, `67-translation-page-vietnamese.png`, `67-translation-settings-enabled.png`, `67-translation-original-restored.png`, `67-translation-page-result.txt` | Chưa nghiệm thu |
+| 54 | Phục hồi FGS: trong khi HTML audio và Activity vẫn còn, chủ động dừng riêng `MediaPlaybackService`; media monitor phải phát hiện service không còn foreground, khởi động lại service và tái xuất notification có Pause/Stop trước khi chuyển HOME/khóa màn hình. Không dùng `force-stop` để giả lập service-only stop. | `04-background-service-recovered.png`, `04-background-service-recovery.txt`, `05-background-notification.png`, `05-screen-off-media-service.txt` | Chưa nghiệm thu |
+
+**Phân biệt giới hạn thiết bị:** ca service-only stop kiểm tra nhánh phục hồi trong cùng tiến trình Activity/WebView trên emulator. Nó không mô phỏng việc OriginOS cưỡng chế kill cả tiến trình hoặc chứng minh âm thanh thực còn phát trên Vivo. Phải thử trực tiếp trên Vivo X200 Pro/OriginOS trước khi tuyên bố đã nghiệm thu thiết bị thật.

@@ -675,10 +675,6 @@ def destination_is_active(label, root=None):
         return "mở danh sách tải xuống" in folded or "nqv-browser-download-test" in folded
     if key == "cửa hàng tiện ích":
         return "cửa hàng tiện ích nqv" in folded
-    if key == "mở cửa sổ ẩn danh":
-        return "ẩn danh" in folded and "thường" not in folded
-    if key == "đóng phiên ẩn danh":
-        return "thường" in folded and "ẩn danh" not in folded
     if key == "mở trình quản lý tab":
         return "tab đã mở" in folded and "tìm tab theo tên hoặc địa chỉ" in folded
     return False
@@ -1902,6 +1898,54 @@ if "MediaPlaybackService" not in services:
         media_log[-4000:] + "\n" + services[-3000:]
     )
 capture("04-background-foreground.png")
+
+# Stop only the media foreground service while the HTML audio element and
+# Activity remain alive. The active WebView must detect the stale service flag
+# and recreate the mediaPlayback FGS before the app enters HOME.
+service_stop_output = adb(
+    "shell", "am", "stopservice", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService", check=False
+)
+time.sleep(0.6)
+recovery_log = ""
+recovery_services = ""
+recovered = False
+for _ in range(16):
+    recovery_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
+    recovery_log = "\\n".join(
+        line for line in recovery_log.splitlines() if "NQV-MediaPlayback" in line
+    )
+    recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
+    if (
+        "FGS_RECOVERY_REQUIRED" in recovery_log
+        and "MEDIA_OWNER_VERIFIED" in recovery_log
+        and "foreground=true" in recovery_log
+        and "MediaPlaybackService" in recovery_services
+    ):
+        recovered = True
+        break
+    time.sleep(1)
+(out / "04-background-service-recovery.txt").write_text(
+    "Service stop command:\\n" + service_stop_output +
+    "\\n\\nRecovery service dump:\\n" + recovery_services +
+    "\\n\\nNQV media recovery log:\\n" + recovery_log,
+    encoding="utf-8"
+)
+if not recovered:
+    capture("04-background-service-recovery-failed.png")
+    raise AssertionError(
+        "The still-playing WebView did not recover MediaPlaybackService after a service-only stop. "
+        "Expected FGS_RECOVERY_REQUIRED, MEDIA_OWNER_VERIFIED foreground=true, and a live service. "
+        "Stop output=" + service_stop_output[-1600:] +
+        "\\nServices=" + recovery_services[-3000:] +
+        "\\nLogs=" + recovery_log[-5000:]
+    )
+capture("04-background-service-recovered.png")
+notification_after_recovery = adb("shell", "dumpsys", "notification", "--noredact", check=False)
+if "Acceptance Fixture" not in notification_after_recovery and "Đang phát nền" not in notification_after_recovery:
+    raise AssertionError("Recovered media FGS did not republish its playback notification")
+if "Tạm dừng" not in notification_after_recovery or "Dừng" not in notification_after_recovery:
+    raise AssertionError("Recovered media notification is missing Pause/Stop controls")
 adb("shell", "input", "keyevent", "3")
 time.sleep(4)
 capture("40-background-home.png")
@@ -3501,6 +3545,17 @@ if len(quick_action_nodes) != 5 or quick_action_labels != required_quick_actions
         "; UI=" + menu_open_text[-2500:]
     )
 capture("24-full-menu.png")
+# Idempotency check: calling the state gate twice while the sheet is open
+# must reuse the current dialog, never tap the toolbar toggle and close it.
+if not menu_is_open(ui_tree()):
+    raise AssertionError("Menu sheet disappeared before the idempotency check")
+ensure_menu_open()
+if not menu_is_open(ui_tree()):
+    raise AssertionError("ensure_menu_open() toggled an already-open menu closed")
+(out / "24-menu-idempotency.txt").write_text(
+    "PASS: ensure_menu_open() recognized an already-open sheet and did not tap the toolbar toggle.\n",
+    encoding="utf-8"
+)
 (out / "55-glass-menu.png").write_bytes((out / "24-full-menu.png").read_bytes())
 
 # The menu is a real ScrollView, so UIAutomator only reports visible rows at
@@ -3748,6 +3803,82 @@ capture("27-browser-chrome-restored.png")
 # This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
+# Verify a real English page is translated by the on-device ML Kit engine,
+# the preference is reflected in Settings, and the original DOM text is restored.
+translation_url = "https://nqv-fixture.test/translation-test.html"
+enter_url(translation_url)
+translation_source = "Good morning. Welcome to the NQV Browser translation test page."
+translation_before = ui_text()
+if translation_source not in translation_before:
+    capture("67-translation-source-missing.png")
+    raise AssertionError("English translation fixture did not load its source sentence: " + translation_before[-2500:])
+capture("67-translation-source-english.png")
+adb("logcat", "-c")
+tap("Menu")
+tap("Dịch trang sang tiếng Việt")
+translation_log = ""
+for _ in range(120):
+    translation_log = adb("shell", "logcat", "-d", "-s", "NQV-Translate:I", check=False)
+    if "TRANSLATION_APPLIED source=en nodes=" in translation_log:
+        break
+    if "TRANSLATION_FAILED source=en" in translation_log or "Không thể dịch" in ui_text():
+        capture("67-translation-failed.png")
+        raise AssertionError("ML Kit page translation failed: " + translation_log[-4000:] + "\\n" + ui_text()[-1800:])
+    time.sleep(1)
+else:
+    capture("67-translation-timeout.png")
+    raise AssertionError("ML Kit did not finish translating the English fixture within 120 seconds: " + translation_log[-4000:])
+translation_after = ui_text()
+if translation_source in translation_after or "chào buổi sáng" not in translation_after.casefold():
+    capture("67-translation-result-invalid.png")
+    raise AssertionError(
+        "The page did not visibly change from English to Vietnamese. UI=" +
+        translation_after[-3000:] + "\\nTranslation log=" + translation_log[-3000:]
+    )
+(out / "67-translation-page-result.txt").write_text(
+    "PASS: on-device ML Kit identified source=en and applied Vietnamese text nodes.\\n" +
+    translation_log + "\\n\\nBefore:\\n" + translation_before +
+    "\\n\\nAfter:\\n" + translation_after,
+    encoding="utf-8"
+)
+capture("67-translation-page-vietnamese.png")
+
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+translation_settings_root = ui_tree()
+translation_settings_nodes = [
+    node for node in translation_settings_root.iter("node")
+    if "dịch trang sang tiếng việt" in (
+        node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    ).casefold()
+]
+if not any(node.attrib.get("checked", "").lower() == "true" for node in translation_settings_nodes):
+    capture("67-translation-settings-not-enabled.png")
+    raise AssertionError(
+        "The Settings translation switch did not reflect the enabled preference: " +
+        ui_text(translation_settings_root)[-2500:]
+    )
+capture("67-translation-settings-enabled.png")
+tap("Xong")
+tap("Menu")
+tap("Tắt dịch trang")
+translation_restored = ""
+for _ in range(10):
+    translation_restored = ui_text()
+    if translation_source in translation_restored:
+        break
+    time.sleep(0.5)
+if translation_source not in translation_restored:
+    capture("67-translation-restore-failed.png")
+    raise AssertionError("Turning translation off did not restore the original English text: " + translation_restored[-3000:])
+capture("67-translation-original-restored.png")
+(out / "67-translation-restore.txt").write_text(
+    "PASS: turning page translation off restored the original English DOM text.\\n" +
+    translation_restored,
+    encoding="utf-8"
+)
+
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
 scroll_until_visible("Giới thiệu", exact_only=True)
@@ -3808,6 +3939,9 @@ capture("07-about-version.png")
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
 31 Toolbar navigation: live accessibility bounds and shared ensure_native_toolbar_visible gate; no fixed-coordinate fallbacks.
+32 Translation: 67-translation-source-english.png, 67-translation-page-vietnamese.png, 67-translation-settings-enabled.png, 67-translation-original-restored.png, 67-translation-page-result.txt
+33 Media service recovery: 04-background-service-recovered.png, 04-background-service-recovery.txt (service-only stop while the page audio and Activity remain active)
+34 Navigation idempotency: 24-menu-idempotency.txt, menu-state-transition-failed.txt when applicable
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,
