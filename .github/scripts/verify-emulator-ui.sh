@@ -5310,13 +5310,24 @@ tap("Dịch trang sang tiếng Việt")
 translation_log = ""
 translation_failure_ui = ""
 translation_failure = False
+translation_failure_markers = (
+    "TRANSLATION_REQUEST_REJECTED",
+    "TRANSLATION_EXTRACT_EMPTY",
+    "TRANSLATION_STAGE_FAILED",
+    "TRANSLATION_STAGE_TIMEOUT",
+    "TRANSLATION_FAILED",
+    "TRANSLATION_DOM_APPLY_FAILED",
+)
 translation_deadline = time.monotonic() + 120.0
 next_translation_ui_probe = 0.0
 while time.monotonic() < translation_deadline:
-    translation_log = bounded_logcat_snapshot(["NQV-Translate:I"], timeout=3.0)
+    # Include DEBUG/INFO/WARN/ERROR: the page extractor and staged ML Kit
+    # diagnostics intentionally emit at different Android log priorities.
+    translation_log = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=3.0)
     if "TRANSLATION_APPLIED source=en nodes=" in translation_log:
         break
-    if "TRANSLATION_FAILED source=en" in translation_log:
+    failed_stage = next((marker for marker in translation_failure_markers if marker in translation_log), None)
+    if failed_stage is not None:
         translation_failure = True
         break
     if time.monotonic() >= next_translation_ui_probe:
@@ -5325,15 +5336,22 @@ while time.monotonic() < translation_deadline:
         except Exception as error:
             translation_failure_ui = "Bounded translation UI probe unavailable: " + repr(error)
         next_translation_ui_probe = time.monotonic() + 4.0
-        if "Không thể dịch" in translation_failure_ui:
+        if any(message in translation_failure_ui for message in ("Không thể dịch", "Lỗi ở bước", "Quá thời gian ở bước")):
             translation_failure = True
             break
     time.sleep(min(0.75, max(0.0, translation_deadline - time.monotonic())))
 if translation_failure:
     capture("67-translation-failed.png")
+    (out / "67-translation-diagnostics.txt").write_text(
+        "Translation pipeline stopped before TRANSLATION_APPLIED.\\n" +
+        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        encoding="utf-8"
+    )
     raise AssertionError(
-        "ML Kit page translation failed within its bounded 120s deadline: " +
-        translation_log[-4000:] + "\\n" + translation_failure_ui[-1800:]
+        "Page translation pipeline failed before DOM apply. "
+        "The last emitted stage marker identifies whether WebView extraction, language ID, "
+        "model download, translation or DOM apply failed: " +
+        translation_log[-6000:] + "\\n" + translation_failure_ui[-1800:]
     )
 if "TRANSLATION_APPLIED source=en nodes=" not in translation_log:
     capture("67-translation-timeout.png")
@@ -5343,8 +5361,9 @@ if "TRANSLATION_APPLIED source=en nodes=" not in translation_log:
         encoding="utf-8"
     )
     raise AssertionError(
-        "ML Kit did not finish translating the English fixture within 120s: " +
-        translation_log[-4000:] + "\\n" + translation_failure_ui[-1800:]
+        "ML Kit did not finish translating the English fixture within the unchanged 120s acceptance deadline. "
+        "Last stage diagnostics: " + translation_log[-6000:] +
+        "\\n" + translation_failure_ui[-1800:]
     )
 translation_after = ui_text()
 if translation_source in translation_after or "chào buổi sáng" not in translation_after.casefold():
