@@ -111,6 +111,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 python3 - <<'PY'
 import hashlib
 import json
+import base64
 import csv
 import os
 import re
@@ -2022,6 +2023,105 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
     return x, y, bounds, final_log
 
 
+
+def set_focused_browser_input_exact(url, target, selected_state, private_mode=False):
+    """
+    Write the exact URL into the already tapped/focused real browser input.
+    The Debug-only Activity bridge reads the value back from the DOM/EditText;
+    no keyboard text synthesis, chunk timing or accessibility truncation is trusted.
+    """
+    if target not in ("home", "omnibox"):
+        raise ValueError("Unsupported browser input target: " + repr(target))
+    request_id = str(time.monotonic_ns())
+    expected_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+    component = (
+        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+        if private_mode
+        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    )
+    print(
+        f"[acceptance][url-input] exact bridge target={target} chars={len(url)} "
+        f"state={selected_state} private={private_mode}",
+        flush=True
+    )
+    broadcast_output = adb(
+        "shell", "am", "broadcast", "-n", component,
+        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT",
+        "--es", "requestId", request_id,
+        "--es", "target", target,
+        "--es", "valueB64", expected_b64,
+        timeout=12
+    )
+    deadline = time.monotonic() + 12.0
+    input_log = ""
+    input_match = None
+    while time.monotonic() < deadline:
+        input_log = bounded_logcat_snapshot(["NQV-AcceptanceInput:I"], timeout=3.0)
+        candidates = [
+            line for line in input_log.splitlines()
+            if f"INPUT_SET|id={request_id}|target={target}|" in line
+        ]
+        if candidates:
+            input_match = candidates[-1]
+            break
+        time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+
+    pattern = re.compile(
+        r"INPUT_SET\\|id=" + re.escape(request_id) +
+        r"\\|target=" + re.escape(target) +
+        r"\\|success=(true|false)\\|focused=(true|false)\\|length=(\\d+)\\|" +
+        r"valueB64=([A-Za-z0-9+/=]*)\\|reason=([^|\\r\\n]+)"
+    )
+    match = pattern.search(input_match or "")
+    actual_value = ""
+    actual_b64 = ""
+    focused = False
+    success = False
+    reason = "no-input-readback-before-12s-deadline"
+    if match:
+        success = match.group(1) == "true"
+        focused = match.group(2) == "true"
+        actual_length = int(match.group(3))
+        actual_b64 = match.group(4)
+        reason = match.group(5)
+        try:
+            actual_value = base64.b64decode(actual_b64, validate=True).decode("utf-8")
+        except Exception as error:
+            reason += "; invalid-readback-base64=" + repr(error)
+            success = False
+        success = (
+            success and focused and actual_length == len(url) and
+            actual_b64 == expected_b64 and actual_value == url
+        )
+
+    evidence = (
+        "Debug-only browser input bridge exact read-back\\n"
+        f"target={target}\\nstate={selected_state}\\nrequest_id={request_id}\\n"
+        f"expected_length={len(url)}\\nactual_length={len(actual_value)}\\n"
+        f"focused={focused}\\nsuccess={success}\\nreason={reason}\\n"
+        f"expected_base64={expected_b64}\\nactual_base64={actual_b64}\\n"
+        f"broadcast={broadcast_output}\\nmatching_readback={input_match or '<none>'}\\n"
+        f"captured_input_log={input_log}\\n"
+    )
+    (out / "01-url-input-exact-readback.txt").write_text(evidence, encoding="utf-8")
+    if not success:
+        try:
+            visible, xml = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            visible, xml = "UI snapshot unavailable: " + repr(error), ""
+        (out / "01-url-input-exact-readback-failed.txt").write_text(
+            evidence + "\\nVISIBLE UI:\\n" + visible + "\\nACCESSIBILITY XML:\\n" + xml,
+            encoding="utf-8"
+        )
+        capture("01-url-input-exact-readback-failed.png")
+        raise AssertionError(
+            "Browser input bridge did not prove exact focused-field content before Enter: "
+            f"target={target}, state={selected_state}, focused={focused}, "
+            f"expected_length={len(url)}, actual_length={len(actual_value)}, reason={reason}. "
+            f"readback={input_match!r}; UI={visible[-1800:]}"
+        )
+    return input_match, evidence
+
 def enter_url(url):
     """
     Single navigation state machine driven by fresh MainActivity snapshots.
@@ -2278,103 +2378,33 @@ def enter_url(url):
     )
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
 
-    # Explicitly replace any existing omnibox value. setSelectAllOnFocus is not
-    # sufficient when the native EditText was already focused by a prior visit.
-    # Android's keycombination keeps CTRL held while A is dispatched; this is a
-    # single, deterministic select-all gesture before the atomic URL text event.
-    input_started = time.monotonic()
-    print(
-        f"[acceptance][url-input] select-all then atomic text chars={len(url)} state={selected_state}",
-        flush=True
+    # ADB input text is unreliable for long URLs and punctuation on API 37.
+    # The selected control has just been tapped; now use the Debug bridge to set
+    # and read back the exact focused input value before any submit key is sent.
+    input_target = "home" if selected_home else "omnibox"
+    private_mode = bool((last_snapshot or {}).get("privateMode", False))
+    typed_input_log, input_evidence = set_focused_browser_input_exact(
+        url=url,
+        target=input_target,
+        selected_state=selected_state,
+        private_mode=private_mode
     )
-    try:
-        wait_for_device()
-        select_all_result = _adb_raw(
-            ["shell", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A"],
-            timeout=8
-        )
-        if select_all_result.returncode != 0:
-            raise RuntimeError(
-                "adb Ctrl+A selection failed rc=" + str(select_all_result.returncode) +
-                ": " + select_all_result.stdout[-1000:]
-            )
-        shell_safe_url = url.replace("&", r"\&")
-        input_result = _adb_raw(
-            ["shell", "input", "text", shell_safe_url],
-            timeout=45
-        )
-        input_elapsed = time.monotonic() - input_started
-        if input_result.returncode != 0:
-            raise RuntimeError(
-                f"adb shell input returned rc={input_result.returncode}: {input_result.stdout[-1200:]}"
-            )
-        print(
-            f"[acceptance][url-input] select-all + atomic input completed in {input_elapsed:.2f}s",
-            flush=True
-        )
-    except Exception as error:
-        failure_tree = ui_tree()
-        failure_text = ui_text(failure_tree)
-        (out / "address-input-failure.txt").write_text(
-            f"URL={url}\nstate={selected_state}\nevidence={selected_evidence}\n" +
-            f"command=Ctrl+A then atomic adb shell input text; elapsed={time.monotonic() - input_started:.2f}s\n" +
-            f"error={error}\n\nUI={failure_text}",
-            encoding="utf-8"
-        )
-        capture("address-input-failure.png")
-        raise RuntimeError(
-            f"Bounded select-all + atomic ADB URL input failed after {time.monotonic() - input_started:.2f}s: " +
-            f"{error}; UI={failure_text[-1200:]}"
-        ) from error
-
-    typed_tree = None
-    typed_ui = ""
-    typed_ok = False
-    typed_input_log = ""
-    expected_echo = (
-        "NQV_HOME_SEARCH_INPUT|" + quote(url, safe="-_.!~*'()")
-        if selected_home else ""
-    )
-    # Input acknowledgement is asynchronous on some emulator images. Poll the
-    # live EditText/DOM echo with a monotonic 12s deadline, retaining exact equality.
-    typed_deadline = time.monotonic() + 12.0
-    while time.monotonic() < typed_deadline:
-        typed_tree = ui_tree()
-        typed_ui = ui_text(typed_tree)
-        typed_ok = url in typed_ui
-        if selected_home:
-            typed_input_log = adb(
-                "shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False
-            )
-            typed_ok = typed_ok or expected_echo in typed_input_log
-        if typed_ok:
-            break
-        time.sleep(min(0.5, max(0.0, typed_deadline - time.monotonic())))
-    if not typed_ok:
-        capture("address-input-value-mismatch.png")
-        (out / "address-input-value-mismatch.txt").write_text(
-            f"Expected={url}\nstate={selected_state}\nevidence={selected_evidence}\nUI={typed_ui}\n" +
-            "Home input echo log:\n" + typed_input_log,
-            encoding="utf-8"
-        )
-        raise AssertionError(
-            "Selected input did not receive the complete URL before navigation; " +
-            f"state={selected_state}; expected={url}; UI={typed_ui[-1200:]}; "
-            f"homeInputEcho={expected_echo if selected_home else 'not-applicable'}"
-        )
-
+    typed_tree = ui_tree()
+    typed_ui = ui_text(typed_tree)
     if selected_home:
         capture("01-home-search-url-entry.png")
         (out / "01-home-search-url-entry.txt").write_text(
-            "Entered URL into the NQV home search input.\n" +
+            "Exact URL read back from the focused NQV home search DOM input before submit.\n" +
             f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
-            "DOM input echo:\n" + typed_input_log[-2500:] + "\nUI:\n" + typed_ui,
+            input_evidence + "\nUI:\n" + typed_ui,
             encoding="utf-8"
         )
     else:
+        capture("01-native-omnibox-url-entry.png")
         (out / "01-native-omnibox-url-entry.txt").write_text(
-            "Entered URL into the native address EditText.\n" +
-            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" + typed_ui,
+            "Exact URL read back from the focused native address EditText before submit.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            input_evidence + "\nUI:\n" + typed_ui,
             encoding="utf-8"
         )
 
