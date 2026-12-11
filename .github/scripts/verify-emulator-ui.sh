@@ -766,83 +766,278 @@ def locate_start_page_search(root=None):
     left, top, right, bottom = candidates[0]
     return (left + right) // 2, (top + bottom) // 2
 
-def tap_webview_gutter_to_reveal(evidence_prefix):
-    """Tap blank page gutter and require the native Activity touch-reveal signal."""
-    display_size = adb("shell", "wm", "size")
-    screen_size = parse_wm_size(display_size)
-    if screen_size is None:
+def webview_bounds(root):
+    """Find the real on-screen WebView bounds from the current accessibility hierarchy."""
+    candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.webkit.WebView":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if right - left >= 200 and bottom - top >= 300:
+            candidates.append(((right-left)*(bottom-top), (left, top, right, bottom)))
+    if not candidates:
         raise RuntimeError(
-            "Cannot determine effective display size before toolbar reveal tap: " + display_size
+            "No measurable android.webkit.WebView node in the current UI tree; UI=" + ui_text(root)[-1600:]
         )
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def visible_accessibility_center(root, label):
+    """Return the center of a visible, non-zero accessibility node matching label."""
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        return None
     screen_width, screen_height = screen_size
-    tap_x = max(34, int(screen_width * 0.033))
-    tap_y = int(screen_height * 0.62)
-    chrome_log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-    reveal_count_before = chrome_log_before.count("TOUCH_REVEAL source=activity-window")
+    candidates = []
+    for node in root.iter("node"):
+        content = node.attrib.get("content-desc", "").strip()
+        text_value = node.attrib.get("text", "").strip()
+        if label.casefold() not in (content + " " + text_value).casefold():
+            continue
+        if node.attrib.get("visible-to-user", "").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x1 < 0 or y1 < 72 or x2 > screen_width or y2 > screen_height - 72:
+            continue
+        if x2 <= x1 or y2 <= y1:
+            continue
+        candidates.append((-(x2-x1)*(y2-y1), (x1+x2)//2, (y1+y2)//2))
+    if not candidates:
+        return None
+    _, x, y = min(candidates)
+    return x, y
+
+
+def current_browser_input(root):
+    """Resolve either the single HTML home search or the visible native omnibox."""
+    visible_text = ui_text(root)
+    home_ready = (
+        "Logo NQV Browser trang chủ" in visible_text and
+        "Tìm" in visible_text and
+        any(node.attrib.get("class") == "android.widget.EditText" for node in root.iter("node"))
+    )
+    if home_ready:
+        return locate_start_page_search(root), True, "home-search"
+    address_point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
+    if address_point is not None:
+        return address_point, False, "native-omnibox"
+    return None, False, "no-visible-input"
+
+
+def safe_page_tap_point(root):
+    """Choose a real point inside visible WebView content that avoids clickable controls."""
+    left, top, right, bottom = webview_bounds(root)
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        raise RuntimeError("Cannot determine effective display size for WebView tap: " + wm_output)
+    screen_width, screen_height = screen_size
+
+    toolbar_bottom = 0
+    for node in root.iter("node"):
+        label = (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
+        if any(token in label for token in (
+            "logo nqv browser", "menu nqv browser", "mở trình quản lý tab"
+        )):
+            bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+            if len(bounds) == 4:
+                toolbar_bottom = max(toolbar_bottom, bounds[3])
+
+    safe_top = max(top + 72, toolbar_bottom + 36, int(screen_height * 0.16))
+    safe_bottom = min(bottom - 36, int(screen_height * 0.94))
+    clickables = []
+    for node in root.iter("node"):
+        if node.attrib.get("clickable", "").lower() != "true":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+            clickables.append(bounds)
+
+    # A tap on a random edge can fall outside the rounded WebView. Select from
+    # actual WebView bounds and avoid every accessibility node marked clickable.
+    x_fractions = (0.94, 0.06, 0.50, 0.86, 0.14)
+    y_fractions = (0.34, 0.50, 0.66, 0.80, 0.24)
+    for y_fraction in y_fractions:
+        y = int(safe_top + (safe_bottom - safe_top) * y_fraction)
+        for x_fraction in x_fractions:
+            x = int(left + (right-left) * x_fraction)
+            if not (left + 18 <= x < right - 18 and safe_top <= y <= safe_bottom):
+                continue
+            overlaps = any(
+                x >= x1 - 16 and x <= x2 + 16 and y >= y1 - 16 and y <= y2 + 16
+                for x1, y1, x2, y2 in clickables
+            )
+            if not overlaps:
+                return x, y, (left, top, right, bottom), wm_output
+    raise RuntimeError(
+        "No safe non-clickable point found inside WebView; " +
+        f"webview={(left,top,right,bottom)} toolbarBottom={toolbar_bottom} " +
+        f"safeY={(safe_top,safe_bottom)} clickables={clickables}; UI=" + ui_text(root)[-1800:]
+    )
+
+
+def tap_webview_gutter_to_reveal(evidence_prefix):
+    """Exercise page-tap reveal only after a real scroll has hidden the toolbar."""
+    root_before = ui_tree()
+    x, y, bounds, wm_output = safe_page_tap_point(root_before)
+    log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    observed_before = log_before.count("TOUCH_UP_OBSERVED source=activity-window")
+    reveal_before = log_before.count("TOUCH_REVEAL source=activity-window")
+    shown_before = log_before.count("CHROME_SHOWN")
     (out / (evidence_prefix + "-attempt.txt")).write_text(
-        f"Tap page gutter x={tap_x} y={tap_y}; effective screen={screen_width}x{screen_height}; "
-        f"wm size output={display_size!r}\n",
+        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; wm={wm_output!r}\n",
         encoding="utf-8"
     )
-    adb("shell", "input", "tap", str(tap_x), str(tap_y))
-    chrome_log_after = ""
-    for _ in range(20):
-        time.sleep(0.15)
-        chrome_log_after = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-        if chrome_log_after.count("TOUCH_REVEAL source=activity-window") > reveal_count_before:
+    adb("shell", "input", "tap", str(x), str(y))
+
+    final_log = ""
+    for _ in range(40):
+        time.sleep(0.2)
+        final_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+        if (
+            final_log.count("TOUCH_UP_OBSERVED source=activity-window") > observed_before and
+            final_log.count("TOUCH_REVEAL source=activity-window") > reveal_before and
+            final_log.count("CHROME_SHOWN") > shown_before
+        ):
             break
     else:
         capture(evidence_prefix + "-failed.png")
-        failure_tree = ui_tree()
+        failed_tree = ui_tree()
         (out / (evidence_prefix + "-failed.txt")).write_text(
-            ui_text(failure_tree) + "\n\nwm size:\n" + display_size +
-            "\n\nChrome log:\n" + chrome_log_after,
+            ui_text(failed_tree) + "\n\nTap=(%d,%d) WebView=%r\nwm size:\n%s" %
+            (x, y, bounds, wm_output) + "\n\nChrome log:\n" + final_log,
             encoding="utf-8"
         )
         raise AssertionError(
-            "Stationary page-gutter tap did not emit a new Activity TOUCH_REVEAL event; " +
-            f"tap=({tap_x},{tap_y}) screen={screen_size}; " + chrome_log_after[-2500:]
+            "Page tap did not complete TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> CHROME_SHOWN. " +
+            f"tap=({x},{y}) webview={bounds}; log=" + final_log[-3000:]
+        )
+
+    # Do not count the transition log alone. Wait for the actual address-field
+    # node to return to accessibility after its 170 ms visibility animation.
+    address_point = None
+    last_tree = None
+    for _ in range(35):
+        last_tree = ui_tree()
+        address_point = visible_accessibility_center(last_tree, "Thanh địa chỉ và tìm kiếm")
+        if address_point is not None:
+            break
+        time.sleep(0.2)
+    if address_point is None:
+        capture(evidence_prefix + "-address-not-restored.png")
+        (out / (evidence_prefix + "-address-not-restored.txt")).write_text(
+            ui_text(last_tree) + "\n\nChrome log:\n" + final_log,
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "CHROME_SHOWN was logged but the native address input never became accessible; UI=" +
+            ui_text(last_tree)[-1800:]
         )
     capture(evidence_prefix + ".png")
-    (out / (evidence_prefix + ".txt")).write_text(chrome_log_after, encoding="utf-8")
-    return tap_x, tap_y, screen_size, chrome_log_after
+    (out / (evidence_prefix + ".txt")).write_text(
+        f"PASS point=({x},{y}) webview={bounds} addressField={address_point}\n" + final_log,
+        encoding="utf-8"
+    )
+    return x, y, bounds, final_log
 
 
 def enter_url(url):
-    # Website tabs use the native omnibox. The redesigned new-tab page deliberately
-    # hides that second field and owns one HTML search input instead; resolve that
-    # EditText by its actual accessibility bounds, not a guessed screen coordinate.
+    """
+    Deterministic input state machine:
+      * Start page -> use its sole HTML search field, only after its DOM is ready.
+      * Website -> use the visible native omnibox.
+      * Hidden chrome -> reverse-scroll the real WebView, then use a safe page tap.
+      * Broken internal page -> fail with a page-render diagnosis, never guess coordinates.
+    """
     using_home_search = False
-    try:
-        x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=2)
-    except RuntimeError:
-        current_tree = ui_tree()
-        current_text = ui_text(current_tree)
-        if "Logo NQV Browser trang chủ" in current_text and "Tìm" in current_text:
-            x, y = locate_start_page_search(current_tree)
-            using_home_search = True
+    selected_point = None
+    selected_state = "pending"
+    last_tree = None
+    last_text = ""
+    restore_swipe_sent = False
+    tap_reveal_sent = False
+    start_deadline = time.monotonic() + 16.0
+    last_chrome_log = ""
+
+    while time.monotonic() < start_deadline:
+        last_tree = ui_tree()
+        last_text = ui_text(last_tree)
+        selected_point, using_home_search, selected_state = current_browser_input(last_tree)
+        if selected_point is not None:
+            break
+
+        # The internal home intentionally hides the native omnibox. A WebView DNS
+        # error on that reserved origin means the generated home document was lost,
+        # not that the browser toolbar needs a tap.
+        if "Webpage not available" in last_text or "ERR_NAME_NOT_RESOLVED" in last_text:
+            start_log = adb("shell", "logcat", "-d", "-s", "NQV-StartPage:I", check=False)
+            if "DOCUMENT_STORED" in start_log and "RELOAD_INTERCEPTED" not in start_log:
+                time.sleep(0.4)
+                continue
+            capture("enter-url-internal-home-reload-failed.png")
+            (out / "enter-url-internal-home-reload-failed.txt").write_text(
+                last_text + "\n\nStart-page log:\n" + start_log,
+                encoding="utf-8"
+            )
+            raise AssertionError(
+                "The internal NQV start page did not restore its HTML search after WebView reload; " +
+                start_log[-2500:] + "; UI=" + last_text[-1600:]
+            )
+
+        last_chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+        hidden_at = last_chrome_log.rfind("CHROME_HIDDEN")
+        shown_at = last_chrome_log.rfind("CHROME_SHOWN")
+        chrome_hidden = hidden_at > shown_at
+
+        if chrome_hidden and not restore_swipe_sent:
+            left, top, right, bottom = webview_bounds(last_tree)
+            x = (left + right) // 2
+            start_y = int(top + (bottom-top) * 0.28)
+            end_y = int(top + (bottom-top) * 0.68)
             print(
-                "[acceptance] new-tab page detected; using the sole accessible HTML search input",
+                f"[acceptance] confirmed CHROME_HIDDEN; reverse-scroll WebView "
+                f"from ({x},{start_y}) to ({x},{end_y})",
                 flush=True
             )
-        else:
-            # Fullscreen chrome intentionally hides the address bar while the page
-            # is scrolled. Restore it with an upward WebView gesture before retrying.
-            print("[acceptance] address bar hidden; restoring browser chrome", flush=True)
-            adb("shell", "input", "swipe", "540", "650", "540", "1450", "550")
-            time.sleep(0.8)
-            try:
-                x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
-            except RuntimeError:
-                # The page center can contain a video/button and accidentally
-                # activate it. Tap the blank left gutter instead; this is still
-                # inside webContainer but outside the fixture's interactive cards.
-                tap_webview_gutter_to_reveal("enter-url-toolbar-revealed-by-page-tap")
-                x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
+            adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
+            restore_swipe_sent = True
+            time.sleep(0.3)
+            continue
+
+        if chrome_hidden and restore_swipe_sent and not tap_reveal_sent:
+            print("[acceptance] reverse scroll did not restore the address field; testing safe page tap", flush=True)
+            tap_webview_gutter_to_reveal("enter-url-toolbar-restored-by-page-tap")
+            tap_reveal_sent = True
+            continue
+
+        time.sleep(0.35)
+
+    if selected_point is None:
+        capture("enter-url-input-state-failed.png")
+        (out / "enter-url-input-state-failed.txt").write_text(
+            f"URL={url}\nstate={selected_state}\nhome_search={using_home_search}\n" +
+            "CHROME_HIDDEN=" + str(
+                last_chrome_log.rfind("CHROME_HIDDEN") > last_chrome_log.rfind("CHROME_SHOWN")
+            ) + "\n\nUI=" + last_text +
+            "\n\nWebView XML:\n" + ET.tostring(last_tree, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError(
+            "No valid URL input became accessible within 16 seconds; "
+            f"state={selected_state}. No arbitrary screen-coordinate fallback was used. " +
+            last_text[-1800:]
+        )
+
+    x, y = selected_point
+    print(f"[acceptance] URL input resolved state={selected_state} at ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
-    # The Android input CLI can silently truncate long URI strings in a single
-    # text injection. Type short chunks sequentially and verify the exact value
-    # before submitting, whether the target is the new-tab search or native omnibox.
     chunk_size = 18
     for chunk_index, offset in enumerate(range(0, len(url), chunk_size), start=1):
         chunk = url[offset:offset + chunk_size]
@@ -854,37 +1049,40 @@ def enter_url(url):
         try:
             adb("shell", "input", "text", shell_safe_chunk, timeout=12)
         except Exception as error:
-            failure_ui = ""
-            try:
-                failure_ui = ui_text()
-                (out / "address-input-failure.txt").write_text(
-                    f"URL={url}\nchunk={chunk_index}\nhome_search={using_home_search}\n"
-                    f"error={error}\n\nUI={failure_ui}",
-                    encoding="utf-8"
-                )
-                capture("address-input-failure.png")
-            except Exception as diagnostic_error:
-                print("[acceptance] address input diagnostics failed: " + str(diagnostic_error), flush=True)
+            failure_tree = ui_tree()
+            failure_text = ui_text(failure_tree)
+            (out / "address-input-failure.txt").write_text(
+                f"URL={url}\nstate={selected_state}\nerror={error}\n\nUI={failure_text}",
+                encoding="utf-8"
+            )
+            capture("address-input-failure.png")
             raise RuntimeError(
-                f"Bounded ADB URL input failed at chunk {chunk_index}: {error}; UI={failure_ui[-1200:]}"
+                f"Bounded ADB URL input failed at chunk {chunk_index}: {error}; UI={failure_text[-1200:]}"
             ) from error
         time.sleep(0.12)
-    typed_ui = ui_text()
+
+    typed_tree = ui_tree()
+    typed_ui = ui_text(typed_tree)
     if url not in typed_ui:
+        capture("address-input-value-mismatch.png")
+        (out / "address-input-value-mismatch.txt").write_text(
+            f"Expected={url}\nstate={selected_state}\nUI={typed_ui}",
+            encoding="utf-8"
+        )
         raise AssertionError(
-            ("New-tab search" if using_home_search else "Address bar") +
-            " did not receive the complete URL before navigation. expected=" + url +
-            "; visible UI=" + typed_ui[-1600:]
+            "Selected input did not receive the complete URL before navigation; "
+            f"state={selected_state}; expected={url}; UI={typed_ui[-1600:]}"
         )
     if using_home_search:
         capture("01-home-search-url-entry.png")
         (out / "01-home-search-url-entry.txt").write_text(
-            "Entered URL through the single HTML new-tab search EditText at " +
+            "Entered URL through the single HTML new-tab search field at " +
             repr((x, y)) + "\n" + typed_ui,
             encoding="utf-8"
         )
     adb("shell", "input", "keyevent", "66")
     time.sleep(4)
+
 
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
 # first app launch is finishing. Choose Wait and keep the app foregrounded.

@@ -184,3 +184,11 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 | 49 | Giữ mọi tính năng 2.0.1 và xác minh versionName 2.0.2/versionCode 10/package/copyright. | `07-about-version.png`, `31-settings-version-copyright.png`, `app-metadata.txt`, APK dependency report, các evidence cũ 01–39. | Không xóa adblock-rust, assets, filter lists, userscript, cookie/private, download, tabs/thumbnails hoặc mini-player. |
 
 **Quy tắc phát hành:** PR #11 chỉ được merge khi Android CI và Emulator UI Verification đều SUCCESS trên commit đầu PR. Sau merge phải xác minh lại hai workflow SUCCESS trên cùng merge commit main, APK 2.0.2 và screenshot/evidence artifact đã upload. Mọi bài test phát nền trên emulator chỉ là mô phỏng app background/screen-off; bài thử nhạc thật trên Vivo X200 Pro/OriginOS phải được ghi riêng, không được suy diễn emulator PASS thành Vivo PASS.
+
+
+### Bổ sung kiểm tra vòng đời trang tab mới và toolbar 2.0.2
+
+| ID | Tiêu chí bắt buộc | Bằng chứng emulator |
+|---|---|---|
+| 50 | Trang tab mới được dựng từ HTML nội bộ theo từng tab phải hiển thị lại chính xác sau reload/khôi phục WebView; URL nền `start.nqv.local` không được rơi ra DNS mạng hoặc làm mất ô tìm kiếm. Hàm nhập URL phải phân biệt DOM trang chủ với omnibox native; chỉ khôi phục toolbar khi log xác nhận đang ẩn và chờ accessibility bounds trước khi gõ. | `01-start-page.png`, `50-settings-dismissed-before-url.png`, `enter-url-input-state-failed.txt` nếu lỗi, logcat `NQV-StartPage DOCUMENT_STORED/RELOAD_INTERCEPTED/PAGE_FINISHED`. |
+| 51 | Ẩn toolbar bằng cuộn xuống trên trang fixture, sau đó chạm điểm không tương tác nằm trong WebView; Activity phải ghi `TOUCH_UP_OBSERVED insideWeb=true`, `TOUCH_REVEAL`, `CHROME_SHOWN`; native address field phải xuất hiện lại sau animation. | `26-browser-chrome-hidden.png`, `27-browser-chrome-restored-by-page-tap.png`, `27-browser-chrome-restored-by-page-tap.txt`, `27-browser-chrome-restored-ui.txt`. |
