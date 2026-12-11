@@ -695,37 +695,78 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
         "; visible UI=" + last_text[-1800:]
     )
 
+def locate_start_page_search(root=None):
+    """Resolve the single in-page search input from the real WebView accessibility bounds."""
+    root = root or ui_tree()
+    visible = ui_text(root)
+    if "Logo NQV Browser trang chủ" not in visible or "Tìm" not in visible:
+        raise RuntimeError("Current WebView is not the NQV new-tab page; refusing coordinate fallback")
+    screen_text = adb("shell", "wm", "size")
+    match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", screen_text)
+    if not match:
+        raise RuntimeError("Could not read screen dimensions for new-tab search target")
+    screen_width, screen_height = int(match.group(1)), int(match.group(2))
+    candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.widget.EditText":
+            continue
+        bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        width, height = right - left, bottom - top
+        if (width >= screen_width * 0.35 and height >= 36 and
+                left >= 0 and top >= 0 and right <= screen_width and bottom <= screen_height):
+            candidates.append((left, top, right, bottom))
+    if len(candidates) != 1:
+        raise RuntimeError(
+            "Expected exactly one visible new-tab search EditText with real bounds; found " +
+            repr(candidates) + "; UI=" + visible[-1800:]
+        )
+    left, top, right, bottom = candidates[0]
+    return (left + right) // 2, (top + bottom) // 2
+
 def enter_url(url):
-    # Fullscreen chrome intentionally hides the address bar while the page is
-    # scrolled. Before URL entry, restore it with an upward WebView gesture and
-    # a page tap; then locate the accessible omnibox again. Never type into a
-    # guessed coordinate or silently skip the address-bar assertion.
+    # Website tabs use the native omnibox. The redesigned new-tab page deliberately
+    # hides that second field and owns one HTML search input instead; resolve that
+    # EditText by its actual accessibility bounds, not a guessed screen coordinate.
+    using_home_search = False
     try:
         x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=2)
     except RuntimeError:
-        print("[acceptance] address bar hidden; restoring browser chrome", flush=True)
-        adb("shell", "input", "swipe", "540", "650", "540", "1450", "550")
-        time.sleep(0.8)
-        try:
-            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
-        except RuntimeError:
-            adb("shell", "input", "tap", "540", "1000")
+        current_tree = ui_tree()
+        current_text = ui_text(current_tree)
+        if "Logo NQV Browser trang chủ" in current_text and "Tìm" in current_text:
+            x, y = locate_start_page_search(current_tree)
+            using_home_search = True
+            print(
+                "[acceptance] new-tab page detected; using the sole accessible HTML search input",
+                flush=True
+            )
+        else:
+            # Fullscreen chrome intentionally hides the address bar while the page
+            # is scrolled. Restore it with an upward WebView gesture before retrying.
+            print("[acceptance] address bar hidden; restoring browser chrome", flush=True)
+            adb("shell", "input", "swipe", "540", "650", "540", "1450", "550")
             time.sleep(0.8)
-            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
+            try:
+                x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
+            except RuntimeError:
+                adb("shell", "input", "tap", "540", "1000")
+                time.sleep(0.8)
+                x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
     # The Android input CLI can silently truncate long URI strings in a single
-    # text injection. Type short chunks sequentially, then verify the complete
-    # omnibox value before submitting navigation. Keep each key injection
-    # strictly bounded: one stalled ADB input must not pin the whole emulator
-    # acceptance job for minutes after an app restart.
+    # text injection. Type short chunks sequentially and verify the exact value
+    # before submitting, whether the target is the new-tab search or native omnibox.
     chunk_size = 18
     for chunk_index, offset in enumerate(range(0, len(url), chunk_size), start=1):
         chunk = url[offset:offset + chunk_size]
-        # adb shell re-parses its remote command; escape shell control
-        # characters so query separators such as '&' reach Android's input
-        # command as literal URL bytes instead of backgrounding the shell.
         shell_safe_chunk = chunk.replace("&", r"\&")
-        print(f"[acceptance] URL input chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}", flush=True)
+        print(
+            f"[acceptance] URL input chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}",
+            flush=True
+        )
         try:
             adb("shell", "input", "text", shell_safe_chunk, timeout=12)
         except Exception as error:
@@ -733,7 +774,8 @@ def enter_url(url):
             try:
                 failure_ui = ui_text()
                 (out / "address-input-failure.txt").write_text(
-                    f"URL={url}\nchunk={chunk_index}\nerror={error}\n\nUI={failure_ui}",
+                    f"URL={url}\nchunk={chunk_index}\nhome_search={using_home_search}\n"
+                    f"error={error}\n\nUI={failure_ui}",
                     encoding="utf-8"
                 )
                 capture("address-input-failure.png")
@@ -746,8 +788,16 @@ def enter_url(url):
     typed_ui = ui_text()
     if url not in typed_ui:
         raise AssertionError(
-            "Address bar did not receive the complete URL before navigation. "
-            "expected=" + url + "; visible UI=" + typed_ui[-1600:]
+            ("New-tab search" if using_home_search else "Address bar") +
+            " did not receive the complete URL before navigation. expected=" + url +
+            "; visible UI=" + typed_ui[-1600:]
+        )
+    if using_home_search:
+        capture("01-home-search-url-entry.png")
+        (out / "01-home-search-url-entry.txt").write_text(
+            "Entered URL through the single HTML new-tab search EditText at " +
+            repr((x, y)) + "\n" + typed_ui,
+            encoding="utf-8"
         )
     adb("shell", "input", "keyevent", "66")
     time.sleep(4)
