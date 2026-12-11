@@ -782,7 +782,7 @@ visible = " ".join(
 )
 for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
               "Mở trình quản lý tab", "Menu NQV Browser",
-              "Tìm kiếm hoặc nhập địa chỉ web"):
+              "Tìm kiếm hoặc nhập địa chỉ web", "Tìm"):
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing compact new-tab element: " + label)
 size_text = adb("shell", "wm", "size")

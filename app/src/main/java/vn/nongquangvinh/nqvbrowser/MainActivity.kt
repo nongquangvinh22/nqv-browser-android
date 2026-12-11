@@ -2047,7 +2047,7 @@ open class MainActivity : android.app.Activity() {
 
             <form class="search" id="search">
               <span class="search-icon">⌕</span>
-              <input id="q" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
+              <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               <button type="submit">Tìm</button>
             </form>
 
