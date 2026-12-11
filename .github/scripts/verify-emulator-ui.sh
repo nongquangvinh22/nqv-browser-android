@@ -118,6 +118,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import quote
 
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
@@ -1234,18 +1235,141 @@ def visible_accessibility_center(root, label):
     return x, y
 
 
-def current_browser_input(root):
-    """Resolve the one home search field or the currently visible native omnibox."""
+def _last_navigation_event(navigation_log, event_name):
+    marker = "ACTIVE_PAGE_" + event_name + "|"
+    lines = [line for line in navigation_log.splitlines() if marker in line]
+    if not lines:
+        return None
+    line = lines[-1]
+    payload = line.split(marker, 1)[1]
+    values = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\s]+)", payload))
+    return values or None
+
+
+def current_page_navigation_state(navigation_log):
+    started = _last_navigation_event(navigation_log, "STARTED")
+    finished = _last_navigation_event(navigation_log, "FINISHED")
+    if not started:
+        return "unknown", None
+    start_url = started.get("url", "")
+    start_internal = started.get("internalStart", "").lower() == "true"
+    if not finished:
+        return ("home-loading" if start_internal else "page-loading"), start_url
+    finish_url = finished.get("url", "")
+    finish_internal = finished.get("internalStart", "").lower() == "true"
+    if finish_url != start_url:
+        return ("home-loading" if start_internal else "page-loading"), start_url
+    if start_internal and finish_internal:
+        return "home", start_url
+    return "website", start_url
+
+
+def home_search_dom_point(root, navigation_log, web_console_log):
+    """
+    Resolve the actual HTML input using its own getBoundingClientRect() geometry.
+    This is used only when Android UIAutomator collapses the WebView subtree after
+    a cold process relaunch. The page's active navigation log must confirm that
+    the current document is the NQV internal start page, and the geometry must
+    fit the live WebView viewport and display scale.
+    """
+    page_state, page_url = current_page_navigation_state(navigation_log)
+    if page_state != "home":
+        return None, "not-current-home-document"
+
+    marker = "NQV_HOME_SEARCH_GEOMETRY|"
+    geometry_lines = [line for line in web_console_log.splitlines() if marker in line]
+    if not geometry_lines:
+        return None, "home-dom-geometry-not-reported"
+    payload = geometry_lines[-1].split(marker, 1)[1]
+    values = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([0-9]+(?:\.[0-9]+)?)", payload))
+    required = ("left", "top", "width", "height", "viewportWidth", "viewportHeight", "dpr")
+    if any(key not in values for key in required):
+        return None, "home-dom-geometry-incomplete:" + payload[:240]
+
+    left_css, top_css, width_css, height_css, viewport_width, viewport_height, dpr = [
+        float(values[key]) for key in required
+    ]
+    if min(width_css, height_css, viewport_width, viewport_height, dpr) <= 0:
+        return None, "home-dom-geometry-nonpositive:" + payload[:240]
+    if (
+        left_css < 0 or top_css < 0
+        or left_css + width_css > viewport_width + 2
+        or top_css + height_css > viewport_height + 2
+        or width_css < viewport_width * 0.25
+        or height_css < 20
+    ):
+        return None, "home-dom-input-rect-outside-viewport:" + payload[:240]
+
+    web_left, web_top, web_right, web_bottom = webview_bounds(root)
+    web_width, web_height = web_right - web_left, web_bottom - web_top
+    scale_x = web_width / viewport_width
+    scale_y = web_height / viewport_height
+    scale_error = abs(scale_x - scale_y) / max(scale_x, scale_y)
+    dpr_error = abs(scale_x - dpr) / max(scale_x, dpr)
+    if scale_error > 0.12 or dpr_error > 0.18:
+        return None, (
+            "home-dom-scale-mismatch:"
+            f"scaleX={scale_x:.4f},scaleY={scale_y:.4f},dpr={dpr:.4f},"
+            f"viewport=({viewport_width:.2f},{viewport_height:.2f}),"
+            f"webview={(web_left,web_top,web_right,web_bottom)}"
+        )
+
+    x = round(web_left + (left_css + width_css / 2.0) * scale_x)
+    y = round(web_top + (top_css + height_css / 2.0) * scale_y)
+    if not (web_left + 12 <= x <= web_right - 12 and web_top + 12 <= y <= web_bottom - 12):
+        return None, f"home-dom-input-point-outside-webview:point={(x,y)},bounds={(web_left,web_top,web_right,web_bottom)}"
+
+    evidence = {
+        "document": page_url,
+        "css_rect": (left_css, top_css, width_css, height_css),
+        "viewport": (viewport_width, viewport_height),
+        "device_pixel_ratio": dpr,
+        "scale": (scale_x, scale_y),
+        "webview_bounds": (web_left, web_top, web_right, web_bottom),
+        "screen_point": (x, y),
+    }
+    print(
+        "[acceptance][home-search-dom] resolved actual input DOMRect "
+        f"css={evidence['css_rect']} viewport={evidence['viewport']} "
+        f"scale={evidence['scale']} webview={evidence['webview_bounds']} tap={(x,y)}",
+        flush=True
+    )
+    return (x, y), evidence
+
+
+def current_browser_input(root, navigation_log="", web_console_log=""):
+    """Resolve one proven input path for the current page, never a guessed toolbar point."""
     visible_text = ui_text(root)
     home_marker = "Logo NQV Browser trang chủ" in visible_text
+    page_state, page_url = current_page_navigation_state(navigation_log)
+
     if home_marker and has_home_search_control(root):
-        return locate_start_page_search(root), True, "home-search"
+        return locate_start_page_search(root), True, "home-search-accessibility", {
+            "page_state": page_state, "page_url": page_url
+        }
+
     address_point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
     if address_point is not None:
-        return address_point, False, "native-omnibox"
-    if home_marker:
-        return None, False, "home-search-accessibility-not-ready"
-    return None, False, "no-visible-input"
+        return address_point, False, "native-omnibox", {
+            "page_state": page_state, "page_url": page_url
+        }
+
+    if home_marker or page_state == "home":
+        dom_point, dom_evidence = home_search_dom_point(root, navigation_log, web_console_log)
+        if dom_point is not None:
+            return dom_point, True, "home-search-dom-geometry", dom_evidence
+        state = "home-search-dom-waiting"
+        if home_marker:
+            state = "home-search-accessibility-waiting"
+        return None, True, state, {
+            "page_state": page_state, "page_url": page_url, "dom": dom_evidence
+        }
+
+    if page_state == "home-loading":
+        return None, True, "home-page-loading", {"page_state": page_state, "page_url": page_url}
+    if page_state == "page-loading":
+        return None, False, "website-page-loading", {"page_state": page_state, "page_url": page_url}
+    return None, False, "no-visible-input", {"page_state": page_state, "page_url": page_url}
 
 def safe_page_tap_point(root):
     """Choose a real point inside visible WebView content that avoids clickable controls."""
@@ -1368,141 +1492,167 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
 
 def enter_url(url):
     """
-    State-aware address entry:
-      * On the NQV start page, resolve the unique labelled HTML input region.
-      * On a website, resolve the visible native omnibox.
-      * When website chrome is hidden, restore it with a verified reverse scroll
-        and then a verified safe page tap; never guess a toolbar coordinate.
-      * A menu/dialog is never toggled blindly while entering a URL.
+    Rebuilt URL-entry state machine.
+
+    Supported states:
+      1. NQV new-tab page with normal WebView accessibility children.
+      2. NQV new-tab page whose WebView accessibility subtree is collapsed:
+         use the current document's verified DOMRect and WebView viewport scale.
+      3. Website with the real native EditText omnibox visible.
+      4. Website with browser chrome hidden: verify the hidden state, reverse-scroll,
+         then use the existing verified in-page touch-reveal sequence.
+      5. Cold app/process relaunch: wait for current PAGE_STARTED/PAGE_FINISHED and
+         home DOM geometry; do not assume a fixed three-second load time.
+    Every chosen input is resolved again from a fresh hierarchy immediately before
+    tapping. There is no guessed or fixed-screen fallback.
     """
-    using_home_search = False
-    selected_point = None
-    selected_state = "pending"
-    last_tree = None
-    last_text = ""
+    deadline = time.monotonic() + 48.0
     restore_swipe_sent = False
     tap_reveal_sent = False
-    last_chrome_log = ""
-    start_deadline = time.monotonic() + 30.0
+    selected_point = None
+    selected_home = False
+    selected_state = "pending"
+    selected_evidence = {}
+    last_tree = None
+    last_text = ""
+    last_navigation_log = ""
     last_home_console = ""
+    last_chrome_log = ""
+    last_restore_reason = ""
 
-    while time.monotonic() < start_deadline:
+    while time.monotonic() < deadline:
         last_tree = ui_tree()
         last_text = ui_text(last_tree)
 
         if menu_is_open(last_tree):
-            print("[acceptance][url-state] menu was open; dismissing it before resolving an input", flush=True)
+            print("[acceptance][url-state] menu open; dismissing and verifying closure", flush=True)
             adb("shell", "input", "keyevent", "4")
             wait_for_menu_state(False, timeout=8.0)
+            time.sleep(0.2)
             continue
 
-        selected_point, using_home_search, selected_state = current_browser_input(last_tree)
-        if selected_point is not None:
-            break
+        # The navigation events are emitted by the currently active WebView only.
+        # This disambiguates a collapsed WebView tree after force-stop from stale
+        # home-page console output left by an earlier tab.
+        last_navigation_log = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
+        last_home_console = adb("shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+        page_state, page_url = current_page_navigation_state(last_navigation_log)
 
-        home_marker = "Logo NQV Browser trang chủ" in last_text
-        if home_marker:
-            last_home_console = adb("shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-            dom_ready = "NQV_HOME_SEARCH_READY|" in last_home_console
-            a11y_ready = "NQV_HOME_SEARCH_A11Y_READY|" in last_home_console
-            print(
-                f"[acceptance][url-state] home page detected DOM_READY={dom_ready} "
-                f"A11Y_DOM_READY={a11y_ready} state={selected_state}",
-                flush=True
+        point, using_home, state, evidence = current_browser_input(
+            last_tree, last_navigation_log, last_home_console
+        )
+        if point is not None:
+            selected_point, selected_home, selected_state, selected_evidence = (
+                point, using_home, state, evidence
             )
-            if "Webpage not available" in last_text or "ERR_NAME_NOT_RESOLVED" in last_text:
-                start_log = adb("shell", "logcat", "-d", "-s", "NQV-StartPage:I", check=False)
-                if "DOCUMENT_STORED" not in start_log or "RELOAD_INTERCEPTED" in start_log:
-                    capture("enter-url-internal-home-reload-failed.png")
-                    (out / "enter-url-internal-home-reload-failed.txt").write_text(
-                        last_text + "\n\nStart-page log:\n" + start_log,
-                        encoding="utf-8"
-                    )
-                    raise AssertionError(
-                        "The internal NQV start page did not restore its HTML search after WebView reload; " +
-                        start_log[-2500:] + "; UI=" + last_text[-1600:]
-                    )
-            time.sleep(0.35)
-            continue
+            break
 
         last_chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
         hidden_at = last_chrome_log.rfind("CHROME_HIDDEN")
         shown_at = last_chrome_log.rfind("CHROME_SHOWN")
         chrome_hidden = hidden_at > shown_at
 
-        if chrome_hidden and not restore_swipe_sent:
+        # The start page intentionally hides the native omnibox, so do not run
+        # the toolbar reveal gesture against it. Wait for the HTML search field's
+        # accessibility node or the DOMRect marker instead.
+        is_home_document = page_state in ("home", "home-loading") or (
+            "Logo NQV Browser trang chủ" in last_text
+        )
+        if not is_home_document and chrome_hidden and not restore_swipe_sent:
             left, top, right, bottom = webview_bounds(last_tree)
             x = (left + right) // 2
-            start_y = int(top + (bottom-top) * 0.28)
-            end_y = int(top + (bottom-top) * 0.68)
-            print(
-                f"[acceptance][url-state] confirmed CHROME_HIDDEN; reverse-scroll actual WebView "
-                f"from ({x},{start_y}) to ({x},{end_y})",
-                flush=True
+            start_y = int(top + (bottom - top) * 0.28)
+            end_y = int(top + (bottom - top) * 0.68)
+            last_restore_reason = (
+                f"chrome hidden; reverse scroll actual WebView {(left,top,right,bottom)} "
+                f"from ({x},{start_y}) to ({x},{end_y})"
             )
+            print("[acceptance][url-state] " + last_restore_reason, flush=True)
             adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
             restore_swipe_sent = True
-            time.sleep(0.35)
+            time.sleep(0.45)
             continue
 
-        if chrome_hidden and restore_swipe_sent and not tap_reveal_sent:
-            print("[acceptance][url-state] reverse-scroll did not expose omnibox; validating page-tap reveal", flush=True)
+        if not is_home_document and chrome_hidden and restore_swipe_sent and not tap_reveal_sent:
+            print(
+                "[acceptance][url-state] reverse scroll has not restored omnibox; "
+                "validate the existing page-touch reveal path",
+                flush=True
+            )
             tap_webview_gutter_to_reveal("enter-url-toolbar-restored-by-page-tap")
             tap_reveal_sent = True
             continue
 
-        if not chrome_hidden:
-            capture("enter-url-no-input-visible.png")
-            (out / "enter-url-no-input-visible.txt").write_text(
-                f"URL={url}\nstate={selected_state}\nCHROME_HIDDEN=False\n" +
-                "Neither home-search semantics nor the native omnibox is accessible.\n\n" +
-                last_text + "\n\nAccessibility XML:\n" +
-                ET.tostring(last_tree, encoding="unicode") +
-                "\n\nHome WebConsole:\n" + last_home_console,
-                encoding="utf-8"
-            )
-            raise RuntimeError(
-                "Neither the single labelled home search field nor the visible native omnibox "
-                "is accessible while browser chrome is shown; refusing any blind tap. " +
-                last_text[-1800:]
-            )
-        time.sleep(0.35)
+        # A cold launch can expose the native toolbar before WebView commits its
+        # first page. Wait for the active navigation event rather than rejecting
+        # a visually rendered-but-not-yet-accessible WebView.
+        print(
+            f"[acceptance][url-state] waiting state={state} page={page_state} "
+            f"chromeHidden={chrome_hidden} homeLabel={'Logo NQV Browser trang chủ' in last_text}",
+            flush=True
+        )
+        time.sleep(0.4)
 
     if selected_point is None:
         capture("enter-url-input-state-failed.png")
         (out / "enter-url-input-state-failed.txt").write_text(
-            f"URL={url}\nstate={selected_state}\nhome_search={using_home_search}\n" +
-            "CHROME_HIDDEN=" + str(
-                last_chrome_log.rfind("CHROME_HIDDEN") > last_chrome_log.rfind("CHROME_SHOWN")
-            ) + "\n\nUI=" + last_text +
-            "\n\nWebView XML:\n" + ET.tostring(last_tree, encoding="unicode") +
-            "\n\nHome WebConsole:\n" + last_home_console,
+            f"URL={url}\nstate={selected_state}\npageState={current_page_navigation_state(last_navigation_log)}\n" +
+            f"chromeHidden={last_chrome_log.rfind('CHROME_HIDDEN') > last_chrome_log.rfind('CHROME_SHOWN')}\n" +
+            f"restore={last_restore_reason}\n\nUI={last_text}\n\nAccessibility XML:\n" +
+            ET.tostring(last_tree, encoding="unicode") +
+            "\n\nNavigation log:\n" + last_navigation_log +
+            "\n\nHome WebConsole:\n" + last_home_console +
+            "\n\nChrome log:\n" + last_chrome_log,
             encoding="utf-8"
         )
         raise RuntimeError(
-            "No valid URL input became accessible within 30 seconds; " +
-            f"state={selected_state}. No arbitrary screen-coordinate fallback was used. " +
-            last_text[-1800:]
+            "No verified URL input became available within 48 seconds; "
+            f"pageState={current_page_navigation_state(last_navigation_log)}; "
+            f"selectedState={selected_state}; restore={last_restore_reason}; UI={last_text[-1400:]}"
         )
 
-    # Take one final fresh snapshot and re-resolve the selected field before the
-    # touch. The old bounds are never reused after a UI transition.
-    fresh_tree = ui_tree()
-    fresh_point, fresh_home, fresh_state = current_browser_input(fresh_tree)
-    if fresh_point is None or fresh_home != using_home_search:
+    # Resolve the same real target again from a fresh accessibility snapshot and
+    # fresh current-page/DOM logs. If it changes while the hierarchy is updating,
+    # return to state detection rather than tapping old bounds.
+    fresh_deadline = min(deadline, time.monotonic() + 8.0)
+    fresh_point = None
+    fresh_home = False
+    fresh_state = "pending"
+    fresh_evidence = {}
+    fresh_tree = None
+    while time.monotonic() < fresh_deadline:
+        fresh_tree = ui_tree()
+        fresh_navigation_log = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
+        fresh_home_console = adb("shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+        fresh_point, fresh_home, fresh_state, fresh_evidence = current_browser_input(
+            fresh_tree, fresh_navigation_log, fresh_home_console
+        )
+        if fresh_point is not None and fresh_home == selected_home:
+            break
+        time.sleep(0.25)
+    if fresh_point is None or fresh_home != selected_home:
         capture("enter-url-target-changed-before-tap.png")
         (out / "enter-url-target-changed-before-tap.txt").write_text(
-            f"previous={(selected_point,using_home_search,selected_state)}\n" +
-            f"current={(fresh_point,fresh_home,fresh_state)}\n" + ui_text(fresh_tree),
+            f"selected={(selected_state, selected_home, selected_evidence)}\n" +
+            f"fresh={(fresh_state, fresh_home, fresh_evidence)}\n" +
+            "UI=" + ui_text(fresh_tree) +
+            "\n\nNavigation log:\n" + fresh_navigation_log +
+            "\n\nHome WebConsole:\n" + fresh_home_console,
             encoding="utf-8"
         )
         raise RuntimeError(
-            "URL input state changed before tap; refusing stale bounds. " +
-            f"previous={selected_state} current={fresh_state}"
+            "URL input could not be re-resolved immediately before tap; no stale bounds used. " +
+            f"selected={selected_state}; fresh={fresh_state}"
         )
+
     x, y = fresh_point
     selected_state = fresh_state
-    print(f"[acceptance][url-state] verified {selected_state} at fresh bounds ({x},{y})", flush=True)
+    selected_evidence = fresh_evidence
+    print(
+        f"[acceptance][url-state] verified {selected_state} at fresh bounds ({x},{y}); "
+        f"evidence={selected_evidence}",
+        flush=True
+    )
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
 
     chunk_size = 18
@@ -1519,7 +1669,7 @@ def enter_url(url):
             failure_tree = ui_tree()
             failure_text = ui_text(failure_tree)
             (out / "address-input-failure.txt").write_text(
-                f"URL={url}\nstate={selected_state}\nerror={error}\n\nUI={failure_text}",
+                f"URL={url}\nstate={selected_state}\nevidence={selected_evidence}\nerror={error}\n\nUI={failure_text}",
                 encoding="utf-8"
             )
             capture("address-input-failure.png")
@@ -1530,25 +1680,69 @@ def enter_url(url):
 
     typed_tree = ui_tree()
     typed_ui = ui_text(typed_tree)
-    if url not in typed_ui:
+    typed_ok = url in typed_ui
+    typed_input_log = ""
+    if selected_home:
+        expected_echo = "NQV_HOME_SEARCH_INPUT|" + quote(url, safe="-_.!~*'()")
+        for _ in range(24):
+            typed_input_log = adb("shell", "logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+            if expected_echo in typed_input_log:
+                typed_ok = True
+                break
+            time.sleep(0.25)
+    if not typed_ok:
         capture("address-input-value-mismatch.png")
         (out / "address-input-value-mismatch.txt").write_text(
-            f"Expected={url}\nstate={selected_state}\nUI={typed_ui}",
+            f"Expected={url}\nstate={selected_state}\nevidence={selected_evidence}\nUI={typed_ui}\n" +
+            "Home input echo log:\n" + typed_input_log,
             encoding="utf-8"
         )
         raise AssertionError(
             "Selected input did not receive the complete URL before navigation; "
-            f"state={selected_state}; expected={url}; UI={typed_ui[-1600:]}"
+            f"state={selected_state}; expected={url}; UI={typed_ui[-1200:]}; "
+            f"homeInputEcho={expected_echo if selected_home else 'not-applicable'}"
         )
-    if using_home_search:
+
+    if selected_home:
         capture("01-home-search-url-entry.png")
         (out / "01-home-search-url-entry.txt").write_text(
-            "Entered URL through the labelled single HTML new-tab search field at " +
-            repr((x, y)) + "\n" + typed_ui,
+            "Entered URL into the NQV home search input.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            "DOM input echo:\n" + typed_input_log[-2500:] + "\nUI:\n" + typed_ui,
             encoding="utf-8"
         )
+    else:
+        (out / "01-native-omnibox-url-entry.txt").write_text(
+            "Entered URL into the native address EditText.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" + typed_ui,
+            encoding="utf-8"
+        )
+
     adb("shell", "input", "keyevent", "66")
-    time.sleep(4)
+    time.sleep(1.0)
+    navigation_after_enter = ""
+    navigation_started = False
+    for _ in range(30):
+        navigation_after_enter = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
+        started_event = _last_navigation_event(navigation_after_enter, "STARTED")
+        if started_event and started_event.get("url") and started_event.get("url") != fresh_evidence.get("document", ""):
+            navigation_started = True
+            break
+        if selected_home and "SEARCH_SUBMITTED" in adb("shell", "logcat", "-d", "-s", "NQV-Home:I", check=False):
+            navigation_started = True
+            break
+        time.sleep(0.25)
+    (out / "01-url-navigation-started.txt").write_text(
+        f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
+        "Navigation log:\n" + navigation_after_enter,
+        encoding="utf-8"
+    )
+    if not navigation_started:
+        capture("enter-url-submit-did-not-navigate.png")
+        raise AssertionError(
+            "URL was typed and verified but Enter did not start navigation; " +
+            navigation_after_enter[-3000:]
+        )
 
 
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
@@ -2188,8 +2382,13 @@ adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
 adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
-adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
-time.sleep(3)
+# Clear the old process' WebView/DOM logs so the new launch can only be classified
+# from the document loaded after this force-stop. Do not reset app data or cookies.
+adb("logcat", "-c")
+relaunch_output = adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+if "Status: ok" not in relaunch_output:
+    raise AssertionError("MainActivity did not report a successful cold relaunch: " + relaunch_output)
+time.sleep(1)
 enter_url(COOKIE_URL)
 normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
 capture("09-cookie-persisted.png")

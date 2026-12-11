@@ -633,6 +633,14 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    activeTab === tab
+                ) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "ACTIVE_PAGE_STARTED|internalStart=" + isInternalStart(url) + "|url=" + Uri.encode(url)
+                    )
+                }
                 if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
                     android.util.Log.i("NQV-AcceptanceFixture", "PAGE_STARTED url=$url")
                 }
@@ -650,6 +658,14 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                    activeTab === tab
+                ) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "ACTIVE_PAGE_FINISHED|internalStart=" + isInternalStart(url) + "|url=" + Uri.encode(url)
+                    )
+                }
                 if (isInternalStart(url)) {
                     android.util.Log.i(
                         "NQV-StartPage",
@@ -2082,6 +2098,8 @@ open class MainActivity : android.app.Activity() {
         val recentUrl = JSONObject.quote(recent?.url.orEmpty())
         val recentTitle = JSONObject.quote(recent?.title.orEmpty())
         val recentPreview = JSONObject.quote(if (previewBase64.isNotEmpty()) "data:image/jpeg;base64,$previewBase64" else "")
+        val acceptanceDebug =
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
         val htmlTemplate = """
             <!doctype html><html lang="vi"><head><meta charset="utf-8">
@@ -2239,6 +2257,22 @@ open class MainActivity : android.app.Activity() {
                 console.error('NQV_HOME_SEARCH_A11Y_MISSING|label='+
                   (searchField&&searchField.getAttribute('aria-label'))+
                   '|for='+(searchField&&searchField.htmlFor));
+              }
+              if($acceptanceDebug && searchInput){
+                var reportHomeSearchGeometry=function(){
+                  var r=searchInput.getBoundingClientRect();
+                  console.log('NQV_HOME_SEARCH_GEOMETRY|left='+r.left.toFixed(2)+
+                    '|top='+r.top.toFixed(2)+'|width='+r.width.toFixed(2)+
+                    '|height='+r.height.toFixed(2)+'|viewportWidth='+window.innerWidth+
+                    '|viewportHeight='+window.innerHeight+'|dpr='+window.devicePixelRatio);
+                };
+                reportHomeSearchGeometry();
+                requestAnimationFrame(reportHomeSearchGeometry);
+                window.addEventListener('load',reportHomeSearchGeometry,{once:true});
+                window.addEventListener('resize',reportHomeSearchGeometry);
+                searchInput.addEventListener('input',function(){
+                  console.log('NQV_HOME_SEARCH_INPUT|'+encodeURIComponent(searchInput.value));
+                });
               }
               document.getElementById('search').addEventListener('submit',function(e){
                 e.preventDefault();var q=searchInput.value.trim();

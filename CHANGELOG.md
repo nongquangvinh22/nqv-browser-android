@@ -1,5 +1,6 @@
 # Nhật ký thay đổi
 
+
 ## 2.0.2
 
 - Thu gọn browser chrome thành một hàng; chuyển Quay lại/Tiến tới/Trang chủ vào Menu và ẩn omnibox native trên tab mới để giữ một ô tìm kiếm.
@@ -38,3 +39,4 @@
 
 - Trình duyệt Android WebView, tab, lịch sử, dấu trang, tải xuống và phiên riêng tư.
 - Engine bộ lọc network rule cơ bản của EasyList/EasyPrivacy.
+- Viết lại sạch `enter_url` thành state machine cho trang chủ, omnibox native, toolbar ẩn và cold relaunch; thêm DOMRect fallback có kiểm chứng khi UIAutomator gộp WebView subtree, xác minh input echo + navigation start thay vì đoán tọa độ hoặc chỉ đợi cố định.
