@@ -610,13 +610,248 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     raise RuntimeError(f"Native toolbar target {needle!r} disappeared after reveal.")
 
 
+# Menu and destination navigation is a state machine, not a blind toggle.
+# The Chrome-style sheet is a Dialog above the Activity. Re-tapping its toolbar
+# button while the sheet is already open closes it; every menu action must first
+# inspect the live hierarchy so a previous dialog transition cannot invert state.
+MENU_ACTIONS = {
+    "tab mới", "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
+    "lịch sử duyệt web", "dấu trang", "tải xuống", "lưu hoặc bỏ dấu trang",
+    "trang chủ", "chia sẻ trang", "tìm trong trang", "dịch trang sang tiếng việt",
+    "tắt dịch trang", "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
+    "tắt trang web cho máy tính", "thêm vào màn hình chính", "cài đặt",
+    "giới thiệu", "tắt chặn quảng cáo", "bật chặn quảng cáo", "cập nhật danh sách chặn",
+}
+
+def menu_is_open(root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    quick_actions = [
+        node for node in root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
+    ]
+    return (
+        "Danh sách thao tác trong menu".casefold() in visible.casefold()
+        or len(quick_actions) >= 5
+    )
+
+def start_page_is_active(root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    has_search_input = any(
+        node.attrib.get("class") == "android.widget.EditText"
+        and node.attrib.get("visible-to-user", "true").lower() != "false"
+        for node in root.iter("node")
+    )
+    return (
+        "Logo NQV Browser trang chủ" in visible
+        and "Tìm kiếm hoặc nhập địa chỉ web" in visible
+        and has_search_input
+        and "Tab đã mở" not in visible
+    )
+
+def destination_is_active(label, root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    folded = visible.casefold()
+    if menu_is_open(root):
+        return False
+    key = label.casefold()
+    if key == "trang chủ":
+        return start_page_is_active(root)
+    if key == "cài đặt":
+        return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
+    if key == "giới thiệu":
+        return "phiên bản 2.0.2" in folded and "logo nqv browser trong giới thiệu" in folded
+    if key == "lịch sử duyệt web":
+        return "lịch sử duyệt web" in folded and (
+            "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
+        )
+    if key == "dấu trang":
+        return "dấu trang" in folded and (
+            "nqv browser acceptance fixture" in folded or "chưa có dấu trang" in folded
+        )
+    if key == "tải xuống":
+        return "mở danh sách tải xuống" in folded or "nqv-browser-download-test" in folded
+    if key == "cửa hàng tiện ích":
+        return "cửa hàng tiện ích nqv" in folded
+    if key == "mở cửa sổ ẩn danh":
+        return "ẩn danh" in folded and "thường" not in folded
+    if key == "đóng phiên ẩn danh":
+        return "thường" in folded and "ẩn danh" not in folded
+    if key == "mở trình quản lý tab":
+        return "tab đã mở" in folded and "tìm tab theo tên hoặc địa chỉ" in folded
+    return False
+
+def wait_for_menu_state(expected_open, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    last_root = None
+    while time.monotonic() < deadline:
+        last_root = ui_tree()
+        if menu_is_open(last_root) == expected_open:
+            return last_root
+        time.sleep(0.2)
+    state = "open" if expected_open else "closed"
+    capture("menu-state-transition-failed.png")
+    (out / "menu-state-transition-failed.txt").write_text(
+        f"Expected menu {state}.\nObserved menu_open={menu_is_open(last_root)}\n" +
+        ui_text(last_root) + "\n\n" + ET.tostring(last_root, encoding="unicode"),
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Menu did not become {state} within {timeout:.1f}s.")
+
+def ensure_menu_open():
+    root = ui_tree()
+    if menu_is_open(root):
+        print("[acceptance][state] menu already open; reusing current sheet", flush=True)
+        return root
+    x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
+    root = ui_tree()
+    if menu_is_open(root):
+        return root
+    point = visible_accessibility_center(root, "Menu NQV Browser")
+    if point is None:
+        x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
+    else:
+        x, y = point
+    print(f"[acceptance][menu] opening from fresh bounds ({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    return wait_for_menu_state(True, timeout=10.0)
+
+def exact_visible_center(root, label):
+    wm_output = adb("shell", "wm", "size")
+    screen = parse_wm_size(wm_output)
+    if screen is None:
+        return None
+    width, height = screen
+    candidates = []
+    for node in root.iter("node"):
+        exact = (
+            node.attrib.get("content-desc", "").strip().casefold() == label.casefold()
+            or node.attrib.get("text", "").strip().casefold() == label.casefold()
+        )
+        if not exact or node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if (
+            left < 0 or top < 72 or right > width or bottom > height - 72
+            or right <= left or bottom <= top
+        ):
+            continue
+        area = (right - left) * (bottom - top)
+        candidates.append((area, left, top, right, bottom))
+    if not candidates:
+        return None
+    _, left, top, right, bottom = min(candidates)
+    return ((left + right) // 2, (top + bottom) // 2)
+
+def locate_menu_action(label, max_swipes=10):
+    # A reopened sheet may retain its last scroll offset. Search both directions,
+    # refreshing the accessibility tree after every bounded gesture.
+    wm_output = adb("shell", "wm", "size")
+    size = parse_wm_size(wm_output)
+    if size is None:
+        raise RuntimeError("Cannot determine display size while locating menu row: " + wm_output)
+    width, height = size
+    x = width // 2
+    start_down, end_down = int(height * 0.80), int(height * 0.40)
+    start_up, end_up = end_down, start_down
+    last_text = ""
+    last_xml = ""
+    for direction, start_y, end_y in (
+        ("toward-bottom", start_down, end_down),
+        ("toward-top", start_up, end_up),
+    ):
+        for attempt in range(max_swipes + 1):
+            root = ui_tree()
+            point = exact_visible_center(root, label)
+            if point is not None:
+                return point
+            last_text = ui_text(root)
+            last_xml = ET.tostring(root, encoding="unicode")
+            if attempt == max_swipes:
+                break
+            print(
+                f"[acceptance][menu-scroll] target={label!r} direction={direction} "
+                f"gesture={attempt + 1}/{max_swipes}",
+                flush=True
+            )
+            adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "420")
+            time.sleep(0.35)
+    capture("menu-row-not-visible.png")
+    (out / "menu-row-not-visible.txt").write_text(
+        f"Menu action not visible: {label!r}\n\nUI:\n{last_text}\n\nXML:\n{last_xml}",
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Menu row did not become visible after scrolling both directions: {label}")
+
+def tap_menu_action(label, attempts=8):
+    root = ui_tree()
+    if destination_is_active(label, root):
+        print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
+        return
+
+    ensure_menu_open()
+    locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
+    latest_root = ui_tree()
+    if not menu_is_open(latest_root):
+        ensure_menu_open()
+        latest_root = ui_tree()
+    point = exact_visible_center(latest_root, label)
+    if point is None:
+        locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
+        latest_root = ui_tree()
+        point = exact_visible_center(latest_root, label)
+    if point is None or not menu_is_open(latest_root):
+        capture("menu-action-pre-tap-state-failed.png")
+        (out / "menu-action-pre-tap-state-failed.txt").write_text(
+            f"target={label!r}\nmenu_open={menu_is_open(latest_root)}\n" +
+            ui_text(latest_root) + "\n\n" + ET.tostring(latest_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError(f"Refusing to tap {label!r}: menu or target was not verified.")
+    x, y = point
+    print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    wait_for_menu_state(False, timeout=10.0)
+    if label.casefold() == "trang chủ":
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            root = ui_tree()
+            if start_page_is_active(root):
+                print("[acceptance][state] new-tab start page confirmed", flush=True)
+                return
+            time.sleep(0.25)
+        capture("home-destination-not-ready.png")
+        (out / "home-destination-not-ready.txt").write_text(
+            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
+    time.sleep(0.5)
+
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
+    folded = needle.casefold().strip()
+    if folded == "menu":
+        ensure_menu_open()
+        return
+    if folded in MENU_ACTIONS:
+        tap_menu_action(needle, attempts=attempts)
+        return
+    if folded.startswith("mở trình quản lý tab"):
+        root = ui_tree()
+        if destination_is_active("Mở trình quản lý tab", root):
+            print("[acceptance][state] tab grid already active; skipped duplicate tap", flush=True)
+            return
     native_targets = (
-        "mở trình quản lý tab", "menu", "thanh địa chỉ và tìm kiếm",
+        "mở trình quản lý tab", "thanh địa chỉ và tìm kiếm",
         "đã chặn", "logo nqv browser"
     )
-    if any(marker in needle.casefold() for marker in native_targets):
+    if any(marker in folded for marker in native_targets):
         x, y = ensure_native_toolbar_visible(needle, attempts=max(16, attempts))
     else:
         x, y = locate(needle, attempts)

@@ -3935,20 +3935,39 @@ open class MainActivity : android.app.Activity() {
                             "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
                         )
                         if (result == "true") {
-                            val isNewPlaybackOwner = mediaPlaybackTab !== candidate || !mediaServiceActive
+                            val ownerChanged = mediaPlaybackTab !== candidate
+                            val foregroundAlive = MediaPlaybackService.isForegroundActive()
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                 candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                             }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
-                            if (isNewPlaybackOwner) {
-                                mediaServiceActive = MediaPlaybackService.start(
-                                    this@MainActivity, candidate.title, candidate.url
-                                )
-                            } else {
-                                mediaServiceActive = true
+                            when {
+                                // The local Activity flag can outlive the Service process. Always
+                                // consult the Service's actual foreground state before declaring
+                                // playback protected; restart if Android/OriginOS reclaimed it.
+                                !foregroundAlive -> {
+                                    android.util.Log.w(
+                                        "NQV-MediaPlayback",
+                                        "FGS_RECOVERY_REQUIRED ownerChanged=$ownerChanged localActive=$mediaServiceActive"
+                                    )
+                                    mediaServiceActive = MediaPlaybackService.start(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                ownerChanged || !mediaServiceActive -> {
+                                    mediaServiceActive = MediaPlaybackService.resumeFromPage(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                else -> mediaServiceActive = true
                             }
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_OWNER_VERIFIED serviceCommandAccepted=$mediaServiceActive " +
+                                    "foreground=${MediaPlaybackService.isForegroundActive()} ownerChanged=$ownerChanged"
+                            )
                         } else if (mediaPlaybackTab === candidate) {
                             if (MediaPlaybackService.isPausedByUser) {
                                 // A notification Pause is an explicit user choice. Keep the
@@ -4022,9 +4041,22 @@ open class MainActivity : android.app.Activity() {
         mediaPlaybackTab?.let { owner ->
             if (backgroundPlaybackEnabled() && !privateMode) {
                 MediaPlaybackService.setActiveWebView(owner.webView)
-                if (!mediaServiceActive) {
-                    mediaServiceActive = MediaPlaybackService.start(this, owner.title, owner.url)
+                val serviceAlive = MediaPlaybackService.isForegroundActive()
+                if (!mediaServiceActive || !serviceAlive) {
+                    mediaServiceActive = if (serviceAlive) {
+                        MediaPlaybackService.resumeFromPage(this, owner.title, owner.url)
+                    } else {
+                        android.util.Log.w(
+                            "NQV-MediaPlayback",
+                            "FGS_RECOVERY_ON_ACTIVITY_PAUSE localActive=$mediaServiceActive"
+                        )
+                        MediaPlaybackService.start(this, owner.title, owner.url)
+                    }
                 }
+                android.util.Log.i(
+                    "NQV-MediaPlayback",
+                    "BACKGROUND_FGS_HANDOFF accepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                )
             }
         }
         activeTab?.let { startMediaMonitor(it) }
