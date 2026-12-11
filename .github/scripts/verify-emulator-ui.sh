@@ -127,7 +127,7 @@ ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
     pattern = re.compile(
-        r"(?im)^\\s*(?:(Physical|Override)\\s+)?size:\\s*(\\d+)\\s*x\\s*(\\d+)\\s*$"
+        r"(?im)^\s*(?:(Physical|Override)\s+)?size:\s*(\d+)\s*x\s*(\d+)\s*$"
     )
     matches = list(pattern.finditer(output))
     if not matches:
@@ -148,7 +148,7 @@ def parse_wm_size(output):
 
 # Keep this parser covered against real wm size output variants before touching UI.
 _wm_size_cases = (
-    ("Physical size: 1080x1920\\nOverride size: 1080x2400", (1080, 2400)),
+    ("Physical size: 1080x1920\nOverride size: 1080x2400", (1080, 2400)),
     ("Physical size: 720x1600", (720, 1600)),
     ("size: 800x1280", (800, 1280)),
 )
@@ -160,7 +160,7 @@ for _wm_output, _wm_expected in _wm_size_cases:
         )
 (out / "wm-size-parser-tests.txt").write_text(
     "PASS: Override is preferred when Physical and Override are both reported; "
-    "Physical-only and legacy unlabeled size output are also supported.\\n",
+    "Physical-only and legacy unlabeled size output are also supported.\n",
     encoding="utf-8"
 )
 
@@ -781,7 +781,7 @@ def tap_webview_gutter_to_reveal(evidence_prefix):
     reveal_count_before = chrome_log_before.count("TOUCH_REVEAL source=activity-window")
     (out / (evidence_prefix + "-attempt.txt")).write_text(
         f"Tap page gutter x={tap_x} y={tap_y}; effective screen={screen_width}x{screen_height}; "
-        f"wm size output={display_size!r}\\n",
+        f"wm size output={display_size!r}\n",
         encoding="utf-8"
     )
     adb("shell", "input", "tap", str(tap_x), str(tap_y))
@@ -795,8 +795,8 @@ def tap_webview_gutter_to_reveal(evidence_prefix):
         capture(evidence_prefix + "-failed.png")
         failure_tree = ui_tree()
         (out / (evidence_prefix + "-failed.txt")).write_text(
-            ui_text(failure_tree) + "\\n\\nwm size:\\n" + display_size +
-            "\\n\\nChrome log:\\n" + chrome_log_after,
+            ui_text(failure_tree) + "\n\nwm size:\n" + display_size +
+            "\n\nChrome log:\n" + chrome_log_after,
             encoding="utf-8"
         )
         raise AssertionError(
