@@ -542,7 +542,11 @@ open class MainActivity : android.app.Activity() {
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 normalizeYoutubeDesktopViewport(view, url)
                 installMediaPlaybackHooks(view)
+                installYoutubeLayoutFixes(view, url)
                 UserScriptStore.inject(this@MainActivity, view, url)
+                if (prefs.getBoolean("translate_to_vietnamese", false)) {
+                    uiHandler.postDelayed({ if (!isFinishing && !isDestroyed) applyPageTranslation(tab) }, 300L)
+                }
                 // Snapshotting is deferred until this tab is left or the tab grid opens.
                 // Capturing every page-finished event caused unnecessary WebView rendering work.
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -604,42 +608,13 @@ open class MainActivity : android.app.Activity() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
                 val consoleText = message.message()
-                if (consoleText.startsWith("NQV_MEDIA_PLAYING|")) {
-                    val fields = consoleText.split('|', limit = 3)
-                    val mediaTitle = Uri.decode(fields.getOrElse(1) { "" })
-                    val mediaUrl = Uri.decode(fields.getOrElse(2) { "" })
-                    uiHandler.post {
-                        if (!privateMode && backgroundPlaybackEnabled() && tab in tabs) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
-                            }
-                            MediaPlaybackService.setActiveWebView(tab.webView)
-                            val started = if (!mediaServiceActive) {
-                                MediaPlaybackService.start(
-                                    this@MainActivity,
-                                    mediaTitle.takeIf { it.isNotBlank() } ?: tab.title,
-                                    mediaUrl.takeIf { it.isNotBlank() } ?: tab.url
-                                )
-                            } else {
-                                if (MediaPlaybackService.isPausedByUser) {
-                                    MediaPlaybackService.resumeFromPage(this@MainActivity)
-                                }
-                                true
-                            }
-                            mediaPlaybackTab = tab
-                            mediaServiceActive = started
-                            android.util.Log.i(
-                                "NQV-MediaPlayback",
-                                "MEDIA_PLAYING_EVENT serviceStarted=" + started + " url=" + (mediaUrl.ifBlank { tab.url })
-                            )
-                        }
-                    }
+                handleWebConsoleMessage(tab, consoleText)
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-WebConsole", consoleText.take(500))
                 }
-                android.util.Log.i("NQV-MiniPlayer", "JS $consoleText @${message.lineNumber()}")
                 return true
             }
-
-            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+            override fun onShowCustomView            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
                 showVideoFullscreen(tab, view, callback)
                 // YouTube's inline mini gesture requests fullscreen on the existing
                 // video element. Reuse WebChromeClient's real video surface and
@@ -1105,6 +1080,277 @@ open class MainActivity : android.app.Activity() {
         web.evaluateJavascript(script) { result ->
             android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
         }
+    }
+
+
+    private fun handleWebConsoleMessage(tab: BrowserTab, message: String) {
+        when {
+            message.startsWith("NQV_MEDIA_PLAYING|") -> {
+                val fields = message.split('|', limit = 3)
+                promoteWebMediaToForeground(
+                    tab,
+                    Uri.decode(fields.getOrElse(1) { "" }),
+                    Uri.decode(fields.getOrElse(2) { "" })
+                )
+            }
+            message == "NQV_VIDEO_TOOLS_READY" -> showVideoToolbarGuideOnce()
+            message.startsWith("NQV_VIDEO_DOWNLOAD|") -> {
+                val fields = message.split('|')
+                downloadVideoFromPage(
+                    tab,
+                    Uri.decode(fields.getOrElse(1) { "" }),
+                    Uri.decode(fields.getOrElse(2) { "video/mp4" })
+                )
+            }
+            message == "NQV_VIDEO_BACKGROUND_AUDIO" -> enableBackgroundAudioForTab(tab)
+            message == "NQV_VIDEO_PIP" -> enterVideoPictureInPicture(tab)
+            message == "NQV_VIDEO_CINEMA_ON" -> showToast("Đã bật chế độ phim ảnh.")
+            message == "NQV_VIDEO_CINEMA_OFF" -> showToast("Đã tắt chế độ phim ảnh.")
+        }
+    }
+
+    private fun promoteWebMediaToForeground(tab: BrowserTab, title: String, url: String) {
+        if (privateMode || !backgroundPlaybackEnabled() || tab !in tabs) {
+            android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_IGNORED")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        }
+        MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaPlaybackTab = tab
+        val safeTitle = title.takeIf { it.isNotBlank() } ?: tab.title
+        val safeUrl = url.takeIf { it.startsWith("http", true) } ?: tab.url
+        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
+            MediaPlaybackService.resumeFromPage(this, safeTitle, safeUrl)
+            true
+        } else {
+            MediaPlaybackService.start(this, safeTitle, safeUrl)
+        }
+        android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT serviceCommandAccepted=" + mediaServiceActive)
+    }
+
+    private fun enableBackgroundAudioForTab(tab: BrowserTab) {
+        if (privateMode || tab !in tabs) {
+            showToast("Phát nền không khả dụng trong cửa sổ ẩn danh.")
+            return
+        }
+        prefs.edit().putBoolean("background_playback_enabled", true).apply()
+        tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = false }
+        MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaPlaybackTab = tab
+        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
+            MediaPlaybackService.resumeFromPage(this, tab.title, tab.url)
+            true
+        } else {
+            MediaPlaybackService.start(this, tab.title, tab.url)
+        }
+        requestMediaNotificationPermissionIfNeeded()
+        tab.webView.evaluateJavascript(
+            "(function(){var v=document.querySelector('video');if(v){v.muted=false;v.volume=1;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}return 'audio-mode-enabled';})()",
+            null
+        )
+        showToast(if (mediaServiceActive) "Đã kích hoạt audio nền. Dùng thông báo để điều khiển." else "Không khởi động được dịch vụ phát nền.")
+    }
+
+    private fun requestMediaNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 4108)
+        }
+    }
+
+    private fun downloadVideoFromPage(tab: BrowserTab, sourceUrl: String, mimeType: String) {
+        if (tab !in tabs || activeTab !== tab) {
+            showToast("Hãy mở tab đang phát video để tải xuống.")
+            return
+        }
+        val uri = runCatching { Uri.parse(sourceUrl) }.getOrNull()
+        val scheme = uri?.scheme.orEmpty().lowercase(Locale.ROOT)
+        val mediaPath = uri?.path.orEmpty().lowercase(Locale.ROOT)
+        if (scheme == "blob" || scheme == "data" || mediaPath.endsWith(".m3u8") ||
+            mediaPath.endsWith(".mpd") || mediaPath.endsWith(".m4s")
+        ) {
+            showToast("Nguồn video này là stream/blob hoặc có phân đoạn; không thể tải thành một tệp video ngoại tuyến.")
+            return
+        }
+        if ((scheme != "https" && scheme != "http") || uri?.host.isNullOrBlank()) {
+            showToast("Trang không cung cấp liên kết video trực tiếp có thể tải.")
+            return
+        }
+        downloadFile(sourceUrl, tab.webView.settings.userAgentString, "", mimeType.ifBlank { "video/mp4" })
+    }
+
+    private fun showVideoToolbarGuideOnce() {
+        if (prefs.getBoolean("video_toolbar_guide_shown", false) || isFinishing || isDestroyed) return
+        prefs.edit().putBoolean("video_toolbar_guide_shown", true).apply()
+        showGlassDialog(
+            AlertDialog.Builder(this)
+                .setTitle("Thanh công cụ video NQV")
+                .setMessage(
+                    "Tải video: lưu video có liên kết tệp trực tiếp, nếu máy chủ cho phép.\n\n" +
+                    "Nghe nền audio: bật phát nền và tiếp tục âm thanh khi chuyển ứng dụng hoặc tắt màn hình.\n\n" +
+                    "Ghim video: chuyển NQV Browser sang cửa sổ Picture-in-Picture khi Android hỗ trợ.\n\n" +
+                    "Chế độ phim ảnh: làm tối nền và căn video để xem tập trung.\n\n" +
+                    "Video dùng blob, stream phân đoạn hoặc DRM có thể không tải trực tiếp được."
+                )
+                .setPositiveButton("Tôi đã hiểu", null)
+        )
+    }
+
+    private fun enterVideoPictureInPicture(tab: BrowserTab) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            showToast("Thiết bị chưa hỗ trợ Picture-in-Picture.")
+            return
+        }
+        if (tab !in tabs || activeTab !== tab) {
+            showToast("Hãy giữ tab video đang mở trước khi ghim.")
+            return
+        }
+        val params = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+        runCatching {
+            pipPendingTabId = tab.id
+            setBrowserFullscreen(true)
+            val entered = enterPictureInPictureMode(params)
+            android.util.Log.i("NQV-VideoTools", "PIP_ENTER_REQUESTED accepted=" + entered)
+            if (!entered) {
+                pipPendingTabId = null
+                setBrowserFullscreen(false)
+                showToast("Android chưa cho phép ghim video ở trạng thái hiện tại.")
+            }
+        }.onFailure {
+            pipPendingTabId = null
+            setBrowserFullscreen(false)
+            android.util.Log.w("NQV-VideoTools", "PIP_ENTER_FAILED", it)
+            showToast("Không thể ghim video: " + (it.message ?: "lỗi hệ thống"))
+        }
+    }
+
+    private fun applyPageTranslation(tab: BrowserTab) {
+        if (tab !in tabs || isInternalStart(tab.url)) return
+        val extractScript = """
+            (function(){
+              try {
+                var root=document.body;if(!root)return '[]';
+                var nodes=[],walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),node;
+                while((node=walker.nextNode())&&nodes.length<72){
+                  var text=(node.nodeValue||'').replace(/\\s+/g,' ').trim();
+                  if(text.length<3||text.length>360)continue;
+                  var p=node.parentElement;
+                  if(!p||p.closest('script,style,noscript,svg,canvas,textarea,input,select,option,[contenteditable=true],[aria-hidden=true],#__nqv_video_tools'))continue;
+                  if(p.getClientRects().length===0)continue;
+                  if(/^(https?:\\/\\/|www\\.)/i.test(text))continue;
+                  nodes.push(node);
+                }
+                window.__nqvTranslationNodes=nodes;
+                window.__nqvTranslationOriginals=nodes.map(function(n){return n.nodeValue;});
+                return JSON.stringify(nodes.map(function(n){return n.nodeValue;}));
+              } catch(e) { console.error('NQV_TRANSLATE_EXTRACT_ERROR '+String(e)); return '[]'; }
+            })()
+        """.trimIndent()
+        tab.webView.evaluateJavascript(extractScript) { result ->
+            val encoded = runCatching { JSONArray("[$result]").optString(0, "[]") }.getOrDefault("[]")
+            val nodes = runCatching { JSONArray(encoded) }.getOrNull()
+            if (nodes == null || nodes.length() == 0) {
+                showToast("Không tìm thấy văn bản phù hợp để dịch.")
+                return@evaluateJavascript
+            }
+            val originals = (0 until nodes.length()).map { nodes.optString(it) }
+            showToast("Đang nhận diện ngôn ngữ và tải mô hình dịch nếu cần…")
+            if (pageTranslationEngine == null) pageTranslationEngine = PageTranslationEngine(this)
+            pageTranslationEngine?.translateToVietnamese(originals) { translated, sourceLanguage, error ->
+                if (isFinishing || isDestroyed || tab !in tabs) return@translateToVietnamese
+                if (translated == null) {
+                    showToast(error ?: "Không thể dịch trang.")
+                    android.util.Log.w("NQV-Translate", "TRANSLATION_FAILED source=" + sourceLanguage + " error=" + error)
+                    return@translateToVietnamese
+                }
+                val payload = JSONArray()
+                translated.forEach { payload.put(it) }
+                val applyScript = """
+                    (function(values){
+                      var nodes=window.__nqvTranslationNodes||[];
+                      var count=Math.min(nodes.length,values.length);
+                      for(var i=0;i<count;i++){try{nodes[i].nodeValue=values[i];}catch(e){}}
+                      window.__nqvPageTranslated=true;
+                      return count;
+                    })($payload)
+                """.trimIndent()
+                tab.webView.evaluateJavascript(applyScript) { applied ->
+                    android.util.Log.i("NQV-Translate", "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + (applied ?: "unknown"))
+                    showToast("Đã dịch nội dung trang sang tiếng Việt.")
+                }
+            }
+        }
+    }
+
+    private fun restorePageTranslation(tab: BrowserTab) {
+        if (tab !in tabs) return
+        tab.webView.evaluateJavascript(
+            "(function(){var n=window.__nqvTranslationNodes||[],o=window.__nqvTranslationOriginals||[];for(var i=0;i<Math.min(n.length,o.length);i++){try{n[i].nodeValue=o[i];}catch(e){}}window.__nqvPageTranslated=false;return n.length;})()",
+            null
+        )
+    }
+
+    private fun togglePageTranslation() {
+        val enabled = !prefs.getBoolean("translate_to_vietnamese", false)
+        prefs.edit().putBoolean("translate_to_vietnamese", enabled).apply()
+        val tab = activeTab
+        if (enabled) {
+            if (tab != null) applyPageTranslation(tab)
+        } else {
+            tab?.let(::restorePageTranslation)
+            showToast("Đã khôi phục ngôn ngữ gốc của trang.")
+        }
+    }
+
+    private fun installYoutubeLayoutFixes(web: WebView, pageUrl: String) {
+        val host = Uri.parse(pageUrl).host.orEmpty().lowercase(Locale.ROOT)
+        if (host != "youtube.com" && !host.endsWith(".youtube.com") && host != "youtube-nocookie.com") return
+        val script = """
+            (function(){
+              try{
+                if(!document.getElementById('__nqv_youtube_layout_guard')){
+                  var style=document.createElement('style');style.id='__nqv_youtube_layout_guard';
+                  style.textContent=
+                    'ytd-rich-item-renderer,ytd-video-renderer,ytd-compact-video-renderer{' +
+                    'height:auto!important;min-height:0!important;overflow:visible!important;}' +
+                    'ytd-rich-item-renderer #details,ytd-video-renderer #details,' +
+                    'ytd-rich-item-renderer #meta,ytd-video-renderer #meta,' +
+                    'ytd-rich-item-renderer #video-title,ytd-video-renderer #video-title{' +
+                    'height:auto!important;min-height:2.6em!important;max-height:none!important;' +
+                    'overflow:visible!important;line-height:1.3!important;}';
+                  (document.head||document.documentElement).appendChild(style);
+                }
+                function reserve(){
+                  var items=Array.from(document.querySelectorAll('ytd-miniplayer,#miniplayer,.ytp-miniplayer,[class*="upnext"],[aria-label*="Tiếp theo"]'));
+                  var height=0;
+                  items.forEach(function(el){
+                    var r=el.getBoundingClientRect(),c=getComputedStyle(el);
+                    if(r.width>120&&r.height>35&&r.bottom>innerHeight-160&&
+                      (c.position==='fixed'||c.position==='sticky'||el.tagName==='YTD-MINIPLAYER')){
+                      height=Math.max(height,Math.min(r.height+24,260));
+                    }
+                  });
+                  height=Math.max(height,window.__nqvNativeMiniReservedHeight||0);
+                  document.body.style.paddingBottom='max(24px, calc('+height+'px + env(safe-area-inset-bottom)))';
+                  window.__nqvYoutubeBottomReserve=height;
+                }
+                reserve();
+                if(!window.__nqvYoutubeLayoutObserver){
+                  window.__nqvYoutubeLayoutObserver=new MutationObserver(reserve);
+                  window.__nqvYoutubeLayoutObserver.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','aria-label']});
+                  window.addEventListener('scroll',reserve,{passive:true});
+                  window.addEventListener('resize',reserve,{passive:true});
+                  setInterval(reserve,1500);
+                }
+                console.log('NQV_YOUTUBE_LAYOUT_GUARD_INSTALLED');
+              }catch(e){console.warn('NQV_YOUTUBE_LAYOUT_GUARD_ERROR '+String(e));}
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script, null)
     }
 
     private fun normalizeYoutubeDesktopViewport(web: WebView, pageUrl: String) {
@@ -1954,6 +2200,8 @@ open class MainActivity : android.app.Activity() {
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
+        val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch trang" else "Dịch trang sang tiếng Việt"
+        action(R.drawable.ic_menu_translate, translationLabel, translationLabel) { togglePageTranslation() }
         action(R.drawable.ic_menu_extension, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
         val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
         action(R.drawable.ic_menu_desktop, desktopLabel, "Yêu cầu trang web cho máy tính") { toggleDesktopSite() }
@@ -2455,17 +2703,11 @@ open class MainActivity : android.app.Activity() {
                     MediaPlaybackService.stop(this@MainActivity)
                     showToast("Đã tắt phát nền.")
                 } else {
-                    showToast("Đã bật Phát nền. Mở nhạc/video rồi có thể chuyển ứng dụng.")
+                    showToast("Đã bật Phát nền. Dịch vụ nền được khởi động sẵn.")
+                    activeTab?.let { MediaPlaybackService.setActiveWebView(it.webView) }
+                    mediaServiceActive = MediaPlaybackService.arm(this@MainActivity)
                     activeTab?.let { startMediaMonitor(it) }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-                        android.content.pm.PackageManager.PERMISSION_GRANTED
-                    ) {
-                        requestPermissions(
-                            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                            4108
-                        )
-                    }
+                    requestMediaNotificationPermissionIfNeeded()
                 }
             }
         }
@@ -2487,6 +2729,22 @@ open class MainActivity : android.app.Activity() {
             }
         }
         addSwitchCard(desktopSwitch, 64)
+
+        val translationSwitch = Switch(this).apply {
+            text = "Dịch trang sang tiếng Việt"
+            setTextColor(textPrimary)
+            textSize = 14f
+            minHeight = dp(52)
+            isChecked = prefs.getBoolean("translate_to_vietnamese", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("translate_to_vietnamese", checked).apply()
+                if (checked) activeTab?.let { applyPageTranslation(it) }
+                else activeTab?.let { restorePageTranslation(it) }
+                showToast(if (checked) "Đang dịch trang bằng mô hình trên thiết bị." else "Đã khôi phục văn bản gốc.")
+            }
+        }
+        addSwitchCard(translationSwitch, 60)
+
         panel.addView(actionText("Cửa hàng tiện ích · Userscript cho Android", false).apply {
             setOnClickListener { showExtensionStore() }
         }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
@@ -3450,7 +3708,22 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        android.util.Log.i("NQV-VideoTools", "PIP_MODE_CHANGED active=" + isInPictureInPictureMode)
+        if (!isInPictureInPictureMode && pipPendingTabId != null) {
+            pipPendingTabId = null
+            setBrowserFullscreen(false)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+    }
+
     override fun onDestroy() {
+        pageTranslationEngine?.close()
+        pageTranslationEngine = null
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
         val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
             backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
