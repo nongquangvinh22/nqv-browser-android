@@ -430,18 +430,9 @@ def adb(*args, check=True, timeout=45):
         )
     return last_output
 
-def youtube_player_log_snapshot(timeout=3.0):
-    """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
-    command = [
-        "adb", "-s", ADB_DEVICE, "logcat", "-d", "-v", "time", "-s",
-        "NQV-WebConsole:I",
-        "NQV-MiniPlayer:I",
-        "NQV-AcceptanceFixture:I",
-        "NQV-YouTube-WebView:D",
-        "NQV-YOUTUBE-AD-TEST:I",
-        "NQV-Navigation:I",
-        "chromium:E",
-    ]
+def bounded_adb_command(args, timeout=4.0, check=True):
+    """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
+    command = ["adb", "-s", ADB_DEVICE, *args]
     try:
         result = subprocess.run(
             command, check=False, stdout=subprocess.PIPE,
@@ -449,13 +440,33 @@ def youtube_player_log_snapshot(timeout=3.0):
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(
-            f"YouTube logcat read exceeded {timeout:.1f}s; command={' '.join(command)}"
+            f"ADB command exceeded {timeout:.1f}s: {' '.join(args)}"
         ) from error
-    if result.returncode != 0:
+    if check and result.returncode != 0:
         raise RuntimeError(
-            f"YouTube logcat read failed rc={result.returncode}: {result.stdout[-2000:]}"
+            f"ADB command failed rc={result.returncode}: {' '.join(args)}; " +
+            result.stdout[-1800:]
         )
     return result.stdout
+
+def bounded_logcat_snapshot(tags, timeout=3.0):
+    """Read selected logcat tags without the generic ADB retry policy."""
+    return bounded_adb_command(
+        ["logcat", "-d", "-v", "time", "-s", *tags],
+        timeout=timeout
+    )
+
+def youtube_player_log_snapshot(timeout=3.0):
+    """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
+    return bounded_logcat_snapshot([
+        "NQV-WebConsole:I",
+        "NQV-MiniPlayer:I",
+        "NQV-AcceptanceFixture:I",
+        "NQV-YouTube-WebView:D",
+        "NQV-YOUTUBE-AD-TEST:I",
+        "NQV-Navigation:I",
+        "chromium:E",
+    ], timeout=timeout)
 
 def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
     """Wait for a real log marker using a monotonic deadline and bounded logcat reads."""
@@ -516,23 +527,35 @@ def write_youtube_failure_artifacts(prefix, message, log_text):
     )
 
 def ui_tree():
-    # Emulator API 37 occasionally drops one uiautomator shell invocation while
-    # the WebView renderer is busy. Retry the accessibility snapshot itself;
-    # do not turn a missing UI tree into a pass or skip any UI assertion.
+    # Keep accessibility capture recoverable on transient emulator stalls, but
+    # never let the generic 45s x 3-retry ADB wrapper multiply a UI wait.
     last_error = ""
-    for attempt in range(3):
-        dumped = adb("shell", "uiautomator", "dump", "/sdcard/nqv-window.xml", check=False)
+    for attempt in range(2):
         try:
-            adb("pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml")
+            dump = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=7.0
+            )
+            if dump.returncode != 0:
+                raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
+            pulled = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=7.0
+            )
+            if pulled.returncode != 0:
+                raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
             root = ET.parse("/tmp/nqv-window.xml").getroot()
             if root.tag != "hierarchy":
                 raise RuntimeError("Unexpected UIAutomator root: " + root.tag)
             return root
         except Exception as error:
-            last_error = str(error) + " | dump=" + dumped[-500:]
-            print(f"[acceptance] UIAutomator snapshot retry {attempt + 1}/3: {last_error}", flush=True)
-            time.sleep(2)
-    raise RuntimeError("Could not obtain a valid Android UI snapshot after 3 attempts: " + last_error)
+            last_error = repr(error)
+            print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
+            if attempt == 0:
+                time.sleep(0.5)
+    raise RuntimeError("Could not obtain a valid Android UI snapshot within 15s: " + last_error)
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
@@ -540,11 +563,12 @@ def assert_expanded_video_host(evidence_prefix):
     # both the measured native layout and Android accessibility bounds cover the
     # display before capturing the restored/fullscreen evidence.
     layout_log = ""
-    for _ in range(40):
-        layout_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    layout_deadline = time.monotonic() + 12.0
+    while time.monotonic() < layout_deadline:
+        layout_log = bounded_logcat_snapshot(["NQV-MiniPlayer:I"], timeout=3.0)
         if "MINI_PLAYER_EXPANDED_LAYOUT" in layout_log:
             break
-        time.sleep(0.25)
+        time.sleep(min(0.25, max(0.0, layout_deadline - time.monotonic())))
     layout_match = re.search(
         r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+) " +
         r"host=(\d+),(\d+)",
@@ -1631,9 +1655,7 @@ def request_app_navigation_snapshot(timeout=3.5):
     snapshot_log = ""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        snapshot_log = adb(
-            "shell", "logcat", "-d", "-s", "NQV-NavigationState:I", check=False
-        )
+        snapshot_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
         for line in reversed(snapshot_log.splitlines()):
             index = line.find(marker)
             if index < 0:
@@ -1662,9 +1684,7 @@ def request_app_navigation_snapshot(timeout=3.5):
         dom_marker = "HOME_DOM|" + request_id + "|"
         dom_deadline = time.monotonic() + min(2.2, timeout)
         while time.monotonic() < dom_deadline:
-            home_dom_log = adb(
-                "shell", "logcat", "-d", "-s", "NQV-NavigationState:I", check=False
-            )
+            home_dom_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
             for line in reversed(home_dom_log.splitlines()):
                 index = line.find(dom_marker)
                 if index < 0:
@@ -1949,15 +1969,16 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
     adb("shell", "input", "tap", str(x), str(y))
 
     final_log = ""
-    for _ in range(40):
-        time.sleep(0.2)
-        final_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    touch_reveal_deadline = time.monotonic() + 14.0
+    while time.monotonic() < touch_reveal_deadline:
+        final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
         if (
             final_log.count("TOUCH_UP_OBSERVED source=activity-window") > observed_before and
             final_log.count("TOUCH_REVEAL source=activity-window") > reveal_before and
             final_log.count("CHROME_SHOWN") > shown_before
         ):
             break
+        time.sleep(min(0.25, max(0.0, touch_reveal_deadline - time.monotonic())))
     else:
         capture(evidence_prefix + "-failed.png")
         failed_tree = ui_tree()
@@ -2396,8 +2417,9 @@ def enter_url(url):
     matching_start_event = None
     matching_start_line = ""
     matching_download_line = ""
-    for _ in range(40):
-        navigation_after_enter = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
+    navigation_submit_deadline = time.monotonic() + 20.0
+    while time.monotonic() < navigation_submit_deadline:
+        navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
         submit_lines = [
             line for line in navigation_after_enter.splitlines()
             if "ADDRESS_SUBMIT_RECEIVED|url=" + expected_navigation_url in line
@@ -2955,12 +2977,12 @@ monitor_detected_loss = False
 monitor_owner_verified = False
 monitor_session_playing = False
 monitor_webview_playing = False
-for _ in range(24):
-    recovery_log_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
-    recovery_log = "\\n".join(
-        line for line in recovery_log_full.splitlines() if "NQV-MediaPlayback" in line
+recovery_deadline = time.monotonic() + 40.0
+while time.monotonic() < recovery_deadline:
+    recovery_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=3.0)
+    recovery_services = bounded_adb_command(
+        ["shell", "dumpsys", "activity", "services"], timeout=5.0, check=False
     )
-    recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
     service_was_destroyed = service_was_destroyed or (
         "RECOVERY_TEST_BROADCAST_RECEIVED" in recovery_log
         and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=true" in recovery_log
@@ -3025,8 +3047,9 @@ bridge_release_output = adb(
     "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE"
 )
 bridge_release_log = ""
-for _ in range(8):
-    bridge_release_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
+bridge_release_deadline = time.monotonic() + 7.0
+while time.monotonic() < bridge_release_deadline:
+    bridge_release_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=3.0)
     if (
         "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED" in bridge_release_log
         and "RECOVERY_TEST_BRIDGE_RELEASED accepted=true" in bridge_release_log
@@ -3488,11 +3511,19 @@ enter_url("https://nqv-fixture.test/download-test.txt")
 time.sleep(2)
 capture("13-download-direct-navigation.png")
 download_listing = ""
-for _ in range(90):
-    download_listing = adb("shell", "ls", "-la", "/sdcard/Download", check=False)
+download_listing_deadline = time.monotonic() + 90.0
+download_listing_error = ""
+while time.monotonic() < download_listing_deadline:
+    try:
+        download_listing = bounded_adb_command(
+            ["shell", "ls", "-la", "/sdcard/Download"], timeout=4.0, check=False
+        )
+    except Exception as error:
+        download_listing_error = repr(error)
+        break
     if "nqv-browser-download-test" in download_listing.lower():
         break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, download_listing_deadline - time.monotonic())))
 if "nqv-browser-download-test" not in download_listing.lower():
     downloads_dump = adb("shell", "dumpsys", "download", check=False)
     full_log = adb("logcat", "-d", "-v", "time", check=False)
@@ -3525,18 +3556,26 @@ downloaded_bytes = b""
 downloaded_content = ""
 # DownloadManager may create the public destination before the transfer is
 # complete. Poll the actual bytes until the full expected payload is present.
-for _ in range(60):
-    subprocess.run(
-        ["adb", "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
+download_pull_deadline = time.monotonic() + 60.0
+download_pull_error = ""
+while time.monotonic() < download_pull_deadline:
+    try:
+        pull_result = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=8.0
+        )
+        if pull_result.returncode != 0:
+            download_pull_error = pull_result.stdout[-1000:]
+    except subprocess.TimeoutExpired as error:
+        download_pull_error = repr(error)
     local_download = Path("/tmp/nqv-browser-downloaded-file.txt")
     if local_download.exists():
         downloaded_bytes = local_download.read_bytes()
         downloaded_content = downloaded_bytes.decode("utf-8", errors="replace")
         if expected_payload in downloaded_content:
             break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, download_pull_deadline - time.monotonic())))
 if not downloaded_bytes or expected_payload not in downloaded_content:
     raise AssertionError(
         "Fresh public download did not reach the complete expected payload within 60s: " +
@@ -3707,11 +3746,12 @@ if "SERVE asset=nqv-youtube-ad-watchdog-test.html" not in route_log:
         route_log[-3000:]
     )
 result = ""
-for _ in range(12):
-    result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
+watchdog_deadline = time.monotonic() + 10.0
+while time.monotonic() < watchdog_deadline:
+    result = bounded_logcat_snapshot(["NQV-YOUTUBE-AD-TEST:I"], timeout=3.0)
     if 'SYNTHETIC_AD_WATCHDOG="PASS"' in result or 'SYNTHETIC_AD_WATCHDOG="FAIL"' in result:
         break
-    time.sleep(0.5)
+    time.sleep(min(0.5, max(0.0, watchdog_deadline - time.monotonic())))
 (out / "06-youtube-ad-watchdog-test.txt").write_text(result, encoding="utf-8")
 if "ASSISTANT_ENTERED" not in result:
     capture("06-youtube-watchdog-not-entered.png")
@@ -4105,9 +4145,15 @@ adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
 mini_native_log = ""
 mini_console_log = ""
 mini_log = ""
-for _ in range(30):
-    mini_native_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    mini_console_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+mini_deadline = time.monotonic() + 20.0
+while time.monotonic() < mini_deadline:
+    merged_mini_log = youtube_player_log_snapshot(timeout=3.0)
+    mini_native_log = "\n".join(
+        line for line in merged_mini_log.splitlines() if "NQV-MiniPlayer" in line
+    )
+    mini_console_log = "\n".join(
+        line for line in merged_mini_log.splitlines() if "NQV-WebConsole" in line
+    )
     mini_log = (
         "===== NQV-WebConsole (HTML fixture JS events) =====\n" + mini_console_log +
         "\n===== NQV-MiniPlayer (native fullscreen events) =====\n" + mini_native_log
@@ -4118,7 +4164,7 @@ for _ in range(30):
         and "HTML5_FULLSCREEN_SHOWN" in mini_native_log
     ):
         break
-    time.sleep(0.5)
+    time.sleep(min(0.5, max(0.0, mini_deadline - time.monotonic())))
 (out / "22-html5-miniplayer-console-log.txt").write_text(mini_console_log, encoding="utf-8")
 (out / "22-html5-miniplayer-native-log.txt").write_text(mini_native_log, encoding="utf-8")
 (out / "22-html5-miniplayer-initial-log.txt").write_text(mini_log, encoding="utf-8")
@@ -5151,17 +5197,44 @@ adb("logcat", "-c")
 tap("Menu")
 tap("Dịch trang sang tiếng Việt")
 translation_log = ""
-for _ in range(120):
-    translation_log = adb("shell", "logcat", "-d", "-s", "NQV-Translate:I", check=False)
+translation_failure_ui = ""
+translation_failure = False
+translation_deadline = time.monotonic() + 120.0
+next_translation_ui_probe = 0.0
+while time.monotonic() < translation_deadline:
+    translation_log = bounded_logcat_snapshot(["NQV-Translate:I"], timeout=3.0)
     if "TRANSLATION_APPLIED source=en nodes=" in translation_log:
         break
-    if "TRANSLATION_FAILED source=en" in translation_log or "Không thể dịch" in ui_text():
-        capture("67-translation-failed.png")
-        raise AssertionError("ML Kit page translation failed: " + translation_log[-4000:] + "\\n" + ui_text()[-1800:])
-    time.sleep(1)
-else:
+    if "TRANSLATION_FAILED source=en" in translation_log:
+        translation_failure = True
+        break
+    if time.monotonic() >= next_translation_ui_probe:
+        try:
+            translation_failure_ui, _ = youtube_ui_snapshot(timeout=4.0)
+        except Exception as error:
+            translation_failure_ui = "Bounded translation UI probe unavailable: " + repr(error)
+        next_translation_ui_probe = time.monotonic() + 4.0
+        if "Không thể dịch" in translation_failure_ui:
+            translation_failure = True
+            break
+    time.sleep(min(0.75, max(0.0, translation_deadline - time.monotonic())))
+if translation_failure:
+    capture("67-translation-failed.png")
+    raise AssertionError(
+        "ML Kit page translation failed within its bounded 120s deadline: " +
+        translation_log[-4000:] + "\\n" + translation_failure_ui[-1800:]
+    )
+if "TRANSLATION_APPLIED source=en nodes=" not in translation_log:
     capture("67-translation-timeout.png")
-    raise AssertionError("ML Kit did not finish translating the English fixture within 120 seconds: " + translation_log[-4000:])
+    (out / "67-translation-timeout.txt").write_text(
+        "Translation deadline elapsed without TRANSLATION_APPLIED.\\n" +
+        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "ML Kit did not finish translating the English fixture within 120s: " +
+        translation_log[-4000:] + "\\n" + translation_failure_ui[-1800:]
+    )
 translation_after = ui_text()
 if translation_source in translation_after or "chào buổi sáng" not in translation_after.casefold():
     capture("67-translation-result-invalid.png")
@@ -5198,11 +5271,15 @@ tap("Xong")
 tap("Menu")
 tap("Tắt dịch trang")
 translation_restored = ""
-for _ in range(10):
-    translation_restored = ui_text()
+translation_restore_deadline = time.monotonic() + 12.0
+while time.monotonic() < translation_restore_deadline:
+    try:
+        translation_restored, _ = youtube_ui_snapshot(timeout=4.0)
+    except Exception as error:
+        translation_restored = "Bounded UI probe unavailable: " + repr(error)
     if translation_source in translation_restored:
         break
-    time.sleep(0.5)
+    time.sleep(min(0.5, max(0.0, translation_restore_deadline - time.monotonic())))
 if translation_source not in translation_restored:
     capture("67-translation-restore-failed.png")
     raise AssertionError("Turning translation off did not restore the original English text: " + translation_restored[-3000:])
