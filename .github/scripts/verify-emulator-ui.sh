@@ -118,7 +118,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
@@ -1724,27 +1724,45 @@ def enter_url(url):
         or ""
     )
     expected_navigation_url = quote(url, safe="-_.!~*'()")
+    navigation_before_enter = adb(
+        "shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False
+    )
+    previous_started_lines = [
+        line for line in navigation_before_enter.splitlines()
+        if "ACTIVE_PAGE_STARTED|" in line
+    ]
+    previous_started_line = previous_started_lines[-1] if previous_started_lines else ""
     adb("shell", "input", "keyevent", "66")
     navigation_after_enter = ""
     navigation_started = False
     matching_start_event = None
+    matching_start_line = ""
     for _ in range(40):
         navigation_after_enter = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
+        started_lines = [
+            line for line in navigation_after_enter.splitlines()
+            if "ACTIVE_PAGE_STARTED|" in line
+        ]
         started_event = _last_navigation_event(navigation_after_enter, "STARTED")
+        latest_started_line = started_lines[-1] if started_lines else ""
         if (
-            started_event
+            latest_started_line
+            and latest_started_line != previous_started_line
+            and started_event
             and started_event.get("url") == expected_navigation_url
             and started_event.get("internalStart", "").lower() == "false"
-            and started_event.get("url") != baseline_page_url
         ):
             matching_start_event = started_event
+            matching_start_line = latest_started_line
             navigation_started = True
             break
         time.sleep(0.25)
     (out / "01-url-navigation-started.txt").write_text(
         f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
         f"BaselinePage={baseline_page_url}\nExpectedPage={expected_navigation_url}\n" +
+        f"Previous PAGE_STARTED line={previous_started_line}\n" +
         "Matching PAGE_STARTED event=" + repr(matching_start_event) +
+        "\nMatching PAGE_STARTED line=" + matching_start_line +
         "\nNavigation log:\n" + navigation_after_enter,
         encoding="utf-8"
     )
