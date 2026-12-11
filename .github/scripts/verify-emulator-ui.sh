@@ -118,7 +118,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
@@ -1718,29 +1718,42 @@ def enter_url(url):
             encoding="utf-8"
         )
 
+    baseline_page_url = (
+        fresh_evidence.get("document")
+        or fresh_evidence.get("page_url")
+        or ""
+    )
+    expected_navigation_url = quote(url, safe="-_.!~*'()")
     adb("shell", "input", "keyevent", "66")
-    time.sleep(1.0)
     navigation_after_enter = ""
     navigation_started = False
-    for _ in range(30):
+    matching_start_event = None
+    for _ in range(40):
         navigation_after_enter = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
         started_event = _last_navigation_event(navigation_after_enter, "STARTED")
-        if started_event and started_event.get("url") and started_event.get("url") != fresh_evidence.get("document", ""):
-            navigation_started = True
-            break
-        if selected_home and "SEARCH_SUBMITTED" in adb("shell", "logcat", "-d", "-s", "NQV-Home:I", check=False):
+        if (
+            started_event
+            and started_event.get("url") == expected_navigation_url
+            and started_event.get("internalStart", "").lower() == "false"
+            and started_event.get("url") != baseline_page_url
+        ):
+            matching_start_event = started_event
             navigation_started = True
             break
         time.sleep(0.25)
     (out / "01-url-navigation-started.txt").write_text(
         f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
-        "Navigation log:\n" + navigation_after_enter,
+        f"BaselinePage={baseline_page_url}\nExpectedPage={expected_navigation_url}\n" +
+        "Matching PAGE_STARTED event=" + repr(matching_start_event) +
+        "\nNavigation log:\n" + navigation_after_enter,
         encoding="utf-8"
     )
     if not navigation_started:
         capture("enter-url-submit-did-not-navigate.png")
         raise AssertionError(
-            "URL was typed and verified but Enter did not start navigation; " +
+            "URL was typed and verified but a new PAGE_STARTED event for that exact URL "
+            "was not observed after Enter. " +
+            f"expected={expected_navigation_url} baseline={baseline_page_url}; " +
             navigation_after_enter[-3000:]
         )
 
