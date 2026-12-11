@@ -563,7 +563,55 @@ def locate(needle, attempts=8):
 
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
-    x, y = locate(needle, attempts)
+    try:
+        x, y = locate(needle, attempts)
+    except RuntimeError as initial_error:
+        # Native chrome controls are intentionally translated off-screen while
+        # scrolling. Do not retry their lookup blindly: only restore chrome when
+        # the app's own transition log confirms CHROME_HIDDEN is the latest state.
+        native_chrome_needles = (
+            "mở trình quản lý tab",
+            "menu",
+            "thanh địa chỉ và tìm kiếm",
+            "đã chặn",
+        )
+        is_native_chrome_target = any(
+            marker in needle.casefold() for marker in native_chrome_needles
+        )
+        if not is_native_chrome_target:
+            raise
+        chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+        hidden_at = chrome_log.rfind("CHROME_HIDDEN")
+        shown_at = chrome_log.rfind("CHROME_SHOWN")
+        if hidden_at <= shown_at:
+            # Missing native controls while the app says chrome is visible is
+            # not an excuse to tap a guessed coordinate. Preserve full evidence.
+            failure_root = ui_tree()
+            failure_ui = ui_text(failure_root)
+            capture("native-toolbar-target-missing.png")
+            (out / "native-toolbar-target-missing.txt").write_text(
+                f"Requested target={needle}\nInitial lookup error={initial_error}\n" +
+                "Latest chrome state is not hidden.\n\nVisible UI:\n" + failure_ui +
+                "\n\nAccessibility XML:\n" + ET.tostring(failure_root, encoding="unicode") +
+                "\n\nChrome log:\n" + chrome_log,
+                encoding="utf-8"
+            )
+            raise RuntimeError(
+                f"Native toolbar target {needle!r} was absent while chrome was not logged hidden. " +
+                "No coordinate fallback was attempted. UI=" + failure_ui[-1800:] +
+                "\nChrome log=" + chrome_log[-2500:]
+            ) from initial_error
+        safe_suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
+        print(
+            f"[acceptance] target {needle!r} missing while CHROME_HIDDEN; "
+            "restoring chrome via a verified in-WebView tap",
+            flush=True
+        )
+        tap_webview_gutter_to_reveal(
+            "native-toolbar-restored-" + safe_suffix,
+            required_label=needle
+        )
+        x, y = locate(needle, attempts=max(attempts, 16))
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
 
@@ -926,8 +974,8 @@ def safe_page_tap_point(root):
     )
 
 
-def tap_webview_gutter_to_reveal(evidence_prefix):
-    """Exercise page-tap reveal only after a real scroll has hidden the toolbar."""
+def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
+    """Exercise a real in-page tap and wait for the requested native chrome control."""
     root_before = ui_tree()
     x, y, bounds, wm_output = safe_page_tap_point(root_before)
     log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
@@ -963,29 +1011,31 @@ def tap_webview_gutter_to_reveal(evidence_prefix):
             f"tap=({x},{y}) webview={bounds}; log=" + final_log[-3000:]
         )
 
-    # Do not count the transition log alone. Wait for the actual address-field
-    # node to return to accessibility after its 170 ms visibility animation.
-    address_point = None
+    # Do not count the transition log alone. Wait for the requested native
+    # control to return to accessibility after its visibility animation.
+    required_point = None
     last_tree = None
     for _ in range(35):
         last_tree = ui_tree()
-        address_point = visible_accessibility_center(last_tree, "Thanh địa chỉ và tìm kiếm")
-        if address_point is not None:
+        required_point = visible_accessibility_center(last_tree, required_label)
+        if required_point is not None:
             break
         time.sleep(0.2)
-    if address_point is None:
-        capture(evidence_prefix + "-address-not-restored.png")
-        (out / (evidence_prefix + "-address-not-restored.txt")).write_text(
-            ui_text(last_tree) + "\n\nChrome log:\n" + final_log,
+    if required_point is None:
+        capture(evidence_prefix + "-control-not-restored.png")
+        (out / (evidence_prefix + "-control-not-restored.txt")).write_text(
+            f"Required native control={required_label}\n" + ui_text(last_tree) +
+            "\n\nChrome log:\n" + final_log,
             encoding="utf-8"
         )
         raise AssertionError(
-            "CHROME_SHOWN was logged but the native address input never became accessible; UI=" +
+            f"CHROME_SHOWN was logged but native control {required_label!r} never became accessible; UI=" +
             ui_text(last_tree)[-1800:]
         )
     capture(evidence_prefix + ".png")
     (out / (evidence_prefix + ".txt")).write_text(
-        f"PASS point=({x},{y}) webview={bounds} addressField={address_point}\n" + final_log,
+        f"PASS requiredControl={required_label!r} point=({x},{y}) webview={bounds} " +
+        f"restoredControl={required_point}\n" + final_log,
         encoding="utf-8"
     )
     return x, y, bounds, final_log
