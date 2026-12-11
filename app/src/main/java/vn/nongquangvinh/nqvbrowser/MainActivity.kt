@@ -5,6 +5,7 @@ import android.app.PictureInPictureParams
 import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas

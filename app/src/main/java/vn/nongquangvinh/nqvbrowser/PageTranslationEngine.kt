@@ -16,7 +16,6 @@ import java.util.concurrent.ConcurrentHashMap
  * downloaded on first use and remain available offline after that download completes.
  */
 internal class PageTranslationEngine(context: Context) : AutoCloseable {
-    private val appContext = context.applicationContext
     private val languageIdentifier: LanguageIdentifier = LanguageIdentification.getClient()
     private val translators = ConcurrentHashMap<String, Translator>()
 
