@@ -1980,7 +1980,7 @@ open class MainActivity : android.app.Activity() {
                 android.util.Log.e(
                     "NQV-Translate",
                     "TRANSLATION_EXTRACT_CALLBACK_NULL request=" + requestId +
-                        " url=" + Uri.encode(requestedUrlForTranslation(tab)) +
+                        " url=" + Uri.encode(tab.url) +
                         " raw=" + (result ?: "<null>")
                 )
                 // Keep this probe intentionally tiny and independent of the main
