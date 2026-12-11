@@ -2066,42 +2066,44 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
             break
         time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
 
-    pattern = re.compile(
-        r"INPUT_SET\\|id=" + re.escape(request_id) +
-        r"\\|target=" + re.escape(target) +
-        r"\\|success=(true|false)\\|focused=(true|false)\\|length=(\\d+)\\|" +
-        r"valueB64=([A-Za-z0-9+/=]*)\\|reason=([^|\\r\\n]+)"
-    )
-    match = pattern.search(input_match or "")
+    payload = ""
+    if input_match:
+        marker_index = input_match.find("INPUT_SET|")
+        if marker_index >= 0:
+            payload = input_match[marker_index:].strip()
+    fields = {}
+    for segment in payload.split("|")[1:]:
+        if "=" in segment:
+            key, value = segment.split("=", 1)
+            fields[key] = value
     actual_value = ""
-    actual_b64 = ""
-    focused = False
-    success = False
-    reason = "no-input-readback-before-12s-deadline"
-    if match:
-        success = match.group(1) == "true"
-        focused = match.group(2) == "true"
-        actual_length = int(match.group(3))
-        actual_b64 = match.group(4)
-        reason = match.group(5)
+    actual_b64 = fields.get("valueB64", "")
+    focused = fields.get("focused") == "true"
+    success = fields.get("success") == "true"
+    reason = fields.get("reason", "no-input-readback-before-12s-deadline")
+    actual_length = -1
+    if fields.get("id") == request_id and fields.get("target") == target:
         try:
+            actual_length = int(fields.get("length", "-1"))
             actual_value = base64.b64decode(actual_b64, validate=True).decode("utf-8")
         except Exception as error:
-            reason += "; invalid-readback-base64=" + repr(error)
+            reason += "; invalid-readback=" + repr(error)
             success = False
-        success = (
-            success and focused and actual_length == len(url) and
-            actual_b64 == expected_b64 and actual_value == url
-        )
+    else:
+        success = False
+    success = (
+        success and focused and actual_length == len(url) and
+        actual_b64 == expected_b64 and actual_value == url
+    )
 
     evidence = (
-        "Debug-only browser input bridge exact read-back\\n"
-        f"target={target}\\nstate={selected_state}\\nrequest_id={request_id}\\n"
-        f"expected_length={len(url)}\\nactual_length={len(actual_value)}\\n"
-        f"focused={focused}\\nsuccess={success}\\nreason={reason}\\n"
-        f"expected_base64={expected_b64}\\nactual_base64={actual_b64}\\n"
-        f"broadcast={broadcast_output}\\nmatching_readback={input_match or '<none>'}\\n"
-        f"captured_input_log={input_log}\\n"
+        "Debug-only browser input bridge exact read-back\n"
+        f"target={target}\nstate={selected_state}\nrequest_id={request_id}\n"
+        f"expected_length={len(url)}\nactual_length={len(actual_value)}\n"
+        f"focused={focused}\nsuccess={success}\nreason={reason}\n"
+        f"expected_base64={expected_b64}\nactual_base64={actual_b64}\n"
+        f"broadcast={broadcast_output}\nmatching_readback={input_match or '<none>'}\n"
+        f"captured_input_log={input_log}\n"
     )
     (out / "01-url-input-exact-readback.txt").write_text(evidence, encoding="utf-8")
     if not success:
@@ -2110,7 +2112,7 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         except Exception as error:
             visible, xml = "UI snapshot unavailable: " + repr(error), ""
         (out / "01-url-input-exact-readback-failed.txt").write_text(
-            evidence + "\\nVISIBLE UI:\\n" + visible + "\\nACCESSIBILITY XML:\\n" + xml,
+            evidence + "\nVISIBLE UI:\n" + visible + "\nACCESSIBILITY XML:\n" + xml,
             encoding="utf-8"
         )
         capture("01-url-input-exact-readback-failed.png")
