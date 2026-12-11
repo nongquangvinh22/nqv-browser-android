@@ -42,3 +42,4 @@
 - Engine bộ lọc network rule cơ bản của EasyList/EasyPrivacy.
 - Viết lại sạch `enter_url` thành state machine cho trang chủ, omnibox native, toolbar ẩn và cold relaunch; thêm DOMRect fallback có kiểm chứng khi UIAutomator gộp WebView subtree, xác minh input echo + navigation start thay vì đoán tọa độ hoặc chỉ đợi cố định.
 - Siết bằng chứng FGS recovery theo thứ tự: SERVICE_DESTROYED → FGS_RECOVERY_REQUIRED → MEDIA_OWNER_VERIFIED → MediaSession PLAYING → WebView probe vẫn jsResult=true; không chấp nhận marker nằm trước thời điểm service bị hủy.
+- Hoàn thiện submit omnibox: xử lý cả IME_ACTION_GO và hardware Enter ACTION_UP, chống submit trùng; route Debug download ghi ADDRESS_SUBMIT_RECEIVED/NATIVE_DOWNLOAD_DISPATCHED. Acceptance phân biệt PAGE_STARTED cho WebView với native DownloadManager/MediaStore dispatch, trong khi vẫn bắt buộc verify file công khai và exact payload.

@@ -1724,6 +1724,11 @@ def enter_url(url):
         or ""
     )
     expected_navigation_url = quote(url, safe="-_.!~*'()")
+    # Most addresses navigate the active WebView and must emit a fresh PAGE_STARTED
+    # for the exact URL. The deterministic Debug download URL is intentionally routed
+    # by MainActivity.navigate() directly to DownloadManager/MediaStore and therefore
+    # must not create a WebView navigation event.
+    native_download_route = url == "https://nqv-fixture.test/download-test.txt"
     navigation_before_enter = adb(
         "shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False
     )
@@ -1732,11 +1737,25 @@ def enter_url(url):
         if "ACTIVE_PAGE_STARTED|" in line
     ]
     previous_started_line = previous_started_lines[-1] if previous_started_lines else ""
+    previous_submit_lines = [
+        line for line in navigation_before_enter.splitlines()
+        if "ADDRESS_SUBMIT_RECEIVED|url=" + expected_navigation_url in line
+    ]
+    previous_submit_line = previous_submit_lines[-1] if previous_submit_lines else ""
+    previous_download_lines = [
+        line for line in navigation_before_enter.splitlines()
+        if "NATIVE_DOWNLOAD_DISPATCHED|url=" + expected_navigation_url in line
+    ]
+    previous_download_line = previous_download_lines[-1] if previous_download_lines else ""
+
     adb("shell", "input", "keyevent", "66")
     navigation_after_enter = ""
     navigation_started = False
+    native_download_dispatched = False
     matching_start_event = None
     matching_start_line = ""
+    matching_submit_line = ""
+    matching_download_line = ""
     for _ in range(40):
         navigation_after_enter = adb("shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False)
         started_lines = [
@@ -1756,24 +1775,60 @@ def enter_url(url):
             matching_start_line = latest_started_line
             navigation_started = True
             break
+
+        if native_download_route:
+            submit_lines = [
+                line for line in navigation_after_enter.splitlines()
+                if "ADDRESS_SUBMIT_RECEIVED|url=" + expected_navigation_url in line
+            ]
+            download_lines = [
+                line for line in navigation_after_enter.splitlines()
+                if "NATIVE_DOWNLOAD_DISPATCHED|url=" + expected_navigation_url in line
+            ]
+            latest_submit_line = submit_lines[-1] if submit_lines else ""
+            latest_download_line = download_lines[-1] if download_lines else ""
+            if (
+                latest_submit_line
+                and latest_submit_line != previous_submit_line
+                and latest_download_line
+                and latest_download_line != previous_download_line
+            ):
+                matching_submit_line = latest_submit_line
+                matching_download_line = latest_download_line
+                native_download_dispatched = True
+                navigation_started = True
+                break
         time.sleep(0.25)
+
+    navigation_kind = "native-download" if native_download_dispatched else "webview-page"
     (out / "01-url-navigation-started.txt").write_text(
-        f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
-        f"BaselinePage={baseline_page_url}\nExpectedPage={expected_navigation_url}\n" +
+        f"SubmissionAccepted={navigation_started}\nNavigationKind={navigation_kind}\n" +
+        f"InputState={selected_state}\nBaselinePage={baseline_page_url}\nExpectedTarget={expected_navigation_url}\n" +
         f"Previous PAGE_STARTED line={previous_started_line}\n" +
-        "Matching PAGE_STARTED event=" + repr(matching_start_event) +
-        "\nMatching PAGE_STARTED line=" + matching_start_line +
-        "\nNavigation log:\n" + navigation_after_enter,
+        f"Matching PAGE_STARTED event={repr(matching_start_event)}\n" +
+        f"Matching PAGE_STARTED line={matching_start_line}\n" +
+        f"Matching native address submit={matching_submit_line}\n" +
+        f"Matching native download dispatch={matching_download_line}\n" +
+        "Navigation log:\n" + navigation_after_enter,
         encoding="utf-8"
     )
     if not navigation_started:
         capture("enter-url-submit-did-not-navigate.png")
         raise AssertionError(
-            "URL was typed and verified but a new PAGE_STARTED event for that exact URL "
-            "was not observed after Enter. " +
-            f"expected={expected_navigation_url} baseline={baseline_page_url}; " +
-            navigation_after_enter[-3000:]
+            "URL was typed and verified but neither an exact new PAGE_STARTED nor the exact "
+            "Debug native-download dispatch was observed after Enter. " +
+            f"nativeDownloadRoute={native_download_route}; expected={expected_navigation_url}; " +
+            navigation_after_enter[-3500:]
         )
+    if native_download_dispatched:
+        (out / "01-native-download-dispatched.txt").write_text(
+            "Native DownloadManager/MediaStore route selected by MainActivity.navigate().\n" +
+            f"Target={url}\nAddress submit={matching_submit_line}\n" +
+            f"Native dispatch={matching_download_line}\n" +
+            "The following acceptance step must still verify a fresh public Downloads file and exact payload bytes.\n",
+            encoding="utf-8"
+        )
+
 
 
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the

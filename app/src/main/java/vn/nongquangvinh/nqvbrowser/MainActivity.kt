@@ -133,6 +133,8 @@ open class MainActivity : android.app.Activity() {
     private var pageTapDownX = Float.NaN
     private var pageTapDownY = Float.NaN
     private var pageTapDownInsideWeb = false
+    private var lastOmniboxSubmitText = ""
+    private var lastOmniboxSubmitAtMs = 0L
 
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
@@ -330,9 +332,20 @@ open class MainActivity : android.app.Activity() {
             setOnEditorActionListener { _, actionId, event ->
                 val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
-                    navigate(text?.toString().orEmpty())
+                    submitAddressFromOmnibox(text?.toString().orEmpty())
                     true
                 } else false
+            }
+            // Some Android emulator keyboards deliver Enter as a hardware key event
+            // without an IME_ACTION_GO callback. Handle the key-up path as well.
+            // submitAddressFromOmnibox deduplicates the two possible callbacks.
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_ENTER && event?.action == KeyEvent.ACTION_UP) {
+                    submitAddressFromOmnibox(text?.toString().orEmpty())
+                    true
+                } else {
+                    false
+                }
             }
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
@@ -2346,6 +2359,28 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    private fun submitAddressFromOmnibox(rawInput: String) {
+        val value = rawInput.trim()
+        if (value.isNotEmpty()) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (value == lastOmniboxSubmitText && now - lastOmniboxSubmitAtMs < 750L) {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.d(
+                        "NQV-Navigation",
+                        "ADDRESS_SUBMIT_DUPLICATE_SUPPRESSED|url=" + Uri.encode(value)
+                    )
+                }
+                return
+            }
+            lastOmniboxSubmitText = value
+            lastOmniboxSubmitAtMs = now
+        }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i("NQV-Navigation", "ADDRESS_SUBMIT_RECEIVED|url=" + Uri.encode(value))
+        }
+        navigate(value)
+    }
+
     private fun searchBaseUrl(): String = when (prefs.getString("search_engine", "Google")) {
         "Bing" -> "https://www.bing.com/search?q="
         "DuckDuckGo" -> "https://duckduckgo.com/?q="
@@ -2365,6 +2400,10 @@ open class MainActivity : android.app.Activity() {
         (getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager)
             ?.hideSoftInputFromWindow(addressInput.windowToken, 0)
         if (isDebugAcceptanceDownload(Uri.parse(target))) {
+            android.util.Log.i(
+                "NQV-Navigation",
+                "NATIVE_DOWNLOAD_DISPATCHED|url=" + Uri.encode(target)
+            )
             downloadFile(target, tab.webView.settings.userAgentString,
                 "attachment; filename=\"nqv-browser-download-test.txt\"", "text/plain")
             return
