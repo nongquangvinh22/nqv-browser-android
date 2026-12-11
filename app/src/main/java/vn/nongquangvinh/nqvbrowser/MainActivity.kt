@@ -1819,19 +1819,34 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun applyPageTranslation(tab: BrowserTab) {
-        if (tab !in tabs || isInternalStart(tab.url)) return
+        val requestId = System.nanoTime().toString()
+        val tabIsRegistered = tabs.any { it === tab }
+        if (!tabIsRegistered) {
+            android.util.Log.w("NQV-Translate", "TRANSLATION_REQUEST_REJECTED request=" + requestId + " reason=tab_not_registered")
+            return
+        }
+        if (isInternalStart(tab.url)) {
+            android.util.Log.w("NQV-Translate", "TRANSLATION_REQUEST_REJECTED request=" + requestId + " reason=internal_start")
+            return
+        }
+        android.util.Log.i(
+            "NQV-Translate",
+            "TRANSLATION_EXTRACT_START request=" + requestId + " tab=" + tab.id.take(8) +
+                " host=" + Uri.parse(tab.url).host.orEmpty()
+        )
         val extractScript = """
             (function(){
               try {
-                var root=document.body;if(!root)return '[]';
+                var root=document.body;
+                if(!root){console.error('NQV_TRANSLATE_EXTRACT_ERROR body_missing');return '[]';}
                 var nodes=[],walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),node;
                 while((node=walker.nextNode())&&nodes.length<2000){
-                  var text=(node.nodeValue||'').replace(/\\s+/g,' ').trim();
+                  var text=(node.nodeValue||'').replace(/\s+/g,' ').trim();
                   if(text.length<3||text.length>480)continue;
                   var p=node.parentElement;
-                  if(!p||p.closest('script,style,noscript,svg,canvas,textarea,input,select,option,[contenteditable=true],[aria-hidden=true],#__nqv_video_tools'))continue;
+                  if(!p||p.closest('script,style,noscript,svg,canvas,textarea,input,select,option,[contenteditable=true],[aria-hidden=true],#__nqv_video_tools))continue;
                   if(p.getClientRects().length===0)continue;
-                  if(/^(https?:\\/\\/|www\\.)/i.test(text))continue;
+                  if(/^(https?:\/\/|www\.)/i.test(text))continue;
                   nodes.push(node);
                 }
                 window.__nqvTranslationNodes=nodes;
@@ -1841,20 +1856,50 @@ open class MainActivity : android.app.Activity() {
             })()
         """.trimIndent()
         tab.webView.evaluateJavascript(extractScript) { result ->
+            android.util.Log.i(
+                "NQV-Translate",
+                "TRANSLATION_EXTRACT_CALLBACK request=" + requestId +
+                    " resultNull=" + (result == null) +
+                    " resultLength=" + (result?.length ?: -1)
+            )
             val encoded = runCatching { JSONArray("[$result]").optString(0, "[]") }.getOrDefault("[]")
             val nodes = runCatching { JSONArray(encoded) }.getOrNull()
             if (nodes == null || nodes.length() == 0) {
+                android.util.Log.e(
+                    "NQV-Translate",
+                    "TRANSLATION_EXTRACT_EMPTY request=" + requestId +
+                        " result=" + (result?.take(500) ?: "null")
+                )
                 showToast("Không tìm thấy văn bản phù hợp để dịch.")
                 return@evaluateJavascript
             }
             val originals = (0 until nodes.length()).map { nodes.optString(it) }
+            android.util.Log.i(
+                "NQV-Translate",
+                "TRANSLATION_EXTRACTED request=" + requestId +
+                    " nodes=" + originals.size +
+                    " chars=" + originals.sumOf { it.length }
+            )
             showToast("Đang nhận diện ngôn ngữ và tải mô hình dịch nếu cần…")
             if (pageTranslationEngine == null) pageTranslationEngine = PageTranslationEngine(this)
-            pageTranslationEngine?.translateToVietnamese(originals) { translated, sourceLanguage, error ->
-                if (isFinishing || isDestroyed || tab !in tabs) return@translateToVietnamese
+            val engine = pageTranslationEngine
+            if (engine == null) {
+                android.util.Log.e("NQV-Translate", "TRANSLATION_ENGINE_UNAVAILABLE request=" + requestId)
+                showToast("Không khởi tạo được bộ dịch trên thiết bị.")
+                return@evaluateJavascript
+            }
+            engine.translateToVietnamese(originals) { translated, sourceLanguage, error ->
+                if (isFinishing || isDestroyed || !tabs.any { it === tab }) {
+                    android.util.Log.w("NQV-Translate", "TRANSLATION_RESULT_DISCARDED request=" + requestId + " reason=activity_or_tab_gone")
+                    return@translateToVietnamese
+                }
                 if (translated == null) {
                     showToast(error ?: "Không thể dịch trang.")
-                    android.util.Log.w("NQV-Translate", "TRANSLATION_FAILED source=" + sourceLanguage + " error=" + error)
+                    android.util.Log.w(
+                        "NQV-Translate",
+                        "TRANSLATION_FAILED request=" + requestId +
+                            " source=" + sourceLanguage + " error=" + error
+                    )
                     return@translateToVietnamese
                 }
                 val payload = JSONArray()
@@ -1869,7 +1914,20 @@ open class MainActivity : android.app.Activity() {
                     })($payload)
                 """.trimIndent()
                 tab.webView.evaluateJavascript(applyScript) { applied ->
-                    android.util.Log.i("NQV-Translate", "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + (applied ?: "unknown"))
+                    val appliedCount = applied?.trim('"')?.toIntOrNull()
+                    android.util.Log.i(
+                        "NQV-Translate",
+                        "TRANSLATION_DOM_APPLY request=" + requestId +
+                            " source=" + sourceLanguage +
+                            " translated=" + translated.size +
+                            " applied=" + applied
+                    )
+                    if (appliedCount == null || appliedCount <= 0) {
+                        showToast("Đã dịch nhưng không thể cập nhật nội dung trang.")
+                        android.util.Log.e("NQV-Translate", "TRANSLATION_DOM_APPLY_FAILED request=" + requestId + " result=" + applied)
+                        return@evaluateJavascript
+                    }
+                    android.util.Log.i("NQV-Translate", "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount)
                     showToast("Đã dịch nội dung trang sang tiếng Việt.")
                 }
             }
@@ -1888,6 +1946,14 @@ open class MainActivity : android.app.Activity() {
         val enabled = !prefs.getBoolean("translate_to_vietnamese", false)
         prefs.edit().putBoolean("translate_to_vietnamese", enabled).apply()
         val tab = activeTab
+        android.util.Log.i(
+            "NQV-Translate",
+            "TRANSLATION_TOGGLE enabled=" + enabled +
+                " tabPresent=" + (tab != null) +
+                " registered=" + (tab != null && tabs.any { it === tab }) +
+                " internalStart=" + (tab?.let { isInternalStart(it.url) } ?: true) +
+                " host=" + (tab?.let { Uri.parse(it.url).host.orEmpty() } ?: "none")
+        )
         if (enabled) {
             if (tab != null) applyPageTranslation(tab)
         } else {
