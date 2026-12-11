@@ -11,5 +11,13 @@
                 <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE" />
             </intent-filter>
         </receiver>
+        <receiver
+            android:name=".NavigationAcceptanceTestReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

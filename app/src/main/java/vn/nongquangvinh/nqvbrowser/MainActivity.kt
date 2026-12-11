@@ -63,12 +63,14 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 open class MainActivity : android.app.Activity() {
     companion object {
         @Volatile private var recoveryProbeSuppressMediaBridge = false
+        @Volatile private var navigationAcceptanceActivity: WeakReference<MainActivity>? = null
 
         /**
          * Debug-only acceptance control. It suppresses only the JS-to-native
@@ -87,11 +89,38 @@ open class MainActivity : android.app.Activity() {
             )
             return true
         }
+
+        /**
+         * Ask the currently resumed browser Activity to report its live navigation
+         * state. This is a Debug-only command channel: the acceptance runner never
+         * reconstructs active-tab identity from old PAGE_STARTED/logcat entries.
+         */
+        @JvmStatic
+        fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): Boolean {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+                requestId.isBlank() || requestId.length > 80
+            ) {
+                return false
+            }
+            val activity = navigationAcceptanceActivity?.get() ?: return false
+            activity.uiHandler.post {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    activity.emitNavigationAcceptanceSnapshot(requestId)
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_ACTIVITY_NOT_READY|requestId=" + requestId
+                    )
+                }
+            }
+            return true
+        }
     }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab: BrowserTab? = null
+    private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val mediaHandler = Handler(Looper.getMainLooper())
@@ -207,6 +236,9 @@ open class MainActivity : android.app.Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            navigationAcceptanceActivity = WeakReference(this)
+        }
         window.statusBarColor = Color.WHITE
         window.navigationBarColor = Color.WHITE
         window.decorView.systemUiVisibility =
@@ -229,6 +261,157 @@ open class MainActivity : android.app.Activity() {
         intent.data?.toString()?.let { navigate(it) }
     }
 
+    private fun classifyAcceptanceDialog(dialog: android.app.Dialog): String {
+        val title = dialog.window?.decorView
+            ?.findViewById<TextView>(android.R.id.alertTitle)
+            ?.text?.toString().orEmpty()
+        return when {
+            title.contains("Thanh công cụ video", ignoreCase = true) -> "video-guide"
+            title.contains("Tải xuống", ignoreCase = true) -> "downloads"
+            title.contains("Cài đặt", ignoreCase = true) -> "settings"
+            title.startsWith("Tab đã mở", ignoreCase = true) -> "tabs"
+            title.contains("lịch sử", ignoreCase = true) -> "history"
+            title.contains("dấu trang", ignoreCase = true) -> "bookmarks"
+            else -> "dialog"
+        }
+    }
+
+    private fun trackAcceptanceDialog(dialog: android.app.Dialog, kind: String) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        acceptanceModalDialogs[dialog] = kind
+        dialog.setOnDismissListener { acceptanceModalDialogs.remove(dialog) }
+        dialog.setOnCancelListener { acceptanceModalDialogs.remove(dialog) }
+    }
+
+    private fun rectSnapshot(view: View?): JSONObject {
+        if (view == null) return JSONObject().put("visible", false)
+        val rect = android.graphics.Rect()
+        val visible = view.isShown && view.getGlobalVisibleRect(rect)
+        return JSONObject()
+            .put("visible", visible)
+            .put("left", if (visible) rect.left else 0)
+            .put("top", if (visible) rect.top else 0)
+            .put("right", if (visible) rect.right else 0)
+            .put("bottom", if (visible) rect.bottom else 0)
+            .put("width", if (visible) rect.width() else 0)
+            .put("height", if (visible) rect.height() else 0)
+    }
+
+    /**
+     * Emit a fresh state snapshot from the live Activity/WebView objects. The
+     * receiver triggers this on demand after any logcat clear, tab switch,
+     * modal dismissal, browser relaunch, or native-download panel transition.
+     */
+    private fun emitNavigationAcceptanceSnapshot(requestId: String) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        val tab = activeTab
+        if (tab == null || !::toolbarRoot.isInitialized || !::webContainer.isInitialized) {
+            android.util.Log.w(
+                "NQV-NavigationState",
+                "SNAPSHOT|requestId=" + requestId + "|" +
+                    JSONObject().put("ready", false).put("reason", "activity-not-initialized")
+            )
+            return
+        }
+
+        acceptanceModalDialogs.entries.removeAll { !it.key.isShowing }
+        val activeModalKinds = acceptanceModalDialogs.values.toList()
+        val web = tab.webView
+        val webUrl = web.url?.takeIf { it.isNotBlank() } ?: tab.url
+        val homePage = isInternalStart(webUrl) ||
+            (isInternalStart(tab.url) && !tab.startPageHtml.isNullOrBlank())
+        val pageKind = when {
+            homePage -> "home"
+            webUrl.startsWith("https://", ignoreCase = true) ||
+                webUrl.startsWith("http://", ignoreCase = true) -> "website"
+            else -> "other"
+        }
+        val chromeVisible = browserChromeVisible &&
+            toolbarRoot.visibility == View.VISIBLE &&
+            toolbarRoot.isShown &&
+            toolbarRoot.alpha >= 0.78f &&
+            toolbarRoot.translationY >= -dp(4).toFloat()
+        val addressRect = rectSnapshot(addressInput)
+        val addressVisible = chromeVisible &&
+            addressCard.visibility == View.VISIBLE &&
+            addressInput.visibility == View.VISIBLE &&
+            addressRect.optBoolean("visible", false) &&
+            addressRect.optInt("width", 0) >= dp(120) &&
+            addressRect.optInt("height", 0) >= dp(36)
+
+        val snapshot = JSONObject()
+            .put("requestId", requestId)
+            .put("ready", true)
+            .put("activity", javaClass.simpleName)
+            .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+            .put("privateMode", privateMode)
+            .put("tabId", tab.id)
+            .put("tabCount", tabs.size)
+            .put("pageKind", pageKind)
+            .put("tabUrl", tab.url)
+            .put("webViewUrl", webUrl)
+            .put("webViewTitle", tab.title)
+            .put("webViewProgress", web.progress)
+            .put("webViewVisible", web.isShown && web.visibility == View.VISIBLE)
+            .put("webViewBounds", rectSnapshot(web))
+            .put("chromeVisible", chromeVisible)
+            .put("toolbarAlpha", toolbarRoot.alpha.toDouble())
+            .put("toolbarTranslationY", toolbarRoot.translationY.toDouble())
+            .put("addressVisible", addressVisible)
+            .put("addressBounds", addressRect)
+            .put("modalKinds", JSONArray(activeModalKinds))
+            .put("modalCount", activeModalKinds.size)
+        android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
+
+        if (pageKind == "home") {
+            val homeDomScript = """
+                (function(){
+                  try {
+                    var q=document.getElementById('q');
+                    var label=document.getElementById('search-field');
+                    if(!q) return JSON.stringify({
+                      ready:false,reason:'home-search-input-not-found',
+                      documentUrl:location.href
+                    });
+                    var r=q.getBoundingClientRect();
+                    var style=window.getComputedStyle(q);
+                    return JSON.stringify({
+                      ready:true,documentUrl:location.href,
+                      left:r.left,top:r.top,width:r.width,height:r.height,
+                      viewportWidth:window.innerWidth,viewportHeight:window.innerHeight,
+                      dpr:window.devicePixelRatio,scrollX:window.scrollX,scrollY:window.scrollY,
+                      visible:!!(r.width>0 && r.height>0 && style.display!=='none' &&
+                        style.visibility!=='hidden' && Number(style.opacity)>0),
+                      labelOk:!!(label && label.tagName==='LABEL' && label.htmlFor==='q' &&
+                        label.getAttribute('aria-label')==='NQV Browser home search field'),
+                      placeholder:q.getAttribute('placeholder')||'',
+                      ariaLabel:q.getAttribute('aria-label')||'',
+                      role:q.getAttribute('role')||''
+                    });
+                  } catch(e) {
+                    return JSON.stringify({ready:false,reason:String(e)});
+                  }
+                })()
+            """.trimIndent()
+            web.evaluateJavascript(homeDomScript) { rawResult ->
+                if (activeTab !== tab || isFinishing || isDestroyed) {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "HOME_DOM_STALE|requestId=" + requestId
+                    )
+                } else {
+                    val jsonText = runCatching {
+                        val value = org.json.JSONTokener(rawResult ?: "null").nextValue()
+                        if (value is String) value else value.toString()
+                    }.getOrDefault(rawResult ?: "null")
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "HOME_DOM|" + requestId + "|" + jsonText
+                    )
+                }
+            }
+        }
+    }
 
     private fun buildInterface() {
         root = FrameLayout(this).apply {
@@ -2678,6 +2861,7 @@ open class MainActivity : android.app.Activity() {
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
+        trackAcceptanceDialog(dialog, "menu")
         applyGlassWindow(dialog)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
@@ -2871,6 +3055,7 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null)
             .create()
         dialog.show()
+        trackAcceptanceDialog(dialog, "tabs")
         applyGlassWindow(dialog)
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.minHeight = dp(48)
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.minHeight = dp(48)
@@ -3017,6 +3202,7 @@ open class MainActivity : android.app.Activity() {
         }
         dialog = builder.create()
         dialog.show()
+        trackAcceptanceDialog(dialog, if (allowRemove) "bookmarks" else "history")
         applyGlassWindow(dialog)
     }
 
@@ -3720,6 +3906,7 @@ open class MainActivity : android.app.Activity() {
     private fun showGlassDialog(builder: AlertDialog.Builder): AlertDialog {
         val dialog = builder.create()
         dialog.show()
+        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog))
         applyGlassWindow(dialog)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -4160,6 +4347,9 @@ open class MainActivity : android.app.Activity() {
 
     override fun onResume() {
         activityInBackground = false
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            navigationAcceptanceActivity = WeakReference(this)
+        }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         super.onResume()
         tabs.forEach { runCatching { it.webView.onResume() } }
@@ -4240,6 +4430,10 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
+        if (navigationAcceptanceActivity?.get() === this) {
+            navigationAcceptanceActivity = null
+        }
+        acceptanceModalDialogs.clear()
         pageTranslationEngine?.close()
         pageTranslationEngine = null
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
