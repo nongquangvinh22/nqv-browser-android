@@ -2075,38 +2075,89 @@ open class MainActivity : android.app.Activity() {
                     )
                     return@translateToVietnamese
                 }
+                if (translated.size != originals.size || translated.any { it.isBlank() }) {
+                    android.util.Log.e(
+                        "NQV-Translate",
+                        "TRANSLATION_RESULT_INVALID request=" + requestId +
+                            " source=" + sourceLanguage +
+                            " sourceNodes=" + originals.size +
+                            " translatedNodes=" + translated.size +
+                            " blankTranslations=" + translated.count { it.isBlank() }
+                    )
+                    showToast("Bộ dịch trả về kết quả không đầy đủ; nội dung trang được giữ nguyên.")
+                    return@translateToVietnamese
+                }
+
                 val payload = JSONArray()
                 translated.forEach { payload.put(it) }
                 val applyScript = """
                     (function(values){
-                      var nodes=window.__nqvTranslationNodes||[];
-                      var count=Math.min(nodes.length,values.length);
-                      for(var i=0;i<count;i++){try{nodes[i].nodeValue=values[i];}catch(e){}}
-                      window.__nqvPageTranslated=true;
-                      return count;
+                      var nodes = window.__nqvTranslationNodes || [];
+                      var applied = 0;
+                      var failures = [];
+                      for (var i = 0; i < values.length; i++) {
+                        var node = nodes[i];
+                        if (!node || !node.isConnected) {
+                          failures.push('node_disconnected_' + i);
+                          continue;
+                        }
+                        try {
+                          node.nodeValue = values[i];
+                          applied++;
+                        } catch (e) {
+                          failures.push('node_' + i + ':' + String(e && e.message || e));
+                        }
+                      }
+                      var ok = applied === values.length && failures.length === 0;
+                      window.__nqvPageTranslated = ok;
+                      return {
+                        ok: ok,
+                        applied: applied,
+                        expected: values.length,
+                        currentNodeCount: nodes.length,
+                        failures: failures
+                      };
                     })($payload)
                 """.trimIndent()
+
                 tab.webView.evaluateJavascript(applyScript) { applied ->
-                    val appliedCount = applied?.trim('"')?.toIntOrNull()
+                    val applyResult = runCatching {
+                        if (applied.isNullOrBlank() || applied.trim() == "null") null
+                        else JSONObject(applied)
+                    }.getOrNull()
+                    val appliedCount = applyResult?.optInt("applied", -1) ?: -1
+                    val expectedCount = applyResult?.optInt("expected", translated.size) ?: translated.size
+                    val applyOk = applyResult?.optBoolean("ok", false) == true &&
+                        appliedCount == translated.size &&
+                        expectedCount == translated.size
+
                     android.util.Log.i(
                         "NQV-Translate",
                         "TRANSLATION_DOM_APPLY request=" + requestId +
                             " source=" + sourceLanguage +
                             " translated=" + translated.size +
-                            " applied=" + applied
+                            " applied=" + appliedCount +
+                            " result=" + (applyResult?.toString() ?: (applied ?: "<null>"))
                     )
-                    if (appliedCount == null || appliedCount <= 0) {
-                        showToast("Đã dịch nhưng không thể cập nhật nội dung trang.")
-                        android.util.Log.e("NQV-Translate", "TRANSLATION_DOM_APPLY_FAILED request=" + requestId + " result=" + applied)
+                    if (!applyOk) {
+                        android.util.Log.e(
+                            "NQV-Translate",
+                            "TRANSLATION_DOM_APPLY_FAILED request=" + requestId +
+                                " expected=" + translated.size +
+                                " applied=" + appliedCount +
+                                " result=" + (applyResult?.toString() ?: (applied ?: "<null>"))
+                        )
+                        showToast("Đã dịch nhưng không thể cập nhật đầy đủ nội dung trang.")
                         return@evaluateJavascript
                     }
-                    android.util.Log.i("NQV-Translate", "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount)
+
+                    android.util.Log.i(
+                        "NQV-Translate",
+                        "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount
+                    )
                     showToast("Đã dịch nội dung trang sang tiếng Việt.")
                 }
             }
-        }
-    }
-
     private fun restorePageTranslation(tab: BrowserTab) {
         if (tab !in tabs) return
         tab.webView.evaluateJavascript(
