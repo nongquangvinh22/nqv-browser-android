@@ -123,6 +123,47 @@ out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
+
+def parse_wm_size(output):
+    """Return the effective Android display size, preferring Override over Physical."""
+    pattern = re.compile(
+        r"(?im)^\\s*(?:(Physical|Override)\\s+)?size:\\s*(\\d+)\\s*x\\s*(\\d+)\\s*$"
+    )
+    matches = list(pattern.finditer(output))
+    if not matches:
+        return None
+    selected = next(
+        (match for match in matches if (match.group(1) or "").casefold() == "override"),
+        None
+    )
+    if selected is None:
+        selected = next(
+            (match for match in matches if (match.group(1) or "").casefold() == "physical"),
+            None
+        )
+    if selected is None:
+        selected = matches[-1]
+    return int(selected.group(2)), int(selected.group(3))
+
+
+# Keep this parser covered against real wm size output variants before touching UI.
+_wm_size_cases = (
+    ("Physical size: 1080x1920\\nOverride size: 1080x2400", (1080, 2400)),
+    ("Physical size: 720x1600", (720, 1600)),
+    ("size: 800x1280", (800, 1280)),
+)
+for _wm_output, _wm_expected in _wm_size_cases:
+    _wm_actual = parse_wm_size(_wm_output)
+    if _wm_actual != _wm_expected:
+        raise AssertionError(
+            f"wm size parser regression: input={_wm_output!r} expected={_wm_expected} actual={_wm_actual}"
+        )
+(out / "wm-size-parser-tests.txt").write_text(
+    "PASS: Override is preferred when Physical and Override are both reported; "
+    "Physical-only and legacy unlabeled size output are also supported.\\n",
+    encoding="utf-8"
+)
+
 ADB_TRANSIENT_ERRORS = (
     "device offline", "device not found", "error: closed",
     "connection refused", "no devices/emulators found", "failed to read response",
@@ -388,10 +429,10 @@ def assert_expanded_video_host(evidence_prefix):
         int(value) for value in layout_match.groups()
     ]
     wm_text = adb("shell", "wm", "size")
-    wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_text)
-    if not wm_match:
+    screen_size = parse_wm_size(wm_text)
+    if screen_size is None:
         raise AssertionError("Could not read display size after fullscreen restore: " + wm_text)
-    screen_width, screen_height = map(int, wm_match.groups())
+    screen_width, screen_height = screen_size
     tree = ui_tree()
     xml_text = ET.tostring(tree, encoding="unicode")
     fullscreen_node = next((
@@ -500,11 +541,10 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # Android may report both an override and physical panel size. UIAutomator
     # uses physical screen coordinates, so use the largest reported dimensions
     # instead of treating controls below a smaller override as off-screen.
-    size_matches = re.findall(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-    if not size_matches:
+    screen_size = parse_wm_size(size_text)
+    if screen_size is None:
         raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
-    screen_width = max(int(width) for width, _ in size_matches)
-    screen_height = max(int(height) for _, height in size_matches)
+    screen_width, screen_height = screen_size
     candidates = []
     for node in root.iter("node"):
         parts = [
@@ -702,10 +742,10 @@ def locate_start_page_search(root=None):
     if "Logo NQV Browser trang chủ" not in visible or "Tìm" not in visible:
         raise RuntimeError("Current WebView is not the NQV new-tab page; refusing coordinate fallback")
     screen_text = adb("shell", "wm", "size")
-    match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", screen_text)
-    if not match:
-        raise RuntimeError("Could not read screen dimensions for new-tab search target")
-    screen_width, screen_height = int(match.group(1)), int(match.group(2))
+    screen_size = parse_wm_size(screen_text)
+    if screen_size is None:
+        raise RuntimeError("Could not read screen dimensions for new-tab search target: " + screen_text)
+    screen_width, screen_height = screen_size
     candidates = []
     for node in root.iter("node"):
         if node.attrib.get("class") != "android.widget.EditText":
@@ -725,6 +765,48 @@ def locate_start_page_search(root=None):
         )
     left, top, right, bottom = candidates[0]
     return (left + right) // 2, (top + bottom) // 2
+
+def tap_webview_gutter_to_reveal(evidence_prefix):
+    """Tap blank page gutter and require the native Activity touch-reveal signal."""
+    display_size = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(display_size)
+    if screen_size is None:
+        raise RuntimeError(
+            "Cannot determine effective display size before toolbar reveal tap: " + display_size
+        )
+    screen_width, screen_height = screen_size
+    tap_x = max(34, int(screen_width * 0.033))
+    tap_y = int(screen_height * 0.62)
+    chrome_log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    reveal_count_before = chrome_log_before.count("TOUCH_REVEAL source=activity-window")
+    (out / (evidence_prefix + "-attempt.txt")).write_text(
+        f"Tap page gutter x={tap_x} y={tap_y}; effective screen={screen_width}x{screen_height}; "
+        f"wm size output={display_size!r}\\n",
+        encoding="utf-8"
+    )
+    adb("shell", "input", "tap", str(tap_x), str(tap_y))
+    chrome_log_after = ""
+    for _ in range(20):
+        time.sleep(0.15)
+        chrome_log_after = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+        if chrome_log_after.count("TOUCH_REVEAL source=activity-window") > reveal_count_before:
+            break
+    else:
+        capture(evidence_prefix + "-failed.png")
+        failure_tree = ui_tree()
+        (out / (evidence_prefix + "-failed.txt")).write_text(
+            ui_text(failure_tree) + "\\n\\nwm size:\\n" + display_size +
+            "\\n\\nChrome log:\\n" + chrome_log_after,
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "Stationary page-gutter tap did not emit a new Activity TOUCH_REVEAL event; " +
+            f"tap=({tap_x},{tap_y}) screen={screen_size}; " + chrome_log_after[-2500:]
+        )
+    capture(evidence_prefix + ".png")
+    (out / (evidence_prefix + ".txt")).write_text(chrome_log_after, encoding="utf-8")
+    return tap_x, tap_y, screen_size, chrome_log_after
+
 
 def enter_url(url):
     # Website tabs use the native omnibox. The redesigned new-tab page deliberately
@@ -755,38 +837,7 @@ def enter_url(url):
                 # The page center can contain a video/button and accidentally
                 # activate it. Tap the blank left gutter instead; this is still
                 # inside webContainer but outside the fixture's interactive cards.
-                display_size = adb("shell", "wm", "size")
-                size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", display_size)
-                if not size_match:
-                    raise RuntimeError("Cannot determine display size before toolbar reveal tap: " + display_size)
-                screen_width, screen_height = map(int, size_match.groups())
-                tap_x = max(34, int(screen_width * 0.033))
-                tap_y = int(screen_height * 0.62)
-                chrome_log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-                chrome_reveals_before = chrome_log_before.count("TOUCH_REVEAL source=activity-window")
-                (out / "enter-url-chrome-reveal-attempt.txt").write_text(
-                    f"Tap page gutter x={tap_x} y={tap_y}; screen={screen_width}x{screen_height}\\n",
-                    encoding="utf-8"
-                )
-                adb("shell", "input", "tap", str(tap_x), str(tap_y))
-                time.sleep(0.5)
-                chrome_log_after = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-                chrome_reveals_after = chrome_log_after.count("TOUCH_REVEAL source=activity-window")
-                if chrome_reveals_after <= chrome_reveals_before:
-                    capture("enter-url-toolbar-touch-reveal-failed.png")
-                    failure_tree = ui_tree()
-                    (out / "enter-url-toolbar-touch-reveal-failed.txt").write_text(
-                        ui_text(failure_tree) + "\\n\\nChrome log:\\n" + chrome_log_after,
-                        encoding="utf-8"
-                    )
-                    raise AssertionError(
-                        "Stationary page tap in the non-interactive gutter did not emit TOUCH_REVEAL. " +
-                        chrome_log_after[-2500:]
-                    )
-                capture("enter-url-toolbar-revealed-by-page-tap.png")
-                (out / "enter-url-toolbar-revealed-by-page-tap.txt").write_text(
-                    chrome_log_after, encoding="utf-8"
-                )
+                tap_webview_gutter_to_reveal("enter-url-toolbar-revealed-by-page-tap")
                 x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
     # The Android input CLI can silently truncate long URI strings in a single
@@ -883,10 +934,10 @@ for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing compact new-tab element: " + label)
 size_text = adb("shell", "wm", "size")
-size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-if not size_match:
-    raise AssertionError("Could not read emulator dimensions for compact-toolbar layout check")
-screen_height = int(size_match.group(2))
+screen_size = parse_wm_size(size_text)
+if screen_size is None:
+    raise AssertionError("Could not read emulator dimensions for compact-toolbar layout check: " + size_text)
+screen_height = screen_size[1]
 toolbar_nodes = [
     node for node in tree.iter("node")
     if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
@@ -2301,19 +2352,19 @@ def parse_node_bounds(node):
 native_root_bounds = parse_node_bounds(native_root_node)
 native_surface_bounds = parse_node_bounds(native_surface_node)
 native_wm = adb("shell", "wm", "size")
-native_wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", native_wm)
+native_wm_size = parse_wm_size(native_wm)
 native_geometry = re.search(
     r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
     mini_log
 )
-if not native_geometry or not native_wm_match or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
+if not native_geometry or native_wm_size is None or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
     capture("22-html5-native-mini-geometry-failed.png")
     raise AssertionError(
         "Native mini-player geometry/accessibility evidence is incomplete: " +
         f"log={mini_log[-1800:]} root={native_root_bounds} surface={native_surface_bounds} wm={native_wm}"
     )
 native_width, native_height, native_video_height, logged_screen_width = map(int, native_geometry.groups())
-native_screen_width, native_screen_height = map(int, native_wm_match.groups())
+native_screen_width, native_screen_height = native_wm_size
 rx1, ry1, rx2, ry2 = native_root_bounds
 sx1, sy1, sx2, sy2 = native_surface_bounds
 native_surface_width, native_surface_height = sx2-sx1, sy2-sy1
@@ -2751,12 +2802,12 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     mini_root_bounds = node_bounds(mini_root_node)
     mini_surface_bounds = node_bounds(mini_surface_node)
     wm_size_text = adb("shell", "wm", "size")
-    wm_size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_size_text)
+    wm_size = parse_wm_size(wm_size_text)
     native_geometry = re.search(
         r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
         helper_console_log
     )
-    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or not wm_size_match or not native_geometry:
+    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or wm_size is None or not native_geometry:
         capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
         raise AssertionError(
             "Native YouTube mini-player evidence is incomplete: " +
@@ -2765,7 +2816,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         )
     root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
     surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
-    screen_width, screen_height = map(int, wm_size_match.groups())
+    screen_width, screen_height = wm_size
     logged_width, logged_height, logged_video_height, logged_screen_width = map(int, native_geometry.groups())
     surface_width = surface_x2 - surface_x1
     surface_height = surface_y2 - surface_y1
@@ -3063,10 +3114,10 @@ enter_url(FIXTURE_URL)
 tap("Đi tới kiểm tra chặn quảng cáo")
 time.sleep(0.8)
 chrome_scroll_wm = adb("shell", "wm", "size")
-chrome_scroll_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", chrome_scroll_wm)
-if not chrome_scroll_match:
+chrome_scroll_size = parse_wm_size(chrome_scroll_wm)
+if chrome_scroll_size is None:
     raise AssertionError("Could not read emulator size for real chrome-hide swipe: " + chrome_scroll_wm)
-chrome_scroll_width, chrome_scroll_height = map(int, chrome_scroll_match.groups())
+chrome_scroll_width, chrome_scroll_height = chrome_scroll_size
 chrome_swipe_x = int(chrome_scroll_width * 0.82)
 chrome_swipe_start_y = int(chrome_scroll_height * 0.78)
 chrome_swipe_end_y = int(chrome_scroll_height * 0.38)
@@ -3117,8 +3168,8 @@ capture("26-browser-chrome-hidden.png")
 
 # Touching the page while the toolbar is hidden must restore it. The separate
 # repeated-scroll section above also verifies SCROLL_UP -> CHROME_SHOWN.
-adb("shell", "input", "tap", "540", "1050")
-time.sleep(1)
+tap_webview_gutter_to_reveal("27-browser-chrome-restored-by-page-tap")
+time.sleep(0.5)
 restored_chrome_text = ui_text()
 (out / "27-browser-chrome-restored-ui.txt").write_text(restored_chrome_text, encoding="utf-8")
 required_restored_labels = ("Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu")
