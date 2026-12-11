@@ -2275,13 +2275,16 @@ recovery_services = ""
 recovered = False
 service_was_destroyed = False
 monitor_detected_loss = False
+monitor_owner_verified = False
+monitor_session_playing = False
+monitor_webview_playing = False
 for _ in range(24):
     recovery_log_full = adb("shell", "logcat", "-d", "-v", "time", check=False)
     recovery_log = "\\n".join(
         line for line in recovery_log_full.splitlines() if "NQV-MediaPlayback" in line
     )
     recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
-    service_was_destroyed = (
+    service_was_destroyed = service_was_destroyed or (
         "RECOVERY_TEST_BROADCAST_RECEIVED" in recovery_log
         and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=true" in recovery_log
         and "RECOVERY_TEST_BROADCAST accepted=true" in recovery_log
@@ -2291,17 +2294,38 @@ for _ in range(24):
         and "foregroundReset=true" in recovery_log
         and "retainedCleared=true" in recovery_log
     )
-    # Latch the event so a later log-ring rotation cannot erase monitor evidence.
-    monitor_detected_loss = monitor_detected_loss or "FGS_RECOVERY_REQUIRED" in recovery_log
+
+    # Require an ordered chain: monitor recovery must follow service onDestroy,
+    # then a new foreground owner + MediaSession, followed by a live WebView probe.
+    destroyed_marker = "SERVICE_DESTROYED foregroundActiveBeforeReset=true"
+    monitor_marker = "FGS_RECOVERY_REQUIRED"
+    destroyed_index = recovery_log.rfind(destroyed_marker)
+    monitor_index = (
+        recovery_log.find(monitor_marker, destroyed_index + len(destroyed_marker))
+        if destroyed_index >= 0 else -1
+    )
+    if monitor_index >= 0:
+        monitor_detected_loss = True
+        monitor_tail = recovery_log[monitor_index:]
+        monitor_owner_verified = monitor_owner_verified or (
+            "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in monitor_tail
+        )
+        monitor_session_playing = monitor_session_playing or (
+            "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in monitor_tail
+        )
+        monitor_webview_playing = monitor_webview_playing or any(
+            "probe tabUrl=" in line and "jsResult=true" in line
+            for line in monitor_tail.splitlines()
+        )
+
     recovered = (
         service_was_destroyed
         and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED" in recovery_log
         and monitor_detected_loss
-        and "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in recovery_log
+        and monitor_owner_verified
+        and monitor_session_playing
+        and monitor_webview_playing
         and "MediaPlaybackService" in recovery_services
-        and "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in recovery_log
-        and "probe tabUrl=" in recovery_log
-        and "jsResult=true" in recovery_log
     )
     if recovered:
         break
