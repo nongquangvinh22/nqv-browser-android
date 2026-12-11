@@ -149,7 +149,7 @@ internal class PageTranslationEngine(context: Context) : AutoCloseable {
                                 },
                                 isTerminal = { terminal.get() },
                                 onComplete = { translated, error ->
-                                    if (error != null) finish(null, languageTag, error)
+                                    if (error != null) fail("translation", error, languageTag)
                                     else finish(translated, languageTag, null)
                                 }
                             )
