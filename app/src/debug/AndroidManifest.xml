@@ -18,6 +18,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT" />
             </intent-filter>
         </receiver>
         <receiver
@@ -26,6 +27,7 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT" />
             </intent-filter>
         </receiver>
     </application>
