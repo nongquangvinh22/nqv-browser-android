@@ -1512,10 +1512,31 @@ def request_app_navigation_snapshot(timeout=3.5):
     is generated after each request, so prior logcat clears cannot erase the
     current active-tab/page/chrome/modal state.
     """
+    # MainActivity and PrivateActivity use separate Android processes.
+    # A static WeakReference in the main process cannot see the private Activity.
+    # Select the receiver from the actual top-resumed Activity on every request.
+    activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
+    activity_lines = activity_dump.splitlines()
+    top_resumed_line = next((
+        line for line in activity_lines if "topResumedActivity" in line
+    ), "")
+    if not top_resumed_line:
+        top_resumed_line = next((
+            line for line in activity_lines if "mResumedActivity" in line
+        ), "")
+    private_process_active = (
+        ".PrivateActivity" in top_resumed_line
+        or "vn.nongquangvinh.nqvbrowser.PrivateActivity" in top_resumed_line
+    )
+    receiver_component = (
+        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+        if private_process_active
+        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    )
     request_id = str(int(time.monotonic() * 1000000))
     request_output = adb(
         "shell", "am", "broadcast", "-n",
-        "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+        receiver_component,
         "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
         "--es", "requestId", request_id,
         check=False
@@ -1546,7 +1567,7 @@ def request_app_navigation_snapshot(timeout=3.5):
 
     if snapshot is None:
         raise RuntimeError(
-            "MainActivity did not answer the live navigation snapshot request; "
+            "Foreground browser Activity did not answer its process-local navigation snapshot request; "
             f"request={request_id}; broadcast={request_output[-1200:]}; log={snapshot_log[-2500:]}"
         )
 

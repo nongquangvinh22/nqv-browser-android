@@ -12,6 +12,15 @@
             </intent-filter>
         </receiver>
         <receiver
+            android:name=".PrivateNavigationAcceptanceTestReceiver"
+            android:process=":private"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+            </intent-filter>
+        </receiver>
+        <receiver
             android:name=".NavigationAcceptanceTestReceiver"
             android:enabled="true"
             android:exported="true">
