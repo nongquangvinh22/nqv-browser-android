@@ -4593,11 +4593,31 @@ open class MainActivity : android.app.Activity() {
             View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         if (shouldShowChrome) {
+            // A hidden toolbar is INVISIBLE, so restore it before its entrance
+            // animation. INVISIBLE preserves the measured height/layout slot and
+            // therefore does not resize or reflow the WebView during scrolling.
             toolbarRoot.visibility = View.VISIBLE
-            toolbarRoot.animate().translationY(0f).alpha(1f).setDuration(170L).start()
+            toolbarRoot.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(170L)
+                .start()
         } else {
             val distance = -(toolbarRoot.height.coerceAtLeast(dp(58)) + dp(8)).toFloat()
-            toolbarRoot.animate().translationY(distance).alpha(0.06f).setDuration(170L).start()
+            toolbarRoot.animate()
+                .translationY(distance)
+                .alpha(0.06f)
+                .setDuration(170L)
+                .withEndAction {
+                    // Translation/alpha alone can leave off-screen children in
+                    // UIAutomator/accessibility snapshots. Hide the whole native
+                    // toolbar only after the slide-out finishes; keeping INVISIBLE
+                    // rather than GONE preserves its measured layout dimensions.
+                    if (!browserChromeVisible) {
+                        toolbarRoot.visibility = View.INVISIBLE
+                    }
+                }
+                .start()
         }
         // No root remeasure, no WebView LayoutParams mutation during a scroll.
     }
