@@ -204,6 +204,11 @@ open class MainActivity : android.app.Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.toString()?.let { navigate(it) }
+        if (BuildConfig.DEBUG && intent.getBooleanExtra("nqv.debug.stop_media_service_for_test", false)) {
+            android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND_RECEIVED")
+            val accepted = MediaPlaybackService.requestRecoveryTestStop(this)
+            android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND accepted=$accepted")
+        }
     }
 
 
@@ -4037,16 +4042,6 @@ open class MainActivity : android.app.Activity() {
         Thread {
             runCatching { CookieManager.getInstance().flush() }
         }.start()
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (BuildConfig.DEBUG && intent.getBooleanExtra("nqv.debug.stop_media_service_for_test", false)) {
-            android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND_RECEIVED")
-            val accepted = MediaPlaybackService.requestRecoveryTestStop(this)
-            android.util.Log.i("NQV-MediaPlayback", "RECOVERY_TEST_ACTIVITY_COMMAND accepted=$accepted")
-        }
     }
 
     override fun onResume() {
