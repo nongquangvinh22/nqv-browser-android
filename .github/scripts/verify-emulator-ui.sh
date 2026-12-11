@@ -430,6 +430,91 @@ def adb(*args, check=True, timeout=45):
         )
     return last_output
 
+def youtube_player_log_snapshot(timeout=3.0):
+    """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
+    command = [
+        "adb", "-s", ADB_DEVICE, "logcat", "-d", "-v", "time", "-s",
+        "NQV-WebConsole:I",
+        "NQV-MiniPlayer:I",
+        "NQV-AcceptanceFixture:I",
+        "NQV-YouTube-WebView:D",
+        "NQV-YOUTUBE-AD-TEST:I",
+        "NQV-Navigation:I",
+        "chromium:E",
+    ]
+    try:
+        result = subprocess.run(
+            command, check=False, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"YouTube logcat read exceeded {timeout:.1f}s; command={' '.join(command)}"
+        ) from error
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"YouTube logcat read failed rc={result.returncode}: {result.stdout[-2000:]}"
+        )
+    return result.stdout
+
+def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
+    """Wait for a real log marker using a monotonic deadline and bounded logcat reads."""
+    deadline = time.monotonic() + timeout_seconds
+    last_log = ""
+    while time.monotonic() < deadline:
+        last_log = youtube_player_log_snapshot(timeout=3.0)
+        if any(marker in last_log for marker in markers):
+            return last_log, True
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+    return last_log, any(marker in last_log for marker in markers)
+
+def youtube_ui_snapshot(timeout=5.0):
+    """Obtain an accessibility snapshot without the generic multi-retry ADB wrapper."""
+    dump = subprocess.run(
+        ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-youtube-window.xml"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=timeout
+    )
+    if dump.returncode != 0:
+        raise RuntimeError("YouTube UIAutomator dump failed: " + dump.stdout[-1000:])
+    pulled = subprocess.run(
+        ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-youtube-window.xml", "/tmp/nqv-youtube-window.xml"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=timeout
+    )
+    if pulled.returncode != 0:
+        raise RuntimeError("YouTube UIAutomator pull failed: " + pulled.stdout[-1000:])
+    root = ET.parse("/tmp/nqv-youtube-window.xml").getroot()
+    return ui_text(root), ET.tostring(root, encoding="unicode")
+
+def write_youtube_failure_artifacts(prefix, message, log_text):
+    """Write bounded log/UI/screenshot diagnostics; failure capture cannot hang CI."""
+    details = [message, "===== bounded player/app logs =====", log_text]
+    try:
+        visible, xml = youtube_ui_snapshot(timeout=5.0)
+        (out / (prefix + "-ui.txt")).write_text(visible, encoding="utf-8")
+        (out / (prefix + "-ui.xml")).write_text(xml, encoding="utf-8")
+        details.extend(["===== visible UI =====", visible, "===== accessibility XML =====", xml])
+    except Exception as error:
+        details.append("===== bounded UI snapshot unavailable =====\n" + repr(error))
+    try:
+        shot = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=7.0
+        )
+        if shot.returncode == 0 and len(shot.stdout) > 10000:
+            (out / (prefix + ".png")).write_bytes(shot.stdout)
+        else:
+            details.append(
+                "===== bounded screenshot unavailable =====\n" +
+                shot.stderr.decode("utf-8", errors="replace")[-1000:]
+            )
+    except Exception as error:
+        details.append("===== bounded screenshot unavailable =====\n" + repr(error))
+    (out / (prefix + "-diagnostics.txt")).write_text(
+        "\n\n".join(details), encoding="utf-8"
+    )
+
 def ui_tree():
     # Emulator API 37 occasionally drops one uiautomator shell invocation while
     # the WebView renderer is busy. Retry the accessibility snapshot itself;
@@ -4130,32 +4215,46 @@ capture("22-html5-miniplayer-expanded.png")
 adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
-# (16b) Verify YouTube integration while separating provider blocks from app failures.
-# First load a real YouTube iframe in a referrer-correct HTTPS page.
+# (16b) Verify the real YouTube iframe in a third-party HTTPS document.
+# The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
+# delivered through WebChromeClient under NQV-WebConsole; native callbacks use
+# NQV-MiniPlayer. Capture both streams and give every wait a monotonic deadline.
 tap("Trang chủ")
 adb("logcat", "-c")
 enter_url("https://nqv-fixture.test/youtube-embed-test.html")
+
 youtube_embed_log = ""
-youtube_embed_ui = ""
-for _ in range(60):
-    youtube_embed_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    if "NQV_YT_EMBED_READY" in youtube_embed_log or "NQV_YT_EMBED_ERROR" in youtube_embed_log:
+youtube_embed_log_error = ""
+youtube_embed_deadline = time.monotonic() + 40.0
+while time.monotonic() < youtube_embed_deadline:
+    try:
+        youtube_embed_log = youtube_player_log_snapshot(timeout=3.0)
+    except Exception as error:
+        youtube_embed_log_error = repr(error)
         break
-    time.sleep(1)
-(out / "23-youtube-embed-context-log.txt").write_text(youtube_embed_log, encoding="utf-8")
-if "NQV_YT_EMBED_READY" not in youtube_embed_log:
-    capture("23-youtube-embed-not-ready.png")
-    (out / "23-youtube-embed-ui.txt").write_text(ui_text(), encoding="utf-8")
-    raise AssertionError(
-        "YouTube IFrame API did not initialize inside the HTTPS test page. "
-        "Log=" + youtube_embed_log[-4000:]
-    )
-capture("23-youtube-embed-before-play.png")
-youtube_embed_code = None
-embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(101|150)", youtube_embed_log)
-if embed_error:
-    youtube_embed_code = embed_error.group(1)
-youtube_embed_ui = ui_text()
+    if any(marker in youtube_embed_log for marker in (
+        "NQV_YT_EMBED_READY",
+        "NQV_YT_EMBED_ERROR",
+        "NQV_YT_API_LOAD_ERROR",
+        "NQV_YT_API_ERROR",
+    )):
+        break
+    time.sleep(min(0.75, max(0.0, youtube_embed_deadline - time.monotonic())))
+
+(out / "23-youtube-embed-context-log.txt").write_text(
+    "Captured NQV-WebConsole + NQV-MiniPlayer + fixture/network diagnostics.\n" +
+    youtube_embed_log +
+    ("\nBOUNDED_LOGCAT_ERROR=" + youtube_embed_log_error if youtube_embed_log_error else ""),
+    encoding="utf-8"
+)
+embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
+youtube_embed_code = embed_error.group(1) if embed_error else None
+youtube_embed_ready = "NQV_YT_EMBED_READY" in youtube_embed_log
+youtube_embed_api_failed = (
+    "NQV_YT_API_LOAD_ERROR" in youtube_embed_log or
+    "NQV_YT_API_ERROR" in youtube_embed_log
+)
+
 bot_gate_markers = (
     "sign in to confirm you're not a bot",
     "confirm you're not a bot",
@@ -4167,34 +4266,104 @@ google_bot_gate_markers = (
     "unusual traffic from your computer network",
     "recaptcha",
 )
-embed_bot_gate = any(marker in youtube_embed_ui.casefold() for marker in bot_gate_markers)
+youtube_embed_ui = ""
+try:
+    youtube_embed_ui, youtube_embed_xml = youtube_ui_snapshot(timeout=5.0)
+    (out / "23-youtube-embed-ui.txt").write_text(
+        youtube_embed_ui + "\n\n" + youtube_embed_xml, encoding="utf-8"
+    )
+except Exception as error:
+    (out / "23-youtube-embed-ui.txt").write_text(
+        "Bounded UI snapshot unavailable: " + repr(error), encoding="utf-8"
+    )
+embed_bot_gate = any(
+    marker in youtube_embed_ui.casefold()
+    for marker in bot_gate_markers + google_bot_gate_markers
+)
 embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
+
+if youtube_embed_api_failed:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-api-load-failed",
+        "YouTube IFrame API script failed to load or initialize. This is an app/network test failure, not a provider embed-policy result.",
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube IFrame API failed before player initialization. Inspect CORE_ALLOW/CORE_FILTERED, " +
+        "RESOURCE_ERROR and Chromium log evidence. " + youtube_embed_log[-5000:]
+    )
+
+if youtube_embed_code and youtube_embed_code not in ("101", "150"):
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-unexpected-error",
+        "YouTube IFrame API returned an unclassified player error code=" + youtube_embed_code,
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube embed returned unexpected IFrame API error code=" + youtube_embed_code +
+        "; only known embed restriction codes 101/150 are classed as provider limitations."
+    )
+
+if not youtube_embed_ready and not embed_provider_blocked:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-not-ready",
+        "No READY, known provider ERROR or recognized provider challenge arrived before the 40s monotonic deadline. " +
+        "Every logcat read is independently capped at 3s.",
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui +
+        ("\nLogcat error=" + youtube_embed_log_error if youtube_embed_log_error else "")
+    )
+    raise AssertionError(
+        "YouTube IFrame API produced no READY or recognized provider restriction within 40s. " +
+        "See 23-youtube-embed-not-ready-diagnostics.txt. " + youtube_embed_log[-5000:]
+    )
+
 if embed_provider_blocked:
     (out / "23-youtube-embed-provider-blocked.txt").write_text(
-        "YouTube IFrame API initialized, but the provider did not allow playback in this emulator session.\n"
-        f"iframe_error_code={youtube_embed_code or 'none'}\n"
-        f"bot_gate_visible={embed_bot_gate}\n"
-        "The provider restriction/challenge is recorded as an external limitation; "
-        "the separate HTML5 WebChromeClient mini-player test remains mandatory.\n"
-        + youtube_embed_log[-5000:] + "\n\nUI=\n" + youtube_embed_ui,
+        "YouTube reported a known embed-policy error or provider challenge.\n" +
+        f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+        f"bot_gate_visible={embed_bot_gate}\n" +
+        "This external provider restriction does not skip the separate HTML5 WebChromeClient mini-player or local helper acceptance.\n\n" +
+        youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
         encoding="utf-8"
     )
 else:
-    for _ in range(25):
-        youtube_embed_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "NQV_YT_VIDEO_PLAYING" in youtube_embed_log:
-            break
-        time.sleep(1)
-    (out / "23-youtube-embed-playback-log.txt").write_text(youtube_embed_log, encoding="utf-8")
+    capture("23-youtube-embed-before-play.png")
+    youtube_embed_log, _ = wait_for_youtube_log(
+        ["NQV_YT_VIDEO_PLAYING", "NQV_YT_EMBED_ERROR"], 20.0
+    )
+    (out / "23-youtube-embed-playback-log.txt").write_text(
+        youtube_embed_log, encoding="utf-8"
+    )
+    embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
+    youtube_embed_code = embed_error.group(1) if embed_error else None
     if "NQV_YT_VIDEO_PLAYING" not in youtube_embed_log:
-        capture("23-youtube-embed-not-playing.png")
-        youtube_embed_ui = ui_text()
-        if not any(marker in youtube_embed_ui.casefold() for marker in bot_gate_markers):
-            raise AssertionError(
-                "YouTube embed neither played nor returned a recognized provider restriction. "
-                "UI=" + youtube_embed_ui[-2200:] + "; log=" + youtube_embed_log[-4000:]
+        try:
+            youtube_embed_ui, _ = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            youtube_embed_ui = "Bounded UI snapshot unavailable: " + repr(error)
+        embed_bot_gate = any(
+            marker in youtube_embed_ui.casefold()
+            for marker in bot_gate_markers + google_bot_gate_markers
+        )
+        if youtube_embed_code in ("101", "150") or embed_bot_gate:
+            embed_provider_blocked = True
+            (out / "23-youtube-embed-provider-blocked.txt").write_text(
+                "The IFrame API initialized, but the provider refused playback in this emulator session.\n" +
+                f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+                f"bot_gate_visible={embed_bot_gate}\n" +
+                youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
+                encoding="utf-8"
             )
-        embed_provider_blocked = True
+        else:
+            write_youtube_failure_artifacts(
+                "23-youtube-embed-not-playing",
+                "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
+                youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+            )
+            raise AssertionError(
+                "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
+                youtube_embed_log[-5000:] + "\nUI=" + youtube_embed_ui[-2200:]
+            )
     else:
         capture("23-youtube-video-playing.png")
 
@@ -4209,10 +4378,20 @@ youtube_native_log = ""
 youtube_page_ui = ""
 youtube_helper_injected = False
 google_bot_gate = False
-for _ in range(60):
-    youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    youtube_native_log = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-    youtube_page_ui = ui_text()
+youtube_page_deadline = time.monotonic() + 40.0
+next_youtube_ui_probe = 0.0
+while time.monotonic() < youtube_page_deadline:
+    youtube_page_log = youtube_player_log_snapshot(timeout=3.0)
+    youtube_native_log = "\n".join(
+        line for line in youtube_page_log.splitlines()
+        if "NQV-YOUTUBE-AD-TEST" in line
+    )
+    if time.monotonic() >= next_youtube_ui_probe:
+        try:
+            youtube_page_ui, _ = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            youtube_page_ui = "Bounded UI snapshot unavailable: " + repr(error)
+        next_youtube_ui_probe = time.monotonic() + 5.0
     youtube_helper_injected = (
         "ASSISTANT_ENTERED host=" in youtube_native_log and
         "youtube.com" in youtube_native_log and
@@ -4221,7 +4400,7 @@ for _ in range(60):
     google_bot_gate = any(marker in youtube_page_ui.casefold() for marker in google_bot_gate_markers)
     if youtube_helper_injected or google_bot_gate:
         break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, youtube_page_deadline - time.monotonic())))
 (out / "23-youtube-helper-install-log.txt").write_text(
     "Native injection record:\\n" + youtube_native_log +
     "\\n\\nWebView helper console:\\n" + youtube_page_log,
@@ -4265,11 +4444,7 @@ if youtube_helper_injected:
         # When YouTube actually serves a playable page, verify its real player.
         capture("23-youtube-player-playing.png")
         adb("shell", "input", "swipe", "540", "800", "540", "980", "650")
-        for _ in range(15):
-            youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "NQV_YT_MINI_ACTIVE" in youtube_page_log:
-                break
-            time.sleep(0.5)
+        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_ACTIVE"], 12.0)
         (out / "23-youtube-mini-player-log.txt").write_text(youtube_page_log, encoding="utf-8")
         if "NQV_YT_MINI_ACTIVE" not in youtube_page_log:
             capture("23-youtube-mini-player-failed.png")
@@ -4279,11 +4454,7 @@ if youtube_helper_injected:
             )
         capture("23-youtube-mini-player.png")
         adb("shell", "input", "swipe", "800", "980", "800", "800", "600")
-        for _ in range(12):
-            youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "NQV_YT_MINI_RESTORED" in youtube_page_log:
-                break
-            time.sleep(0.5)
+        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_RESTORED"], 10.0)
         if "NQV_YT_MINI_RESTORED" not in youtube_page_log:
             capture("23-youtube-mini-player-restore-failed.png")
             raise AssertionError(
@@ -4331,10 +4502,17 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     helper_native_log = ""
     helper_console_log = ""
     fixture_route_log = ""
-    for _ in range(20):
-        helper_native_log = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        fixture_route_log = adb("logcat", "-d", "-s", "NQV-AcceptanceFixture:I", check=False)
+    helper_install_deadline = time.monotonic() + 15.0
+    while time.monotonic() < helper_install_deadline:
+        helper_console_log = youtube_player_log_snapshot(timeout=3.0)
+        helper_native_log = "\n".join(
+            line for line in helper_console_log.splitlines()
+            if "NQV-YOUTUBE-AD-TEST" in line
+        )
+        fixture_route_log = "\n".join(
+            line for line in helper_console_log.splitlines()
+            if "NQV-AcceptanceFixture" in line
+        )
         if (
             "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" in fixture_route_log and
             "ASSISTANT_ENTERED host=www.youtube.com" in helper_native_log and
@@ -4342,7 +4520,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             "NQV_YT_MINI_BOUND" in helper_console_log
         ):
             break
-        time.sleep(0.5)
+        time.sleep(min(0.5, max(0.0, helper_install_deadline - time.monotonic())))
     (out / "23-youtube-helper-fixture-install-log.txt").write_text(
         "Fixture route:\n" + fixture_route_log +
         "\n\nNative helper log:\n" + helper_native_log +
@@ -4384,11 +4562,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-play-button-not-visible.png")
         raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
     adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
-    for _ in range(20):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "NQV_YT_VIDEO_PLAYING" in helper_console_log:
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(["NQV_YT_VIDEO_PLAYING"], 15.0)
     if "NQV_YT_VIDEO_PLAYING" not in helper_console_log:
         capture("23-youtube-helper-fixture-not-playing.png")
         raise AssertionError("Helper fixture video did not reach PLAYING: " + helper_console_log[-3000:])
@@ -4431,14 +4605,9 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     adb("shell", "logcat", "-c")
     adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
     retry_button_used = False
-    for _ in range(30):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if (
-            "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log or
-            "NQV_YT_MINI_NATIVE_RETRY_OFFERED" in helper_console_log
-        ):
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(
+        ["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED", "NQV_YT_MINI_NATIVE_RETRY_OFFERED"], 18.0
+    )
     if "NQV_YT_NATIVE_FULLSCREEN_REQUEST" not in helper_console_log:
         capture("23-youtube-helper-fixture-mini-failed.png")
         raise AssertionError("YouTube helper did not request native fullscreen on downward swipe: " + helper_console_log[-3500:])
@@ -4463,11 +4632,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-native-retry-button.png")
         adb("shell", "input", "tap", str(retry_point[0]), str(retry_point[1]))
         retry_button_used = True
-        for _ in range(30):
-            helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log:
-                break
-            time.sleep(0.5)
+        helper_console_log, _ = wait_for_youtube_log(["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"], 18.0)
 
     if (
         "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log or
@@ -4556,11 +4721,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     )
     adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]),
         str(mini_point[0]), str(up_y), "500")
-    for _ in range(30):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "MINI_PLAYER_EXPANDED" in helper_console_log:
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(["MINI_PLAYER_EXPANDED"], 18.0)
     if "MINI_PLAYER_EXPANDED" not in helper_console_log:
         capture("23-youtube-helper-fixture-restore-failed.png")
         raise AssertionError(
