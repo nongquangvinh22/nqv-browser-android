@@ -1,5 +1,17 @@
 # Nhật ký thay đổi
 
+## 2.0.2
+
+- Thu gọn browser chrome thành một hàng; chuyển Quay lại/Tiến tới/Trang chủ vào Menu và ẩn omnibox native trên tab mới để giữ một ô tìm kiếm.
+- Giữ WebView ở cùng kích thước khi toolbar trượt ẩn/hiện, bo tròn khung trang theo Liquid Glass.
+- Thêm dịch trang sang tiếng Việt qua ML Kit, có thể bật/tắt từ Menu và Cài đặt.
+- Chuyển thiết lập Phát nền mặc định sang ON đối với cài mới/khóa chưa từng lưu; vẫn giữ lựa chọn OFF có chủ ý.
+- Củng cố media foreground service, vòng đời WebView, MediaSession và giữ owner trong các probe paused tạm thời khi app ở nền.
+- Cải thiện khoảng cách title YouTube, chừa đáy cho mini-player; bổ sung bốn điều khiển video nổi.
+- Thiết kế lại tab mới với logo, một ô tìm kiếm, shortcut, Tiếp tục duyệt, Tin tức và © Nông Quang Vinh.
+- Cập nhật kiểm thử emulator, metadata và tài liệu lên versionName 2.0.2 / versionCode 10.
+
+
 ## 1.2.0
 
 - Làm mới giao diện theo kiểu trình duyệt di động thực tế: nền sáng trung tính, thanh địa chỉ trắng, nút xanh dương và toolbar gọn.

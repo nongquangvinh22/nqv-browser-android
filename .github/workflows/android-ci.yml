@@ -1,4 +1,4 @@
-name: NQV Browser Android CI
+name: NQV Browser 2.0.2 Android CI
 
 on:
   push:
@@ -61,7 +61,7 @@ jobs:
       - name: Lưu APK cài đặt được
         uses: actions/upload-artifact@v4
         with:
-          name: NQV-Browser-2.0.1-debug-APK
+          name: NQV-Browser-2.0.2-debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30

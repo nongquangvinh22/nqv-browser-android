@@ -196,15 +196,16 @@ open class MainActivity : android.app.Activity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser"
             isClickable = true
+            isFocusable = true
             setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(5) })
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 22)
             setPadding(dp(4), dp(2), dp(7), dp(2))
-            minimumHeight = dp(46)
+            minimumHeight = dp(48)
         }
         blockStatus = TextView(this).apply {
             text = "0"
@@ -217,13 +218,13 @@ open class MainActivity : android.app.Activity() {
             compoundDrawablePadding = dp(2)
             background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
             setPadding(dp(3), 0, dp(3), 0)
-            minimumHeight = dp(40)
+            minimumHeight = dp(48)
             isClickable = true
             isFocusable = true
             contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
             setOnClickListener { showBlockedRequests() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(43), dp(42)).apply { marginEnd = dp(5) })
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(5) })
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ"
             setHintTextColor(textSecondary)
@@ -245,7 +246,7 @@ open class MainActivity : android.app.Activity() {
                 } else false
             }
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(42), 1f))
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(5) })
 
         tabsButton = FrameLayout(this).apply {
@@ -273,11 +274,11 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply { marginEnd = dp(4) })
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
         toolbarRoot.addView(FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(46)
+            minimumHeight = dp(48)
             contentDescription = "Menu NQV Browser"
             background = glassBackground(16f, false)
             addView(ImageView(this@MainActivity).apply {
@@ -286,7 +287,7 @@ open class MainActivity : android.app.Activity() {
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
             setOnClickListener { showMoreMenu(toolbarRoot) }
-        }, LinearLayout.LayoutParams(dp(44), dp(48)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP).apply {
             leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
@@ -1169,7 +1170,6 @@ open class MainActivity : android.app.Activity() {
         mediaPlaybackTab = tab
         mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
             MediaPlaybackService.resumeFromPage(this, tab.title, tab.url)
-            true
         } else {
             MediaPlaybackService.start(this, tab.title, tab.url)
         }

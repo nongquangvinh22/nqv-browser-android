@@ -1,11 +1,11 @@
-# NQV Browser 2.0.1
+# NQV Browser 2.0.2
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **2.0.1** · versionCode **9** |
+| Phiên bản | **2.0.2** · versionCode **10** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
@@ -13,9 +13,9 @@
 
 ## Trải nghiệm trình duyệt
 
-NQV Browser sử dụng giao diện sáng nền trắng-xanh tự nhiên, thanh địa chỉ trắng và khiên xanh **“Đã chặn N QC”**. Toàn bộ điều khiển **Quay lại / Tiến tới / Trang chủ / Tab / Menu** nằm ở hàng trên cùng dưới thanh địa chỉ; không còn thanh công cụ cố định ở đáy màn hình. WebView chiếm toàn bộ vùng còn lại. Logo NQV là vector Android được thiết kế riêng cho ứng dụng.
+NQV Browser dùng một hàng chrome gọn: logo NQV, thanh địa chỉ + khiên chặn, bộ đếm tab và Menu; Quay lại, Tiến tới và Trang chủ được đưa vào menu để giải phóng diện tích trang. Ở tab mới, thanh địa chỉ native ẩn để chỉ còn một ô tìm kiếm trong trang chủ. WebView chiếm phần diện tích còn lại, khung ngoài bo tròn và clip nội dung theo cùng bán kính với bề mặt Liquid Glass.
 
-Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại khi cuộn lên hoặc chạm; nút Trang chủ mở tab mới, không ghi đè tab đang xem. Các nút dùng bề mặt kính mờ bán trong suốt, viền sáng và góc bo mềm. Lưới tab hỗ trợ xem tiêu đề, favicon, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
+Thanh chrome trượt lên/xuống bằng animation mà không thay đổi kích thước đo của WebView trong lúc cuộn; trang không bị giật do đổi chiều cao viewport. Trang chủ mới có logo NQV ở giữa, một ô tìm kiếm duy nhất, lối tắt hình tròn, thẻ Tiếp tục duyệt và nhóm tin tức. Lưới tab hỗ trợ thumbnail, favicon, tiêu đề, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
 
 ## Tính năng
 
@@ -28,7 +28,19 @@ Thanh trình duyệt tự ẩn ngay khi cuộn trang xuống và hiện lại kh
 - **Desktop site:** công tắc trong menu và Cài đặt; thay User-Agent + viewport trước khi điều hướng, có thể chuyển lại mobile.
 - **Cửa hàng tiện ích:** kho userscript Android tích hợp; cài JavaScript qua HTTPS với metadata @name và @match, bật/tắt/gỡ và chỉ inject trên website được khai báo. Android WebView **không hỗ trợ** gói extension Chrome Web Store hoặc API chrome.*; các API GM_*, extension service worker và quyền Chrome không được mô phỏng.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **2.0.1** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **2.0.2** và **© Nông Quang Vinh**.
+
+## Nâng cấp 2.0.2 · giao diện gọn, dịch trang và media nền
+
+- **Chrome tối giản:** trên website chỉ còn một hàng logo/khiên + thanh địa chỉ + số tab + Menu; Quay lại/Tiến tới/Trang chủ ở menu. Trang tab mới ẩn thanh địa chỉ native để chỉ còn một ô tìm kiếm.
+- **Cuộn liên tục:** toolbar là lớp overlay chỉ animate translationY/alpha; không thay đổi LayoutParams hay đo lại WebView trong lúc cuộn. Có log chuyển động và bài đo frame metrics trong emulator; tốc độ GPU/OriginOS cần đo riêng trên Vivo.
+- **Liquid Glass đồng bộ:** khung WebView được bo tròn và clip theo cùng outline của bề mặt trình duyệt; các sheet/nút giữ độ tương phản cao.
+- **Dịch trang:** menu và Cài đặt có bật/tắt dịch tiếng Việt. ML Kit nhận diện ngôn ngữ trên thiết bị, tải mô hình dịch theo cặp ngôn ngữ khi cần, lưu văn bản gốc để khôi phục. Bản dịch hiện giới hạn tối đa 320 nút văn bản mỗi lượt để tránh tạo tải bộ nhớ quá lớn trên trang dài.
+- **Phát nền mặc định bật:** khóa cài đặt vắng mặt nghĩa là người dùng chưa chọn và được migrate thành ON; lựa chọn OFF có lưu rõ ràng vẫn được giữ. Khi media phát, Activity nâng WebView lên renderer priority cao, yêu cầu foreground service loại mediaPlayback, MediaSession và notification; service giữ tham chiếu WebView, wake lock khi phát và không tranh AudioFocus với Chromium. Probe paused tạm thời trong nền không tự huỷ media owner/FGS; kết quả emulator không thay bài test khóa màn hình trên Vivo X200 Pro/OriginOS.
+- **YouTube:** CSS layout guard để tiêu đề video không bị cắt; mini-player sticky/fixed được đo để chừa khoảng trống cuối trang; observer tránh lặp cập nhật khi body padding không đổi.
+- **Thanh video nổi:** bốn công cụ Tải video / Nghe nền / Ghim video (PiP) / Phim ảnh có chú thích một lần. DownloadManager chỉ tải được URL media HTTP(S) trực tiếp; blob, HLS/DASH phân đoạn, DRM hoặc nguồn không cấp URL trực tiếp không thể bảo đảm tải thành một tệp offline.
+- **Trang chủ:** logo NQV, một ô tìm kiếm, lối tắt icon tròn, Tiếp tục duyệt với thumbnail và Tin tức; giữ © Nông Quang Vinh.
+- **Giữ nguyên** adblock-rust/JNI, bộ lọc và tài nguyên, cookie, profile ẩn danh, tabs/thumbnails, mini-player native, tải xuống, desktop site, userscript store, Liquid Glass và bản quyền. Không gỡ thư viện.
 
 ## Nâng cấp lớn 2.0
 

@@ -773,46 +773,47 @@ if "Logo NQV Browser trang chủ" not in start_page_text:
     raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
-# Check the precise browser chrome requested: shield/counter, omnibox,
-# and all five top-toolbar controls must be exposed to Android accessibility.
+# New-tab search owns the single search box. Native chrome is one row:
+# logo + tab counter + menu. The omnibox/shield appears only on web pages.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in tree.iter("node")
 )
-for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
+for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
+              "Mở trình quản lý tab", "Menu NQV Browser",
+              "Tìm kiếm hoặc nhập địa chỉ web"):
     if label.casefold() not in visible.casefold():
-        raise AssertionError("Missing NQV browser control: " + label)
-# Verify the five browser controls occupy the upper toolbar region rather than a bottom dock.
+        raise AssertionError("Missing compact new-tab element: " + label)
 size_text = adb("shell", "wm", "size")
 size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
 if not size_match:
-    raise AssertionError("Could not read emulator dimensions for top-toolbar layout check")
+    raise AssertionError("Could not read emulator dimensions for compact-toolbar layout check")
 screen_height = int(size_match.group(2))
-control_nodes = [
+toolbar_nodes = [
     node for node in tree.iter("node")
     if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-           for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu"))
+           for label in ("Logo NQV Browser", "Mở trình quản lý tab", "Menu NQV Browser"))
 ]
-if len(control_nodes) < 5:
-    raise AssertionError("Not all five browser navigation controls were exposed")
-control_centers = []
-for node in control_nodes:
+if len(toolbar_nodes) < 3:
+    raise AssertionError("Compact top toolbar must expose logo, tab counter and menu")
+toolbar_centers = []
+for node in toolbar_nodes:
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) == 4:
-        control_centers.append((bounds[1] + bounds[3]) / 2)
-if not control_centers or max(control_centers) > screen_height * 0.42:
-    raise AssertionError("Browser controls were not confined to the upper 42% of the viewport: " + repr(control_centers))
+        toolbar_centers.append((bounds[1] + bounds[3]) / 2)
+if not toolbar_centers or max(toolbar_centers) > screen_height * 0.18:
+    raise AssertionError("Compact toolbar controls are not confined to one top row: " + repr(toolbar_centers))
 capture("45-top-toolbar.png")
 (out / "45-top-toolbar-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
-# Measure browser touch targets in density-independent pixels.
+# Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
 if not density_match:
     raise AssertionError("Could not read display density: " + density_text)
 density = float(density_match.group(1))
 touch_rows = ["control\twidth_dp\theight_dp"]
-for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu", "Đã chặn"):
+for label in ("Mở trình quản lý tab", "Menu NQV Browser"):
     node = None
     for item in tree.iter("node"):
         value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
@@ -820,7 +821,7 @@ for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản l
             node = item
             break
     if node is None:
-        raise AssertionError("Missing accessible touch target: " + label)
+        raise AssertionError("Missing accessible compact-toolbar touch target: " + label)
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) != 4:
         raise AssertionError("Could not read bounds for " + label)
@@ -866,8 +867,13 @@ tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
+page_toolbar_text = ui_text()
+for label in ("Đã chặn", "Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu NQV Browser"):
+    if label.casefold() not in page_toolbar_text.casefold():
+        raise AssertionError("Normal web-page compact toolbar is missing: " + label)
+capture("46-page-viewport.png")
+(out / "46-page-viewport-ui.txt").write_text(page_toolbar_text, encoding="utf-8")
 capture("02-tab-preview-page.png")
-(out / "46-page-viewport.png").write_bytes((out / "02-tab-preview-page.png").read_bytes())
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 open_tabs_grid()
 time.sleep(1)
@@ -968,12 +974,42 @@ settings_text = " ".join(
 )
 if "Phát nền" not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
-switch_nodes = [
-    n for n in settings_tree.iter("node")
-    if "Phát nền" in (n.attrib.get("text", "") + " " + n.attrib.get("content-desc", ""))
-]
-if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
-    raise AssertionError("Background playback setting did not become checked after the user toggle")
+def background_switch_checked():
+    snapshot = ui_tree()
+    matches = [
+        node for node in snapshot.iter("node")
+        if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
+    ]
+    return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
+if not background_switch_checked():
+    raise AssertionError("Fresh install did not default background playback to ON")
+(out / "04-background-default-preference.txt").write_text(
+    "PASS: fresh install defaults background playback to ON.\n", encoding="utf-8"
+)
+tap("Phát nền")
+if background_switch_checked():
+    raise AssertionError("Explicit OFF was not reflected by the saved preference")
+tap("Xong")
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Phát nền")
+if background_switch_checked():
+    raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
+tap("Phát nền")
+if not background_switch_checked():
+    raise AssertionError("Background playback could not be explicitly re-enabled")
+tap("Xong")
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Phát nền")
+if not background_switch_checked():
+    raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
+(out / "04-background-default-preference.txt").write_text(
+    "PASS: fresh install defaults ON; explicit OFF persists across Settings reopen; explicit ON also persists.\n",
+    encoding="utf-8"
+)
 
 # Verify desktop/mobile UA is applied in both directions before reload.
 scroll_until_visible("Luôn yêu cầu trang web cho máy tính")
@@ -2658,6 +2694,8 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ trang",
     "Tìm trong trang",
+    "Dịch trang sang tiếng Việt",
+    "Trang chủ",
     "Cửa hàng tiện ích",
     "Yêu cầu trang web cho máy tính",
     "Thêm vào màn hình chính",
@@ -2719,6 +2757,7 @@ required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
+    "Dịch trang sang tiếng Việt",
     "Luôn yêu cầu trang web cho máy tính",
     "Cửa hàng tiện ích · Userscript cho Android",
     "Tự bỏ qua quảng cáo video YouTube",
@@ -2765,9 +2804,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.1")
+scroll_until_visible("Phiên bản 2.0.2")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0.1", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.2", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2897,14 +2936,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0.1" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0.1")
+if "Phiên bản 2.0.2" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.2")
 package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
-if "versionName=2.0.1" not in package_metadata or "versionCode=9" not in package_metadata:
+if "versionName=2.0.2" not in package_metadata or "versionCode=10" not in package_metadata:
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
-    raise AssertionError("APK package metadata does not match versionName=2.0.1 / versionCode=9")
+    raise AssertionError("APK package metadata does not match versionName=2.0.2 / versionCode=10")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.1, versionCode=9\\n" +
+    "Expected versionName=2.0.2, versionCode=10\\n" +
     "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
@@ -2915,7 +2954,7 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0.1 emulator evidence index
+    """NQV Browser 2.0.2 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2928,7 +2967,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0.1)
+13 Version: 07-about-version.png (2.0.2)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
