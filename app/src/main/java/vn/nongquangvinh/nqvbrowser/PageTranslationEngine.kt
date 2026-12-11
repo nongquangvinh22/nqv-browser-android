@@ -23,7 +23,7 @@ internal class PageTranslationEngine(context: Context) : AutoCloseable {
         sourceTexts: List<String>,
         onComplete: (translated: List<String>?, sourceLanguage: String?, error: String?) -> Unit
     ) {
-        val texts = sourceTexts.map { it.trim() }.filter { it.length >= 2 }.take(320)
+        val texts = sourceTexts.map { it.trim() }.filter { it.length >= 2 }.take(2000)
         if (texts.isEmpty()) {
             onComplete(emptyList(), null, "Trang không có đoạn văn bản phù hợp để dịch.")
             return
@@ -65,14 +65,14 @@ internal class PageTranslationEngine(context: Context) : AutoCloseable {
                 // no cloud request is made for the text being translated.
                 translator.downloadModelIfNeeded(DownloadConditions.Builder().build())
                     .addOnSuccessListener {
-                        val tasks = texts.map { translator.translate(it) }
-                        Tasks.whenAllSuccess<String>(tasks)
-                            .addOnSuccessListener { translated ->
-                                onComplete(translated, languageTag, null)
-                            }
-                            .addOnFailureListener { error ->
-                                onComplete(null, languageTag, error.message ?: "Không dịch được nội dung trang.")
-                            }
+                        translateInBatches(
+                            translator = translator,
+                            texts = texts,
+                            sourceLanguage = languageTag,
+                            offset = 0,
+                            translated = ArrayList(texts.size),
+                            onComplete = onComplete
+                        )
                     }
                     .addOnFailureListener { error ->
                         onComplete(null, languageTag, error.message ?: "Không tải được mô hình dịch.")
@@ -80,6 +80,32 @@ internal class PageTranslationEngine(context: Context) : AutoCloseable {
             }
             .addOnFailureListener { error ->
                 onComplete(null, null, error.message ?: "Không nhận diện được ngôn ngữ.")
+            }
+    }
+
+    private fun translateInBatches(
+        translator: Translator,
+        texts: List<String>,
+        sourceLanguage: String,
+        offset: Int,
+        translated: MutableList<String>,
+        onComplete: (translated: List<String>?, sourceLanguage: String?, error: String?) -> Unit
+    ) {
+        if (offset >= texts.size) {
+            onComplete(translated, sourceLanguage, null)
+            return
+        }
+        val end = minOf(offset + 40, texts.size)
+        val tasks = texts.subList(offset, end).map { translator.translate(it) }
+        Tasks.whenAllSuccess<String>(tasks)
+            .addOnSuccessListener { batch ->
+                translated.addAll(batch)
+                translateInBatches(
+                    translator, texts, sourceLanguage, end, translated, onComplete
+                )
+            }
+            .addOnFailureListener { error ->
+                onComplete(null, sourceLanguage, error.message ?: "Không dịch được nội dung trang.")
             }
     }
 

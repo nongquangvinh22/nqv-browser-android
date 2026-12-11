@@ -1263,7 +1263,7 @@ open class MainActivity : android.app.Activity() {
               try {
                 var root=document.body;if(!root)return '[]';
                 var nodes=[],walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),node;
-                while((node=walker.nextNode())&&nodes.length<320){
+                while((node=walker.nextNode())&&nodes.length<2000){
                   var text=(node.nodeValue||'').replace(/\\s+/g,' ').trim();
                   if(text.length<3||text.length>480)continue;
                   var p=node.parentElement;

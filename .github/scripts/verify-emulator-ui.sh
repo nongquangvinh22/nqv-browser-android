@@ -863,27 +863,22 @@ require_text("Menu")
 
 
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
+video_guide_seen = False
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 
-# The initial fixture exposes a visible video on a fresh install. Confirm and
-# dismiss the one-time tutorial here, before any later interaction with dialogs.
-first_video_guide = ""
-for _ in range(20):
-    first_video_guide = ui_text()
-    if "Thanh công cụ video NQV" in first_video_guide:
-        break
-    time.sleep(0.35)
-if "Thanh công cụ video NQV" not in first_video_guide:
-    capture("23-video-tools-guide-missing.png")
-    raise AssertionError("First-run video toolbar tutorial was not shown for the visible HTML5 video: " + first_video_guide[-2500:])
-for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
-    if label.casefold() not in first_video_guide.casefold():
-        capture("23-video-tools-guide-incomplete.png")
-        raise AssertionError("First-run guide does not explain " + label + ": " + first_video_guide[-2500:])
-capture("23-video-tools-first-run-guide.png")
-tap("Tôi đã hiểu")
+# The fixture can expose its video below the initial fold. If the first-run
+# guide appears now, record/dismiss it; otherwise the later video test will do so.
+first_video_guide = ui_text()
+if "Thanh công cụ video NQV" in first_video_guide:
+    for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
+        if label.casefold() not in first_video_guide.casefold():
+            capture("23-video-tools-guide-incomplete.png")
+            raise AssertionError("First-run guide does not explain " + label + ": " + first_video_guide[-2500:])
+    capture("23-video-tools-first-run-guide.png")
+    tap("Tôi đã hiểu")
+    video_guide_seen = True
 
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 page_toolbar_text = ui_text()
@@ -2033,6 +2028,27 @@ capture("21-scroll-smoothness-after.png")
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
 # Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
 enter_url(FIXTURE_URL)
+
+if not video_guide_seen:
+    video_guide_text = ""
+    for _ in range(20):
+        video_guide_text = ui_text()
+        if "Thanh công cụ video NQV" in video_guide_text:
+            break
+        time.sleep(0.35)
+    if "Thanh công cụ video NQV" not in video_guide_text:
+        capture("23-video-tools-guide-missing.png")
+        raise AssertionError("First-run video toolbar guide did not appear on the visible HTML5 video: " + video_guide_text[-2500:])
+    for label in ("Tải video", "Nghe nền audio", "Ghim video", "Chế độ phim ảnh", "Tôi đã hiểu"):
+        if label.casefold() not in video_guide_text.casefold():
+            capture("23-video-tools-guide-incomplete.png")
+            raise AssertionError("Video toolbar guide did not explain: " + label + "; UI=" + video_guide_text[-2500:])
+    capture("23-video-tools-first-run-guide.png")
+    tap("Tôi đã hiểu")
+    video_guide_seen = True
+
+if not video_guide_seen:
+    raise AssertionError("The one-time video toolbar guide was never shown by the app")
 
 video_toolbar_text = ""
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
