@@ -543,6 +543,7 @@ open class MainActivity : android.app.Activity() {
                 normalizeYoutubeDesktopViewport(view, url)
                 installMediaPlaybackHooks(view)
                 installYoutubeLayoutFixes(view, url)
+                injectVideoToolbar(view)
                 UserScriptStore.inject(this@MainActivity, view, url)
                 if (prefs.getBoolean("translate_to_vietnamese", false)) {
                     uiHandler.postDelayed({ if (!isFinishing && !isDestroyed) applyPageTranslation(tab) }, 300L)
@@ -1348,6 +1349,112 @@ open class MainActivity : android.app.Activity() {
                 }
                 console.log('NQV_YOUTUBE_LAYOUT_GUARD_INSTALLED');
               }catch(e){console.warn('NQV_YOUTUBE_LAYOUT_GUARD_ERROR '+String(e));}
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script, null)
+    }
+
+
+    private fun injectVideoToolbar(web: WebView) {
+        val script = """
+            (function(){
+              try{
+                if(!document.body)return;
+                var styleId='__nqv_video_tools_css';
+                if(!document.getElementById(styleId)){
+                  var style=document.createElement('style');style.id=styleId;
+                  style.textContent=
+                    '#__nqv_video_tools{position:fixed;z-index:2147483646;display:flex;gap:3px;' +
+                    'align-items:center;padding:4px;border-radius:24px;background:rgba(12,18,15,.88);' +
+                    'border:1px solid rgba(255,255,255,.7);box-shadow:0 5px 20px rgba(0,0,0,.3);' +
+                    'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
+                    'max-width:calc(100vw - 12px);pointer-events:auto;}' +
+                    '#__nqv_video_tools button{border:0;border-radius:18px;background:rgba(255,255,255,.13);' +
+                    'color:#fff;font:600 9px Roboto,Arial,sans-serif;min-height:36px;padding:0 6px;' +
+                    'white-space:nowrap;touch-action:manipulation;}' +
+                    '#__nqv_video_tools button:active{background:rgba(30,190,120,.85);}' +
+                    '#__nqv_video_tools .nqv-icon{font-size:13px;margin-right:2px;}';
+                  (document.head||document.documentElement).appendChild(style);
+                }
+                var bar=document.getElementById('__nqv_video_tools');
+                if(!bar){
+                  bar=document.createElement('div');bar.id='__nqv_video_tools';
+                  bar.setAttribute('role','toolbar');bar.setAttribute('aria-label','Công cụ video NQV Browser');
+                  function button(id,icon,label,handler){
+                    var b=document.createElement('button');b.id=id;b.type='button';
+                    b.setAttribute('aria-label',label);
+                    var mark=document.createElement('span');mark.className='nqv-icon';mark.textContent=icon;
+                    b.appendChild(mark);b.appendChild(document.createTextNode(label));
+                    b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();handler();},true);
+                    bar.appendChild(b);
+                  }
+                  button('__nqv_video_download','↓','Tải video',function(){
+                    var v=window.__nqvActiveVideo;
+                    var src=v&&(v.currentSrc||v.src||(v.querySelector('source')||{}).src)||'';
+                    var type=v?(v.getAttribute('type')||v.getAttribute('data-mime-type')||'video/mp4'):'video/mp4';
+                    console.log('NQV_VIDEO_DOWNLOAD|'+encodeURIComponent(src)+'|'+encodeURIComponent(type));
+                  });
+                  button('__nqv_video_audio','♫','Nghe nền',function(){
+                    var v=window.__nqvActiveVideo;
+                    if(v){v.muted=false;v.volume=1;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}
+                    console.log('NQV_VIDEO_BACKGROUND_AUDIO');
+                  });
+                  button('__nqv_video_pip','▣','Ghim video',function(){console.log('NQV_VIDEO_PIP');});
+                  button('__nqv_video_cinema','⛶','Phim ảnh',function(){
+                    var v=window.__nqvActiveVideo,root=document.documentElement;
+                    var on=!root.classList.contains('nqv-cinema-mode');
+                    root.classList.toggle('nqv-cinema-mode',on);
+                    if(v){
+                      if(on){
+                        v.dataset.nqvCinemaStyle=v.getAttribute('style')||'';
+                        v.style.setProperty('max-width','96vw','important');
+                        v.style.setProperty('max-height','82vh','important');
+                        v.style.setProperty('object-fit','contain','important');
+                        v.style.setProperty('background','#000','important');
+                      }else{
+                        v.setAttribute('style',v.dataset.nqvCinemaStyle||'');
+                        delete v.dataset.nqvCinemaStyle;
+                      }
+                    }
+                    document.body.style.background=on?'#090a0b':'';
+                    console.log(on?'NQV_VIDEO_CINEMA_ON':'NQV_VIDEO_CINEMA_OFF');
+                  });
+                  document.body.appendChild(bar);
+                }
+                var readySent=false;
+                function findVideo(){
+                  var all=Array.from(document.querySelectorAll('video'));
+                  all.sort(function(a,b){
+                    var ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();
+                    return (br.width*br.height)-(ar.width*ar.height);
+                  });
+                  return all.find(function(v){
+                    var r=v.getBoundingClientRect(),c=getComputedStyle(v);
+                    return r.width>120&&r.height>70&&c.display!=='none'&&c.visibility!=='hidden';
+                  })||null;
+                }
+                function position(){
+                  var v=findVideo();
+                  if(!v){bar.style.display='none';window.__nqvActiveVideo=null;return;}
+                  window.__nqvActiveVideo=v;
+                  var r=v.getBoundingClientRect();
+                  if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){bar.style.display='none';return;}
+                  bar.style.display='flex';
+                  var bw=bar.getBoundingClientRect().width||300;
+                  var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
+                  var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
+                  bar.style.left=left+'px';bar.style.top=top+'px';
+                  if(!readySent){readySent=true;console.log('NQV_VIDEO_TOOLS_READY');}
+                }
+                if(!window.__nqvVideoToolsObserver){
+                  window.__nqvVideoToolsObserver=new MutationObserver(position);
+                  window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
+                  window.addEventListener('scroll',position,{passive:true});
+                  window.addEventListener('resize',position,{passive:true});
+                  setInterval(position,1000);
+                }
+                position();
+              }catch(e){console.warn('NQV_VIDEO_TOOLS_ERROR '+String(e));}
             })();
         """.trimIndent()
         web.evaluateJavascript(script, null)
