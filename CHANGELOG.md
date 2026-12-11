@@ -15,6 +15,9 @@
 - Cập nhật kiểm thử emulator, metadata và tài liệu lên versionName 2.0.2 / versionCode 10.
 
 
+- Cập nhật state resolver theo `ACTIVE_TAB_SELECTED` + `PAGE_STARTED/PAGE_FINISHED`; việc đổi tab không reload không còn khiến runner dùng navigation marker của tab trước. Khi active page là Trang chủ, chỉ cho phép input HTML/DOMRect; không dùng omnibox native stale.
+- Đồng bộ marker submit giữa input HTML Trang chủ và omnibox native (`ADDRESS_SUBMIT_RECEIVED`) để kiểm chứng URL tải thử qua đúng đường `navigate()` → DownloadManager.
+
 ## 1.2.0
 
 - Làm mới giao diện theo kiểu trình duyệt di động thực tế: nền sáng trung tính, thanh địa chỉ trắng, nút xanh dương và toolbar gọn.

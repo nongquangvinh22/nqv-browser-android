@@ -1263,6 +1263,12 @@ open class MainActivity : android.app.Activity() {
                 if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
                     val query = Uri.decode(message.substringAfter('|'))
                     android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
+                    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                        android.util.Log.i(
+                            "NQV-Navigation",
+                            "ADDRESS_SUBMIT_RECEIVED|url=" + Uri.encode(query)
+                        )
+                    }
                     navigate(query)
                 } else {
                     android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
@@ -2113,6 +2119,13 @@ open class MainActivity : android.app.Activity() {
         // Capture the outgoing visible tab once at low resolution, before it becomes GONE.
         activeTab?.takeIf { it !== tab }?.let(::captureTabThumbnail)
         activeTab = tab
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i(
+                "NQV-Navigation",
+                "ACTIVE_TAB_SELECTED|internalStart=" + isInternalStart(tab.url) +
+                    "|url=" + Uri.encode(tab.url)
+            )
+        }
         if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
         addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)

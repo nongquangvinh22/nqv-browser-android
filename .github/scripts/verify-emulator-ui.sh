@@ -1247,8 +1247,36 @@ def _last_navigation_event(navigation_log, event_name):
 
 
 def current_page_navigation_state(navigation_log):
+    lines = navigation_log.splitlines()
     started = _last_navigation_event(navigation_log, "STARTED")
     finished = _last_navigation_event(navigation_log, "FINISHED")
+    selected_lines = [
+        line for line in lines if "ACTIVE_TAB_SELECTED|" in line
+    ]
+    latest_selected_line = selected_lines[-1] if selected_lines else ""
+    latest_page_line = ""
+    for marker in ("ACTIVE_PAGE_STARTED|", "ACTIVE_PAGE_FINISHED|"):
+        candidates = [line for line in lines if marker in line]
+        if candidates and (
+            not latest_page_line or lines.index(candidates[-1]) > lines.index(latest_page_line)
+        ):
+            latest_page_line = candidates[-1]
+
+    # Tab selection is a state transition even when its WebView does not reload.
+    # Prefer it only when it is newer than the last page lifecycle event.
+    if latest_selected_line and (
+        not latest_page_line
+        or lines.index(latest_selected_line) > lines.index(latest_page_line)
+    ):
+        payload = latest_selected_line.split("ACTIVE_TAB_SELECTED|", 1)[1]
+        selected = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\s]+)", payload))
+        selected_url = selected.get("url", "")
+        if selected_url:
+            if selected.get("internalStart", "").lower() == "true":
+                return "home", selected_url
+            return "website", selected_url
+        return "unknown", None
+
     if not started:
         return "unknown", None
     start_url = started.get("url", "")
@@ -1338,35 +1366,38 @@ def home_search_dom_point(root, navigation_log, web_console_log):
 
 
 def current_browser_input(root, navigation_log="", web_console_log=""):
-    """Resolve one proven input path for the current page, never a guessed toolbar point."""
+    """
+    Resolve input from the latest active-tab/page state, not from any leftover
+    accessibility node. Internal start pages only use the HTML search input.
+    """
     visible_text = ui_text(root)
     home_marker = "Logo NQV Browser trang chủ" in visible_text
     page_state, page_url = current_page_navigation_state(navigation_log)
+    internal_home = page_state in ("home", "home-loading") or (
+        page_state == "unknown" and home_marker
+    )
 
-    if home_marker and has_home_search_control(root):
-        return locate_start_page_search(root), True, "home-search-accessibility", {
-            "page_state": page_state, "page_url": page_url
-        }
-
-    address_point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
-    if address_point is not None:
-        return address_point, False, "native-omnibox", {
-            "page_state": page_state, "page_url": page_url
-        }
-
-    if home_marker or page_state == "home":
+    if internal_home:
+        if page_state == "home" and home_marker and has_home_search_control(root):
+            return locate_start_page_search(root), True, "home-search-accessibility", {
+                "page_state": page_state, "page_url": page_url
+            }
+        if page_state == "home-loading":
+            return None, True, "home-page-loading", {
+                "page_state": page_state, "page_url": page_url
+            }
         dom_point, dom_evidence = home_search_dom_point(root, navigation_log, web_console_log)
         if dom_point is not None:
             return dom_point, True, "home-search-dom-geometry", dom_evidence
-        state = "home-search-dom-waiting"
-        if home_marker:
-            state = "home-search-accessibility-waiting"
-        return None, True, state, {
+        return None, True, "home-search-dom-waiting", {
             "page_state": page_state, "page_url": page_url, "dom": dom_evidence
         }
 
-    if page_state == "home-loading":
-        return None, True, "home-page-loading", {"page_state": page_state, "page_url": page_url}
+    address_point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
+    if address_point is not None and page_state in ("website", "unknown"):
+        return address_point, False, "native-omnibox", {
+            "page_state": page_state, "page_url": page_url
+        }
     if page_state == "page-loading":
         return None, False, "website-page-loading", {"page_state": page_state, "page_url": page_url}
     return None, False, "no-visible-input", {"page_state": page_state, "page_url": page_url}
