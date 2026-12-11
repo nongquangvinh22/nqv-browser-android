@@ -4,7 +4,7 @@ import android.content.Context
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.nl.languageid.LanguageIdentification
 import com.google.mlkit.nl.languageid.LanguageIdentifier
-import com.google.mlkit.nl.translate.DownloadConditions
+import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translator
@@ -23,7 +23,7 @@ internal class PageTranslationEngine(context: Context) : AutoCloseable {
         sourceTexts: List<String>,
         onComplete: (translated: List<String>?, sourceLanguage: String?, error: String?) -> Unit
     ) {
-        val texts = sourceTexts.map { it.trim() }.filter { it.length >= 2 }.take(72)
+        val texts = sourceTexts.map { it.trim() }.filter { it.length >= 2 }.take(320)
         if (texts.isEmpty()) {
             onComplete(emptyList(), null, "Trang không có đoạn văn bản phù hợp để dịch.")
             return

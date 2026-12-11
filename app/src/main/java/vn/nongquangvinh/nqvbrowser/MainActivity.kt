@@ -78,6 +78,7 @@ open class MainActivity : android.app.Activity() {
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
+    private var activityInBackground = false
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -293,15 +294,24 @@ open class MainActivity : android.app.Activity() {
 
 
     private fun migratePreferenceDefaults() {
-        // Absence means no explicit choice. Migrate only the implicit OFF default
-        // used by 2.0.1; preserve a saved false set by the user.
-        if (!prefs.contains("background_playback_enabled")) {
-            prefs.edit().putBoolean("background_playback_enabled", true).apply()
-            android.util.Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATION")
+        // Missing means the user has never chosen a value. Migrate that implicit
+        // 2.0.1 OFF default to ON, but preserve an explicitly saved false.
+        val hasSavedChoice = prefs.contains("background_playback_enabled")
+        val savedChoice = prefs.getBoolean("background_playback_enabled", false)
+        val enabled = BackgroundPlaybackPreference.initialEnabled(hasSavedChoice, savedChoice)
+        if (!hasSavedChoice) {
+            prefs.edit().putBoolean("background_playback_enabled", enabled).apply()
+            android.util.Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true")
+        } else {
+            android.util.Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_SAVED_CHOICE_RESTORED enabled=${enabled}")
         }
     }
 
-    private fun backgroundPlaybackEnabled(): Boolean = prefs.getBoolean("background_playback_enabled", true)
+    private fun backgroundPlaybackEnabled(): Boolean =
+        BackgroundPlaybackPreference.initialEnabled(
+            prefs.contains("background_playback_enabled"),
+            prefs.getBoolean("background_playback_enabled", false)
+        )
 
     private fun createTab(initialUrl: String? = null) {
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
@@ -395,12 +405,20 @@ open class MainActivity : android.app.Activity() {
             if (fullscreenCustomView != null || miniPlayer != null) return@setOnScrollChangeListener
             val delta = scrollY - oldScrollY
             when {
-                scrollY <= dp(18) -> setBrowserFullscreen(false)
-                delta > dp(7) -> setBrowserFullscreen(true)
-                delta < -dp(7) -> setBrowserFullscreen(false)
+                scrollY <= dp(18) -> {
+                    if (delta < -dp(7)) android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP scrollY=$scrollY")
+                    setBrowserFullscreen(false)
+                }
+                delta > dp(7) -> {
+                    android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN scrollY=$scrollY delta=$delta")
+                    setBrowserFullscreen(true)
+                }
+                delta < -dp(7) -> {
+                    android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP scrollY=$scrollY delta=$delta")
+                    setBrowserFullscreen(false)
+                }
             }
         }
-        val cookieManager = CookieManager.getInstance()
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
@@ -617,7 +635,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 return true
             }
-            override fun onShowCustomView            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+            override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
                 showVideoFullscreen(tab, view, callback)
                 // YouTube's inline mini gesture requests fullscreen on the existing
                 // video element. Reuse WebChromeClient's real video surface and
@@ -1128,11 +1146,16 @@ open class MainActivity : android.app.Activity() {
         val safeUrl = url.takeIf { it.startsWith("http", true) } ?: tab.url
         mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
             MediaPlaybackService.resumeFromPage(this, safeTitle, safeUrl)
-            true
         } else {
             MediaPlaybackService.start(this, safeTitle, safeUrl)
         }
-        android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT serviceCommandAccepted=" + mediaServiceActive)
+        // Ask for notification permission on the first real media interaction.
+        // The foreground media service itself is started independently of this grant.
+        requestMediaNotificationPermissionIfNeeded()
+        android.util.Log.i(
+            "NQV-MediaPlayback",
+            "MEDIA_PLAYING_EVENT serviceCommandAccepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+        )
     }
 
     private fun enableBackgroundAudioForTab(tab: BrowserTab) {
@@ -1240,9 +1263,9 @@ open class MainActivity : android.app.Activity() {
               try {
                 var root=document.body;if(!root)return '[]';
                 var nodes=[],walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),node;
-                while((node=walker.nextNode())&&nodes.length<72){
+                while((node=walker.nextNode())&&nodes.length<320){
                   var text=(node.nodeValue||'').replace(/\\s+/g,' ').trim();
-                  if(text.length<3||text.length>360)continue;
+                  if(text.length<3||text.length>480)continue;
                   var p=node.parentElement;
                   if(!p||p.closest('script,style,noscript,svg,canvas,textarea,input,select,option,[contenteditable=true],[aria-hidden=true],#__nqv_video_tools'))continue;
                   if(p.getClientRects().length===0)continue;
@@ -1340,8 +1363,13 @@ open class MainActivity : android.app.Activity() {
                     }
                   });
                   height=Math.max(height,window.__nqvNativeMiniReservedHeight||0);
-                  document.body.style.paddingBottom='max(24px, calc('+height+'px + env(safe-area-inset-bottom)))';
-                  window.__nqvYoutubeBottomReserve=height;
+                  var padding='max(24px, calc('+height+'px + env(safe-area-inset-bottom)))';
+                  if(document.body.style.paddingBottom!==padding){
+                    document.body.style.paddingBottom=padding;
+                  }
+                  if(window.__nqvYoutubeBottomReserve!==height){
+                    window.__nqvYoutubeBottomReserve=height;
+                  }
                 }
                 reserve();
                 if(!window.__nqvYoutubeLayoutObserver){
@@ -1374,7 +1402,7 @@ open class MainActivity : android.app.Activity() {
                     'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
                     '#__nqv_video_tools button{border:0;border-radius:18px;background:rgba(255,255,255,.13);' +
-                    'color:#fff;font:600 9px Roboto,Arial,sans-serif;min-height:36px;padding:0 6px;' +
+                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:48px;min-width:48px;padding:0 9px;' +
                     'white-space:nowrap;touch-action:manipulation;}' +
                     '#__nqv_video_tools button:active{background:rgba(30,190,120,.85);}' +
                     '#__nqv_video_tools .nqv-icon{font-size:13px;margin-right:2px;}';
@@ -2372,6 +2400,7 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_bookmark_add, "Lưu hoặc bỏ dấu trang", "Lưu hoặc bỏ dấu trang") { toggleBookmark() }
 
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
+        action(R.drawable.nqv_nav_home, "Trang chủ", "Trang chủ") { createTab() }
         action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
         val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch trang" else "Dịch trang sang tiếng Việt"
@@ -3801,6 +3830,26 @@ open class MainActivity : android.app.Activity() {
                                 // A notification Pause is an explicit user choice. Keep the
                                 // service, WebView and notification alive until Play or Stop.
                                 android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                            } else if (activityInBackground) {
+                                // Some WebView builds briefly expose paused=true during screen-off
+                                // transitions. Do not tear down the active FGS/renderer because of
+                                // that transient sample; re-evaluate after the Activity resumes.
+                                mediaNoPlaybackChecks = 0
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                }
+                                MediaPlaybackService.setActiveWebView(candidate.webView)
+                                if (!MediaPlaybackService.isForegroundActive()) {
+                                    mediaServiceActive = MediaPlaybackService.start(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                } else {
+                                    mediaServiceActive = true
+                                }
+                                android.util.Log.w(
+                                    "NQV-MediaPlayback",
+                                    "BACKGROUND_MEDIA_OWNER_RETAINED probe=$result serviceActive=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                                )
                             } else {
                                 mediaNoPlaybackChecks += 1
                                 android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
@@ -3832,12 +3881,16 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onResume() {
+        activityInBackground = false
+        android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         super.onResume()
         tabs.forEach { runCatching { it.webView.onResume() } }
         activeTab?.let { startMediaMonitor(it) }
     }
 
     override fun onPause() {
+        activityInBackground = true
+        android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_BACKGROUND_ENTER mediaOwner=${mediaPlaybackTab != null} serviceActive=$mediaServiceActive")
         flushCookiesAsync()
         // Keep WebView media alive and immediately probe before the Activity loses foreground.
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.

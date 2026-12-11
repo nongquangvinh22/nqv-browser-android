@@ -78,9 +78,8 @@ class MediaPlaybackService : Service() {
 
         fun arm(context: Context): Boolean = sendStartIntent(context, ACTION_ARM, "Sẵn sàng phát nền", "")
 
-        fun resumeFromPage(context: Context, title: String = "", pageUrl: String = "") {
+        fun resumeFromPage(context: Context, title: String = "", pageUrl: String = ""): Boolean =
             sendStartIntent(context, ACTION_WEB_PLAYING, title, pageUrl)
-        }
 
         private fun sendStartIntent(context: Context, action: String, title: String, pageUrl: String): Boolean {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
@@ -89,7 +88,9 @@ class MediaPlaybackService : Service() {
                 putExtra("url", pageUrl.take(180))
             }
             return try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !foregroundActive) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Enter through the FGS API even if the in-process flag was true:
+                    // Android may have reclaimed the service between playback probes.
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
