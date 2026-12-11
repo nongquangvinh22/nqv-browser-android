@@ -2104,6 +2104,19 @@ open class MainActivity : android.app.Activity() {
             <script>
             (function(){
               var searchBase='__SEARCH_BASE__';
+              var searchInput=document.getElementById('q');
+              var expectedSearchHint='Tìm kiếm hoặc nhập địa chỉ web';
+              if(searchInput &&
+                 searchInput.getAttribute('placeholder')===expectedSearchHint &&
+                 searchInput.getAttribute('aria-label')===expectedSearchHint &&
+                 searchInput.getAttribute('role')==='searchbox'){
+                console.log('NQV_HOME_SEARCH_READY|placeholder='+searchInput.getAttribute('placeholder')+
+                  '|ariaLabel='+searchInput.getAttribute('aria-label')+'|role='+searchInput.getAttribute('role'));
+              }else{
+                console.error('NQV_HOME_SEARCH_MISSING|placeholder='+(searchInput&&searchInput.getAttribute('placeholder'))+
+                  '|ariaLabel='+(searchInput&&searchInput.getAttribute('aria-label'))+
+                  '|role='+(searchInput&&searchInput.getAttribute('role')));
+              }
               document.getElementById('search').addEventListener('submit',function(e){
                 e.preventDefault();var q=document.getElementById('q').value.trim();
                 if(q){location.href=searchBase+encodeURIComponent(q);}

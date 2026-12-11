@@ -757,6 +757,18 @@ def enter_url(url):
 dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
+# Verify the exact visible search placeholder and its accessibility semantics in DOM.
+home_search_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+(out / "01-home-search-dom-check.txt").write_text(home_search_log, encoding="utf-8")
+required_search_marker = (
+    "NQV_HOME_SEARCH_READY|placeholder=Tìm kiếm hoặc nhập địa chỉ web"
+    "|ariaLabel=Tìm kiếm hoặc nhập địa chỉ web|role=searchbox"
+)
+if required_search_marker not in home_search_log:
+    raise AssertionError(
+        "New-tab search field does not expose the exact Vietnamese hint, accessible label, "
+        "and searchbox role. WebView diagnostics: " + home_search_log[-2500:]
+    )
 capture("36-liquid-glass-controls.png")
 (out / "36-liquid-glass-accessibility.txt").write_text(ui_text(), encoding="utf-8")
 
