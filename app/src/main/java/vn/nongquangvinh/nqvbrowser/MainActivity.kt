@@ -1109,6 +1109,15 @@ open class MainActivity : android.app.Activity() {
         when {
             message == "NQV_HOME_INCOGNITO" -> openPrivateMode()
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
+            message.startsWith("NQV_HOME_SEARCH|") -> {
+                if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                    val query = Uri.decode(message.substringAfter('|'))
+                    android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
+                    navigate(query)
+                } else {
+                    android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
+                }
+            }
             message.startsWith("NQV_MEDIA_PLAYING|") -> {
                 val fields = message.split('|', limit = 3)
                 promoteWebMediaToForeground(
@@ -2103,7 +2112,6 @@ open class MainActivity : android.app.Activity() {
             </main>
             <script>
             (function(){
-              var searchBase='__SEARCH_BASE__';
               var searchInput=document.getElementById('q');
               var expectedSearchHint='Tìm kiếm hoặc nhập địa chỉ web';
               if(searchInput &&
@@ -2118,8 +2126,8 @@ open class MainActivity : android.app.Activity() {
                   '|role='+(searchInput&&searchInput.getAttribute('role')));
               }
               document.getElementById('search').addEventListener('submit',function(e){
-                e.preventDefault();var q=document.getElementById('q').value.trim();
-                if(q){location.href=searchBase+encodeURIComponent(q);}
+                e.preventDefault();var q=searchInput.value.trim();
+                if(q){console.log('NQV_HOME_SEARCH|'+encodeURIComponent(q));}
               });
               var recentUrl=__CONTINUE_URL__;
               var recentTitle=__CONTINUE_TITLE__;
@@ -2141,7 +2149,6 @@ open class MainActivity : android.app.Activity() {
             </script></body></html>
         """.trimIndent()
         val html = htmlTemplate
-            .replace("__SEARCH_BASE__", searchBaseUrl())
             .replace("__CONTINUE_URL__", recentUrl)
             .replace("__CONTINUE_TITLE__", recentTitle)
             .replace("__CONTINUE_PREVIEW__", recentPreview)
