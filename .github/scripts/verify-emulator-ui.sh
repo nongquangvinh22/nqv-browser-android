@@ -119,7 +119,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
@@ -1699,6 +1699,70 @@ def _last_navigation_event(navigation_log, event_name):
     records = _navigation_event_records(navigation_log, marker)
     return records[-1][1] if records else None
 
+def _decode_navigation_event_url(value):
+    try:
+        return unquote(str(value or ""), errors="strict")
+    except Exception:
+        return ""
+
+
+def _is_http_navigation_url(value):
+    decoded = _decode_navigation_event_url(value)
+    try:
+        parsed = urlsplit(decoded)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+    except Exception:
+        return False
+
+
+def _is_expected_youtube_provider_redirect(requested_url, final_url):
+    """
+    A YouTube request may legitimately be replaced with Google's login,
+    consent, challenge, or unusual-traffic document on hosted CI IPs.
+    Do not generalize this exception to unrelated sites or arbitrary hosts.
+    """
+    try:
+        requested = urlsplit(requested_url)
+        final = urlsplit(_decode_navigation_event_url(final_url))
+        requested_host = (requested.hostname or "").lower()
+        final_host = (final.hostname or "").lower()
+        youtube_request = (
+            requested_host == "youtube.com"
+            or requested_host.endswith(".youtube.com")
+            or requested_host == "youtube-nocookie.com"
+            or requested_host.endswith(".youtube-nocookie.com")
+        )
+        if not youtube_request or final.scheme.lower() not in ("http", "https"):
+            return False
+        google_host = (
+            final_host == "google.com"
+            or final_host.endswith(".google.com")
+            or final_host == "googleusercontent.com"
+            or final_host.endswith(".googleusercontent.com")
+        )
+        youtube_host = (
+            final_host == "youtube.com"
+            or final_host.endswith(".youtube.com")
+            or final_host == "youtube-nocookie.com"
+            or final_host.endswith(".youtube-nocookie.com")
+        )
+        path = (final.path or "/").lower()
+        provider_interstitial = any(
+            marker in path for marker in (
+                "/sorry", "/challenge", "/signin", "/servicelogin",
+                "/consent", "/login", "/checkpoint"
+            )
+        )
+        auth_host = final_host in (
+            "accounts.google.com", "consent.google.com", "accounts.youtube.com"
+        )
+        return (google_host and (provider_interstitial or auth_host)) or (
+            youtube_host and provider_interstitial
+        )
+    except Exception:
+        return False
+
+
 
 def request_app_navigation_snapshot(timeout=3.5):
     """
@@ -2515,7 +2579,15 @@ def enter_url(url):
     previous_started_records = _navigation_event_records(
         navigation_before_enter, "ACTIVE_PAGE_STARTED|"
     )
+    previous_finished_records = _navigation_event_records(
+        navigation_before_enter, "ACTIVE_PAGE_FINISHED|"
+    )
+    previous_main_frame_records = _navigation_event_records(
+        navigation_before_enter, "MAIN_FRAME_NAVIGATION_RECORDED|"
+    )
     previous_started_lines = [line for line, _ in previous_started_records]
+    previous_finished_lines = [line for line, _ in previous_finished_records]
+    previous_main_frame_lines = [line for line, _ in previous_main_frame_records]
     previous_submit_lines = [
         line for line, fields in _navigation_event_records(
             navigation_before_enter, "ADDRESS_SUBMIT_RECEIVED|"
@@ -2542,11 +2614,18 @@ def enter_url(url):
     matching_requested_line = ""
     matching_start_event = None
     matching_start_line = ""
+    matching_finish_line = ""
+    matching_redirect_line = ""
     matching_download_line = ""
-    navigation_submit_deadline = time.monotonic() + 20.0
+    matching_final_url = ""
+    final_snapshot = None
+    redirect_kind = "direct"
+    navigation_submit_deadline = time.monotonic() + 25.0
     previous_submit_set = set(previous_submit_lines)
     previous_requested_set = set(previous_requested_lines)
     previous_started_set = set(previous_started_lines)
+    previous_finished_set = set(previous_finished_lines)
+    previous_main_frame_set = set(previous_main_frame_lines)
     previous_download_set = set(previous_download_lines)
 
     while time.monotonic() < navigation_submit_deadline:
@@ -2594,41 +2673,136 @@ def enter_url(url):
                 matching_download_line = new_download_records[-1][0]
                 navigation_started = True
                 break
-        else:
-            # The latest PAGE_STARTED must itself be a new, exact main-frame
-            # navigation. A prior visit to the same fixture URL cannot satisfy
-            # this check, and the matching submit/request must belong to the
-            # selected tab whenever the producer exposes tabId.
-            started_records = _navigation_event_records(
-                navigation_after_enter, "ACTIVE_PAGE_STARTED|"
-            )
-            if started_records:
-                latest_started_line, latest_started_event = started_records[-1]
-                started_is_new = latest_started_line not in previous_started_set
-                started_is_exact = (
-                    latest_started_event.get("url") == expected_navigation_url
-                    and latest_started_event.get("internalStart", "").lower() == "false"
+        elif new_submit_records and new_requested_records:
+            # A request is accepted only after the exact input submission and
+            # exact top-level navigation request have both been observed anew.
+            # The destination may equal the requested URL or be a documented
+            # provider redirect. In either case, the final document must start,
+            # finish, and agree with a fresh Activity-owned WebView snapshot.
+            log_lines = navigation_after_enter.splitlines()
+            line_positions = {line: index for index, line in enumerate(log_lines)}
+            submit_position = line_positions.get(new_submit_records[-1][0], -1)
+            request_position = line_positions.get(new_requested_records[-1][0], -1)
+            chain_start_position = max(submit_position, request_position)
+
+            started_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "ACTIVE_PAGE_STARTED|"
                 )
-                started_tab_matches = (
-                    not latest_started_event.get("tabId")
-                    or not expected_tab_id
-                    or latest_started_event.get("tabId") == expected_tab_id
+                if line not in previous_started_set
+                and fields.get("internalStart", "").lower() == "false"
+                and _is_http_navigation_url(fields.get("url"))
+                and line_positions.get(line, -1) > chain_start_position
+            ]
+            finished_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "ACTIVE_PAGE_FINISHED|"
                 )
-                if new_submit_records and new_requested_records and started_is_new and started_is_exact and started_tab_matches:
+                if line not in previous_finished_set
+                and fields.get("internalStart", "").lower() == "false"
+                and _is_http_navigation_url(fields.get("url"))
+            ]
+            main_frame_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "MAIN_FRAME_NAVIGATION_RECORDED|"
+                )
+                if line not in previous_main_frame_set
+                and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
+            ]
+
+            candidate_chain = None
+            for started_line, started_event in reversed(started_records):
+                destination_encoded = started_event.get("url", "")
+                destination_url = _decode_navigation_event_url(destination_encoded)
+                if not destination_url:
+                    continue
+
+                if destination_encoded == expected_navigation_url:
+                    candidate_kind = "direct"
+                    redirect_line = ""
+                elif _is_expected_youtube_provider_redirect(url, destination_encoded):
+                    # For an allowed YouTube provider interstitial, require a
+                    # fresh main-frame redirect record to the exact destination.
+                    redirect_matches = [
+                        (line, fields) for line, fields in main_frame_records
+                        if fields.get("url") == destination_encoded
+                        and line_positions.get(line, -1) > chain_start_position
+                        and line_positions.get(line, -1) < line_positions.get(started_line, -1)
+                    ]
+                    if not redirect_matches:
+                        continue
+                    candidate_kind = "provider-redirect"
+                    redirect_line = redirect_matches[-1][0]
+                else:
+                    continue
+
+                started_position = line_positions.get(started_line, -1)
+                finished_matches = [
+                    (line, fields) for line, fields in finished_records
+                    if fields.get("url") == destination_encoded
+                    and line_positions.get(line, -1) > started_position
+                ]
+                if not finished_matches:
+                    continue
+                finish_line, finish_event = finished_matches[-1]
+
+                candidate_chain = (
+                    started_line, started_event, finish_line, destination_encoded,
+                    candidate_kind, redirect_line
+                )
+                break
+
+            if candidate_chain is not None:
+                (
+                    started_line, started_event, finish_line, destination_encoded,
+                    candidate_kind, redirect_line
+                ) = candidate_chain
+                try:
+                    live_snapshot = request_app_navigation_snapshot(timeout=2.5)
+                except Exception as snapshot_error:
+                    print(
+                        "[acceptance][navigation] fresh destination snapshot not ready yet: " +
+                        repr(snapshot_error),
+                        flush=True
+                    )
+                    live_snapshot = None
+
+                live_url = str((live_snapshot or {}).get("webViewUrl") or "")
+                live_url_encoded = quote(live_url, safe="-_.!~*'()") if live_url else ""
+                live_tab_matches = (
+                    live_snapshot is not None
+                    and live_snapshot.get("tabId") == expected_tab_id
+                )
+                live_destination_matches = (
+                    live_tab_matches
+                    and live_snapshot.get("pageKind") == "website"
+                    and live_url_encoded == destination_encoded
+                )
+                if live_destination_matches:
                     matching_submit_line = new_submit_records[-1][0]
                     matching_requested_line = new_requested_records[-1][0]
-                    matching_start_event = latest_started_event
-                    matching_start_line = latest_started_line
+                    matching_start_event = started_event
+                    matching_start_line = started_line
+                    matching_finish_line = finish_line
+                    matching_redirect_line = redirect_line
+                    matching_final_url = destination_url
+                    redirect_kind = candidate_kind
+                    final_snapshot = live_snapshot
                     navigation_started = True
                     break
+
         time.sleep(0.25)
 
     (out / "01-url-navigation-started.txt").write_text(
         f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
-        f"BaselinePage={baseline_page_url}\nExpectedPage={expected_navigation_url}\n" +
+        f"BaselinePage={baseline_page_url}\nRequestedURL={url}\nExpectedRequest={expected_navigation_url}\n" +
+        f"RedirectKind={redirect_kind}\nFinalLoadedURL={matching_final_url}\n" +
         f"Matching submit event={matching_submit_line!r}\n" +
         f"Matching requested event={matching_requested_line!r}\n" +
+        f"Matching redirect main-frame event={matching_redirect_line!r}\n" +
         f"Matching PAGE_STARTED event={matching_start_event!r}\n" +
+        f"Matching PAGE_FINISHED event={matching_finish_line!r}\n" +
+        f"Final Activity snapshot={final_snapshot!r}\n" +
         f"Matching NATIVE_DOWNLOAD_DISPATCHED={matching_download_line!r}\n" +
         "Navigation log:\n" + navigation_after_enter,
         encoding="utf-8"
@@ -2636,9 +2810,12 @@ def enter_url(url):
     if not navigation_started:
         capture("enter-url-submit-did-not-navigate.png")
         raise AssertionError(
-            "The selected verified input did not submit the exact URL through a new navigation/download event. " +
+            "The verified input did not complete a direct navigation or an accepted, loaded server redirect. " +
+            "Required: exact new ADDRESS_SUBMIT_RECEIVED + NAVIGATION_REQUESTED; then exact URL PAGE_STARTED/PAGE_FINISHED " +
+            "or a recognized YouTube provider redirect with matching MAIN_FRAME_NAVIGATION_RECORDED, " +
+            "PAGE_STARTED, PAGE_FINISHED, and live Activity WebView URL on the same tab. " +
             f"expected={expected_navigation_url}; download={native_download_route}; " +
-            navigation_after_enter[-3000:]
+            f"finalSnapshot={final_snapshot!r}; " + navigation_after_enter[-5000:]
         )
 
     if native_download_route:
