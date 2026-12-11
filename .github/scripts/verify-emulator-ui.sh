@@ -376,6 +376,74 @@ def require_text(needle, attempts=8):
         time.sleep(0.8)
     raise AssertionError("Expected UI text not found: " + needle)
 
+def parse_media_recovery_evidence(log_text):
+    """Require a causally ordered Activity/WebView -> FGS -> MediaSession recovery chain."""
+    lines = log_text.splitlines()
+
+    def find_after(start, predicate):
+        return next((index for index in range(max(0, start), len(lines)) if predicate(lines[index])), -1)
+
+    destroyed_index = max(
+        (index for index, line in enumerate(lines)
+         if "SERVICE_DESTROYED foregroundActiveBeforeReset=true" in line
+         and "foregroundReset=true" in line and "retainedCleared=true" in line),
+        default=-1
+    )
+    probe_index = find_after(
+        destroyed_index + 1,
+        lambda line: "probe tabUrl=" in line and "jsResult=true" in line
+    ) if destroyed_index >= 0 else -1
+    monitor_index = find_after(
+        probe_index + 1,
+        lambda line: "FGS_RECOVERY_REQUIRED" in line
+    ) if probe_index >= 0 else -1
+    service_created_index = find_after(
+        monitor_index + 1,
+        lambda line: "MediaPlaybackService onCreate" in line
+    ) if monitor_index >= 0 else -1
+    foreground_index = find_after(
+        service_created_index + 1,
+        lambda line: "FOREGROUND_ACTIVE" in line
+    ) if service_created_index >= 0 else -1
+    session_index = find_after(
+        foreground_index + 1,
+        lambda line: "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in line
+    ) if foreground_index >= 0 else -1
+    owner_index = find_after(
+        session_index + 1,
+        lambda line: "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in line
+    ) if session_index >= 0 else -1
+
+    return {
+        "monitor_detected_loss": monitor_index >= 0,
+        "monitor_webview_playing": probe_index >= 0 and monitor_index > probe_index,
+        "service_recreated": service_created_index > monitor_index >= 0,
+        "foreground_active": foreground_index > service_created_index >= 0,
+        "monitor_session_playing": session_index > foreground_index >= 0,
+        "monitor_owner_verified": owner_index > session_index >= 0,
+    }
+
+
+# Guard this parser with positive and negative examples so both event order
+# and the actual WebView jsResult=true condition remain mandatory.
+_media_recovery_fixture = "\\n".join([
+    "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true",
+    "probe tabUrl=https://fixture.test title=fixture jsResult=true enabled=true",
+    "FGS_RECOVERY_REQUIRED ownerChanged=false localActive=true",
+    "MediaPlaybackService onCreate",
+    "FOREGROUND_ACTIVE type=mediaPlayback notification=4107",
+    "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true",
+    "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true ownerChanged=false",
+])
+_media_recovery_fixture_result = parse_media_recovery_evidence(_media_recovery_fixture)
+if not all(_media_recovery_fixture_result.values()):
+    raise AssertionError("Media recovery evidence parser positive fixture failed: " +
+                         repr(_media_recovery_fixture_result))
+_media_recovery_negative_fixture = _media_recovery_fixture.replace("jsResult=true", "jsResult=false")
+if parse_media_recovery_evidence(_media_recovery_negative_fixture)["monitor_webview_playing"]:
+    raise AssertionError("Media recovery parser accepted a false WebView playback probe")
+
+
 def capture(name):
     target = out / name
     target.write_bytes(adb_bytes("exec-out", "screencap", "-p", timeout=30))
@@ -3009,9 +3077,12 @@ monitor_detected_loss = False
 monitor_owner_verified = False
 monitor_session_playing = False
 monitor_webview_playing = False
+monitor_service_recreated = False
+monitor_foreground_active = False
+service_dump_foreground_active = False
 recovery_deadline = time.monotonic() + 40.0
 while time.monotonic() < recovery_deadline:
-    recovery_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=3.0)
+    recovery_log = bounded_logcat_snapshot(["NQV-MediaPlayback:D"], timeout=3.0)
     recovery_services = bounded_adb_command(
         ["shell", "dumpsys", "activity", "services"], timeout=5.0, check=False
     )
@@ -3026,37 +3097,38 @@ while time.monotonic() < recovery_deadline:
         and "retainedCleared=true" in recovery_log
     )
 
-    # Require an ordered chain: monitor recovery must follow service onDestroy,
-    # then a new foreground owner + MediaSession, followed by a live WebView probe.
-    destroyed_marker = "SERVICE_DESTROYED foregroundActiveBeforeReset=true"
-    monitor_marker = "FGS_RECOVERY_REQUIRED"
-    destroyed_index = recovery_log.rfind(destroyed_marker)
-    monitor_index = (
-        recovery_log.find(monitor_marker, destroyed_index + len(destroyed_marker))
-        if destroyed_index >= 0 else -1
+    # Logcat probe evidence is DEBUG (Log.d), and it is emitted immediately
+    # BEFORE FGS_RECOVERY_REQUIRED in the same evaluateJavascript callback.
+    # Parse the complete chronological chain after the explicit Service onDestroy.
+    recovery_evidence = parse_media_recovery_evidence(recovery_log)
+    monitor_detected_loss = monitor_detected_loss or recovery_evidence["monitor_detected_loss"]
+    monitor_owner_verified = monitor_owner_verified or recovery_evidence["monitor_owner_verified"]
+    monitor_session_playing = monitor_session_playing or recovery_evidence["monitor_session_playing"]
+    monitor_webview_playing = monitor_webview_playing or recovery_evidence["monitor_webview_playing"]
+    monitor_service_recreated = monitor_service_recreated or recovery_evidence["service_recreated"]
+    monitor_foreground_active = monitor_foreground_active or recovery_evidence["foreground_active"]
+
+    service_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService"
+    service_record_index = recovery_services.find(service_component)
+    service_record = (
+        recovery_services[service_record_index:service_record_index + 3500]
+        if service_record_index >= 0 else ""
     )
-    if monitor_index >= 0:
-        monitor_detected_loss = True
-        monitor_tail = recovery_log[monitor_index:]
-        monitor_owner_verified = monitor_owner_verified or (
-            "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in monitor_tail
-        )
-        monitor_session_playing = monitor_session_playing or (
-            "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in monitor_tail
-        )
-        monitor_webview_playing = monitor_webview_playing or any(
-            "probe tabUrl=" in line and "jsResult=true" in line
-            for line in monitor_tail.splitlines()
-        )
+    service_dump_foreground_active = (
+        service_dump_foreground_active or
+        (service_record_index >= 0 and "isForeground=true" in service_record)
+    )
 
     recovered = (
         service_was_destroyed
         and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED" in recovery_log
         and monitor_detected_loss
-        and monitor_owner_verified
-        and monitor_session_playing
         and monitor_webview_playing
-        and "MediaPlaybackService" in recovery_services
+        and monitor_service_recreated
+        and monitor_foreground_active
+        and monitor_session_playing
+        and monitor_owner_verified
+        and service_dump_foreground_active
     )
     if recovered:
         break
@@ -3117,13 +3189,20 @@ if not recovered:
     (out / "04-background-service-recovery-failed.txt").write_text(
         "Bridge suppression release report:\\n" + bridge_release_log +
         "\\n\\nMonitor detected loss=" + str(monitor_detected_loss) +
+        "\\nWebView probe jsResult=true=" + str(monitor_webview_playing) +
+        "\\nNew service onCreate=" + str(monitor_service_recreated) +
+        "\\nForeground active log=" + str(monitor_foreground_active) +
+        "\\nMediaSession STATE_PLAYING=" + str(monitor_session_playing) +
+        "\\nForeground Activity owner verified=" + str(monitor_owner_verified) +
+        "\\nService dump isForeground=true=" + str(service_dump_foreground_active) +
         "\\n\\nRecovery log:\\n" + recovery_log,
         encoding="utf-8"
     )
     raise AssertionError(
-        "The Activity media monitor did not recreate MediaPlaybackService after the service component "
-        "really destroyed itself while the WebView bridge was suppressed. Expected FGS_RECOVERY_REQUIRED, "
-        "a new foreground MediaPlaybackService, MediaSession STATE_PLAYING, and WebView media jsResult=true. "
+        "The Activity media monitor recovery chain was incomplete after real Service onDestroy. "
+        "Required in order: WebView probe jsResult=true, FGS_RECOVERY_REQUIRED, new MediaPlaybackService "
+        "onCreate, FOREGROUND_ACTIVE, MediaSession STATE_PLAYING, foreground owner verification, and "
+        "dumpsys isForeground=true. "
         "Broadcast output=" + service_stop_request[-1600:] +
         "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
         "\\nLog=" + recovery_log[-6500:] +
