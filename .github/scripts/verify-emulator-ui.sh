@@ -752,8 +752,41 @@ def enter_url(url):
             try:
                 x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
             except RuntimeError:
-                adb("shell", "input", "tap", "540", "1000")
-                time.sleep(0.8)
+                # The page center can contain a video/button and accidentally
+                # activate it. Tap the blank left gutter instead; this is still
+                # inside webContainer but outside the fixture's interactive cards.
+                display_size = adb("shell", "wm", "size")
+                size_match = re.search(r"(?:Override )?size:\\s*(\\d+)x(\\d+)", display_size)
+                if not size_match:
+                    raise RuntimeError("Cannot determine display size before toolbar reveal tap: " + display_size)
+                screen_width, screen_height = map(int, size_match.groups())
+                tap_x = max(34, int(screen_width * 0.033))
+                tap_y = int(screen_height * 0.62)
+                chrome_log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+                chrome_reveals_before = chrome_log_before.count("TOUCH_REVEAL source=activity-window")
+                (out / "enter-url-chrome-reveal-attempt.txt").write_text(
+                    f"Tap page gutter x={tap_x} y={tap_y}; screen={screen_width}x{screen_height}\\n",
+                    encoding="utf-8"
+                )
+                adb("shell", "input", "tap", str(tap_x), str(tap_y))
+                time.sleep(0.5)
+                chrome_log_after = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+                chrome_reveals_after = chrome_log_after.count("TOUCH_REVEAL source=activity-window")
+                if chrome_reveals_after <= chrome_reveals_before:
+                    capture("enter-url-toolbar-touch-reveal-failed.png")
+                    failure_tree = ui_tree()
+                    (out / "enter-url-toolbar-touch-reveal-failed.txt").write_text(
+                        ui_text(failure_tree) + "\\n\\nChrome log:\\n" + chrome_log_after,
+                        encoding="utf-8"
+                    )
+                    raise AssertionError(
+                        "Stationary page tap in the non-interactive gutter did not emit TOUCH_REVEAL. " +
+                        chrome_log_after[-2500:]
+                    )
+                capture("enter-url-toolbar-revealed-by-page-tap.png")
+                (out / "enter-url-toolbar-revealed-by-page-tap.txt").write_text(
+                    chrome_log_after, encoding="utf-8"
+                )
                 x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
     # The Android input CLI can silently truncate long URI strings in a single
@@ -1135,7 +1168,20 @@ capture("50-extension-store.png")
 tap("Bật userscript NQV Chế độ đọc")
 capture("51-userscript-installed.png")
 tap("Đóng")
+time.sleep(0.35)
+store_closed_text = ui_text()
+if "Cửa hàng tiện ích NQV" in store_closed_text:
+    capture("50-extension-store-dismiss-failed.png")
+    raise AssertionError("Userscript store dialog remained open after tapping Đóng")
+capture("50-extension-store-dismissed.png")
 tap("Xong")
+time.sleep(0.5)
+settings_closed_text = ui_text()
+if "Cài đặt NQV Browser" in settings_closed_text:
+    capture("50-settings-dismiss-failed.png")
+    raise AssertionError("Settings dialog remained open after tapping Xong")
+capture("50-settings-dismissed-before-url.png")
+(out / "50-settings-dismissed-before-url.txt").write_text(settings_closed_text, encoding="utf-8")
 
 # Load a local looping audio fixture, start it with a user tap, and confirm
 # that the foreground media service and persistent notification survive HOME.
@@ -1161,7 +1207,15 @@ scroll_until_visible("Cửa hàng tiện ích")
 tap("Cửa hàng tiện ích")
 tap("Bật userscript NQV Chế độ đọc")
 tap("Đóng")
+time.sleep(0.35)
+if "Cửa hàng tiện ích NQV" in ui_text():
+    capture("53-userscript-store-dismiss-failed.png")
+    raise AssertionError("Userscript store dialog remained open while disabling Reader")
 tap("Xong")
+time.sleep(0.5)
+if "Cài đặt NQV Browser" in ui_text():
+    capture("53-userscript-settings-dismiss-failed.png")
+    raise AssertionError("Settings dialog remained open after disabling Reader")
 enter_url(COOKIE_URL)
 time.sleep(2)
 userscript_off_text = ui_text()

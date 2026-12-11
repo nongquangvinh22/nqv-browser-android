@@ -109,10 +109,60 @@ open class MainActivity : android.app.Activity() {
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
+    private var pageTapDownX = Float.NaN
+    private var pageTapDownY = Float.NaN
+
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
         emptyMap(), ByteArrayInputStream(ByteArray(0))
     )
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (::webContainer.isInitialized) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pageTapDownX = event.rawX
+                    pageTapDownY = event.rawY
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dx = if (pageTapDownX.isNaN()) Float.MAX_VALUE
+                        else kotlin.math.abs(event.rawX - pageTapDownX)
+                    val dy = if (pageTapDownY.isNaN()) Float.MAX_VALUE
+                        else kotlin.math.abs(event.rawY - pageTapDownY)
+                    if (!browserChromeVisible &&
+                        fullscreenCustomView == null &&
+                        miniPlayer == null &&
+                        dx <= dp(12) && dy <= dp(12)
+                    ) {
+                        val location = IntArray(2)
+                        webContainer.getLocationOnScreen(location)
+                        val x = event.rawX.toInt()
+                        val y = event.rawY.toInt()
+                        val insideWebPage = x >= location[0] &&
+                            x < location[0] + webContainer.width &&
+                            y >= location[1] &&
+                            y < location[1] + webContainer.height
+                        if (insideWebPage) {
+                            android.util.Log.d(
+                                "NQV-BrowserChrome",
+                                "TOUCH_REVEAL source=activity-window x=$x y=$y"
+                            )
+                            setBrowserFullscreen(false)
+                        }
+                    }
+                    pageTapDownX = Float.NaN
+                    pageTapDownY = Float.NaN
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pageTapDownX = Float.NaN
+                    pageTapDownY = Float.NaN
+                }
+            }
+        }
+        // Never consume the gesture: WebView links, controls, forms and scripts
+        // still receive the original event after the toolbar visibility update.
+        return super.dispatchTouchEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -421,38 +471,6 @@ open class MainActivity : android.app.Activity() {
             }
         }
 
-        // Scrolling down hides the chrome, but a simple tap on page content must
-        // bring it back. Observe only a short, stationary tap; never consume the
-        // MotionEvent so links, media controls, form fields and page scripts still
-        // receive their original click. A drag/swipe remains the WebView's gesture.
-        var chromeTouchDownX = 0f
-        var chromeTouchDownY = 0f
-        web.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    chromeTouchDownX = event.rawX
-                    chromeTouchDownY = event.rawY
-                }
-                MotionEvent.ACTION_UP -> {
-                    val dx = kotlin.math.abs(event.rawX - chromeTouchDownX)
-                    val dy = kotlin.math.abs(event.rawY - chromeTouchDownY)
-                    if (browserChromeVisible.not() &&
-                        fullscreenCustomView == null &&
-                        miniPlayer == null &&
-                        dx <= dp(10) &&
-                        dy <= dp(10)
-                    ) {
-                        android.util.Log.d(
-                            "NQV-BrowserChrome",
-                            "TOUCH_REVEAL x=${event.rawX.toInt()} y=${event.rawY.toInt()}"
-                        )
-                        setBrowserFullscreen(false)
-                    }
-                }
-                MotionEvent.ACTION_CANCEL -> Unit
-            }
-            false
-        }
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(web, true)
