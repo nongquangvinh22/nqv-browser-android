@@ -111,6 +111,7 @@ open class MainActivity : android.app.Activity() {
     private var browserChromeVisible = true
     private var pageTapDownX = Float.NaN
     private var pageTapDownY = Float.NaN
+    private var pageTapDownInsideWeb = false
 
     private fun emptyBlockedResponse() = WebResourceResponse(
         "text/plain", "UTF-8", 204, "No Content",
@@ -123,6 +124,14 @@ open class MainActivity : android.app.Activity() {
                 MotionEvent.ACTION_DOWN -> {
                     pageTapDownX = event.rawX
                     pageTapDownY = event.rawY
+                    pageTapDownInsideWeb = if (::webContainer.isInitialized) {
+                        val location = IntArray(2)
+                        webContainer.getLocationOnScreen(location)
+                        event.rawX >= location[0] &&
+                            event.rawX < location[0] + webContainer.width &&
+                            event.rawY >= location[1] &&
+                            event.rawY < location[1] + webContainer.height
+                    } else false
                 }
                 MotionEvent.ACTION_UP -> {
                     val dx = if (pageTapDownX.isNaN()) Float.MAX_VALUE
@@ -138,10 +147,17 @@ open class MainActivity : android.app.Activity() {
                         webContainer.getLocationOnScreen(location)
                         val x = event.rawX.toInt()
                         val y = event.rawY.toInt()
-                        val insideWebPage = x >= location[0] &&
+                        val insideWebPage = pageTapDownInsideWeb &&
+                            x >= location[0] &&
                             x < location[0] + webContainer.width &&
                             y >= location[1] &&
                             y < location[1] + webContainer.height
+                        android.util.Log.d(
+                            "NQV-BrowserChrome",
+                            "TOUCH_UP_OBSERVED source=activity-window x=$x y=$y " +
+                                "insideWeb=$insideWebPage web=${location[0]},${location[1]}," +
+                                "${location[0] + webContainer.width},${location[1] + webContainer.height}"
+                        )
                         if (insideWebPage) {
                             android.util.Log.d(
                                 "NQV-BrowserChrome",
@@ -152,10 +168,12 @@ open class MainActivity : android.app.Activity() {
                     }
                     pageTapDownX = Float.NaN
                     pageTapDownY = Float.NaN
+                    pageTapDownInsideWeb = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     pageTapDownX = Float.NaN
                     pageTapDownY = Float.NaN
+                    pageTapDownInsideWeb = false
                 }
             }
         }
@@ -538,6 +556,30 @@ open class MainActivity : android.app.Activity() {
                 // WebView file access disabled while allowing the local HTTPS page
                 // to render the user-provided brand asset.
                 val resourceUri = request.url
+                if (request.isForMainFrame &&
+                    resourceUri.scheme.equals("https", ignoreCase = true) &&
+                    resourceUri.host.equals("start.nqv.local", ignoreCase = true) &&
+                    (resourceUri.path.isNullOrBlank() || resourceUri.path == "/")
+                ) {
+                    // loadDataWithBaseURL generates the home page per tab. If WebView
+                    // reloads that HTTPS base URL, replay the stored document locally
+                    // instead of resolving the reserved internal hostname over DNS.
+                    val retainedHomeHtml = tab.startPageHtml
+                    if (!retainedHomeHtml.isNullOrBlank()) {
+                        android.util.Log.i(
+                            "NQV-StartPage",
+                            "RELOAD_INTERCEPTED tab=${tab.id.take(8)} chars=${retainedHomeHtml.length}"
+                        )
+                        return WebResourceResponse(
+                            "text/html",
+                            "UTF-8",
+                            200,
+                            "OK",
+                            mapOf("Cache-Control" to "no-store"),
+                            ByteArrayInputStream(retainedHomeHtml.toByteArray(Charsets.UTF_8))
+                        )
+                    }
+                }
                 if (resourceUri.scheme.equals("https", ignoreCase = true) &&
                     resourceUri.host.equals("start.nqv.local", ignoreCase = true) &&
                     resourceUri.path == "/nqv_logo.png"
@@ -607,6 +649,12 @@ open class MainActivity : android.app.Activity() {
             }
 
             override fun onPageFinished(view: WebView, url: String) {
+                if (isInternalStart(url)) {
+                    android.util.Log.i(
+                        "NQV-StartPage",
+                        "PAGE_FINISHED url=$url retainedHtml=${tab.startPageHtml?.length ?: 0}"
+                    )
+                }
                 if (Uri.parse(url).host.equals("nqv-fixture.test", ignoreCase = true)) {
                     android.util.Log.i("NQV-AcceptanceFixture", "PAGE_FINISHED url=$url title=${view.title}")
                 }
@@ -2203,6 +2251,11 @@ open class MainActivity : android.app.Activity() {
             .replace("__CONTINUE_URL__", recentUrl)
             .replace("__CONTINUE_TITLE__", recentTitle)
             .replace("__CONTINUE_PREVIEW__", recentPreview)
+        tab.startPageHtml = html
+        android.util.Log.i(
+            "NQV-StartPage",
+            "DOCUMENT_STORED tab=${tab.id.take(8)} chars=${html.length}"
+        )
         tab.webView.loadDataWithBaseURL("https://start.nqv.local/", html, "text/html", "UTF-8", null)
         if (activeTab === tab) {
             addressInput.setText("")

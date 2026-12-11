@@ -9,6 +9,7 @@ internal data class BrowserTab(
     val privateMode: Boolean,
     var url: String = "https://start.nqv.local/",
     var title: String = "Tab mới",
+    @Volatile var startPageHtml: String? = null,
     var thumbnail: Bitmap? = null,
     // Thumbnails are captured lazily only when a tab is left or the tab grid opens.
     // This prevents repeated full-WebView draws during page load/scroll.
