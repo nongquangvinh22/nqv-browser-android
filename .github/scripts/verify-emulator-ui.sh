@@ -426,7 +426,7 @@ def parse_media_recovery_evidence(log_text):
 
 # Guard this parser with positive and negative examples so both event order
 # and the actual WebView jsResult=true condition remain mandatory.
-_media_recovery_fixture = "\\n".join([
+_media_recovery_fixture = "\n".join([
     "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true",
     "probe tabUrl=https://fixture.test title=fixture jsResult=true enabled=true",
     "FGS_RECOVERY_REQUIRED ownerChanged=false localActive=true",
