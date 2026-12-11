@@ -2035,14 +2035,15 @@ if "MediaPlaybackService" not in services:
 capture("04-background-foreground.png")
 
 # Remove only the foreground-service component, without force-stopping the app
-# or pausing the HTMLMediaElement. "am stopservice" cannot reliably stop an
-# Android 15 foreground service (#340 returned "Error stopping service"), so ask
-# the exported singleTop Activity to request an in-process Debug-only self-stop.
+# or pausing HTMLMediaElement. Deliver a Debug-only explicit broadcast to a
+# receiver present only in app/src/debug; avoid relaunching/delivering an Activity
+# intent because Android may keep the existing top Activity and not execute the
+# test path that the runner expected.
 adb("logcat", "-c")
-activity_stop_request = adb(
-    "shell", "am", "start", "-n",
-    "vn.nongquangvinh.nqvbrowser/.MainActivity",
-    "--ez", "nqv.debug.stop_media_service_for_test", "true"
+service_stop_request = adb(
+    "shell", "am", "broadcast", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver",
+    "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP"
 )
 recovery_log = ""
 recovery_services = ""
@@ -2056,9 +2057,13 @@ for _ in range(24):
     )
     recovery_services = adb("shell", "dumpsys", "activity", "services", check=False)
     service_was_destroyed = (
-        "RECOVERY_TEST_ACTIVITY_COMMAND accepted=true" in recovery_log
+        "RECOVERY_TEST_BROADCAST_RECEIVED" in recovery_log
+        and "RECOVERY_TEST_BROADCAST accepted=true" in recovery_log
+        and "RECOVERY_TEST_STOP_REQUEST_ACCEPTED" in recovery_log
         and "RECOVERY_TEST_SERVICE_SELF_STOP" in recovery_log
-        and "SERVICE_DESTROYED foregroundReset=true retainedCleared=true" in recovery_log
+        and "SERVICE_DESTROYED foregroundActiveBeforeReset=true" in recovery_log
+        and "foregroundReset=true" in recovery_log
+        and "retainedCleared=true" in recovery_log
     )
     monitor_detected_loss = "FGS_RECOVERY_REQUIRED" in recovery_log
     recovered = (
@@ -2074,7 +2079,7 @@ for _ in range(24):
         break
     time.sleep(1)
 (out / "04-background-service-recovery.txt").write_text(
-    "Debug Activity self-stop request:\\n" + activity_stop_request +
+    "Debug broadcast self-stop request:\\n" + service_stop_request +
     "\\n\\nServiceDestroyed=" + str(service_was_destroyed) +
     "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
     "\\nRecovered=" + str(recovered) +
@@ -2085,19 +2090,20 @@ for _ in range(24):
 if not service_was_destroyed:
     capture("04-background-service-self-stop-failed.png")
     raise AssertionError(
-        "The Debug recovery probe did not actually destroy the service. Expected Activity command, "
-        "RECOVERY_TEST_SERVICE_SELF_STOP and SERVICE_DESTROYED foregroundReset=true retainedCleared=true. "
-        "Activity output=" + activity_stop_request[-1600:] +
+        "The Debug broadcast probe did not actually destroy the service. Expected explicit receiver "
+        "delivery, RECOVERY_TEST_BROADCAST accepted=true, RECOVERY_TEST_SERVICE_SELF_STOP and "
+        "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true. "
+        "Broadcast output=" + service_stop_request[-1600:] +
         "\\nLog=" + recovery_log[-5000:] +
         "\\nServices=" + recovery_services[-3000:]
     )
 if not recovered:
     capture("04-background-service-recovery-failed.png")
     raise AssertionError(
-        "The still-playing WebView did not recreate MediaPlaybackService after the service really "
-        "destroyed itself. Expected Activity monitor FGS_RECOVERY_REQUIRED, a new foreground "
+        "The still-playing WebView did not recreate MediaPlaybackService after the service component "
+        "really destroyed itself. Expected Activity monitor FGS_RECOVERY_REQUIRED, a new foreground "
         "MediaPlaybackService, MediaSession STATE_PLAYING, and WebView media jsResult=true. "
-        "Activity output=" + activity_stop_request[-1600:] +
+        "Broadcast output=" + service_stop_request[-1600:] +
         "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
         "\\nLog=" + recovery_log[-6500:] +
         "\\nServices=" + recovery_services[-3000:]

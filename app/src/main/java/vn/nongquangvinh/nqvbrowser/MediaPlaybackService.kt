@@ -179,14 +179,19 @@ class MediaPlaybackService : Service() {
                 Log.w(
                     "NQV-MediaPlayback",
                     "RECOVERY_TEST_SERVICE_SELF_STOP startId=" + startId +
-                        " playing=" + isPlaying + " retained=" + (retainedWebView != null)
+                        " foregroundActiveBeforeStop=" + foregroundActive +
+                        " localForegroundBeforeStop=" + isForeground +
+                        " playing=" + isPlaying +
+                        " retained=" + (retainedWebView != null)
                 )
-                // Do not pause/reset HTMLMediaElement: only the service component is removed.
+                // This Debug-only path simulates Android stopping the Service component,
+                // not the app process. Keep Activity/WebView and HTMLMediaElement alive so
+                // the Activity monitor can observe and rebuild the missing FGS.
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
-                stopSelf(startId)
+                stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
@@ -473,7 +478,11 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
-        val wasForeground = isForeground
+        // Capture the actual service state before cleanup. ACTION_TEST_SELF_STOP has
+        // already called stopForeground(), so the old isForeground flag alone cannot
+        // tell whether this instance really owned a foreground notification.
+        val foregroundWasActive = foregroundActive
+        val localForegroundWasActive = isForeground
         val hadRetainedWebView = retainedWebView != null
         releaseWakeLock()
 
@@ -486,9 +495,15 @@ class MediaPlaybackService : Service() {
         foregroundActive = false
         isPausedByUser = false
         setActiveWebView(null)
+        val foregroundReset = !isForeground && !foregroundActive
+        val retainedCleared = retainedWebView == null
         Log.i(
             "NQV-MediaPlayback",
-            "SERVICE_DESTROYED foregroundReset=" + wasForeground + " retainedCleared=" + hadRetainedWebView
+            "SERVICE_DESTROYED foregroundActiveBeforeReset=" + foregroundWasActive +
+                " localForegroundBeforeReset=" + localForegroundWasActive +
+                " foregroundReset=" + foregroundReset +
+                " retainedBeforeReset=" + hadRetainedWebView +
+                " retainedCleared=" + retainedCleared
         )
         super.onDestroy()
     }
