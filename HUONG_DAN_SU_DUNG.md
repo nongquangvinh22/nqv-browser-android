@@ -67,7 +67,7 @@ Profile ẩn danh dùng kho cookie khác. Cookie trong phiên có thể phục v
 
 ## 11. Tải xuống tệp
 
-Chạm liên kết tải HTTP/HTTPS trên website. NQV Browser gửi liên kết sang Android DownloadManager, kèm cookie và Referer của trang khi có. Tệp lưu tại **Download** với tên có tiền tố `NQV-`.
+Chạm liên kết tải HTTP/HTTPS trên website. NQV Browser dùng Android DownloadManager, gửi User-Agent/cookie/Referer khi có và lưu tệp tại **Download** với tiền tố `NQV-`. Nếu DownloadManager của ROM không khả dụng hoặc bị treo, trình duyệt tải trực tiếp URL HTTP(S) rồi xuất bản qua MediaStore; tệp chỉ được báo hoàn tất sau khi đã kiểm tra kích thước và trạng thái công khai. Fixture nghiệm thu HTTPS chỉ có trong Debug APK.
 
 ## 12. Video và công cụ nổi
 

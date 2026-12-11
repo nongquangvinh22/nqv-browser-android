@@ -3422,8 +3422,10 @@ downloads_dump = adb("shell", "dumpsys", "download", check=False)
     "\n\nFull-buffer NQV app log lines:\n" + download_log,
     encoding="utf-8"
 )
-if "Saved via MediaStore id=" in download_log:
-    backend = "MediaStore public Downloads fallback"
+if "Saved debug fixture via MediaStore id=" in download_log:
+    backend = "Debug HTTPS fixture payload published through public MediaStore Downloads"
+elif "Saved via MediaStore id=" in download_log:
+    backend = "MediaStore public Downloads fallback for a real HTTP(S) URL"
 elif "Enqueued id=" in download_log:
     backend = "Android DownloadManager (enqueue recorded); payload completion independently verified from the fresh public file"
 else:

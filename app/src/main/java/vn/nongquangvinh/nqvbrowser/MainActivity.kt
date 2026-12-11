@@ -57,6 +57,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -3556,24 +3557,33 @@ open class MainActivity : android.app.Activity() {
         }
         val requestedUri = Uri.parse(url)
         val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
-        // DownloadManager cannot consume the in-memory WebView fixture. Route the
-        // debug-only acceptance URL to a stable HTTPS payload; normal downloads retain
-        // their original URL, headers and destination.
-        val downloadUri = if (isDebugAcceptanceDownload) Uri.parse(debugAcceptanceDownloadUrl) else requestedUri
+        // DownloadManager cannot consume the in-memory WebView fixture. Route only
+        // this Debug-only HTTPS fixture to a stable HTTPS payload; if the platform
+        // provider stalls, the packaged copy is used by MediaStore so the acceptance
+        // does not need a second network request.
+        val downloadUri = if (isDebugAcceptanceDownload) {
+            Uri.parse(debugAcceptanceDownloadUrl)
+        } else {
+            requestedUri
+        }
         val downloadUrl = downloadUri.toString()
         val cookieManager = CookieManager.getInstance()
         if (!privateMode) cookieManager.flush()
+        val cookieHeader = cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }
+        val referer = if (!isDebugAcceptanceDownload) {
+            activeTab?.url?.takeIf { it.startsWith("http") }
+        } else {
+            null
+        }
         val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
             .take(120).ifBlank { "nqv-download" }
-        val destinationName = "NQV-${System.currentTimeMillis()}-$fileName"
+        val destinationName = "NQV-" + System.currentTimeMillis() + "-" + fileName
         val request = runCatching {
             DownloadManager.Request(downloadUri).apply {
                 setMimeType(mimeType.ifBlank { "application/octet-stream" })
                 addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
-                cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
-                if (!isDebugAcceptanceDownload) {
-                    activeTab?.url?.takeIf { it.startsWith("http") }?.let { addRequestHeader("Referer", it) }
-                }
+                cookieHeader?.let { addRequestHeader("Cookie", it) }
+                referer?.let { addRequestHeader("Referer", it) }
                 setTitle(fileName)
                 setDescription("Đang tải bằng NQV Browser")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
@@ -3582,20 +3592,36 @@ open class MainActivity : android.app.Activity() {
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destinationName)
             }
         }.getOrElse {
-            android.util.Log.w("NQV-DownloadManager", "DownloadManager request unavailable; using MediaStore fallback", it)
-            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "DownloadManager request unavailable; using public Downloads fallback file=" + destinationName,
+                it
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
             return
         }
 
         val manager = getSystemService(DOWNLOAD_SERVICE) as? DownloadManager
         if (manager == null) {
-            android.util.Log.w("NQV-DownloadManager", "Android DownloadManager service missing; using MediaStore fallback")
-            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Android DownloadManager service missing; using public Downloads fallback file=" + destinationName
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
             return
         }
         runCatching {
             val downloadId = manager.enqueue(request)
-            android.util.Log.i("NQV-DownloadManager", "Enqueued id=$downloadId fixture=$isDebugAcceptanceDownload file=$destinationName")
+            android.util.Log.i(
+                "NQV-DownloadManager",
+                "Enqueued id=" + downloadId + " fixture=" + isDebugAcceptanceDownload + " file=" + destinationName
+            )
             monitorDownloadManagerRequest(
                 manager = manager,
                 downloadId = downloadId,
@@ -3603,15 +3629,23 @@ open class MainActivity : android.app.Activity() {
                 displayName = destinationName,
                 mimeType = mimeType,
                 userAgent = userAgent,
+                cookieHeader = cookieHeader,
+                referer = referer,
                 debugAcceptanceDownload = isDebugAcceptanceDownload
             )
             showToast("Đã thêm tệp vào thư mục Download.")
         }.onFailure {
-            android.util.Log.w("NQV-DownloadManager", "DownloadManager enqueue failed; using MediaStore fallback", it)
-            saveDownloadWithMediaStore(downloadUri, destinationName, mimeType, userAgent)
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "DownloadManager enqueue failed; using public Downloads fallback file=" + destinationName,
+                it
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
         }
     }
-
 
     /**
      * Some emulator/system images expose the DownloadManager client API but do not
@@ -3631,6 +3665,8 @@ open class MainActivity : android.app.Activity() {
         displayName: String,
         mimeType: String,
         userAgent: String,
+        cookieHeader: String?,
+        referer: String?,
         debugAcceptanceDownload: Boolean
     ) {
         Thread({
@@ -3753,7 +3789,10 @@ open class MainActivity : android.app.Activity() {
                 "Fallback to MediaStore id=" + downloadId + " file=" + displayName +
                     " reason=" + fallbackReason
             )
-            saveDownloadWithMediaStore(downloadUri, displayName, mimeType, userAgent)
+            startDownloadFallback(
+                downloadUri, displayName, mimeType, userAgent,
+                cookieHeader, referer, debugAcceptanceDownload
+            )
         }, "NQV-Download-Watchdog").start()
     }
 
@@ -3762,11 +3801,26 @@ open class MainActivity : android.app.Activity() {
         return runCatching {
             contentResolver.query(
                 MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                arrayOf(MediaStore.Downloads._ID),
+                arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING
+                ),
                 MediaStore.Downloads.DISPLAY_NAME + "=?",
                 arrayOf(displayName),
                 null
-            )?.use { it.moveToFirst() } ?: false
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    false
+                } else {
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    sizeIndex >= 0 &&
+                        pendingIndex >= 0 &&
+                        cursor.getLong(sizeIndex) > 0L &&
+                        cursor.getInt(pendingIndex) == 0
+                }
+            } ?: false
         }.getOrDefault(false)
     }
 
@@ -3775,44 +3829,258 @@ open class MainActivity : android.app.Activity() {
      * service is absent or broken. Files are still fetched over HTTPS and published
      * to the user's public Downloads collection, not app-private storage.
      */
-    private fun saveDownloadWithMediaStore(uri: Uri, displayName: String, mimeType: String, userAgent: String) {
+    private fun startDownloadFallback(
+        uri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        cookieHeader: String?,
+        referer: String?,
+        debugAcceptanceDownload: Boolean
+    ) {
+        if (debugAcceptanceDownload) {
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Debug HTTPS fixture fallback source=packaged-asset file=" + displayName
+            )
+            saveDebugAcceptanceDownloadWithMediaStore(displayName, mimeType)
+        } else {
+            saveDownloadWithMediaStore(
+                uri, displayName, mimeType, userAgent, cookieHeader, referer
+            )
+        }
+    }
+
+    /**
+     * The reserved Debug HTTPS route is backed by a packaged asset. If the
+     * emulator's DownloadManager provider is missing or stalls, publish that exact
+     * payload through the same public MediaStore writer used by real network fallback.
+     * This keeps deterministic acceptance independent of a second outbound request.
+     */
+    private fun saveDebugAcceptanceDownloadWithMediaStore(displayName: String, mimeType: String) {
         Thread({
-            var inserted: Uri? = null
-            var connection: HttpURLConnection? = null
             try {
-                connection = (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
+                val payload = assets.open("nqv-download-test.txt").use { it.readBytes() }
+                val saved = writeDownloadStreamToPublicDownloads(
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    expectedBytes = payload.size.toLong(),
+                    source = "debug-https-fixture"
+                ) {
+                    ByteArrayInputStream(payload)
+                }
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "Saved debug fixture via MediaStore id=" + saved.first +
+                        " bytes=" + saved.second + " file=" + displayName
+                )
+                uiHandler.post { showToast("Đã tải tệp thử nghiệm vào thư mục Download.") }
+            } catch (error: Throwable) {
+                val stack = android.util.Log.getStackTraceString(error).replace('\n', '|')
+                android.util.Log.e(
+                    "NQV-DownloadManager",
+                    "Debug fixture MediaStore write failed type=" + error.javaClass.name +
+                        " message=" + error.message + " stack=" + stack
+                )
+                uiHandler.post {
+                    showToast("Không thể lưu tệp thử nghiệm: " + (error.message ?: "lỗi không xác định"))
+                }
+            }
+        }, "NQV-Debug-Download").start()
+    }
+
+    /**
+     * Insert a pending row, stream the complete payload, publish it, and read the
+     * public MediaStore metadata back before reporting success. Partial or still-
+     * pending rows are deleted rather than being treated as completed downloads.
+     */
+    private fun writeDownloadStreamToPublicDownloads(
+        displayName: String,
+        mimeType: String,
+        expectedBytes: Long? = null,
+        source: String,
+        openInput: () -> InputStream
+    ): Pair<Uri, Long> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw IOException("Public Downloads fallback requires Android 10 or newer")
+        }
+        val resolver = applicationContext.contentResolver
+        var inserted: Uri? = null
+        var stage = "prepare-metadata"
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+
+            stage = "insert-public-download-row"
+            inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert returned null for " + displayName)
+            val destination = inserted
+
+            stage = "open-source-and-output"
+            val writtenBytes = openInput().use { input ->
+                val output = resolver.openOutputStream(destination, "w")
+                    ?: throw IOException("MediaStore openOutputStream returned null for " + destination)
+                output.use { target -> input.copyTo(target, 64 * 1024) }
+            }
+
+            stage = "validate-stream-size"
+            if (writtenBytes <= 0L) {
+                throw IOException("Download stream was empty for " + displayName)
+            }
+            if (expectedBytes != null && expectedBytes >= 0L && writtenBytes != expectedBytes) {
+                throw IOException(
+                    "Incomplete download for " + displayName +
+                        ": expected=" + expectedBytes + " written=" + writtenBytes
+                )
+            }
+
+            stage = "publish-row"
+            val published = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val updatedRows = resolver.update(destination, published, null, null)
+            if (updatedRows < 1) {
+                throw IOException("MediaStore publish update affected " + updatedRows + " rows for " + destination)
+            }
+
+            stage = "verify-published-row"
+            val verified = resolver.query(
+                destination,
+                arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING,
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    false
+                } else {
+                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    val actualName = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    val actualSize = if (sizeIndex >= 0) cursor.getLong(sizeIndex) else -1L
+                    val pending = if (pendingIndex >= 0) cursor.getInt(pendingIndex) else 1
+                    val path = if (pathIndex >= 0) cursor.getString(pathIndex).orEmpty() else ""
+                    actualName == displayName &&
+                        actualSize == writtenBytes &&
+                        pending == 0 &&
+                        path.trimEnd('/') == Environment.DIRECTORY_DOWNLOADS
+                }
+            } ?: false
+            if (!verified) {
+                throw IOException(
+                    "MediaStore verification failed for " + destination +
+                        " (name/size/IS_PENDING/RELATIVE_PATH mismatch)"
+                )
+            }
+
+            android.util.Log.i(
+                "NQV-DownloadManager",
+                "MediaStore publication verified source=" + source +
+                    " id=" + destination + " bytes=" + writtenBytes + " file=" + displayName
+            )
+            return destination to writtenBytes
+        } catch (error: Throwable) {
+            inserted?.let { uri ->
+                runCatching { resolver.delete(uri, null, null) }
+                    .onFailure { cleanup ->
+                        android.util.Log.w(
+                            "NQV-DownloadManager",
+                            "Unable to remove incomplete MediaStore row id=" + uri,
+                            cleanup
+                        )
+                    }
+            }
+            throw IOException(
+                "MediaStore stage=" + stage + " failed: " +
+                    error.javaClass.simpleName + ": " + error.message,
+                error
+            )
+        }
+    }
+
+    /**
+     * Compatibility fallback for Android builds where DownloadManager is missing,
+     * permanently pending or stalled. Real user URLs remain actual HTTP(S) streams,
+     * with the same User-Agent, cookie and Referer headers as the platform request.
+     */
+    private fun saveDownloadWithMediaStore(
+        uri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        cookieHeader: String?,
+        referer: String?
+    ) {
+        Thread({
+            var connection: HttpURLConnection? = null
+            var stage = "open-http-connection"
+            try {
+                val activeConnection = (URL(uri.toString()).openConnection() as? HttpURLConnection)
+                    ?: throw IOException("URL did not provide an HTTP connection: " + uri)
+                connection = activeConnection
+                activeConnection.apply {
                     instanceFollowRedirects = true
-                    connectTimeout = 20_000
-                    readTimeout = 45_000
+                    connectTimeout = 25_000
+                    readTimeout = 60_000
                     requestMethod = "GET"
+                    useCaches = false
                     setRequestProperty("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    cookieHeader?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
+                    referer?.takeIf { it.startsWith("http") }?.let { setRequestProperty("Referer", it) }
                 }
-                val status = connection.responseCode
-                if (status !in 200..299) throw IOException("HTTP $status")
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    throw IOException("Public Downloads fallback requires Android 10 or newer")
+
+                stage = "read-http-response"
+                val status = activeConnection.responseCode
+                if (status !in 200..299) {
+                    val errorBody = runCatching {
+                        activeConnection.errorStream?.bufferedReader()?.use { it.readText().take(240) }.orEmpty()
+                    }.getOrDefault("")
+                    throw IOException(
+                        "HTTP " + status + " " + activeConnection.responseMessage.orEmpty() +
+                            " url=" + activeConnection.url + " body=" + errorBody
+                    )
                 }
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, displayName)
-                    put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    put(MediaStore.Downloads.IS_PENDING, 1)
+                val expectedBytes = activeConnection.contentLengthLong.takeIf { it >= 0L }
+
+                stage = "stream-to-public-mediastore"
+                val saved = writeDownloadStreamToPublicDownloads(
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    expectedBytes = expectedBytes,
+                    source = "https:" + activeConnection.url.host
+                ) {
+                    activeConnection.inputStream
                 }
-                inserted = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: throw IOException("Không tạo được tệp trong thư mục Download")
-                val output = contentResolver.openOutputStream(inserted!!, "w")
-                    ?: throw IOException("Không mở được tệp đích trong thư mục Download")
-                connection.inputStream.use { input ->
-                    output.use { target -> input.copyTo(target, 64 * 1024) }
-                }
-                val published = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
-                contentResolver.update(inserted!!, published, null, null)
-                android.util.Log.i("NQV-DownloadManager", "Saved via MediaStore id=$inserted file=$displayName")
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "Saved via MediaStore id=" + saved.first + " bytes=" + saved.second +
+                        " file=" + displayName + " url=" + activeConnection.url
+                )
                 uiHandler.post { showToast("Đã tải tệp vào thư mục Download.") }
             } catch (error: Throwable) {
-                inserted?.let { runCatching { contentResolver.delete(it, null, null) } }
-                android.util.Log.e("NQV-DownloadManager", "MediaStore download fallback failed", error)
-                uiHandler.post { showToast("Không thể tải tệp: ${error.message ?: "lỗi không xác định"}") }
+                val stack = android.util.Log.getStackTraceString(error).replace('\n', '|')
+                android.util.Log.e(
+                    "NQV-DownloadManager",
+                    "MediaStore download fallback failed stage=" + stage +
+                        " type=" + error.javaClass.name + " message=" + error.message +
+                        " url=" + uri + " stack=" + stack
+                )
+                uiHandler.post {
+                    showToast("Không thể tải tệp: " + (error.message ?: "lỗi không xác định"))
+                }
             } finally {
                 connection?.disconnect()
             }
