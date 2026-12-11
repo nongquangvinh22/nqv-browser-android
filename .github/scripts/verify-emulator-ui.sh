@@ -2588,7 +2588,7 @@ def enter_url(url):
         ]
 
         if native_download_route:
-            if new_submit_records and new_requested_records and new_download_records:
+            if new_submit_records and new_download_records:
                 matching_submit_line = new_submit_records[-1][0]
                 matching_requested_line = new_requested_records[-1][0]
                 matching_download_line = new_download_records[-1][0]
