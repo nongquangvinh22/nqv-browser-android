@@ -261,4 +261,5 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 - AndroidX Media3 — Apache-2.0: tham khảo chuẩn MediaSessionService/notification/FGS. Không thay WebView HTML media bằng ExoPlayer vì đây là pipeline khác, không tự giải quyết việc Chromium giữ audio focus.
 - SiLu Browser — Apache-2.0: tham khảo bố cục browser WebView native; không sao chép mã.
 - SimpleMediaPlayer — Apache-2.0: tham khảo Media3 background playback; không sao chép mã.
+- Solipsism Browser — MPL-2.0: tham khảo browser Kotlin/WebView còn có phát hành gần đây; không sao chép mã.
 - Không chép mã nguồn GPL-3.0 từ dự án trình duyệt khác. Thành phần/tài nguyên GPL-3.0 đang được kéo theo từ dependency hiện hữu phải khai báo minh bạch trong THIRD_PARTY_NOTICES và rà soát riêng; không được gắn nhãn MIT/Apache.
