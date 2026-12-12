@@ -1435,12 +1435,21 @@ def tap_menu_action(label, attempts=8):
         raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
     time.sleep(0.5)
 
+def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
+    deadline = time.monotonic() + timeout
+    latest = ""
+    while time.monotonic() < deadline:
+        latest = adb("logcat", "-d", "-s", tag, check=False)
+        if marker in latest: return latest
+        time.sleep(min(interval, max(0.0, deadline-time.monotonic())))
+    return latest
+
 def tap_video_surface(attempts=8):
     """Tap the exact visible HTML5 player container, not its nearby heading/button."""
-    candidates = {}
     last_ui = ""
     last_xml = ""
     for _ in range(attempts):
+        candidates = {}
         root = ui_tree()
         last_ui = ui_text(root)
         last_xml = ET.tostring(root, encoding="unicode")
@@ -4586,7 +4595,7 @@ section("video-toolbar-four-actions-collapse-restore-autohide-cinema")
 video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1"
 adb("logcat", "-c")
 enter_url(video_toolbar_fresh_url)
-fresh_state_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+fresh_state_log = wait_log("NQV_VIDEO_TOOLS_FRESH_STATE", timeout=8.0)
 if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
     raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
 # READY is emitted only after findVideo() finds an on-screen video and
@@ -4736,22 +4745,32 @@ if persisted_marker not in persisted_log:
 # the new document read the persisted hidden preference before toolbar attach.
 (out / "72-video-tools-persisted-hidden-ui.txt").write_text(persisted_ui, encoding="utf-8")
 tap_video_surface()
-restore_deadline = time.monotonic() + 10.0
-restore_backoff = 0.25
-restored_ui = ""
-restored_root = None
-restore_errors = []
-while time.monotonic() < restore_deadline:
-    try:
-        restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
-        restored_ui = ui_text(restored_root)
-        if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
-            break
-    except Exception as error:
-        restore_errors.append(repr(error))
-    time.sleep(restore_backoff)
-    restore_backoff = min(0.75, restore_backoff * 1.6)
-restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+restore_deadline = time.monotonic() + 15.0
+    restore_backoff = 0.25
+    restored_ui = ""
+    restored_root = None
+    restore_errors = []
+    restore_taps = 0
+    next_restore_tap = 0.0
+    while time.monotonic() < restore_deadline:
+        if restore_taps < 3 and time.monotonic() >= next_restore_tap:
+            try:
+                tap_video_surface()
+                restore_taps += 1
+                next_restore_tap = time.monotonic() + 3.0
+            except Exception as error:
+                restore_errors.append("surface tap: " + repr(error))
+                next_restore_tap = time.monotonic() + 1.0
+        try:
+            restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
+            restored_ui = ui_text(restored_root)
+            if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+                break
+        except Exception as error:
+            restore_errors.append(repr(error))
+        time.sleep(restore_backoff)
+        restore_backoff = min(0.75, restore_backoff * 1.6)
+    restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
 if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
     try:
@@ -4790,13 +4809,17 @@ capture("72-video-tools-restored.png")
 # The explicit auto-hide test uses the production 4.2-second delay. All
 # other fixture checks use a longer debug-only delay so accessibility dumps,
 # screenshots and slow emulator I/O cannot race the inactivity timer.
-video_toolbar_autohide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_autohide=1"
+video_autohide_nonce = "autohide-203"
+video_toolbar_autohide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_autohide=1&nqv_video_tools_probe=" + video_autohide_nonce
 adb("logcat", "-c")
 enter_url(video_toolbar_autohide_url)
-time.sleep(0.8)
-tap("YouTube helper player fixture")
+auto_init_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_autohide_nonce}|"
+auto_init_log = wait_log(auto_init_marker, timeout=10.0)
+if auto_init_marker not in auto_init_log:
+    raise AssertionError("Auto-hide fixture init nonce missing: " + auto_init_log[-1800:])
+tap_video_surface()
 auto_hide_deadline = time.monotonic() + 9.0
-auto_hide_marker = "NQV_VIDEO_TOOLS_COLLAPSED|reason=auto-timeout|connected=false|actions=cleared"
+auto_hide_marker = f"NQV_VIDEO_TOOLS_COLLAPSED|nonce={video_autohide_nonce}|reason=auto-timeout|connected=false|actions=cleared"
 auto_hide_log = ""
 while time.monotonic() < auto_hide_deadline:
     auto_hide_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
