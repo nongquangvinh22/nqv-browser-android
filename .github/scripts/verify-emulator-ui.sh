@@ -4593,21 +4593,29 @@ collapse_root = ui_tree()
 collapse_xml = ET.tostring(collapse_root, encoding="unicode")
 collapse_nodes = [
     node for node in collapse_root.iter("node")
-    if node.attrib.get("text", "").strip().casefold() == "thu gọn"
-    or node.attrib.get("content-desc", "").strip().casefold() == "thu gọn"
+    if (
+        node.attrib.get("text", "").strip().casefold() == "thu gọn"
+        or node.attrib.get("content-desc", "").strip().casefold() == "thu gọn"
+    )
+    and node.attrib.get("visible-to-user", "true").lower() != "false"
 ]
-if len(collapse_nodes) != 1:
+collapse_targets = {}
+for node in collapse_nodes:
+    bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+    if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+        collapse_targets[bounds] = node
+if len(collapse_targets) != 1:
     capture("72-video-tools-collapse-target-failed.png")
     raise AssertionError(
-        "Expected exactly one live accessibility leaf for the Thu gọn button; " +
-        f"found={len(collapse_nodes)} UI={ui_text(collapse_root)[-1600:]} XML={collapse_xml[-2500:]}"
+        "Expected one distinct visible, bounded Thu gọn target (duplicate virtual leaves with identical bounds are tolerated); " +
+        f"nodes={len(collapse_nodes)} distinct_targets={len(collapse_targets)} "
+        f"UI={ui_text(collapse_root)[-1600:]} XML={collapse_xml[-2500:]}"
     )
-collapse_bounds = [int(v) for v in re.findall(r"-?\d+", collapse_nodes[0].attrib.get("bounds", ""))]
-if len(collapse_bounds) != 4 or collapse_nodes[0].attrib.get("visible-to-user", "true").lower() == "false":
-    raise AssertionError("Thu gọn target is not a visible, bounded button: " + ET.tostring(collapse_nodes[0], encoding="unicode"))
+collapse_bounds = list(next(iter(collapse_targets.keys())))
+collapse_node = collapse_targets[tuple(collapse_bounds)]
 (out / "72-video-tools-collapse-target.txt").write_text(
     "Exact live button leaf tapped via tap(): bounds=" + repr(collapse_bounds) +
-    "\nnode=" + ET.tostring(collapse_nodes[0], encoding="unicode") +
+    "\nnode=" + ET.tostring(collapse_node, encoding="unicode") +
     "\npre-tap hierarchy=" + collapse_xml,
     encoding="utf-8"
 )
