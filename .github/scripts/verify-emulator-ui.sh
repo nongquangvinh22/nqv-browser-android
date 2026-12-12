@@ -5906,12 +5906,20 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
+tap("Nguồn & giấy phép mã nguồn mở")
+license_text = ui_text()
+capture("74-open-source-licenses.png")
+for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer"):
+    if license_label.casefold() not in license_text.casefold():
+        raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
+(out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
+tap("Đóng")
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 2.0.3 emulator evidence index
 2.0.3-01 Compact chrome / safe area / URL display: 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
 2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
 2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
-2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt
+2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
