@@ -5909,7 +5909,7 @@ capture("07-about-version.png")
 tap("Nguồn & giấy phép mã nguồn mở")
 license_text = ui_text()
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer"):
+for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
