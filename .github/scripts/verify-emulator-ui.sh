@@ -1046,22 +1046,39 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     (ui_text(closed_root)[-1800:] if closed_root is not None else repr(close_errors[-3:]))
                 )
 
-            prefs_dump = adb(
-                "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
-                "cat", "shared_prefs/nqv_browser.xml", check=False
+            preference_pattern = re.compile(
+                r'<boolean\\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"'
             )
-            if not re.search(
-                r'<boolean\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"',
-                prefs_dump
-            ):
+            prefs_dump = ""
+            preference_observations = []
+            preference_deadline = time.monotonic() + 5.0
+            while time.monotonic() < preference_deadline:
+                prefs_dump = adb(
+                    "shell", "run-as", "vn.nongquangvinh22.nqvbrowser",
+                    "cat", "shared_prefs/nqv_browser.xml", check=False
+                )
+                preference_observations.append(
+                    f"{time.monotonic():.3f}s key_present={bool(preference_pattern.search(prefs_dump))} bytes={len(prefs_dump)}"
+                )
+                if preference_pattern.search(prefs_dump):
+                    break
+                time.sleep(0.25)
+
+            guide_event_log = adb(
+                "logcat", "-d", "-s", "NQV-VideoTools:I", check=False
+            )
+            if not preference_pattern.search(prefs_dump):
                 (out / "23-video-tools-guide-preference-failed.txt").write_text(
-                    "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\n" +
-                    prefs_dump + "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
+                    "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\\n" +
+                    "\\n".join(preference_observations) + "\\n\\n" +
+                    prefs_dump + "\\n\\nApp event log:\\n" + guide_event_log[-9000:] +
+                    "\\n\\nRuntime evidence:\\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
-                    "The first-run video guide closed, but its one-time preference was not persisted as true: " +
-                    prefs_dump[-1200:]
+                    "The first-run video guide closed, but its one-time preference was not persisted as true " +
+                    "within the 5-second persistence window. " + prefs_dump[-1200:] +
+                    "\\nGuide event log: " + guide_event_log[-1800:]
                 )
 
             video_guide_seen = True
