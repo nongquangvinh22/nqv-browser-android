@@ -49,6 +49,7 @@ import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ProgressBar
 import android.widget.Switch
 import android.widget.TextView
@@ -173,6 +174,9 @@ open class MainActivity : android.app.Activity() {
     private var miniPlayerReservedHeight = 0
     private var pipPendingTabId: String? = null
     private var pageTranslationEngine: PageTranslationEngine? = null
+    private var omniboxSuggestionsPopup: PopupWindow? = null
+    private var suggestionRunnable: Runnable? = null
+    private var suggestionGeneration = 0
 
     private lateinit var root: FrameLayout
     private lateinit var toolbarRoot: LinearLayout
@@ -660,12 +664,18 @@ open class MainActivity : android.app.Activity() {
             // submitAddressFromOmnibox deduplicates the two possible callbacks.
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_ENTER && event?.action == KeyEvent.ACTION_UP) {
+                    hideOmniboxSuggestions()
                     submitAddressFromOmnibox(text?.toString().orEmpty())
                     true
-                } else {
-                    false
-                }
+                } else false
             }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (hasFocus()) scheduleGoogleSuggestions(s?.toString().orEmpty())
+                }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(38), 1f))
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(4) })
@@ -2298,18 +2308,31 @@ open class MainActivity : android.app.Activity() {
                   var style=document.createElement('style');style.id=styleId;
                   style.textContent=
                     '#__nqv_video_tools{position:fixed;z-index:2147483646;display:flex;gap:3px;' +
-                    'align-items:center;padding:4px;border-radius:24px;background:rgba(12,18,15,.88);' +
+                    'align-items:center;padding:3px;border-radius:20px;background:rgba(12,18,15,.90);' +
                     'border:1px solid rgba(255,255,255,.7);box-shadow:0 5px 20px rgba(0,0,0,.3);' +
                     'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
                     '#__nqv_video_tools button{border:0;border-radius:18px;background:rgba(255,255,255,.13);' +
-                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:48px;min-width:48px;padding:0 9px;' +
+                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:36px;min-width:36px;padding:0 7px;' +
                     'white-space:nowrap;touch-action:manipulation;}' +
                     '#__nqv_video_tools button:active{background:rgba(30,190,120,.85);}' +
                     '#__nqv_video_tools .nqv-icon{font-size:13px;margin-right:2px;}';
                   (document.head||document.documentElement).appendChild(style);
                 }
                 var bar=document.getElementById('__nqv_video_tools');
+                var userHidden=false,hideTimer=null;
+                try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                function showTools(){
+                  userHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  if(bar)bar.style.display='flex';
+                  if(hideTimer)clearTimeout(hideTimer);
+                  hideTimer=setTimeout(function(){if(bar)bar.style.display='none';},4200);
+                }
+                function hideTools(){
+                  userHidden=true;try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                  if(hideTimer)clearTimeout(hideTimer);
+                  if(bar)bar.style.display='none';
+                }
                 if(!bar){
                   bar=document.createElement('div');bar.id='__nqv_video_tools';
                   bar.setAttribute('role','toolbar');bar.setAttribute('aria-label','Công cụ video NQV Browser');
@@ -2333,6 +2356,7 @@ open class MainActivity : android.app.Activity() {
                     console.log('NQV_VIDEO_BACKGROUND_AUDIO');
                   });
                   button('__nqv_video_pip','▣','Ghim video',function(){console.log('NQV_VIDEO_PIP');});
+                  button('__nqv_video_collapse','×','Thu gọn',function(){hideTools();});
                   button('__nqv_video_cinema','⛶','Phim ảnh',function(){
                     var v=window.__nqvActiveVideo,root=document.documentElement;
                     var on=!root.classList.contains('nqv-cinema-mode');
@@ -2353,6 +2377,7 @@ open class MainActivity : android.app.Activity() {
                     console.log(on?'NQV_VIDEO_CINEMA_ON':'NQV_VIDEO_CINEMA_OFF');
                   });
                   document.body.appendChild(bar);
+                  bar.addEventListener('pointerdown',showTools,{passive:true});
                 }
                 var readySent=false;
                 function findVideo(){
@@ -2372,7 +2397,13 @@ open class MainActivity : android.app.Activity() {
                   window.__nqvActiveVideo=v;
                   var r=v.getBoundingClientRect();
                   if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){bar.style.display='none';return;}
-                  bar.style.display='flex';
+                  bar.style.display=userHidden?'none':'flex';
+                  if(!userHidden && !hideTimer) hideTimer=setTimeout(function(){if(bar)bar.style.display='none';},4200);
+                  if(v && !v.__nqvToolsTapBound){
+                    v.__nqvToolsTapBound=true;
+                    v.addEventListener('click',showTools,{passive:true});
+                    v.addEventListener('touchstart',showTools,{passive:true});
+                  }
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
                   var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
@@ -3103,8 +3134,97 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    private fun hideOmniboxSuggestions() {
+        suggestionRunnable?.let { uiHandler.removeCallbacks(it) }
+        suggestionRunnable = null
+        omniboxSuggestionsPopup?.dismiss()
+        omniboxSuggestionsPopup = null
+    }
+
+    private fun scheduleGoogleSuggestions(rawQuery: String) {
+        suggestionRunnable?.let { uiHandler.removeCallbacks(it) }
+        val query = rawQuery.trim()
+        if (query.length < 2 || query.contains('\n') || query.contains('\r')) {
+            hideOmniboxSuggestions()
+            return
+        }
+        val generation = ++suggestionGeneration
+        val task = Runnable {
+            fetchGoogleSuggestions(query) { suggestions ->
+                if (generation == suggestionGeneration && addressInput.hasFocus()) {
+                    renderOmniboxSuggestions(query, suggestions)
+                }
+            }
+        }
+        suggestionRunnable = task
+        uiHandler.postDelayed(task, 260L)
+    }
+
+    private fun fetchGoogleSuggestions(query: String, callback: (List<String>) -> Unit) {
+        Thread {
+            val values = runCatching {
+                val endpoint = URL("https://suggestqueries.google.com/complete/search?client=firefox&q=" +
+                    URLEncoder.encode(query, "UTF-8"))
+                val connection = endpoint.openConnection() as HttpURLConnection
+                connection.connectTimeout = 3000
+                connection.readTimeout = 3000
+                connection.requestMethod = "GET"
+                connection.setRequestProperty("User-Agent", WebSettings.getDefaultUserAgent(this))
+                connection.setRequestProperty("Accept", "application/json")
+                try {
+                    val payload = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val json = JSONArray(payload)
+                    val items = json.optJSONArray(1) ?: JSONArray()
+                    (0 until items.length()).map { items.optString(it) }
+                        .filter { it.isNotBlank() }.distinct().take(7)
+                } finally { connection.disconnect() }
+            }.getOrDefault(emptyList())
+            uiHandler.post { callback(values) }
+        }.start()
+    }
+
+    private fun renderOmniboxSuggestions(query: String, suggestions: List<String>) {
+        if (suggestions.isEmpty() || !addressInput.hasFocus() || isFinishing || isDestroyed) {
+            hideOmniboxSuggestions()
+            return
+        }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(18f, true)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        suggestions.forEach { suggestion ->
+            list.addView(TextView(this).apply {
+                text = "⌕   $suggestion"
+                textSize = 14f
+                setTextColor(textPrimary)
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = dp(44)
+                setPadding(dp(12), 0, dp(12), 0)
+                isSingleLine = true
+                ellipsize = TextUtils.TruncateAt.END
+                setOnClickListener {
+                    hideOmniboxSuggestions()
+                    addressInput.setText(suggestion)
+                    submitAddressFromOmnibox(suggestion)
+                }
+            }, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        omniboxSuggestionsPopup?.dismiss()
+        omniboxSuggestionsPopup = PopupWindow(list, addressCard.width.coerceAtLeast(dp(220)),
+            LinearLayout.LayoutParams.WRAP_CONTENT, true).apply {
+            elevation = dp(12).toFloat()
+            isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setOnDismissListener { if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null }
+            showAsDropDown(addressCard, 0, dp(4))
+        }
+        android.util.Log.d("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
+    }
+
     private fun submitAddressFromOmnibox(rawInput: String) {
         val value = rawInput.trim()
+        hideOmniboxSuggestions()
         if (value.isNotEmpty()) {
             val now = android.os.SystemClock.uptimeMillis()
             if (value == lastOmniboxSubmitText && now - lastOmniboxSubmitAtMs < 750L) {
