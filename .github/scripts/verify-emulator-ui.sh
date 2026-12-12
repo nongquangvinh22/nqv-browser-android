@@ -4515,7 +4515,7 @@ if not guide_was_seen_before_video_visit:
 video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1"
 enter_url(video_toolbar_fresh_url)
 fresh_state_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-if "NQV_FIXTURE_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
+if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
     raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
 # READY is emitted only after findVideo() finds an on-screen video and
 # attachTools() has made the toolbar visible on the first visit.
