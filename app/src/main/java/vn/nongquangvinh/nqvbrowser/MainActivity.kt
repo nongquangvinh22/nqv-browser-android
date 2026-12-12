@@ -2318,14 +2318,23 @@ open class MainActivity : android.app.Activity() {
 
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
-        val freshVideoToolsAcceptanceReset =
+        val videoToolsAcceptanceMode =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                currentUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
-                currentUri.getQueryParameter("nqv_video_tools_fresh") == "1"
+                currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
+        val freshVideoToolsAcceptanceReset =
+            videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_fresh") == "1"
+        val videoToolsAutoHideDelayMs =
+            if (videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") != "1") 30_000 else 4_200
         val script = """
             (function(){
               try{
                 if(!document.body)return;
+                // One controller owns the toolbar state, timer and observers for
+                // this document. Repeated native injections only refresh it.
+                if(window.__nqvVideoToolsController){
+                  window.__nqvVideoToolsController.refresh();
+                  return;
+                }
                 var styleId='__nqv_video_tools_css';
                 if(!document.getElementById(styleId)){
                   var style=document.createElement('style');style.id=styleId;
@@ -2354,8 +2363,9 @@ open class MainActivity : android.app.Activity() {
                 }else{
                   try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
                 }
-                function detachTools(){
+                function detachTools(reason){
                   if(!bar)return;
+                  var wasVisible=!!bar.parentNode && bar.style.display!=='none';
                   // WebView/UiAutomator may retain virtual accessibility descendants
                   // for a removed DOM subtree. Clear every exposed label and text BEFORE
                   // detaching, so even a stale virtual node cannot announce old actions.
@@ -2370,7 +2380,9 @@ open class MainActivity : android.app.Activity() {
                     b.textContent='';
                   });
                   if(bar.parentNode)bar.parentNode.removeChild(bar);
-                  console.log('NQV_VIDEO_TOOLS_COLLAPSED|connected=false|actions=cleared');
+                  if(wasVisible){
+                    console.log('NQV_VIDEO_TOOLS_COLLAPSED|reason='+String(reason||'unknown')+'|connected=false|actions=cleared');
+                  }
                 }
                 function attachTools(){
                   if(!bar)return;
@@ -2396,8 +2408,8 @@ open class MainActivity : android.app.Activity() {
                   if(hideTimer)clearTimeout(hideTimer);
                   hideTimer=setTimeout(function(){
                     autoHidden=true;
-                    detachTools();
-                  },4200);
+                    detachTools('auto-timeout');
+                  },${videoToolsAutoHideDelayMs});
                 }
                 function showTools(){
                   userHidden=false;autoHidden=false;
@@ -2410,7 +2422,7 @@ open class MainActivity : android.app.Activity() {
                   userHidden=true;autoHidden=false;
                   try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
                   if(hideTimer)clearTimeout(hideTimer);
-                  detachTools();
+                  detachTools('user-collapse');
                 }
                 if(!bar){
                   bar=document.createElement('div');bar.id='__nqv_video_tools';
@@ -2497,7 +2509,7 @@ open class MainActivity : android.app.Activity() {
                       v.addEventListener(type,showTools,{capture:true,passive:true});
                     });
                   }
-                  if(userHidden||autoHidden){detachTools();return;}
+                  if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
                   attachTools();
                   if(!hideTimer)scheduleAutoHide();
                   var bw=bar.getBoundingClientRect().width||300;
@@ -2506,6 +2518,11 @@ open class MainActivity : android.app.Activity() {
                   bar.style.left=left+'px';bar.style.top=top+'px';
                   if(!readySent){readySent=true;console.log('NQV_VIDEO_TOOLS_READY');}
                 }
+                window.__nqvVideoToolsController={
+                  refresh:function(){position();},
+                  show:showTools,
+                  hide:hideTools
+                };
                 if(!window.__nqvVideoToolsObserver){
                   window.__nqvVideoToolsObserver=new MutationObserver(position);
                   window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
