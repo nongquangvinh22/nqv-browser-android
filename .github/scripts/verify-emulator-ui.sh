@@ -4509,6 +4509,12 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
+# The toolbar deliberately auto-hides after 4.2 seconds of inactivity. The
+# first-run guide and the no-repeat observation can outlast that timer. Re-open
+# it with the same real video-surface tap a user would perform before asserting
+# that its four actions are visible; the separate collapse/auto-hide/persistence
+# checks below continue to verify those behaviours independently.
+tap("YouTube helper player fixture")
 video_toolbar_text = ""
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
 for _ in range(20):
@@ -4522,9 +4528,17 @@ missing_video_actions = [
 ]
 if missing_video_actions:
     capture("23-video-tools-missing-actions.png")
+    missing_root = ui_tree()
+    missing_xml = ET.tostring(missing_root, encoding="unicode")
+    (out / "23-video-tools-missing-actions.txt").write_text(
+        "Missing actions: " + repr(missing_video_actions) + "\\n" +
+        ui_text(missing_root) + "\\n\\nAccessibility XML:\\n" + missing_xml,
+        encoding="utf-8"
+    )
+    (out / "23-video-tools-missing-actions.xml").write_text(missing_xml, encoding="utf-8")
     raise AssertionError(
         "Floating video toolbar is missing one or more of the four required actions: " +
-        repr(missing_video_actions) + "; UI=" + video_toolbar_text[-3500:]
+        repr(missing_video_actions) + "; UI=" + ui_text(missing_root)[-3500:]
     )
 capture("23-video-tools-four-actions.png")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
