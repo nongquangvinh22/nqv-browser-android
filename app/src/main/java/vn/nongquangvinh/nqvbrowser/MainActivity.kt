@@ -189,7 +189,7 @@ open class MainActivity : android.app.Activity() {
     private val textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
     private val dividerColor = Color.rgb(218, 220, 224)
-    private val browserVersion = "2.0.2"
+    private val browserVersion = "2.0.3"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
@@ -581,7 +581,8 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(1).toFloat()
         }
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
-            setMargins(dp(2), dp(2), dp(2), dp(2))
+            // Reserve a real toolbar row: the WebView/home logo must never render underneath it.
+            setMargins(dp(2), dp(52), dp(2), dp(2))
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -596,7 +597,7 @@ open class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = glassBackground(24f, true)
             elevation = dp(10).toFloat()
-            setPadding(dp(5), dp(4), dp(5), dp(4))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
             clipChildren = false
             clipToPadding = false
         }
@@ -607,14 +608,14 @@ open class MainActivity : android.app.Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
+        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(3) })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 22)
             setPadding(dp(4), dp(2), dp(7), dp(2))
-            minimumHeight = dp(48)
+            minimumHeight = dp(38)
         }
         blockStatus = TextView(this).apply {
             text = "0"
@@ -627,13 +628,13 @@ open class MainActivity : android.app.Activity() {
             compoundDrawablePadding = dp(2)
             background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
             setPadding(dp(3), 0, dp(3), 0)
-            minimumHeight = dp(48)
+            minimumHeight = dp(38)
             isClickable = true
             isFocusable = true
             contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
             setOnClickListener { showBlockedRequests() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(5) })
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(4) })
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ"
             setHintTextColor(textSecondary)
@@ -666,13 +667,13 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(5) })
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(38), 1f))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(4) })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(46)
+            minimumHeight = dp(42)
             background = glassBackground(16f, false)
             contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
             addView(ImageView(this@MainActivity).apply {
@@ -694,11 +695,11 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(3) })
         toolbarRoot.addView(FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(48)
+            minimumHeight = dp(42)
             contentDescription = "Menu NQV Browser"
             background = glassBackground(16f, false)
             addView(ImageView(this@MainActivity).apply {
@@ -707,8 +708,8 @@ open class MainActivity : android.app.Activity() {
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
             setOnClickListener { showMoreMenu(toolbarRoot) }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)))
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(58), Gravity.TOP).apply {
+        }, LinearLayout.LayoutParams(dp(42), dp(42)))
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP).apply {
             leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
     }
@@ -1107,7 +1108,7 @@ open class MainActivity : android.app.Activity() {
                     injectNativeCosmeticRules(view, url)
                 }
                 if (activeTab === tab) {
-                    addressInput.setText(if (isInternalStart(url)) "" else url)
+                    addressInput.setText(if (isInternalStart(url)) "" else Uri.decode(url))
                     updateHeader()
                 }
             }
@@ -1189,7 +1190,7 @@ open class MainActivity : android.app.Activity() {
                 if (activeTab === tab) {
                     setBrowserFullscreen(false)
                     startMediaMonitor(tab)
-                    addressInput.setText(if (isInternalStart(url)) "" else url)
+                    addressInput.setText(if (isInternalStart(url)) "" else Uri.decode(url))
                     addressInput.setSelection(addressInput.text.length)
                     updateHeader()
                 }
