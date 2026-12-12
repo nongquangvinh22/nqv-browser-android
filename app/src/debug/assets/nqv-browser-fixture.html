@@ -79,13 +79,7 @@ body.helper-test-mode #youtube-helper-state{display:block;min-height:24px;margin
 <footer>Fixture chỉ dùng cho kiểm thử tự động — © Nông Quang Vinh</footer>
 <script>
 (function(){
- // Debug fixture only: let the emulator acceptance suite begin from the
- // documented first-visit state without touching app data or other origins.
  const params = new URLSearchParams(location.search);
- if(params.get('nqv_video_tools_fresh') === '1'){
-   try{localStorage.removeItem('nqv_video_tools_hidden');}catch(e){}
-   console.log('NQV_FIXTURE_VIDEO_TOOLS_FRESH_STATE');
- }
  const helperTestMode = params.get('nqv_youtube_helper_test') === '1';
  if(helperTestMode) document.body.classList.add('helper-test-mode');
  const jumpToAudio=document.getElementById('jump-to-audio');
