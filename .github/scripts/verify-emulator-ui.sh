@@ -106,6 +106,9 @@ adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 sleep 7
+# Preserve the one-time startup migration event before later acceptance probes
+# deliberately clear logcat to isolate thumbnail/video/player events.
+adb logcat -d -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
@@ -123,6 +126,16 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 out = Path("screenshots")
+startup_migration_log_path = Path("/tmp/nqv-browser-startup-media-migration.log")
+startup_media_migration_log = (
+    startup_migration_log_path.read_text(encoding="utf-8", errors="replace")
+    if startup_migration_log_path.exists() else ""
+)
+(out / "04-background-migration-startup-log.txt").write_text(
+    "Captured immediately after MainActivity launch and before feature tests clear logcat.\\n" +
+    startup_media_migration_log,
+    encoding="utf-8"
+)
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
@@ -918,16 +931,80 @@ def video_guide_runtime_diagnostics():
     )
     return "Shared preferences:\n" + prefs_dump + "\nApp event log:\n" + log_dump[-9000:]
 
-def shared_pref_boolean_is_true(xml_text, key):
-    """Read a named Android SharedPreferences boolean from its actual XML document."""
+def shared_pref_boolean_value(xml_text, key):
+    """Return a named Android SharedPreferences boolean, or None if absent/invalid."""
     try:
         preference_root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return False
-    return any(
-        node.attrib.get("name") == key and
-        node.attrib.get("value", "").strip().casefold() == "true"
-        for node in preference_root.findall("boolean")
+        return None
+    for node in preference_root.findall("boolean"):
+        if node.attrib.get("name") != key:
+            continue
+        raw_value = node.attrib.get("value", "").strip().casefold()
+        if raw_value == "true":
+            return True
+        if raw_value == "false":
+            return False
+        return None
+    return None
+
+
+def shared_pref_boolean_is_true(xml_text, key):
+    """Read a named Android SharedPreferences boolean from its actual XML document."""
+    return shared_pref_boolean_value(xml_text, key) is True
+
+
+# Exercise the same parser used against nqv_browser.xml with real Android XML shapes.
+_background_pref_parser_cases = (
+    ('<?xml version="1.0"?><map><boolean name="background_playback_enabled" value="true" /></map>', True),
+    ('<?xml version="1.0"?><map><boolean name="background_playback_enabled" value="false" /></map>', False),
+    ('<map><boolean name="another_key" value="true" /></map>', None),
+    ('<map><boolean name="background_playback_enabled" value="invalid" /></map>', None),
+    ('not-xml', None),
+)
+for _fixture_xml, _expected_value in _background_pref_parser_cases:
+    _actual_value = shared_pref_boolean_value(
+        _fixture_xml, "background_playback_enabled"
+    )
+    if _actual_value is not _expected_value:
+        raise AssertionError(
+            "Background SharedPreferences XML parser regression: "
+            f"expected={_expected_value!r} actual={_actual_value!r}"
+        )
+(out / "04-background-pref-parser-tests.txt").write_text(
+    "PASS: boolean parser distinguishes true, false, missing, malformed-value, and invalid XML.\\n",
+    encoding="utf-8"
+)
+
+
+def read_background_playback_preference():
+    return adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "cat", "shared_prefs/nqv_browser.xml", check=False
+    )
+
+
+def wait_for_background_playback_preference(expected, stage, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    last_xml = ""
+    observations = []
+    while time.monotonic() < deadline:
+        last_xml = read_background_playback_preference()
+        actual = shared_pref_boolean_value(
+            last_xml, "background_playback_enabled"
+        )
+        observations.append(
+            f"{time.monotonic():.3f}s expected={expected!r} actual={actual!r} "
+            f"xml_bytes={len(last_xml)}"
+        )
+        if actual is expected:
+            return last_xml
+        time.sleep(0.25)
+    raise AssertionError(
+        f"background_playback_enabled did not persist {expected!r} at {stage} "
+        f"within {timeout:.1f}s.\\nObservations:\\n" +
+        "\\n".join(observations) + "\\nSharedPreferences XML:\\n" +
+        last_xml[-5000:]
     )
 
 
@@ -3507,48 +3584,76 @@ def background_switch_checked():
             ui_text(snapshot)[-2500:]
         )
     return any(node.attrib.get("checked", "").lower() == "true" for node in checked_nodes)
-media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
-if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
-    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
-    raise AssertionError(
-        "Fresh install migration did not explicitly persist background playback ON: " +
-        media_default_log[-3000:]
-    )
+# The startup log is captured by the shell immediately after the first Activity
+# launch, before thumbnail/video probes clear logcat. It is retained as
+# corroborating evidence, but the persisted value below is authoritative.
+media_default_log = startup_media_migration_log
+(out / "04-background-default-log.txt").write_text(
+    "Startup migration log captured before any test logcat clear.\\n" +
+    media_default_log,
+    encoding="utf-8"
+)
+background_default_prefs = wait_for_background_playback_preference(
+    True, "fresh-install default before any user toggle"
+)
 if not background_switch_checked():
     capture("04-background-default-switch-off.png")
-    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    (out / "04-background-default-preference-failed.txt").write_text(
+        "The actual nqv_browser.xml preference is true, but the Settings switch is unchecked.\\n" +
+        background_default_prefs + "\\nUI:\\n" + ui_text()[-3000:],
+        encoding="utf-8"
+    )
     raise AssertionError(
-        "Fresh install preference migration logged ON but Settings switch is not checked. UI=" +
+        "Fresh-install background_playback_enabled is persisted true, but the Settings switch is not checked. UI=" +
         ui_text()[-2500:]
     )
 capture("04-background-default-switch-on.png")
-(out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
 (out / "04-background-default-preference.txt").write_text(
-    "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
+    "PASS: fresh emulator install explicitly persists background_playback_enabled=true in "
+    "shared_prefs/nqv_browser.xml and Settings renders checked.\\n\\n" +
+    background_default_prefs,
     encoding="utf-8"
 )
 tap(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
-    raise AssertionError("Explicit OFF was not reflected by the saved preference")
+    raise AssertionError("Explicit OFF was not reflected by the Settings switch")
+background_off_prefs = wait_for_background_playback_preference(
+    False, "immediately after explicit OFF"
+)
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
-    raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
+    raise AssertionError("Explicit OFF did not persist in the Settings switch after reopening")
+background_off_reopened_prefs = wait_for_background_playback_preference(
+    False, "after closing and reopening Settings with OFF selected"
+)
 tap(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Background playback could not be explicitly re-enabled")
+background_on_prefs = wait_for_background_playback_preference(
+    True, "immediately after explicit ON"
+)
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
-    raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
+    raise AssertionError("Explicit ON did not persist in the Settings switch after reopening")
+background_on_reopened_prefs = wait_for_background_playback_preference(
+    True, "after closing and reopening Settings with ON selected"
+)
 (out / "04-background-default-preference.txt").write_text(
-    "PASS: fresh install defaults ON; explicit OFF persists across Settings reopen; explicit ON also persists.\n",
+    "PASS: fresh install persists ON; explicit OFF persists in SharedPreferences and Settings; "
+    "explicit ON persists in SharedPreferences and Settings after reopening.\\n\\n" +
+    "===== fresh install ON =====\\n" + background_default_prefs +
+    "\\n===== explicit OFF =====\\n" + background_off_prefs +
+    "\\n===== OFF after Settings reopen =====\\n" + background_off_reopened_prefs +
+    "\\n===== explicit ON =====\\n" + background_on_prefs +
+    "\\n===== ON after Settings reopen =====\\n" + background_on_reopened_prefs,
     encoding="utf-8"
 )
 
