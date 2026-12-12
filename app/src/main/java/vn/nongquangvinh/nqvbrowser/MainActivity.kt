@@ -1804,8 +1804,11 @@ open class MainActivity : android.app.Activity() {
                         if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
                             android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}")
                             val json = JSONArray(suggestions).toString()
+                            val expectedQuery = JSONObject.quote(query)
                             tab.webView.evaluateJavascript(
-                                "window.__nqvRenderSuggestions && window.__nqvRenderSuggestions($json)",
+                                "(function(){var i=document.getElementById('q');" +
+                                    "if(i && i.value.trim()===${expectedQuery} && window.__nqvRenderSuggestions) " +
+                                    "window.__nqvRenderSuggestions($json);})()",
                                 null
                             )
                         }
