@@ -3688,7 +3688,7 @@ if not background_switch_checked():
     capture("04-background-default-switch-off.png")
     (out / "04-background-default-preference-failed.txt").write_text(
         "The actual nqv_browser.xml preference is true, but the Settings switch is unchecked.\\n" +
-        background_default_prefs + "\\nUI:\\n" + ui_text()[-3000:],
+        background_default_prefs + "\nUI:\n" + ui_text()[-3000:],
         encoding="utf-8"
     )
     raise AssertionError(
@@ -6761,7 +6761,7 @@ while time.monotonic() < omnibox_suggest_deadline:
         if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()
         and node.attrib.get("clickable", "").casefold() == "true"
         and node.attrib.get("enabled", "true").casefold() == "true"
-        and len(re.findall(r"-?\\d+", node.attrib.get("bounds", ""))) == 4), None)
+        and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
     if omnibox_suggest_node is not None and "GOOGLE_SUGGESTIONS_SHOWN" in omnibox_suggest_log:
         break
     time.sleep(0.35)
@@ -6769,14 +6769,14 @@ if omnibox_tree is not None:
     omnibox_suggest_xml = ET.tostring(omnibox_tree, encoding="unicode")
 omnibox_suggest_ui = ui_text(omnibox_tree) if omnibox_tree is not None else ui_text()
 capture("71-google-suggestions-omnibox.png")
-omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
 if len(omnibox_suggest_bounds) != 4 or "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
     (out / "71-google-suggestions-omnibox-failed.txt").write_text(
-        "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\\n" +
-        "Input exact-readback:\\n" + omnibox_input_evidence +
-        "\\nNative suggestion log:\\n" + omnibox_suggest_log +
-        "\\nUI:\\n" + omnibox_suggest_ui +
-        "\\nAccessibility XML:\\n" + omnibox_suggest_xml,
+        "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\n" +
+        "Input exact-readback:\n" + omnibox_input_evidence +
+        "\nNative suggestion log:\n" + omnibox_suggest_log +
+        "\nUI:\n" + omnibox_suggest_ui +
+        "\nAccessibility XML:\n" + omnibox_suggest_xml,
         encoding="utf-8"
     )
     capture("71-google-suggestions-omnibox-click-failed.png")
@@ -6796,8 +6796,7 @@ if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
     raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
 (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
-    raise AssertionError("Native omnibox did not render Google suggestions: " + omnibox_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+
 
 # Verify readable URL display while retaining the exact encoded navigation target.
 encoded_url = "https://nqv-fixture.test/browser-fixture.html?query=nh%E1%BA%A1c+remix"
