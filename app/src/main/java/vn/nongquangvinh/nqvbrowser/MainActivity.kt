@@ -2347,11 +2347,11 @@ open class MainActivity : android.app.Activity() {
                 // this document. Repeated native injections only refresh it.
                 if(window.__nqvVideoToolsController){
                   window.__nqvVideoToolsController.refresh({
-                    acceptanceMode:\${videoToolsAcceptanceMode},
-                    nonce:'\${videoToolsAcceptanceNonce}',
-                    delayMs:\${videoToolsAutoHideDelayMs},
-                    deferInitialAutoHide:\${videoToolsAutoHideTestMode},
-                    freshReset:\${freshVideoToolsAcceptanceReset}
+                    acceptanceMode:${videoToolsAcceptanceMode},
+                    nonce:'${videoToolsAcceptanceNonce}',
+                    delayMs:${videoToolsAutoHideDelayMs},
+                    deferInitialAutoHide:${videoToolsAutoHideTestMode},
+                    freshReset:${freshVideoToolsAcceptanceReset}
                   });
                   return;
                 }
