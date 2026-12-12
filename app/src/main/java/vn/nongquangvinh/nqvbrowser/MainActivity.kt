@@ -3266,7 +3266,7 @@ open class MainActivity : android.app.Activity() {
             setOnDismissListener { if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null }
             showAsDropDown(addressCard, 0, dp(4))
         }
-        android.util.Log.d("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
+        android.util.Log.i("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
     }
 
     private fun submitAddressFromOmnibox(rawInput: String) {
