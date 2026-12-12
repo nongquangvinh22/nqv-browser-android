@@ -2340,16 +2340,42 @@ open class MainActivity : android.app.Activity() {
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
                 try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
-                function showTools(){
-                  userHidden=false;autoHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
-                  if(bar)bar.style.display='flex';
+                function detachTools(){
+                  if(!bar)return;
+                  // Removing the toolbar (rather than only changing opacity/display)
+                  // guarantees its buttons disappear from WebView's accessibility tree.
+                  bar.setAttribute('aria-hidden','true');
+                  bar.setAttribute('inert','');
+                  bar.style.display='none';
+                  if(bar.parentNode)bar.parentNode.removeChild(bar);
+                }
+                function attachTools(){
+                  if(!bar)return;
+                  if(!bar.parentNode)document.body.appendChild(bar);
+                  bar.removeAttribute('aria-hidden');
+                  bar.removeAttribute('inert');
+                  bar.hidden=false;
+                  bar.style.display='flex';
+                }
+                function scheduleAutoHide(){
                   if(hideTimer)clearTimeout(hideTimer);
-                  hideTimer=setTimeout(function(){autoHidden=true;if(bar)bar.style.display='none';},4200);
+                  hideTimer=setTimeout(function(){
+                    autoHidden=true;
+                    detachTools();
+                  },4200);
+                }
+                function showTools(){
+                  userHidden=false;autoHidden=false;
+                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  attachTools();
+                  if(hideTimer)clearTimeout(hideTimer);
+                  scheduleAutoHide();
                 }
                 function hideTools(){
-                  userHidden=true;autoHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                  userHidden=true;autoHidden=false;
+                  try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
                   if(hideTimer)clearTimeout(hideTimer);
-                  if(bar)bar.style.display='none';
+                  detachTools();
                 }
                 if(!bar){
                   bar=document.createElement('div');bar.id='__nqv_video_tools';
@@ -2394,7 +2420,7 @@ open class MainActivity : android.app.Activity() {
                     document.body.style.background=on?'#090a0b':'';
                     console.log(on?'NQV_VIDEO_CINEMA_ON':'NQV_VIDEO_CINEMA_OFF');
                   });
-                  document.body.appendChild(bar);
+                  if(!userHidden)document.body.appendChild(bar);
                   bar.addEventListener('pointerdown',showTools,{passive:true});
                 }
                 var readySent=false;
@@ -2415,8 +2441,9 @@ open class MainActivity : android.app.Activity() {
                   window.__nqvActiveVideo=v;
                   var r=v.getBoundingClientRect();
                   if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){bar.style.display='none';return;}
-                  bar.style.display=(userHidden||autoHidden)?'none':'flex';
-                  if(!userHidden && !autoHidden && !hideTimer) hideTimer=setTimeout(function(){autoHidden=true;if(bar)bar.style.display='none';},4200);
+                  if(userHidden||autoHidden){detachTools();return;}
+                  attachTools();
+                  if(!hideTimer)scheduleAutoHide();
                   var tapTarget=v&&(v.parentElement||v);
                   if(tapTarget && !tapTarget.__nqvToolsTapBound){
                     tapTarget.__nqvToolsTapBound=true;
