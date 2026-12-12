@@ -4261,6 +4261,40 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null))
     }
 
+    private fun showThirdPartyLicenses() {
+        val message = """
+            THƯ VIỆN / TÀI NGUYÊN ĐANG DÙNG
+
+            Brave adblock-rust Kotlin/JNI wrapper
+            MPL-2.0
+            https://github.com/mlm-games/adblock-rs-kt-wrapper
+
+            adblock/resources.json (tài nguyên upstream đi kèm wrapper)
+            GPL-3.0 — được khai báo riêng, không phải mã NQV tự viết.
+            LICENSES/GPL-3.0.txt
+
+            NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
+
+            AndroidX Media3 · Apache-2.0
+            https://github.com/androidx/media
+
+            SiLu Browser · Apache-2.0
+            https://github.com/siluyla/silu.browser
+
+            SimpleMediaPlayer · Apache-2.0
+            https://github.com/RcuDev/SimpleMediaPlayer
+
+            Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
+            Các bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
+
+            © Nông Quang Vinh
+        """.trimIndent()
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Nguồn & giấy phép mã nguồn mở")
+            .setMessage(message)
+            .setPositiveButton("Đóng", null))
+    }
+
     private fun showAbout() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4289,6 +4323,9 @@ open class MainActivity : android.app.Activity() {
             setLineSpacing(dp(3).toFloat(), 1.0f)
             setPadding(0, dp(12), 0, dp(2))
         }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(actionText("Nguồn & giấy phép mã nguồn mở", false).apply {
+            setOnClickListener { showThirdPartyLicenses() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         panel.background = glassBackground(24f, true)
         showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Giới thiệu NQV Browser")
