@@ -177,6 +177,7 @@ open class MainActivity : android.app.Activity() {
     private var omniboxSuggestionsPopup: PopupWindow? = null
     private var suggestionRunnable: Runnable? = null
     private var suggestionGeneration = 0
+    private var videoToolbarGuideDialogShowing = false
 
     private lateinit var root: FrameLayout
     private lateinit var toolbarRoot: LinearLayout
@@ -1873,7 +1874,14 @@ open class MainActivity : android.app.Activity() {
                     )
                 }
             }
-            message == "NQV_VIDEO_TOOLS_READY" -> showVideoToolbarGuideOnce()
+            message == "NQV_VIDEO_TOOLS_READY" || message.startsWith("NQV_VIDEO_TOOLS_READY|nonce=") -> {
+                val nonce = message.substringAfter("|nonce=", "")
+                android.util.Log.i(
+                    "NQV-VideoTools",
+                    "GUIDE_READY_EVENT nonce=$nonce tabActive=${activeTab === tab} privateMode=$privateMode"
+                )
+                if (activeTab === tab) showVideoToolbarGuideOnce(nonce)
+            }
             message.startsWith("NQV_VIDEO_DOWNLOAD|") -> {
                 val fields = message.split('|')
                 downloadVideoFromPage(
@@ -1967,21 +1975,49 @@ open class MainActivity : android.app.Activity() {
         downloadFile(sourceUrl, tab.webView.settings.userAgentString, "", mimeType.ifBlank { "video/mp4" })
     }
 
-    private fun showVideoToolbarGuideOnce() {
-        if (prefs.getBoolean("video_toolbar_guide_shown", false) || isFinishing || isDestroyed) return
-        prefs.edit().putBoolean("video_toolbar_guide_shown", true).apply()
-        showGlassDialog(
-            AlertDialog.Builder(this)
-                .setTitle("Thanh công cụ video NQV")
-                .setMessage(
-                    "Tải video: lưu video có liên kết tệp trực tiếp, nếu máy chủ cho phép.\n\n" +
-                    "Nghe nền audio: bật phát nền và tiếp tục âm thanh khi chuyển ứng dụng hoặc tắt màn hình.\n\n" +
-                    "Ghim video: chuyển NQV Browser sang cửa sổ Picture-in-Picture khi Android hỗ trợ.\n\n" +
-                    "Chế độ phim ảnh: làm tối nền và căn video để xem tập trung.\n\n" +
-                    "Video dùng blob, stream phân đoạn hoặc DRM có thể không tải trực tiếp được."
-                )
-                .setPositiveButton("Tôi đã hiểu", null)
-        )
+    private fun showVideoToolbarGuideOnce(acceptanceNonce: String = "") {
+        if (prefs.getBoolean("video_toolbar_guide_shown", false)) {
+            android.util.Log.i("NQV-VideoTools", "GUIDE_SKIP reason=already-acknowledged nonce=$acceptanceNonce")
+            return
+        }
+        if (videoToolbarGuideDialogShowing || isFinishing || isDestroyed) {
+            android.util.Log.i(
+                "NQV-VideoTools",
+                "GUIDE_SKIP reason=dialog-already-open-or-activity-unavailable nonce=$acceptanceNonce"
+            )
+            return
+        }
+
+        // Do not persist the one-time flag before a real dialog has been shown.
+        // Persist on dismissal so a failed window presentation cannot silently
+        // consume the first-run tutorial.
+        videoToolbarGuideDialogShowing = true
+        android.util.Log.i("NQV-VideoTools", "GUIDE_SHOW_REQUEST nonce=$acceptanceNonce")
+        try {
+            showGlassDialog(
+                AlertDialog.Builder(this)
+                    .setTitle("Thanh công cụ video NQV")
+                    .setMessage(
+                        "Tải video: lưu video có liên kết tệp trực tiếp, nếu máy chủ cho phép.\n\n" +
+                        "Nghe nền audio: bật phát nền và tiếp tục âm thanh khi chuyển ứng dụng hoặc tắt màn hình.\n\n" +
+                        "Ghim video: chuyển NQV Browser sang cửa sổ Picture-in-Picture khi Android hỗ trợ.\n\n" +
+                        "Chế độ phim ảnh: làm tối nền và căn video để xem tập trung.\n\n" +
+                        "Video dùng blob, stream phân đoạn hoặc DRM có thể không tải trực tiếp được."
+                    )
+                    .setPositiveButton("Tôi đã hiểu", null)
+                    .setOnDismissListener {
+                        prefs.edit().putBoolean("video_toolbar_guide_shown", true).commit()
+                        videoToolbarGuideDialogShowing = false
+                        android.util.Log.i(
+                            "NQV-VideoTools",
+                            "GUIDE_DISMISSED nonce=$acceptanceNonce persisted=true"
+                        )
+                    }
+            )
+        } catch (error: Exception) {
+            videoToolbarGuideDialogShowing = false
+            android.util.Log.e("NQV-VideoTools", "GUIDE_SHOW_FAILED nonce=$acceptanceNonce", error)
+        }
     }
 
     private fun enterVideoPictureInPicture(tab: BrowserTab) {
