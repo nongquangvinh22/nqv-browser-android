@@ -2335,16 +2335,16 @@ open class MainActivity : android.app.Activity() {
                   (document.head||document.documentElement).appendChild(style);
                 }
                 var bar=document.getElementById('__nqv_video_tools');
-                var userHidden=false,hideTimer=null;
+                var userHidden=false,autoHidden=false,hideTimer=null;
                 try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
                 function showTools(){
-                  userHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  userHidden=false;autoHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
                   if(bar)bar.style.display='flex';
                   if(hideTimer)clearTimeout(hideTimer);
-                  hideTimer=setTimeout(function(){if(bar)bar.style.display='none';},4200);
+                  hideTimer=setTimeout(function(){autoHidden=true;if(bar)bar.style.display='none';},4200);
                 }
                 function hideTools(){
-                  userHidden=true;try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                  userHidden=true;autoHidden=false;try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
                   if(hideTimer)clearTimeout(hideTimer);
                   if(bar)bar.style.display='none';
                 }
@@ -2412,12 +2412,13 @@ open class MainActivity : android.app.Activity() {
                   window.__nqvActiveVideo=v;
                   var r=v.getBoundingClientRect();
                   if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){bar.style.display='none';return;}
-                  bar.style.display=userHidden?'none':'flex';
-                  if(!userHidden && !hideTimer) hideTimer=setTimeout(function(){if(bar)bar.style.display='none';},4200);
-                  if(v && !v.__nqvToolsTapBound){
-                    v.__nqvToolsTapBound=true;
-                    v.addEventListener('click',showTools,{passive:true});
-                    v.addEventListener('touchstart',showTools,{passive:true});
+                  bar.style.display=(userHidden||autoHidden)?'none':'flex';
+                  if(!userHidden && !autoHidden && !hideTimer) hideTimer=setTimeout(function(){autoHidden=true;if(bar)bar.style.display='none';},4200);
+                  var tapTarget=v&&(v.parentElement||v);
+                  if(tapTarget && !tapTarget.__nqvToolsTapBound){
+                    tapTarget.__nqvToolsTapBound=true;
+                    tapTarget.addEventListener('click',showTools,{passive:true});
+                    tapTarget.addEventListener('touchstart',showTools,{passive:true});
                   }
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
