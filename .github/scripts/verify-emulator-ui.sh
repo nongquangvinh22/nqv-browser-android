@@ -1067,10 +1067,13 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
                     "cat", "shared_prefs/nqv_browser.xml", check=False
                 )
-                preference_observations.append(
-                    f"{time.monotonic():.3f}s key_present={shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown")} bytes={len(prefs_dump)}"
+                preference_found = shared_pref_boolean_is_true(
+                    prefs_dump, "video_toolbar_guide_shown"
                 )
-                if shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown"):
+                preference_observations.append(
+                    f"{time.monotonic():.3f}s key_present={preference_found} bytes={len(prefs_dump)}"
+                )
+                if preference_found:
                     break
                 time.sleep(0.25)
 
