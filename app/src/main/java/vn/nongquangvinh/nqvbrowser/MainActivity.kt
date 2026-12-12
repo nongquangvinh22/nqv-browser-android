@@ -166,6 +166,7 @@ open class MainActivity : android.app.Activity() {
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
     private var fullscreenHost: FrameLayout? = null
+    private var fullscreenContainer: FrameLayout? = null
     private var miniPlayer: FrameLayout? = null
     private var miniPlayerIsPlaying = true
     private var miniPlayerTab: BrowserTab? = null
@@ -1355,20 +1356,23 @@ open class MainActivity : android.app.Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             ))
         }
+        fullscreen.tag = "nqv_video_fullscreen_host"
+        fullscreenContainer = fullscreen
         host.addView(fullscreen, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        fullscreen.tag = "nqv_video_fullscreen_host"
-        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_SHOWN")
+        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_SHOWN containerAttached=true")
     }
 
     private fun minimizeVideoFullscreen() {
         val view = fullscreenCustomView ?: return
         val host = fullscreenHost ?: return
         val fullscreen = view.parent as? ViewGroup ?: return
+        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_MINIMIZE_BEGIN")
         fullscreen.removeView(view)
         host.removeView(fullscreen)
+        if (fullscreenContainer === fullscreen) fullscreenContainer = null
         val screenWidth = resources.displayMetrics.widthPixels
         // Keep the in-app surface compact on both small emulator displays and
         // high-density phones. The native mini-player must never exceed 35% width.
@@ -1387,6 +1391,7 @@ open class MainActivity : android.app.Activity() {
         host.addView(mini, params)
         mini.bringToFront()
         setBrowserFullscreen(false)
+        android.util.Log.i("NQV-MiniPlayer", "MINI_PLAYER_MINIMIZE_COMPLETE")
         mini.contentDescription = "NQV Browser native video mini player"
         android.util.Log.i(
             "NQV-MiniPlayer",
@@ -1542,6 +1547,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        fullscreenContainer = fullscreen
         host.addView(fullscreen, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.MATCH_PARENT
@@ -1559,21 +1565,60 @@ open class MainActivity : android.app.Activity() {
     private fun closeVideoFullscreen() {
         val view = fullscreenCustomView ?: return
         val host = fullscreenHost
-        (view.parent as? ViewGroup)?.removeView(view)
-        miniPlayer?.let { host?.removeView(it) }
-        host?.let { container ->
-            container.findViewWithTag<View>("nqv_video_fullscreen_host")?.let(container::removeView)
+        val mini = miniPlayer
+        val fullscreen = fullscreenContainer
+        val callback = fullscreenCustomViewCallback
+        android.util.Log.i(
+            "NQV-MiniPlayer",
+            "VIDEO_FULLSCREEN_CLOSE_BEGIN mini=\${mini != null} expanded=\${fullscreen != null} " +
+                "viewParent=\${view.parent?.javaClass?.simpleName ?: "none"}"
+        )
+
+        // Detach each owned surface directly. A recursive findViewWithTag() on the
+        // decor tree traversed the WebView/custom SurfaceView hierarchy on Back and
+        // could leave accessibility snapshots waiting on that traversal.
+        runCatching {
+            (view.parent as? ViewGroup)?.removeView(view)
+        }.onFailure {
+            android.util.Log.e("NQV-MiniPlayer", "VIDEO_FULLSCREEN_VIEW_DETACH_FAILED", it)
         }
+        runCatching {
+            (mini?.parent as? ViewGroup)?.removeView(mini)
+        }.onFailure {
+            android.util.Log.e("NQV-MiniPlayer", "VIDEO_MINI_CONTAINER_REMOVE_FAILED", it)
+        }
+        runCatching {
+            (fullscreen?.parent as? ViewGroup)?.removeView(fullscreen)
+        }.onFailure {
+            android.util.Log.e("NQV-MiniPlayer", "VIDEO_FULLSCREEN_CONTAINER_REMOVE_FAILED", it)
+        }
+
         miniPlayer = null
         miniPlayerTab = null
+        fullscreenContainer = null
         fullscreenCustomView = null
         fullscreenHost = null
-        val callback = fullscreenCustomViewCallback
         fullscreenCustomViewCallback = null
-        callback?.onCustomViewHidden()
+
+        // Restore the native browser chrome and WebView focus before notifying
+        // Chromium that its custom view has closed. The callback is delivered on
+        // the next main-loop turn to avoid re-entrant WebView/window traversal
+        // while Android is dispatching Back from a fullscreen SurfaceView.
         setBrowserFullscreen(false)
-        activeTab?.let { startMediaMonitor(it) }
-        android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
+        activeTab?.webView?.requestFocus()
+        android.util.Log.i("NQV-MiniPlayer", "VIDEO_FULLSCREEN_UI_RESTORED")
+
+        uiHandler.post {
+            try {
+                callback?.onCustomViewHidden()
+                android.util.Log.i("NQV-MiniPlayer", "VIDEO_FULLSCREEN_CALLBACK_COMPLETE")
+            } catch (error: Throwable) {
+                android.util.Log.e("NQV-MiniPlayer", "VIDEO_FULLSCREEN_CALLBACK_FAILED", error)
+            } finally {
+                activeTab?.let { startMediaMonitor(it) }
+                android.util.Log.i("NQV-MiniPlayer", "HTML5_FULLSCREEN_HIDDEN")
+            }
+        }
     }
 
     private fun isYoutubeCoreResource(
@@ -5207,6 +5252,12 @@ open class MainActivity : android.app.Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (miniPlayer != null || fullscreenCustomView != null) {
+            android.util.Log.i(
+                "NQV-MiniPlayer",
+                "VIDEO_BACK_DISPATCH mini=${miniPlayer != null} fullscreen=${fullscreenCustomView != null}"
+            )
+        }
         if (miniPlayer != null) {
             expandMiniPlayer()
             return
