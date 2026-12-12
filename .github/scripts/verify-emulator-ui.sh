@@ -116,6 +116,7 @@ import csv
 import os
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -734,7 +735,7 @@ def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
             return root
         except Exception as error:
             last_error = repr(error)
-            print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
+            print(f"[acceptance] bounded UIAutomator attempt {attempt + 1}/{attempts}: {last_error}", flush=True)
             if attempt + 1 < attempts:
                 time.sleep(0.5)
     if not collect_failure:
