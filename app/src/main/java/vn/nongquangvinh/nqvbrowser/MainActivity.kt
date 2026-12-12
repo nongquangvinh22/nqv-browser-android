@@ -2317,6 +2317,11 @@ open class MainActivity : android.app.Activity() {
 
 
     private fun injectVideoToolbar(web: WebView) {
+        val currentUri = Uri.parse(web.url.orEmpty())
+        val freshVideoToolsAcceptanceReset =
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                currentUri.host.equals("nqv-fixture.test", ignoreCase = true) &&
+                currentUri.getQueryParameter("nqv_video_tools_fresh") == "1"
         val script = """
             (function(){
               try{
@@ -2342,7 +2347,7 @@ open class MainActivity : android.app.Activity() {
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
-                var freshVideoToolsTest=new URLSearchParams(location.search).get('nqv_video_tools_fresh')==='1';
+                var freshVideoToolsTest=${freshVideoToolsAcceptanceReset};
                 if(freshVideoToolsTest){
                   try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
                   console.log('NQV_VIDEO_TOOLS_FRESH_STATE');
