@@ -322,11 +322,25 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun trackAcceptanceDialog(dialog: android.app.Dialog, kind: String) {
-        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
-        acceptanceModalDialogs[dialog] = kind
-        dialog.setOnDismissListener { acceptanceModalDialogs.remove(dialog) }
-        dialog.setOnCancelListener { acceptanceModalDialogs.remove(dialog) }
+    private fun trackAcceptanceDialog(
+        dialog: android.app.Dialog,
+        kind: String,
+        onDismiss: (() -> Unit)? = null
+    ) {
+        val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (shouldTrack) acceptanceModalDialogs[dialog] = kind
+        // Install one dismiss listener that composes acceptance bookkeeping with
+        // the dialog owner's callback. A tracker must never silently replace an
+        // app callback supplied by the caller.
+        dialog.setOnDismissListener {
+            if (shouldTrack) acceptanceModalDialogs.remove(dialog)
+            runCatching { onDismiss?.invoke() }.onFailure { error ->
+                android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$kind", error)
+            }
+        }
+        if (shouldTrack) {
+            dialog.setOnCancelListener { acceptanceModalDialogs.remove(dialog) }
+        }
     }
 
     private fun rectSnapshot(view: View?): JSONObject {
@@ -2004,15 +2018,27 @@ open class MainActivity : android.app.Activity() {
                         "Chế độ phim ảnh: làm tối nền và căn video để xem tập trung.\n\n" +
                         "Video dùng blob, stream phân đoạn hoặc DRM có thể không tải trực tiếp được."
                     )
-                    .setPositiveButton("Tôi đã hiểu", null)
-                    .setOnDismissListener {
-                        prefs.edit().putBoolean("video_toolbar_guide_shown", true).commit()
-                        videoToolbarGuideDialogShowing = false
-                        android.util.Log.i(
+                    .setPositiveButton("Tôi đã hiểu", null),
+                onDismiss = {
+                    // commit() performs a synchronous disk write. Read back the same
+                    // SharedPreferences instance so both in-memory and persisted
+                    // state are checked before reporting a successful acknowledgement.
+                    val committed = prefs.edit()
+                        .putBoolean("video_toolbar_guide_shown", true)
+                        .commit()
+                    val persisted = prefs.getBoolean("video_toolbar_guide_shown", false)
+                    videoToolbarGuideDialogShowing = false
+                    android.util.Log.i(
+                        "NQV-VideoTools",
+                        "GUIDE_DISMISSED nonce=$acceptanceNonce commit=$committed persisted=$persisted preference=nqv_browser/video_toolbar_guide_shown"
+                    )
+                    if (!committed || !persisted) {
+                        android.util.Log.e(
                             "NQV-VideoTools",
-                            "GUIDE_DISMISSED nonce=$acceptanceNonce persisted=true"
+                            "GUIDE_PREFERENCE_PERSIST_FAILED nonce=$acceptanceNonce commit=$committed persisted=$persisted"
                         )
                     }
+                }
             )
         } catch (error: Exception) {
             videoToolbarGuideDialogShowing = false
@@ -5221,10 +5247,13 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun showGlassDialog(builder: AlertDialog.Builder): AlertDialog {
+    private fun showGlassDialog(
+        builder: AlertDialog.Builder,
+        onDismiss: (() -> Unit)? = null
+    ): AlertDialog {
         val dialog = builder.create()
         dialog.show()
-        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog))
+        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog), onDismiss)
         applyGlassWindow(dialog)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
