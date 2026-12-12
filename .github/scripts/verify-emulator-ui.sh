@@ -1218,7 +1218,7 @@ def destination_is_active(label, root=None):
     if key == "cài đặt":
         return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
     if key == "giới thiệu":
-        return "phiên bản 2.0.2" in folded and "logo nqv browser trong giới thiệu" in folded
+        return "phiên bản 2.0.3" in folded and "logo nqv browser trong giới thiệu" in folded
     if key == "lịch sử duyệt web":
         return "lịch sử duyệt web" in folded and (
             "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
@@ -4445,7 +4445,7 @@ capture("21-scroll-smoothness-after.png")
 (out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
-# Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
+# Also verify the 2.0.3 floating video toolbar and its first-run tutorial.
 guide_was_seen_before_video_visit = video_guide_seen
 enter_url(FIXTURE_URL)
 
@@ -4489,6 +4489,36 @@ if missing_video_actions:
     )
 capture("23-video-tools-four-actions.png")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
+
+# 2.0.3: the page toolbar must be dismissible, persistent, and recoverable by tapping the video.
+tap("Thu gọn")
+time.sleep(0.4)
+capture("72-video-tools-hidden.png")
+hidden_ui = ui_text()
+if any(label.casefold() in hidden_ui.casefold() for label in required_video_actions):
+    raise AssertionError("Video tools remained accessible after the explicit collapse action: " + hidden_ui[-1800:])
+(out / "72-video-tools-state.txt").write_text("PASS: explicit collapse removed all four toolbar actions from visible UI.\\n", encoding="utf-8")
+enter_url(FIXTURE_URL)
+time.sleep(1.5)
+capture("72-video-tools-persisted-hidden.png")
+persisted_ui = ui_text()
+if any(label.casefold() in persisted_ui.casefold() for label in required_video_actions):
+    raise AssertionError("Video toolbar hidden preference did not survive fixture reload: " + persisted_ui[-1800:])
+tap("YouTube helper player fixture")
+time.sleep(0.4)
+capture("72-video-tools-restored.png")
+restored_ui = ui_text()
+if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+    raise AssertionError("Tapping the video did not restore the four video actions: " + restored_ui[-1800:])
+time.sleep(4.6)
+capture("72-video-tools-auto-hidden.png")
+auto_hidden_ui = ui_text()
+if any(label.casefold() in auto_hidden_ui.casefold() for label in required_video_actions):
+    raise AssertionError("Video toolbar did not auto-hide after the inactivity timeout: " + auto_hidden_ui[-1800:])
+tap("YouTube helper player fixture")
+time.sleep(0.4)
+capture("72-video-tools-visible-after-tap.png")
+
 
 # Exercise Cinema on/off through the actual injected control and native console bridge.
 tap("Phim ảnh")
@@ -5514,9 +5544,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.2")
+scroll_until_visible("Phiên bản 2.0.3")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0.2", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -5767,6 +5797,63 @@ capture("67-translation-original-restored.png")
     encoding="utf-8"
 )
 
+# 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
+tap("Logo NQV Browser")
+time.sleep(1.5)
+tap("Tìm kiếm hoặc nhập địa chỉ web")
+adb("shell", "input", "text", "youtube")
+time.sleep(3.5)
+capture("71-google-suggestions-home.png")
+home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
+    raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
+# Return to the home page before testing the native address field on a website.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+enter_url(FIXTURE_URL)
+tap("Thanh địa chỉ và tìm kiếm")
+adb("shell", "input", "text", "nqv browser")
+time.sleep(3.5)
+capture("71-google-suggestions-omnibox.png")
+omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    raise AssertionError("Native omnibox did not render Google suggestions: " + omnibox_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+
+# Verify readable URL display while retaining the exact encoded navigation target.
+encoded_url = "https://nqv-fixture.test/browser-fixture.html?query=nh%E1%BA%A1c+remix"
+enter_url(encoded_url)
+capture("70-url-display-decoding.png")
+decoded_address = ui_text()
+if "nhạc remix" not in decoded_address.casefold():
+    raise AssertionError("Address bar did not decode the URL query for display: " + decoded_address[-1800:])
+(out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\\nDisplayed UI: " + decoded_address, encoding="utf-8")
+
+# Check compact chrome and reserved home safe area from actual UI bounds.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+capture("70-compact-toolbar.png")
+capture("70-home-safe-area.png")
+compact_tree = ui_tree()
+(out / "70-toolbar-bounds.txt").write_text(ET.tostring(compact_tree, encoding="unicode"), encoding="utf-8")
+
+# Open the in-app background diagnostics and record what the app can observe.
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Chẩn đoán phát nền")
+tap("Chẩn đoán phát nền")
+diagnostics_text = ui_text()
+capture("73-background-diagnostics.png")
+for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
+    if required.casefold() not in diagnostics_text.casefold():
+        raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
+(out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
+tap("Đóng")
+
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
 scroll_until_visible("Giới thiệu", exact_only=True)
@@ -5776,14 +5863,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0.2" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0.2")
+if "Phiên bản 2.0.3" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.3")
 package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
-if "versionName=2.0.2" not in package_metadata or "versionCode=10" not in package_metadata:
+if "versionName=2.0.3" not in package_metadata or "versionCode=11" not in package_metadata:
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
-    raise AssertionError("APK package metadata does not match versionName=2.0.2 / versionCode=10")
+    raise AssertionError("APK package metadata does not match versionName=2.0.3 / versionCode=11")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.2, versionCode=10\\n" +
+    "Expected versionName=2.0.3, versionCode=11\\n" +
     "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
@@ -5794,7 +5881,7 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0.2 emulator evidence index
+    """NQV Browser 2.0.3 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -5807,7 +5894,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0.2)
+13 Version: 07-about-version.png (2.0.3)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
