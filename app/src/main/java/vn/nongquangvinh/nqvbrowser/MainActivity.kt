@@ -5031,6 +5031,12 @@ open class MainActivity : android.app.Activity() {
             dialog.getButton(which)?.let { button ->
                 button.minHeight = dp(48)
                 button.setTextColor(accent)
+                // Preserve the original action label in accessibility even when the
+                // platform renders it in all-caps (for example, XONG). Acceptance
+                // automation and screen readers must be able to identify dialog actions.
+                button.contentDescription = button.text?.toString()?.takeIf { it.isNotBlank() }
+                button.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                button.isFocusable = true
             }
         }
         return dialog

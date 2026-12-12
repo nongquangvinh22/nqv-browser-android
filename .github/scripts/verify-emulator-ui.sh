@@ -1050,8 +1050,10 @@ def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-vide
 
 
 def locate(needle, attempts=8):
+    last_root = None
     for _ in range(attempts):
         root = ui_tree()
+        last_root = root
         if dismiss_video_toolbar_guide_if_present(
             root=root, timeout=0.0, origin="generic-control-lookup:" + needle
         ):
@@ -1083,7 +1085,25 @@ def locate(needle, attempts=8):
             _, _, _, x1, y1, x2, y2 = min(candidates)
             return (x1 + x2) // 2, (y1 + y2) // 2
         time.sleep(0.6)
-    raise RuntimeError("UI element not found: " + needle)
+    evidence = "not-captured"
+    try:
+        snapshot = last_root if last_root is not None else ui_tree()
+        safe_name = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:64] or "unknown"
+        screenshot_name = "ui-element-not-found-" + safe_name + ".png"
+        capture(screenshot_name)
+        xml_name = "ui-element-not-found-" + safe_name + ".xml"
+        text_name = "ui-element-not-found-" + safe_name + ".txt"
+        xml_snapshot = ET.tostring(snapshot, encoding="unicode")
+        (out / xml_name).write_text(xml_snapshot, encoding="utf-8")
+        (out / text_name).write_text(
+            "Needle: " + needle + "\\nVisible accessibility text:\\n" +
+            ui_text(snapshot) + "\\n\\nAccessibility XML:\\n" + xml_snapshot,
+            encoding="utf-8"
+        )
+        evidence = screenshot_name + ", " + xml_name + ", " + text_name
+    except Exception as evidence_error:
+        evidence = "capture failed: " + repr(evidence_error)
+    raise RuntimeError("UI element not found: " + needle + "; last UI evidence: " + evidence)
 
 def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
