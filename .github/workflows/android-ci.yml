@@ -47,7 +47,7 @@ jobs:
           ends = [i for i in range(start + 1, len(lines)) if lines[i].strip() == "PY"]
           if not ends:
               raise SystemExit("Embedded Python acceptance payload has no closing PY marker")
-          payload = "\\n".join(lines[start + 1:ends[0]])
+          payload = "\n".join(lines[start + 1:ends[0]])
           tree = ast.parse(payload, filename=str(path) + "::embedded-python")
           imported = {
               alias.name.split(".")[0]
