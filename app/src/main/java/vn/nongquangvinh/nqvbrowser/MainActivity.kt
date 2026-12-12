@@ -1797,6 +1797,20 @@ open class MainActivity : android.app.Activity() {
     private fun handleWebConsoleMessage(tab: BrowserTab, message: String) {
         when {
             message == "NQV_HOME_INCOGNITO" -> openPrivateMode()
+            message.startsWith("NQV_HOME_SUGGEST|") -> {
+                val query = Uri.decode(message.substringAfter('|')).trim()
+                if (query.length >= 2 && query.length <= 120) {
+                    fetchGoogleSuggestions(query) { suggestions ->
+                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                            val json = JSONArray(suggestions).toString()
+                            tab.webView.evaluateJavascript(
+                                "window.__nqvRenderSuggestions && window.__nqvRenderSuggestions($json)",
+                                null
+                            )
+                        }
+                    }
+                }
+            }
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
             message.startsWith("NQV_HOME_SEARCH|") -> {
                 if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
@@ -2991,12 +3005,13 @@ open class MainActivity : android.app.Activity() {
               <div class="tagline">Lướt web gọn gàng · Riêng tư · Nhanh hơn</div>
             </header>
 
-            <form class="search" id="search" role="search" aria-label="NQV Browser home search">
+            <form class="search" id="search" role="search" aria-label="NQV Browser home search" style="position:relative">
               <label class="search-field" id="search-field" for="q" aria-label="NQV Browser home search field">
                 <span class="search-icon" aria-hidden="true">⌕</span>
                 <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               </label>
               <button type="submit">Tìm</button>
+              <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:#fff;border:1px solid #dce5df;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
             </form>
 
             <div class="quick">
@@ -3053,6 +3068,35 @@ open class MainActivity : android.app.Activity() {
             (function(){
               var searchInput=document.getElementById('q');
               var searchField=document.getElementById('search-field');
+              var suggestionBox=document.getElementById('nqv-home-suggestions');
+              var suggestionTimer=null,lastSuggestion='';
+              window.__nqvRenderSuggestions=function(items){
+                if(!suggestionBox||!Array.isArray(items))return;
+                suggestionBox.textContent='';
+                items.slice(0,7).forEach(function(item){
+                  var row=document.createElement('div');
+                  row.setAttribute('role','option');
+                  row.textContent='⌕  '+item;
+                  row.style.cssText='min-height:44px;display:flex;align-items:center;padding:0 14px;color:#202124;font:14px Roboto,Arial,sans-serif;border-bottom:1px solid #edf0ed;cursor:pointer';
+                  row.addEventListener('click',function(){
+                    searchInput.value=item;suggestionBox.style.display='none';
+                    document.getElementById('search').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
+                  });
+                  suggestionBox.appendChild(row);
+                });
+                suggestionBox.style.display=items.length?'block':'none';
+              };
+              if(searchInput){
+                searchInput.addEventListener('input',function(){
+                  var q=searchInput.value.trim();
+                  if(suggestionTimer)clearTimeout(suggestionTimer);
+                  if(q.length<2){if(suggestionBox)suggestionBox.style.display='none';return;}
+                  suggestionTimer=setTimeout(function(){
+                    if(q!==lastSuggestion){lastSuggestion=q;console.log('NQV_HOME_SUGGEST|'+encodeURIComponent(q));}
+                  },260);
+                });
+                searchInput.addEventListener('blur',function(){setTimeout(function(){if(suggestionBox)suggestionBox.style.display='none';},180);});
+              }
               var expectedSearchHint='Tìm kiếm hoặc nhập địa chỉ web';
               if(searchInput &&
                  searchInput.getAttribute('placeholder')===expectedSearchHint &&
@@ -4086,6 +4130,10 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(translationSwitch, 60)
 
+        panel.addView(actionText("Chẩn đoán phát nền · Service / MediaSession / OriginOS", false).apply {
+            setOnClickListener { showMediaPlaybackDiagnostics() }
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
+
         panel.addView(actionText("Cửa hàng tiện ích · Userscript cho Android", false).apply {
             setOnClickListener { showExtensionStore() }
         }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
@@ -4143,6 +4191,37 @@ open class MainActivity : android.app.Activity() {
             .setTitle("Cài đặt NQV Browser")
             .setView(scroll)
             .setPositiveButton("Xong", null))
+    }
+
+    private fun showMediaPlaybackDiagnostics() {
+        val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val notifications = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val text = buildString {
+            appendLine("Phiên bản: $browserVersion")
+            appendLine("Cài đặt Phát nền: " + if (backgroundPlaybackEnabled()) "BẬT" else "TẮT")
+            appendLine("Service foreground: " + if (MediaPlaybackService.isForegroundActive()) "ĐANG CHẠY" else "KHÔNG CHẠY")
+            appendLine("MediaSession: " + MediaPlaybackService.sessionDiagnostic())
+            appendLine("Wake lock: " + MediaPlaybackService.wakeLockDiagnostic())
+            appendLine("Thông báo được phép: " + if (notifications.areNotificationsEnabled()) "Có" else "Không")
+            appendLine("Tiết kiệm pin: " + if (power.isPowerSaveMode) "ĐANG BẬT" else "Tắt")
+            appendLine("Không tối ưu pin: " + if (Build.VERSION.SDK_INT >= 23 && power.isIgnoringBatteryOptimizations(packageName)) "Được miễn" else "Chưa được miễn")
+            appendLine("WebView owner: " + if (mediaPlaybackTab != null) "Đã gán" else "Chưa gán")
+            appendLine("Audio focus: do Chromium/WebView quản lý; NQV không gửi yêu cầu focus thứ hai.")
+            appendLine("Sự kiện gần nhất: " + MediaPlaybackService.lastDiagnosticEvent())
+            appendLine("Lý do dừng gần nhất: " + MediaPlaybackService.lastStopReason())
+            appendLine()
+            append("Trên Vivo/OriginOS: vào Thông tin ứng dụng → Pin, cho phép chạy nền/khởi động tự động nếu hệ thống cung cấp. Tên mục có thể khác theo phiên bản OriginOS. Chẩn đoán này không thể xác nhận firmware có giữ tiến trình sau khi khóa màn hình; cần thử trên Vivo thật.")
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Chẩn đoán phát nền")
+            .setMessage(text)
+            .setPositiveButton("Mở cài đặt ứng dụng") { _, _ ->
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")))
+                }
+            }
+            .setNegativeButton("Đóng", null))
     }
 
     private fun showAbout() {
