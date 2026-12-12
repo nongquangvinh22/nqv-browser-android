@@ -38,3 +38,17 @@ Each filter list remains subject to its upstream publisher's notices and licensi
 ## App attribution
 
 NQV Browser application and branding: **© Nông Quang Vinh**.
+
+
+## Upstream projects evaluated for NQV Browser 2.0.3
+
+| Project | License | Evaluation / integration decision |
+|---|---|---|
+| [AndroidX Media3](https://github.com/androidx/media) | Apache-2.0 | Official Android media/session implementation. Reviewed for MediaSessionService foreground lifecycle and notification behavior. NQV keeps the WebView/Chromium media pipeline as the player; replacing it with ExoPlayer would not keep an existing HTMLMediaElement alive and could introduce a second audio-focus owner. |
+| [SiLu Browser](https://github.com/siluyla/silu.browser) | Apache-2.0 | Reviewed as a Kotlin + Android System WebView browser UI reference. No source files copied. |
+| [SimpleMediaPlayer](https://github.com/RcuDev/SimpleMediaPlayer) | Apache-2.0 | Reviewed as a Media3 session/notification reference. No source files copied; its ExoPlayer pipeline is not interchangeable with WebView page audio. |
+| [Solipsism Browser](https://github.com/Kenneth-Cho-InfoSec/Solipsism) | MPL-2.0 | Reviewed as a recently released Kotlin/WebView browser and UI architecture reference. No source files copied. |
+
+NQV Browser 2.0.3 adds project-owned Google Suggest integration and browser/video UI changes. It does not vendor code from GPL-3.0 browser projects. Google Suggest is accessed over HTTPS at runtime; no Google client source is bundled.
+
+The existing io.github.mlm-games:adblock:0.1.3 wrapper and its bundled adblock/resources.json remain separately attributed above: wrapper MPL-2.0; resource asset GPL-3.0. This is an upstream transitive resource already present in the 2.0.2 dependency graph, not source copied from another browser. It must not be represented as MIT/Apache-2.0.

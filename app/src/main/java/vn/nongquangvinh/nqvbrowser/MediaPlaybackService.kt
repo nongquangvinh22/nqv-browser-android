@@ -46,6 +46,19 @@ class MediaPlaybackService : Service() {
         @Volatile var isPausedByUser: Boolean = false
             private set
         @Volatile private var foregroundActive: Boolean = false
+        @Volatile private var sessionActiveSnapshot: Boolean = false
+        @Volatile private var wakeLockHeldSnapshot: Boolean = false
+        @Volatile private var diagnosticEvent: String = "Chưa khởi động service"
+        @Volatile private var diagnosticStopReason: String = "Chưa có dữ liệu dừng"
+
+        fun sessionDiagnostic(): String = if (sessionActiveSnapshot) "ACTIVE" else "INACTIVE"
+        fun isNotificationVisible(context: Context): Boolean = runCatching {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.activeNotifications.any { it.id == NOTIFICATION_ID }
+        }.getOrDefault(false)
+        fun wakeLockDiagnostic(): String = if (wakeLockHeldSnapshot) "HELD" else "RELEASED"
+        fun lastDiagnosticEvent(): String = diagnosticEvent
+        fun lastStopReason(): String = diagnosticStopReason
 
         fun isForegroundActive(): Boolean = foregroundActive
 
@@ -142,6 +155,7 @@ class MediaPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     override fun onCreate() {
         super.onCreate()
+        recordDiagnostic("onCreate: foreground service instance created")
         Log.i("NQV-MediaPlayback", "MediaPlaybackService onCreate")
         createNotificationChannel()
         createMediaSession()
@@ -152,6 +166,7 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        recordDiagnostic("onStartCommand action=${intent?.action ?: "null"}")
         Log.i("NQV-MediaPlayback", "onStartCommand action=${intent?.action} sdk=${Build.VERSION.SDK_INT}")
         if (intent == null && retainedWebView == null) {
             Log.w("NQV-MediaPlayback", "STICKY_RESTART_WITHOUT_WEBVIEW; cannot restore a destroyed WebView session")
@@ -160,10 +175,12 @@ class MediaPlaybackService : Service() {
         }
         when (intent?.action) {
             ACTION_STOP -> {
+                recordDiagnostic("ACTION_STOP received", "Người dùng nhấn Dừng")
                 pauseWebMedia(resetPosition = true)
                 isPausedByUser = false
                 releaseWakeLock()
                 mediaSession?.isActive = false
+                sessionActiveSnapshot = false
 
                 setActiveWebView(null)
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -176,6 +193,7 @@ class MediaPlaybackService : Service() {
                     Log.w("NQV-MediaPlayback", "RECOVERY_TEST_STOP_IGNORED_IN_RELEASE")
                     return START_NOT_STICKY
                 }
+                recordDiagnostic("Debug recovery test: service self-stop", "Debug recovery probe")
                 Log.w(
                     "NQV-MediaPlayback",
                     "RECOVERY_TEST_SERVICE_SELF_STOP startId=" + startId +
@@ -189,6 +207,7 @@ class MediaPlaybackService : Service() {
                 // the Activity monitor can observe and rebuild the missing FGS.
                 releaseWakeLock()
                 mediaSession?.isActive = false
+                sessionActiveSnapshot = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
                 stopSelf()
@@ -256,6 +275,21 @@ class MediaPlaybackService : Service() {
         return START_STICKY
     }
 
+    private fun recordDiagnostic(event: String, stopReason: String? = null) {
+        diagnosticEvent = event
+        if (stopReason != null) diagnosticStopReason = stopReason
+        runCatching {
+            getSharedPreferences("nqv_media_diagnostics", Context.MODE_PRIVATE).edit()
+                .putString("last_event", diagnosticEvent)
+                .putString("last_stop_reason", diagnosticStopReason)
+                .putBoolean("service_foreground", foregroundActive)
+                .putBoolean("media_session_active", sessionActiveSnapshot)
+                .putBoolean("wake_lock_held", wakeLockHeldSnapshot)
+                .putLong("updated_at", System.currentTimeMillis())
+                .apply()
+        }
+    }
+
     private fun createMediaSession() {
         mediaSession = MediaSession(this, "NQV Browser media").apply {
             setFlags(
@@ -295,6 +329,7 @@ class MediaPlaybackService : Service() {
                 }
             })
             isActive = true
+            sessionActiveSnapshot = true
         }
     }
 
@@ -324,6 +359,7 @@ class MediaPlaybackService : Service() {
         }
         isForeground = true
         foregroundActive = true
+        recordDiagnostic("Foreground active; notification id=$NOTIFICATION_ID")
         Log.i("NQV-MediaPlayback", "FOREGROUND_ACTIVE type=mediaPlayback notification=$NOTIFICATION_ID")
     }
 
@@ -459,6 +495,7 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        recordDiagnostic("Task card removed; foreground service retained", null)
         // Keep the media foreground service alive when the task card is dismissed.
         // Explicit Stop or actual playback completion releases the service and WebView.
         Log.i("NQV-MediaPlayback", "TASK_REMOVED foreground=$isForeground playing=$isPlaying retained=${retainedWebView != null}")
@@ -468,16 +505,20 @@ class MediaPlaybackService : Service() {
     private fun acquireWakeLock() {
         runCatching {
             wakeLock?.let { if (!it.isHeld) it.acquire(12L * 60L * 60L * 1000L) }
+            wakeLockHeldSnapshot = wakeLock?.isHeld == true
+            recordDiagnostic("Wake lock acquired=$wakeLockHeldSnapshot")
         }
     }
 
     private fun releaseWakeLock() {
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLockHeldSnapshot = wakeLock?.isHeld == true
         }
     }
 
     override fun onDestroy() {
+        recordDiagnostic("onDestroy: service instance destroyed", null)
         // Capture the actual service state before cleanup. ACTION_TEST_SELF_STOP has
         // already called stopForeground(), so the old isForeground flag alone cannot
         // tell whether this instance really owned a foreground notification.
@@ -491,12 +532,15 @@ class MediaPlaybackService : Service() {
             release()
         }
         mediaSession = null
+        sessionActiveSnapshot = false
         isForeground = false
         foregroundActive = false
         isPausedByUser = false
+        wakeLockHeldSnapshot = false
         setActiveWebView(null)
         val foregroundReset = !isForeground && !foregroundActive
         val retainedCleared = retainedWebView == null
+        recordDiagnostic("Service destroyed; foregroundReset=$foregroundReset retainedCleared=$retainedCleared", null)
         Log.i(
             "NQV-MediaPlayback",
             "SERVICE_DESTROYED foregroundActiveBeforeReset=" + foregroundWasActive +

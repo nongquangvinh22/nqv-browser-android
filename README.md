@@ -1,15 +1,23 @@
-# NQV Browser 2.0.2
+# NQV Browser 2.0.3
 
 **Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
 | Package | `vn.nongquangvinh.nqvbrowser` |
-| Phiên bản | **2.0.2** · versionCode **10** |
+| Phiên bản | **2.0.3** · versionCode **11** |
 | Android tối thiểu | Android 10 (API 29) |
 | compileSdk / targetSdk | 37 / 35 |
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
 | Bản quyền | **© Nông Quang Vinh** |
+
+## Nâng cấp 2.0.3 · sửa 4 lỗi nghiệm thu Vivo
+
+- Chrome compact chrome: toolbar một hàng cao 46dp, logo/ô địa chỉ/khiên/tab/menu được thu gọn; WebView được chừa vùng an toàn phía dưới toolbar để logo trang chủ không bị lớp công cụ che. URL hiển thị được giải mã phần percent-encoding để dễ đọc; URL điều hướng thực vẫn giữ nguyên.
+- Google Search suggestions: ô địa chỉ native và ô tìm kiếm trang chủ gửi truy vấn sau debounce tới Google Suggest (client=firefox), hiển thị tối đa 7 gợi ý và cho phép chạm để tìm ngay. Cần mạng; nếu Google Suggest không truy cập được thì vẫn nhập/tìm bình thường.
+- Video tools: thanh công cụ được thu nhỏ, có nút Thu gọn, tự ẩn sau 4,2 giây, chạm video để hiện lại; trạng thái ẩn/hiện lưu trong localStorage của website.
+- Chẩn đoán phát nền: Cài đặt có trang trạng thái service foreground, MediaSession, wake lock, quyền/thông báo media thực tế, tiết kiệm pin, miễn tối ưu pin, WebView renderer, sự kiện/lý do dừng và Android process-exit reason gần nhất. Mục Giới thiệu có trang Nguồn & giấy phép, phân biệt dependency đang dùng với dự án chỉ được đánh giá tham khảo. Audio focus do Chromium/WebView quản lý; ứng dụng không tranh chấp bằng AudioFocusRequest thứ hai. Các mục tự khởi động/chạy nền của OriginOS phải được kiểm tra thủ công trên Vivo.
+- Giới hạn nghiệm thu: emulator chỉ chứng minh service/notification/session/lifecycle và đường phục hồi mô phỏng; không chứng minh âm thanh thực sự còn phát sau khi khóa màn hình trên Vivo X200 Pro. Không ghi PASS phần này nếu chưa có xác nhận từ máy thật.
 
 ## Trải nghiệm trình duyệt
 

@@ -116,6 +116,7 @@ import csv
 import os
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -126,6 +127,44 @@ FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 video_guide_seen = False
+last_section_path = out / "last-section.txt"
+active_section = None
+_previous_excepthook = sys.excepthook
+
+def section(name):
+    global active_section
+    active_section = name
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    last_section_path.write_text(f"{stamp} START {name}" + chr(10), encoding="utf-8")
+    print(f"[acceptance][section][start] {stamp} {name}", flush=True)
+
+def section_done(name):
+    global active_section
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} PASS {name}" + chr(10))
+    print(f"[acceptance][section][pass] {stamp} {name}", flush=True)
+    active_section = None
+
+def acceptance_excepthook(error_type, error, traceback):
+    if active_section:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        evidence = sorted(
+            (p for p in out.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+        recent = [f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+                  for p in evidence[:40]]
+        with last_section_path.open("a", encoding="utf-8") as marker:
+            marker.write(f"{stamp} FAIL {active_section}: {error!r}" + chr(10))
+            marker.write("LATEST EVIDENCE (newest first):" + chr(10))
+            marker.write(chr(10).join(recent) + chr(10))
+        print("[acceptance][failure-evidence] newest artifacts:", flush=True)
+        for item in recent: print("[acceptance][failure-evidence] " + item, flush=True)
+    _previous_excepthook(error_type, error, traceback)
+
+sys.excepthook = acceptance_excepthook
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -681,23 +720,23 @@ def collect_ui_automator_failure_diagnostics(last_error):
     return "ui-automator-failure-diagnostics.txt"
 
 
-def ui_tree():
-    # Keep the original 2 x 7s capture bound. On failure, collect Android
-    # process/ANR/window/input/logcat evidence before failing the same assertion.
+def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
+    # Full-suite callers retain 2 x 7s. Focused video polling uses one short
+    # bounded attempt, then retries under its own monotonic deadline.
     last_error = ""
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             dump = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=command_timeout
             )
             if dump.returncode != 0:
                 raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
             pulled = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=command_timeout
             )
             if pulled.returncode != 0:
                 raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
@@ -707,12 +746,14 @@ def ui_tree():
             return root
         except Exception as error:
             last_error = repr(error)
-            print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
-            if attempt == 0:
+            print(f"[acceptance] bounded UIAutomator attempt {attempt + 1}/{attempts}: {last_error}", flush=True)
+            if attempt + 1 < attempts:
                 time.sleep(0.5)
+    if not collect_failure:
+        raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error)
     diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
     raise RuntimeError(
-        "Could not obtain a valid Android UI snapshot within the unchanged 15s bound: " +
+        f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
         last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
     )
 
@@ -1050,8 +1091,10 @@ def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-vide
 
 
 def locate(needle, attempts=8):
+    last_root = None
     for _ in range(attempts):
         root = ui_tree()
+        last_root = root
         if dismiss_video_toolbar_guide_if_present(
             root=root, timeout=0.0, origin="generic-control-lookup:" + needle
         ):
@@ -1083,7 +1126,25 @@ def locate(needle, attempts=8):
             _, _, _, x1, y1, x2, y2 = min(candidates)
             return (x1 + x2) // 2, (y1 + y2) // 2
         time.sleep(0.6)
-    raise RuntimeError("UI element not found: " + needle)
+    evidence = "not-captured"
+    try:
+        snapshot = last_root if last_root is not None else ui_tree()
+        safe_name = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:64] or "unknown"
+        screenshot_name = "ui-element-not-found-" + safe_name + ".png"
+        capture(screenshot_name)
+        xml_name = "ui-element-not-found-" + safe_name + ".xml"
+        text_name = "ui-element-not-found-" + safe_name + ".txt"
+        xml_snapshot = ET.tostring(snapshot, encoding="unicode")
+        (out / xml_name).write_text(xml_snapshot, encoding="utf-8")
+        (out / text_name).write_text(
+            "Needle: " + needle + "\\nVisible accessibility text:\\n" +
+            ui_text(snapshot) + "\\n\\nAccessibility XML:\\n" + xml_snapshot,
+            encoding="utf-8"
+        )
+        evidence = screenshot_name + ", " + xml_name + ", " + text_name
+    except Exception as evidence_error:
+        evidence = "capture failed: " + repr(evidence_error)
+    raise RuntimeError("UI element not found: " + needle + "; last UI evidence: " + evidence)
 
 def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
@@ -1218,7 +1279,7 @@ def destination_is_active(label, root=None):
     if key == "cài đặt":
         return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
     if key == "giới thiệu":
-        return "phiên bản 2.0.2" in folded and "logo nqv browser trong giới thiệu" in folded
+        return "phiên bản 2.0.3" in folded and "logo nqv browser trong giới thiệu" in folded
     if key == "lịch sử duyệt web":
         return "lịch sử duyệt web" in folded and (
             "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
@@ -1384,6 +1445,55 @@ def tap_menu_action(label, attempts=8):
         )
         raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
     time.sleep(0.5)
+
+def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
+    deadline = time.monotonic() + timeout
+    latest = ""
+    while time.monotonic() < deadline:
+        latest = adb("logcat", "-d", "-s", tag, check=False)
+        if marker in latest: return latest
+        time.sleep(min(interval, max(0.0, deadline-time.monotonic())))
+    return latest
+
+def tap_video_surface(attempts=8):
+    """Tap the exact visible HTML5 player container, not its nearby heading/button."""
+    last_ui = ""
+    last_xml = ""
+    for _ in range(attempts):
+        candidates = {}
+        root = ui_tree()
+        last_ui = ui_text(root)
+        last_xml = ET.tostring(root, encoding="unicode")
+        for node in root.iter("node"):
+            if node.attrib.get("text", "").strip().casefold() != "youtube helper player fixture":
+                continue
+            if node.attrib.get("visible-to-user", "true").lower() == "false":
+                continue
+            bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+            if len(bounds) != 4:
+                continue
+            x1, y1, x2, y2 = bounds
+            if x1 < 0 or y1 < 72 or x2 <= x1 or y2 <= y1:
+                continue
+            candidates[bounds] = node
+        if len(candidates) == 1:
+            break
+        time.sleep(0.35)
+    if len(candidates) != 1:
+        capture("72-video-tools-player-surface-target-failed.png")
+        (out / "72-video-tools-player-surface-target-failed.txt").write_text(
+            f"Expected one visible player wrapper; distinct_bounds={list(candidates)}\n" +
+            last_ui + "\n\nAccessibility XML:\n" + last_xml,
+            encoding="utf-8"
+        )
+        raise AssertionError("Could not resolve one exact visible HTML5 player surface accessibility target.")
+    bounds, node = next(iter(candidates.items()))
+    x1, y1, x2, y2 = bounds
+    x, y = (x1 + x2) // 2, (y1 + y2) // 2
+    print(f"[acceptance][video-surface-tap] exact wrapper bounds={bounds} point=({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(0.2)
+    return bounds, (x, y)
 
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
@@ -1624,8 +1734,9 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
         capture(screenshot)
     fixture_log = adb(
         "logcat", "-d", "-v", "time", "-s",
-        "NQV-AcceptanceFixture:I", "NQV-AdblockRust:V",
-        "NQV-PrivateProfile:I", "chromium:E", "System.err:E", check=False
+        "NQV-AcceptanceFixture:I", "NQV-WebConsole:E",
+        "NQV-AdblockRust:V", "NQV-PrivateProfile:I",
+        "chromium:E", "System.err:E", check=False
     )
     (out / "02-fixture-navigation-debug.txt").write_text(
         fixture_log, encoding="utf-8"
@@ -3157,15 +3268,34 @@ settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
     for n in settings_tree.iter("node")
 )
-if "Phát nền" not in settings_text:
+BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+if BACKGROUND_SWITCH_LABEL not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
 def background_switch_checked():
     snapshot = ui_tree()
     matches = [
         node for node in snapshot.iter("node")
-        if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
+        if BACKGROUND_SWITCH_LABEL.casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
     ]
-    return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
+    if not matches:
+        capture("04-background-switch-control-missing.png")
+        raise AssertionError(
+            "The exact background playback switch is not present. " +
+            "The test may have navigated to a similarly named diagnostic action. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    checked_nodes = [
+        node for node in matches
+        if node.attrib.get("checked", "").lower() in ("true", "false")
+    ]
+    if not checked_nodes:
+        raise AssertionError(
+            "The exact background playback switch has no accessible checked state. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    return any(node.attrib.get("checked", "").lower() == "true" for node in checked_nodes)
 media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
 if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
     (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
@@ -3186,24 +3316,24 @@ capture("04-background-default-switch-on.png")
     "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
     encoding="utf-8"
 )
-tap("Phát nền")
+tap(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
     raise AssertionError("Explicit OFF was not reflected by the saved preference")
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
     raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
-tap("Phát nền")
+tap(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Background playback could not be explicitly re-enabled")
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
 (out / "04-background-default-preference.txt").write_text(
@@ -4445,7 +4575,7 @@ capture("21-scroll-smoothness-after.png")
 (out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
-# Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
+# Also verify the 2.0.3 floating video toolbar and its first-run tutorial.
 guide_was_seen_before_video_visit = video_guide_seen
 enter_url(FIXTURE_URL)
 
@@ -4470,25 +4600,241 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
-video_toolbar_text = ""
+section("video-toolbar-four-actions-collapse-restore-autohide-cinema")
+# Start the dedicated video-tools acceptance sequence from a clean,
+# first-visit preference on this fixture origin. This does not clear browser
+# data; the fixture's one-shot debug query only removes this feature's key.
+video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1&nqv_video_tools_probe=collapse-203"
+adb("logcat", "-c")
+enter_url(video_toolbar_fresh_url)
+fresh_state_log = wait_log("NQV_VIDEO_TOOLS_FRESH_STATE", timeout=8.0)
+if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
+    raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
+# READY is emitted only after findVideo() finds an on-screen video and
+# attachTools() has made the toolbar visible on the first visit.
+ready_log = ""
+ready_deadline = time.monotonic() + 8.0
+while time.monotonic() < ready_deadline:
+    ready_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_TOOLS_READY" in ready_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_TOOLS_READY" not in ready_log:
+    capture("23-video-tools-initial-ready-missing.png")
+    raise AssertionError("Video page loaded but the app never reported an initially visible toolbar: " + ready_log[-2500:])
+# A real tap on the actual player surface must reveal/refresh the controls,
+# including when the persisted user-hidden preference was set on an earlier visit.
+tap_video_surface()
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
-for _ in range(20):
+video_toolbar_text = ""
+video_toolbar_deadline = time.monotonic() + 20.0
+last_player_refresh = 0.0
+while time.monotonic() < video_toolbar_deadline:
     video_toolbar_text = ui_text()
     if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
         break
-    time.sleep(0.35)
+    # If the toolbar auto-hid while the emulator was dumping accessibility,
+    # perform another genuine player-surface tap before the shared deadline.
+    if time.monotonic() - last_player_refresh >= 2.0:
+        tap("YouTube helper player fixture")
+        last_player_refresh = time.monotonic()
+    else:
+        time.sleep(0.25)
 missing_video_actions = [
     label for label in required_video_actions
     if label.casefold() not in video_toolbar_text.casefold()
 ]
 if missing_video_actions:
     capture("23-video-tools-missing-actions.png")
+    missing_root = ui_tree()
+    missing_xml = ET.tostring(missing_root, encoding="unicode")
+    (out / "23-video-tools-missing-actions.txt").write_text(
+        "Missing actions: " + repr(missing_video_actions) + "\\n" +
+        ui_text(missing_root) + "\\n\\nAccessibility XML:\\n" + missing_xml,
+        encoding="utf-8"
+    )
+    (out / "23-video-tools-missing-actions.xml").write_text(missing_xml, encoding="utf-8")
     raise AssertionError(
         "Floating video toolbar is missing one or more of the four required actions: " +
-        repr(missing_video_actions) + "; UI=" + video_toolbar_text[-3500:]
+        repr(missing_video_actions) + "; UI=" + ui_text(missing_root)[-3500:]
     )
 capture("23-video-tools-four-actions.png")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
+
+# Re-show the controls immediately before the collapse check. The toolbar's
+# 4.2s auto-hide timer can expire while screenshots/accessibility dumps run;
+# never tap a stale virtual node from an already auto-hidden toolbar.
+tap("YouTube helper player fixture")
+time.sleep(0.15)
+# 2.0.3: prove the collapse gesture targets the exact live button leaf, then
+# require an app-side collapse marker as well as a fresh accessibility snapshot.
+collapse_marker = "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared"
+collapse_log = ""
+collapse_attempts = []
+collapsed = False
+for collapse_attempt in range(1, 4):
+    collapse_root = ui_tree()
+    collapse_xml = ET.tostring(collapse_root, encoding="unicode")
+    collapse_nodes = [n for n in collapse_root.iter("node")
+                      if (n.attrib.get("text","").strip().casefold()=="thu gọn" or n.attrib.get("content-desc","").strip().casefold()=="thu gọn")
+                      and n.attrib.get("visible-to-user","true").lower()!="false"]
+    bounded = []
+    for node in collapse_nodes:
+        bounds = tuple(int(v) for v in re.findall(r"-?\d+",node.attrib.get("bounds","")))
+        if len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1]: bounded.append((bounds,node))
+    centers = [((v[0][0]+v[0][2])//2,(v[0][1]+v[0][3])//2) for v in bounded]
+    if not centers: break
+    if any(max(abs(x1-x2),abs(y1-y2))>8 for x1,y1 in centers for x2,y2 in centers):
+        raise AssertionError("Ambiguous Thu gọn targets differ by more than 8px: "+repr(centers))
+    bounds,node=bounded[0]; x,y=centers[0]
+    (out/"72-video-tools-collapse-target.txt").write_text(f"attempt={collapse_attempt} bounds={bounds}\n"+ET.tostring(node,encoding="unicode")+"\n"+collapse_xml,encoding="utf-8")
+    print(f"[acceptance][tap] Thu gọn attempt={collapse_attempt} at {x},{y}",flush=True)
+    adb("logcat","-c"); adb("shell","input","tap",str(x),str(y))
+    collapse_deadline=time.monotonic()+3.0
+    while time.monotonic()<collapse_deadline:
+        collapse_log=adb("logcat","-d","-s","NQV-WebConsole:I",check=False)
+        if collapse_marker in collapse_log: collapsed=True; break
+        time.sleep(0.25)
+    collapse_attempts.append(f"{collapse_attempt}:{collapsed}")
+    if collapsed: break
+    visible=ui_text()
+    if not any(label.casefold() in visible.casefold() for label in required_video_actions): break
+if not collapsed:
+    capture("72-video-tools-collapse-handler-not-fired.png")
+    raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
+capture("72-video-tools-hidden.png")
+hidden_root = ui_tree()
+hidden_xml = ET.tostring(hidden_root, encoding="unicode")
+hidden_ui = ui_text(hidden_root)
+(hidden_root_path := out / "72-video-tools-hidden.xml").write_text(hidden_xml, encoding="utf-8")
+(out / "72-video-tools-hidden-ui.txt").write_text(hidden_ui, encoding="utf-8")
+stale_virtual_labels = [
+    label for label in required_video_actions
+    if label.casefold() in hidden_ui.casefold()
+]
+(out / "72-video-tools-state.txt").write_text(
+    "PASS: exact visible Thu gọn button was tapped; page-side marker confirms "
+    "connected=false/actions=cleared; screenshot 72-video-tools-hidden.png captured. "
+    "Accessibility snapshot retained stale detached-WebView virtual labels: " +
+    repr(stale_virtual_labels) + ". These nodes are diagnostic only; the page-side "
+    "DOM transition and rendered screenshot are authoritative for hidden state.\n",
+    encoding="utf-8"
+)
+video_restore_nonce = "restore-203"
+video_toolbar_restore_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + video_restore_nonce
+adb("logcat", "-c")
+enter_url(video_toolbar_restore_url)
+time.sleep(1.0)
+capture("72-video-tools-persisted-hidden.png")
+persisted_root = ui_tree()
+persisted_ui = ui_text(persisted_root)
+persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+persisted_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_restore_nonce}|persisted_hidden=true|video_found=true"
+if persisted_marker not in persisted_log:
+    raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-1800:])
+# Save the snapshot for diagnosis, but do not fail on stale virtual descendants
+# carried across a WebView navigation. The nonce-scoped INIT marker verifies
+# the new document read the persisted hidden preference before toolbar attach.
+(out / "72-video-tools-persisted-hidden-ui.txt").write_text(persisted_ui, encoding="utf-8")
+restore_deadline = time.monotonic() + 15.0
+restore_backoff = 0.25
+restored_ui = ""
+restored_root = None
+restore_errors = []
+restore_taps = 0
+next_restore_tap = 0.0
+while time.monotonic() < restore_deadline:
+    if restore_taps < 3 and time.monotonic() >= next_restore_tap:
+        try:
+            tap_video_surface()
+            restore_taps += 1
+            next_restore_tap = time.monotonic() + 3.0
+        except Exception as error:
+            restore_errors.append("surface tap: " + repr(error))
+            next_restore_tap = time.monotonic() + 1.0
+    try:
+        restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
+        restored_ui = ui_text(restored_root)
+        if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+            break
+    except Exception as error:
+        restore_errors.append(repr(error))
+    time.sleep(restore_backoff)
+    restore_backoff = min(0.75, restore_backoff * 1.6)
+show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
+restore_log = wait_log(show_marker, timeout=1.0)
+if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+    try:
+        capture("72-video-tools-restore-failed.png")
+    except Exception as capture_error:
+        restore_errors.append("screenshot: " + repr(capture_error))
+    if restored_root is not None:
+        restored_xml = ET.tostring(restored_root, encoding="unicode")
+        (out / "72-video-tools-restore-failed.xml").write_text(restored_xml, encoding="utf-8")
+        (out / "72-video-tools-restore-failed-ui.txt").write_text(restored_ui, encoding="utf-8")
+    (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
+        "nonce=" + video_restore_nonce + "\nshow_marker_seen=" + str(show_marker in restore_log) +
+        "\nUIAutomator errors=" + repr(restore_errors) +
+        "\n\nWebConsole log tail:\n" + restore_log[-12000:],
+        encoding="utf-8"
+    )
+    try:
+        meminfo = adb("shell", "dumpsys", "meminfo", "vn.nongquangvinh.nqvbrowser", check=False, timeout=20)
+        (out / "72-video-tools-restore-failed-meminfo.txt").write_text(meminfo[-16000:], encoding="utf-8")
+        android_log = adb("shell", "logcat", "-d", "-t", "1200", check=False, timeout=20)
+        (out / "72-video-tools-restore-failed-logcat.txt").write_text(android_log[-30000:], encoding="utf-8")
+    except Exception as diagnostic_error:
+        (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
+            "Additional Android diagnostics failed: " + repr(diagnostic_error) +
+            "\n\nWebConsole log tail:\n" + restore_log[-12000:], encoding="utf-8"
+        )
+    raise AssertionError(
+        "Tapping the exact HTML5 player surface did not restore all four video actions within 10s; " +
+        f"show_marker_seen={show_marker in restore_log}; UI={restored_ui[-2200:]}; " +
+        f"UIAutomator errors={restore_errors!r}; logcat={restore_log[-2200:]}"
+    )
+if show_marker not in restore_log:
+    raise AssertionError("The four actions appeared but the restore interaction had no matching nonce marker: " + restore_log[-1800:])
+capture("72-video-tools-restored.png")
+(out / "72-video-tools-restore-marker.txt").write_text(restore_log[-5000:], encoding="utf-8")
+# The explicit auto-hide test uses the production 4.2-second delay. All
+# other fixture checks use a longer debug-only delay so accessibility dumps,
+# screenshots and slow emulator I/O cannot race the inactivity timer.
+video_autohide_nonce = "autohide-203"
+video_toolbar_autohide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_autohide=1&nqv_video_tools_probe=" + video_autohide_nonce
+adb("logcat", "-c")
+enter_url(video_toolbar_autohide_url)
+auto_init_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_autohide_nonce}|"
+auto_init_log = wait_log(auto_init_marker, timeout=10.0)
+if auto_init_marker not in auto_init_log:
+    raise AssertionError("Auto-hide fixture init nonce missing: " + auto_init_log[-1800:])
+tap_video_surface()
+auto_hide_deadline = time.monotonic() + 9.0
+auto_hide_marker = f"NQV_VIDEO_TOOLS_COLLAPSED|nonce={video_autohide_nonce}|reason=auto-timeout|connected=false|actions=cleared"
+auto_hide_log = ""
+while time.monotonic() < auto_hide_deadline:
+    auto_hide_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if auto_hide_marker in auto_hide_log:
+        break
+    time.sleep(0.35)
+capture("72-video-tools-auto-hidden.png")
+if auto_hide_marker not in auto_hide_log:
+    raise AssertionError("Production 4.2-second auto-hide did not emit its explicit detached/cleared transition before the deadline: " + auto_hide_log[-1800:])
+auto_hidden_root = ui_tree()
+auto_hidden_xml = ET.tostring(auto_hidden_root, encoding="unicode")
+auto_hidden_ui = ui_text(auto_hidden_root)
+(out / "72-video-tools-auto-hidden.xml").write_text(auto_hidden_xml, encoding="utf-8")
+(out / "72-video-tools-auto-hidden-ui.txt").write_text(auto_hidden_ui, encoding="utf-8")
+(out / "72-video-tools-auto-hide-state.txt").write_text(
+    "PASS: production 4.2-second auto-hide emitted connected=false/actions=cleared; "
+    "screenshot captured. Accessibility labels, if any, are retained only as stale-node diagnostics.\n",
+    encoding="utf-8"
+)
+# Return to the stable long-delay fixture for cinema and subsequent checks.
+enter_url(FIXTURE_URL)
+tap("YouTube helper player fixture")
+capture("72-video-tools-visible-after-tap.png")
+
 
 # Exercise Cinema on/off through the actual injected control and native console bridge.
 tap("Phim ảnh")
@@ -4511,6 +4857,7 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     capture("23-video-cinema-off-failed.png")
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+section_done("video-toolbar-four-actions-collapse-restore-autohide-cinema")
 
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
@@ -5514,9 +5861,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.2")
+scroll_until_visible("Phiên bản 2.0.3")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0.2", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -5767,6 +6114,109 @@ capture("67-translation-original-restored.png")
     encoding="utf-8"
 )
 
+# 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
+tap("Logo NQV Browser")
+time.sleep(1.5)
+tap("Tìm kiếm hoặc nhập địa chỉ web")
+adb("shell", "input", "text", "youtube")
+home_suggest_deadline = time.monotonic() + 15.0
+home_suggest_tree = None
+home_suggest_node = None
+home_suggest_retyped = False
+while time.monotonic() < home_suggest_deadline:
+    home_suggest_tree = ui_tree()
+    home_suggest_node = next((node for node in home_suggest_tree.iter("node")
+        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()), None)
+    if home_suggest_node is not None: break
+    if not home_suggest_retyped and time.monotonic() >= home_suggest_deadline - 10.0:
+        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+        adb("shell", "input", "text", "youtube")
+        home_suggest_retyped = True
+    time.sleep(0.35)
+capture("71-google-suggestions-home.png")
+home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
+if len(home_suggest_bounds) != 4:
+    capture("71-google-suggestions-home-click-failed.png")
+    raise AssertionError("Google home suggestions were not exposed as a tappable result: " + ui_text()[-2500:])
+adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
+    str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in home_suggest_selected.get("webViewUrl", "") or "youtube" not in home_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a Google home suggestion did not navigate to the selected query: " + repr(home_suggest_selected))
+home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
+    raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
+# Return to the home page before testing the native address field on a website.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+enter_url(FIXTURE_URL)
+tap("Thanh địa chỉ và tìm kiếm")
+adb("shell", "input", "text", "nqv%sbrowser")
+omnibox_suggest_deadline = time.monotonic() + 15.0
+omnibox_tree = None
+omnibox_suggest_node = None
+omnibox_retyped = False
+while time.monotonic() < omnibox_suggest_deadline:
+    omnibox_tree = ui_tree()
+    omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
+        if "⌕" in node.attrib.get("text", "") and "nqv browser" in node.attrib.get("text", "").casefold()), None)
+    if omnibox_suggest_node is not None: break
+    if not omnibox_retyped and time.monotonic() >= omnibox_suggest_deadline - 10.0:
+        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+        adb("shell", "input", "text", "nqv%sbrowser")
+        omnibox_retyped = True
+    time.sleep(0.35)
+capture("71-google-suggestions-omnibox.png")
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+if len(omnibox_suggest_bounds) != 4:
+    capture("71-google-suggestions-omnibox-click-failed.png")
+    raise AssertionError("Native omnibox Google suggestions were not exposed as tappable rows: " + ui_text()[-2500:])
+adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
+    str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "nqv" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
+omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    raise AssertionError("Native omnibox did not render Google suggestions: " + omnibox_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+
+# Verify readable URL display while retaining the exact encoded navigation target.
+encoded_url = "https://nqv-fixture.test/browser-fixture.html?query=nh%E1%BA%A1c+remix"
+enter_url(encoded_url)
+capture("70-url-display-decoding.png")
+decoded_address = ui_text()
+if "nhạc remix" not in decoded_address.casefold():
+    raise AssertionError("Address bar did not decode the URL query for display: " + decoded_address[-1800:])
+(out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\\nDisplayed UI: " + decoded_address, encoding="utf-8")
+
+# Check compact chrome and reserved home safe area from actual UI bounds.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+capture("70-compact-toolbar.png")
+capture("70-home-safe-area.png")
+compact_tree = ui_tree()
+(out / "70-toolbar-bounds.txt").write_text(ET.tostring(compact_tree, encoding="unicode"), encoding="utf-8")
+
+# Open the in-app background diagnostics and record what the app can observe.
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Chẩn đoán phát nền")
+tap("Chẩn đoán phát nền")
+diagnostics_text = ui_text()
+capture("73-background-diagnostics.png")
+for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
+    if required.casefold() not in diagnostics_text.casefold():
+        raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
+(out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
+tap("Đóng")
+
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
 scroll_until_visible("Giới thiệu", exact_only=True)
@@ -5776,14 +6226,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0.2" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0.2")
+if "Phiên bản 2.0.3" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.3")
 package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
-if "versionName=2.0.2" not in package_metadata or "versionCode=10" not in package_metadata:
+if "versionName=2.0.3" not in package_metadata or "versionCode=11" not in package_metadata:
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
-    raise AssertionError("APK package metadata does not match versionName=2.0.2 / versionCode=10")
+    raise AssertionError("APK package metadata does not match versionName=2.0.3 / versionCode=11")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.2, versionCode=10\\n" +
+    "Expected versionName=2.0.3, versionCode=11\\n" +
     "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
@@ -5793,8 +6243,20 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
+tap("Nguồn & giấy phép mã nguồn mở")
+license_text = ui_text()
+capture("74-open-source-licenses.png")
+for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser"):
+    if license_label.casefold() not in license_text.casefold():
+        raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
+(out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
+tap("Đóng")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0.2 emulator evidence index
+    """NQV Browser 2.0.3 emulator evidence index
+2.0.3-01 Compact chrome / safe area / URL display: 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
+2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
+2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
+2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -5807,7 +6269,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0.2)
+13 Version: 07-about-version.png (2.0.3)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
