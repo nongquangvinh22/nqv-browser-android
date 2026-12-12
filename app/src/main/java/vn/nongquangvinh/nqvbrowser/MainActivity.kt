@@ -2464,25 +2464,28 @@ open class MainActivity : android.app.Activity() {
                   window.__nqvActiveVideo=v;
                   var r=v.getBoundingClientRect();
                   if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){bar.style.display='none';return;}
-                  if(userHidden||autoHidden){detachTools();return;}
-                  attachTools();
-                  if(!hideTimer)scheduleAutoHide();
+                  // Always bind the video-surface reveal gesture, even while the
+                  // toolbar is hidden. Previously the early return below skipped
+                  // these listeners for userHidden/autoHidden states, making the
+                  // toolbar impossible to restore with a tap.
                   var tapTarget=v&&(v.parentElement||v);
                   if(tapTarget && !tapTarget.__nqvToolsTapBound){
                     tapTarget.__nqvToolsTapBound=true;
-                    tapTarget.addEventListener('click',showTools,{passive:true});
-                    tapTarget.addEventListener('touchstart',showTools,{passive:true});
-                   }
-                   // Native HTML5 media controls can retarget touch events into
-                   // the video element's UA shadow tree, bypassing its parent.
-                   // Listen directly on the media element and reveal on playback
-                   // start as a reliable fallback for the first user tap.
-                   if(v && !v.__nqvToolsMediaTapBound){
-                     v.__nqvToolsMediaTapBound=true;
-                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
-                       v.addEventListener(type,showTools,{capture:true,passive:true});
-                     });
-                   }
+                    ['pointerdown','pointerup','click','touchstart','touchend'].forEach(function(type){
+                      tapTarget.addEventListener(type,showTools,{capture:true,passive:true});
+                    });
+                  }
+                  // Native media controls may retarget events into the UA shadow
+                  // tree; bind directly to the video element as well.
+                  if(v && !v.__nqvToolsMediaTapBound){
+                    v.__nqvToolsMediaTapBound=true;
+                    ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
+                      v.addEventListener(type,showTools,{capture:true,passive:true});
+                    });
+                  }
+                  if(userHidden||autoHidden){detachTools();return;}
+                  attachTools();
+                  if(!hideTimer)scheduleAutoHide();
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
                   var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
