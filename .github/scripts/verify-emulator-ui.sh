@@ -3241,17 +3241,25 @@ require_text("Menu")
 
 
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
+# Snapshot the original tab identity and clear logcat immediately BEFORE the
+# tab switch that should capture its outgoing WebView. The unique probe nonce
+# is attached to the active fixture navigation and recorded with both IDs.
+thumbnail_probe_nonce = "tabs-thumb-203-" + str(time.monotonic_ns())
+thumbnail_outgoing_snapshot = request_app_navigation_snapshot(timeout=3.0)
+thumbnail_outgoing_tab_id = str(thumbnail_outgoing_snapshot.get("tabId") or "")
+if not thumbnail_outgoing_tab_id:
+    raise AssertionError("Could not identify the outgoing tab before thumbnail capture: " + repr(thumbnail_outgoing_snapshot))
+adb("logcat", "-c")
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 
 # Correlate the actual first video-toolbar READY event with a per-navigation
-# nonce, then wait for and dismiss the native guide. The nonce proves this is
-# the current fixture document, not a stale READY event from an older tab.
+# nonce. Keep the thumbnail log window intact: the outgoing-tab capture occurred
+# when the new tab was created, so do not clear logcat again here.
 first_guide_nonce = "first-run-guide-203"
 first_guide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + \
-    "nqv_video_tools_probe=" + first_guide_nonce
-adb("logcat", "-c")
+    "nqv_thumbnail_probe=" + thumbnail_probe_nonce + "&nqv_video_tools_probe=" + first_guide_nonce
 enter_url(first_guide_url)
 first_guide_ready = wait_log("NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce, timeout=20.0)
 if "NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce not in first_guide_ready:
@@ -3340,18 +3348,63 @@ real_preview_nodes = [
     for node in tab_grid.iter("node")
     if node.attrib.get("content-desc", "").startswith("Ảnh xem trước tab ")
 ]
-thumbnail_log = adb("shell", "logcat", "-d", "-s", "NQV-Tabs:I", check=False)
-(out / "02-tab-thumbnail-capture-log.txt").write_text(thumbnail_log, encoding="utf-8")
+active_thumbnail_snapshot = request_app_navigation_snapshot(timeout=3.0)
+thumbnail_active_tab_id = str(active_thumbnail_snapshot.get("tabId") or "")
+thumbnail_active_url = str(active_thumbnail_snapshot.get("webViewUrl") or "")
+if not thumbnail_active_tab_id or thumbnail_active_tab_id == thumbnail_outgoing_tab_id:
+    raise AssertionError(
+        "Thumbnail probe did not navigate to a distinct active tab: outgoing=" +
+        repr(thumbnail_outgoing_tab_id) + "; active=" + repr(active_thumbnail_snapshot)
+    )
+if thumbnail_probe_nonce not in thumbnail_active_url:
+    raise AssertionError(
+        "Active thumbnail tab URL did not retain its per-run probe nonce: " +
+        repr(active_thumbnail_snapshot)
+    )
+expected_thumbnail_ids = {
+    thumbnail_outgoing_tab_id[:8],
+    thumbnail_active_tab_id[:8],
+}
+if len(expected_thumbnail_ids) != 2:
+    raise AssertionError(
+        "The thumbnail probe needs two distinct tab IDs: " + repr(expected_thumbnail_ids)
+    )
+thumbnail_deadline = time.monotonic() + 12.0
+thumbnail_log = ""
+thumbnail_capture_ids = set()
+while time.monotonic() < thumbnail_deadline:
+    thumbnail_log = adb(
+        "shell", "logcat", "-d", "-v", "time", "-s", "NQV-Tabs:I", check=False
+    )
+    thumbnail_capture_ids = set(re.findall(
+        r"THUMBNAIL_CAPTURED tab=([0-9a-fA-F]{8}) size=192x108",
+        thumbnail_log
+    ))
+    if expected_thumbnail_ids.issubset(thumbnail_capture_ids):
+        break
+    time.sleep(0.25)
+thumbnail_evidence = (
+    "probe_nonce=" + thumbnail_probe_nonce + "\n" +
+    "outgoing_tab_id=" + thumbnail_outgoing_tab_id + "\n" +
+    "active_tab_id=" + thumbnail_active_tab_id + "\n" +
+    "expected_capture_ids=" + repr(sorted(expected_thumbnail_ids)) + "\n" +
+    "observed_capture_ids=" + repr(sorted(thumbnail_capture_ids)) + "\n" +
+    "deadline_seconds=12.0\n\n" + thumbnail_log
+)
+(out / "02-tab-thumbnail-capture-log.txt").write_text(thumbnail_evidence, encoding="utf-8")
 if len(real_preview_nodes) < 2:
     raise AssertionError(
         "Tab grid must display actual captured thumbnails for both loaded tabs; "
-        "found " + repr(real_preview_nodes) + "; log=" + thumbnail_log[-2500:]
+        "found " + repr(real_preview_nodes) + "; log=" + thumbnail_evidence[-4000:]
     )
-if thumbnail_log.count("THUMBNAIL_CAPTURED") < 2:
+if not expected_thumbnail_ids.issubset(thumbnail_capture_ids):
     raise AssertionError(
-        "Expected two real low-resolution thumbnail captures (outgoing + active tab); "
-        "log=" + thumbnail_log[-2500:]
+        "Expected real 192x108 thumbnail captures for both the outgoing and active tab "
+        "within 12 seconds. Expected IDs=" + repr(sorted(expected_thumbnail_ids)) +
+        "; observed IDs=" + repr(sorted(thumbnail_capture_ids)) +
+        "; evidence=" + thumbnail_evidence[-5000:]
     )
+
 # Search by the long fixture title and verify the grid filters down to one tab.
 tap("Tìm tab")
 adb("shell", "input", "text", "Acceptance")
