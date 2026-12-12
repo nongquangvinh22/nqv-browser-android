@@ -1046,9 +1046,17 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     (ui_text(closed_root)[-1800:] if closed_root is not None else repr(close_errors[-3:]))
                 )
 
-            preference_pattern = re.compile(
-                r'<boolean\\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"'
-            )
+            def preference_is_true(xml_text):
+                try:
+                    preference_root = ET.fromstring(xml_text)
+                except ET.ParseError:
+                    return False
+                return any(
+                    node.attrib.get("name") == "video_toolbar_guide_shown" and
+                    node.attrib.get("value", "").strip().casefold() == "true"
+                    for node in preference_root.findall("boolean")
+                )
+
             prefs_dump = ""
             preference_observations = []
             preference_deadline = time.monotonic() + 5.0
@@ -1058,16 +1066,16 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     "cat", "shared_prefs/nqv_browser.xml", check=False
                 )
                 preference_observations.append(
-                    f"{time.monotonic():.3f}s key_present={bool(preference_pattern.search(prefs_dump))} bytes={len(prefs_dump)}"
+                    f"{time.monotonic():.3f}s key_present={preference_is_true(prefs_dump)} bytes={len(prefs_dump)}"
                 )
-                if preference_pattern.search(prefs_dump):
+                if preference_is_true(prefs_dump):
                     break
                 time.sleep(0.25)
 
             guide_event_log = adb(
                 "logcat", "-d", "-s", "NQV-VideoTools:I", check=False
             )
-            if not preference_pattern.search(prefs_dump):
+            if not preference_is_true(prefs_dump):
                 (out / "23-video-tools-guide-preference-failed.txt").write_text(
                     "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\\n" +
                     "\\n".join(preference_observations) + "\\n\\n" +
