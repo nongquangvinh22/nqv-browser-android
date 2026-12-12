@@ -2323,6 +2323,10 @@ open class MainActivity : android.app.Activity() {
                 currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
         val freshVideoToolsAcceptanceReset =
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_fresh") == "1"
+        val videoToolsAcceptanceNonce =
+            if (videoToolsAcceptanceMode) currentUri.getQueryParameter("nqv_video_tools_probe")
+                .orEmpty().filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(48)
+            else ""
         val videoToolsAutoHideTestMode =
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") == "1"
         val videoToolsAutoHideDelayMs =
@@ -2355,6 +2359,8 @@ open class MainActivity : android.app.Activity() {
                 }
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
+                var videoToolsAcceptanceMode=${videoToolsAcceptanceMode};
+                var acceptanceNonce='${videoToolsAcceptanceNonce}';
                 var deferInitialAutoHide=${videoToolsAutoHideTestMode};
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
@@ -2414,12 +2420,15 @@ open class MainActivity : android.app.Activity() {
                     detachTools('auto-timeout');
                   },${videoToolsAutoHideDelayMs});
                 }
-                function showTools(){
+                function showTools(source){
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
                   try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
                   attachTools();
                   if(hideTimer)clearTimeout(hideTimer);
                   scheduleAutoHide();
+                  if(videoToolsAcceptanceMode){
+                    console.log('NQV_VIDEO_TOOLS_SHOW|nonce='+acceptanceNonce+'|source='+String(source||'interaction')+'|userHidden='+userHidden+'|connected='+!!(bar&&bar.parentNode));
+                  }
                 }
                 function hideTools(){
                   userHidden=true;autoHidden=false;
@@ -2473,9 +2482,9 @@ open class MainActivity : android.app.Activity() {
                     console.log(on?'NQV_VIDEO_CINEMA_ON':'NQV_VIDEO_CINEMA_OFF');
                   });
                   if(!userHidden)document.body.appendChild(bar);
-                  bar.addEventListener('pointerdown',showTools,{passive:true});
+                  bar.addEventListener('pointerdown',function(){showTools('toolbar-pointerdown');},{passive:true});
                 }
-                var readySent=false;
+                var readySent=false,initSent=false;
                 function findVideo(){
                   var all=Array.from(document.querySelectorAll('video'));
                   all.sort(function(a,b){
@@ -2501,16 +2510,42 @@ open class MainActivity : android.app.Activity() {
                   if(tapTarget && !tapTarget.__nqvToolsTapBound){
                     tapTarget.__nqvToolsTapBound=true;
                     ['pointerdown','pointerup','click','touchstart','touchend'].forEach(function(type){
-                      tapTarget.addEventListener(type,showTools,{capture:true,passive:true});
+                      tapTarget.addEventListener(type,function(){showTools('surface-'+type);},{capture:true,passive:true});
                     });
                   }
-                  // Native media controls may retarget events into the UA shadow
-                  // tree; bind directly to the video element as well.
+                  // Native media controls can consume/retarget pointer events.
+                  // Media state transitions are an additional reliable signal
+                  // that the user interacted with this exact video element.
                   if(v && !v.__nqvToolsMediaTapBound){
                     v.__nqvToolsMediaTapBound=true;
                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
-                      v.addEventListener(type,showTools,{capture:true,passive:true});
+                      v.addEventListener(type,function(){showTools('video-'+type);},{capture:true,passive:true});
                     });
+                    ['play','playing','pause'].forEach(function(type){
+                      v.addEventListener(type,function(){showTools('media-'+type);},true);
+                    });
+                  }
+                  // WebView media controls may retarget events through the
+                  // document rather than the media element. Inspect composedPath
+                  // and reveal only for interactions belonging to this player.
+                  if(!window.__nqvVideoToolsDocumentRevealBound){
+                    window.__nqvVideoToolsDocumentRevealBound=true;
+                    function revealFromDocumentEvent(e){
+                      var active=findVideo(),host=active&&active.parentElement;
+                      var path=typeof e.composedPath==='function'?e.composedPath():[];
+                      var target=e.target,hit=!!active&&(path.indexOf(active)>=0||path.indexOf(host)>=0||target===active||target===host);
+                      if(!hit&&host&&target&&target.closest){
+                        try{hit=target.closest('video')===active||host.contains(target);}catch(ignore){}
+                      }
+                      if(hit)showTools('document-'+e.type);
+                    }
+                    ['pointerdown','touchstart','click'].forEach(function(type){
+                      document.addEventListener(type,revealFromDocumentEvent,true);
+                    });
+                  }
+                  if(!initSent){
+                    initSent=true;
+                    if(videoToolsAcceptanceMode)console.log('NQV_VIDEO_TOOLS_INIT|nonce='+acceptanceNonce+'|persisted_hidden='+userHidden+'|video_found=true');
                   }
                   if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
                   attachTools();
