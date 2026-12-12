@@ -5774,26 +5774,23 @@ else:
         # and the same path was never marked CORE_FILTERED by NQV Browser. This
         # does not claim playback succeeded; the real helper and local player
         # fallback acceptance below must still complete.
-        youtube_embed_http_403_lines = [
-            line for line in youtube_embed_log.splitlines()
-            if "NQV-YouTube-WebView" in line
-            and "RESOURCE_HTTP_ERROR" in line
-            and "status=403" in line
-            and "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
-            and re.search(
-                r"url=https://www\\.youtube\\.com/youtubei/v1/(?:player|next)(?:\\?| )",
-                line
-            )
-        ]
+        youtube_embed_http_403_lines = []
         youtube_embed_provider_http_403_paths = []
-        for error_line in youtube_embed_http_403_lines:
+        for error_line in youtube_embed_log.splitlines():
+            if (
+                "NQV-YouTube-WebView" not in error_line or
+                "RESOURCE_HTTP_ERROR" not in error_line or
+                "status=403" not in error_line
+            ):
+                continue
             match = re.search(
-                r"url=https://www\\.youtube\\.com/(youtubei/v1/(?:player|next))(?:\\?| )",
+                r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?] | )",
                 error_line
             )
             if not match:
                 continue
             request_path = match.group(1)
+            youtube_embed_http_403_lines.append(error_line)
             was_core_allowed = any(
                 "NQV-YouTube-WebView" in line and
                 "CORE_ALLOW" in line and
@@ -6699,7 +6696,13 @@ section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeo
 # 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
 tap("Logo NQV Browser")
 time.sleep(1.5)
-tap("Tìm kiếm hoặc nhập địa chỉ web")
+# Match the stable semantic label exposed by the actual home-page input.
+# Its Vietnamese placeholder is independently verified by the start-page DOM probe.
+home_search_accessibility = ui_text()
+if "NQV Browser home search field" not in home_search_accessibility:
+    capture("71-google-suggestions-home-input-missing.png")
+    raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
+tap("NQV Browser home search field")
 adb("shell", "input", "text", "youtube")
 home_suggest_deadline = time.monotonic() + 15.0
 home_suggest_tree = None
