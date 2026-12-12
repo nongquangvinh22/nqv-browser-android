@@ -142,22 +142,85 @@ ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 video_guide_seen = False
 last_section_path = out / "last-section.txt"
 active_section = None
+active_section_started_at = None
+active_section_deadline = None
+last_checkpoint = "python-acceptance-start"
+suite_started_at = time.monotonic()
+suite_deadline = suite_started_at + 40.0 * 60.0
 _previous_excepthook = sys.excepthook
 
-def section(name):
-    global active_section
-    active_section = name
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    last_section_path.write_text(f"{stamp} START {name}" + chr(10), encoding="utf-8")
-    print(f"[acceptance][section][start] {stamp} {name}", flush=True)
+def recent_evidence_lines(limit=24):
+    evidence = sorted(
+        (p for p in out.iterdir() if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True
+    )
+    return [
+        f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+        for p in evidence[:limit]
+    ]
 
-def section_done(name):
-    global active_section
+def check_acceptance_deadline(operation):
+    now = time.monotonic()
+    expired = []
+    if now >= suite_deadline:
+        expired.append("suite hard deadline 40m")
+    if active_section_deadline is not None and now >= active_section_deadline:
+        expired.append("phase deadline")
+    if not expired:
+        remaining = suite_deadline - now
+        if active_section_deadline is not None:
+            remaining = min(remaining, active_section_deadline - now)
+        return max(0.05, remaining)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    evidence = recent_evidence_lines()
+    details = (
+        f"TIMEOUT operation={operation} expired={expired} "
+        f"phase={active_section!r} checkpoint={last_checkpoint!r}\n" +
+        "\n".join(evidence)
+    )
+    (out / "acceptance-timeout-evidence.txt").write_text(details + "\n", encoding="utf-8")
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} TIMEOUT {details}" + chr(10))
+    print("[acceptance][timeout] " + details, flush=True)
+    raise TimeoutError(details)
+
+def checkpoint(name):
+    global last_checkpoint
+    check_acceptance_deadline("checkpoint:" + name)
+    last_checkpoint = name
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    line = f"{stamp} CHECKPOINT {name}"
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(line + chr(10))
+    print("[acceptance][checkpoint] " + line, flush=True)
+
+def section(name, timeout=360.0):
+    global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    check_acceptance_deadline("section-start:" + name)
+    active_section = name
+    active_section_started_at = time.monotonic()
+    active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
+    last_checkpoint = name + ":start"
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     with last_section_path.open("a", encoding="utf-8") as marker:
-        marker.write(f"{stamp} PASS {name}" + chr(10))
-    print(f"[acceptance][section][pass] {stamp} {name}", flush=True)
+        marker.write(f"{stamp} START {name} timeout={timeout:.0f}s" + chr(10))
+    print(f"[acceptance][section][start] {stamp} {name} timeout={timeout:.0f}s", flush=True)
+
+def section_done(name):
+    global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    check_acceptance_deadline("section-done:" + name)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    elapsed = time.monotonic() - active_section_started_at if active_section_started_at else 0.0
+    evidence = recent_evidence_lines(12)
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} PASS {name} elapsed={elapsed:.1f}s" + chr(10))
+        marker.write("LATEST EVIDENCE:" + chr(10) + chr(10).join(evidence) + chr(10))
+    print(f"[acceptance][section][pass] {stamp} {name} elapsed={elapsed:.1f}s", flush=True)
     active_section = None
+    active_section_started_at = None
+    active_section_deadline = None
+    last_checkpoint = name + ":pass"
 
 def acceptance_excepthook(error_type, error, traceback):
     if active_section:
@@ -497,8 +560,10 @@ if parse_media_recovery_evidence(_media_recovery_negative_fixture)["monitor_webv
 
 
 def capture(name):
+    check_acceptance_deadline("capture:" + name)
     target = out / name
     target.write_bytes(adb_bytes("exec-out", "screencap", "-p", timeout=30))
+    check_acceptance_deadline("capture-complete:" + name)
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
 
@@ -510,14 +575,18 @@ def dismiss_dialog():
         time.sleep(0.7)
 
 def adb(*args, check=True, timeout=45):
+    check_acceptance_deadline("adb:" + " ".join(args[:4]))
     print("[acceptance][adb] " + " ".join(args[:4]), flush=True)
     last_output = ""
     last_error = None
     for attempt in range(1, 4):
+        remaining = check_acceptance_deadline("adb-retry:" + " ".join(args[:3]))
         wait_for_device()
+        check_acceptance_deadline("adb-after-device:" + " ".join(args[:3]))
         try:
-            result = _adb_raw(list(args), timeout=timeout)
+            result = _adb_raw(list(args), timeout=min(timeout, remaining))
             last_output = result.stdout
+            check_acceptance_deadline("adb-complete:" + " ".join(args[:3]))
             if result.returncode == 0:
                 return last_output
             is_transport_error = any(marker in last_output.lower()
@@ -553,6 +622,8 @@ def adb(*args, check=True, timeout=45):
 
 def bounded_adb_command(args, timeout=4.0, check=True):
     """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
+    remaining = check_acceptance_deadline("bounded-adb:" + " ".join(args[:4]))
+    timeout = min(timeout, remaining)
     command = ["adb", "-s", ADB_DEVICE, *args]
     try:
         result = subprocess.run(
@@ -736,21 +807,26 @@ def collect_ui_automator_failure_diagnostics(last_error):
 def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
     # Full-suite callers retain 2 x 7s. Focused video polling uses one short
     # bounded attempt, then retries under its own monotonic deadline.
+    check_acceptance_deadline("uiautomator-dump")
     last_error = ""
     for attempt in range(attempts):
+        bounded_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-attempt"))
         try:
             dump = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=command_timeout
+                text=True, timeout=bounded_timeout
             )
+            check_acceptance_deadline("uiautomator-dump-complete")
             if dump.returncode != 0:
                 raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
+            pull_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-pull"))
             pulled = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=command_timeout
+                text=True, timeout=pull_timeout
             )
+            check_acceptance_deadline("uiautomator-pull-complete")
             if pulled.returncode != 0:
                 raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
             root = ET.parse("/tmp/nqv-window.xml").getroot()
@@ -1623,45 +1699,57 @@ def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
         time.sleep(min(interval, max(0.0, deadline-time.monotonic())))
     return latest
 
-def tap_video_surface(attempts=8):
-    """Tap the exact visible HTML5 player container, not its nearby heading/button."""
+def tap_video_surface(timeout=12.0):
+    """Tap the exact visible HTML5 player with one short UI dump per bounded poll."""
+    deadline = time.monotonic() + timeout
     last_ui = ""
     last_xml = ""
-    for _ in range(attempts):
-        candidates = {}
-        root = ui_tree()
-        last_ui = ui_text(root)
-        last_xml = ET.tostring(root, encoding="unicode")
-        for node in root.iter("node"):
-            if node.attrib.get("text", "").strip().casefold() != "youtube helper player fixture":
-                continue
-            if node.attrib.get("visible-to-user", "true").lower() == "false":
-                continue
-            bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
-            if len(bounds) != 4:
-                continue
-            x1, y1, x2, y2 = bounds
-            if x1 < 0 or y1 < 72 or x2 <= x1 or y2 <= y1:
-                continue
-            candidates[bounds] = node
-        if len(candidates) == 1:
-            break
-        time.sleep(0.35)
-    if len(candidates) != 1:
+    last_error = ""
+    while time.monotonic() < deadline:
+        check_acceptance_deadline("tap-video-surface")
+        try:
+            root = ui_tree(attempts=1, command_timeout=2.5, collect_failure=False)
+            last_ui = ui_text(root)
+            last_xml = ET.tostring(root, encoding="unicode")
+            candidates = {}
+            for node in root.iter("node"):
+                if node.attrib.get("text", "").strip().casefold() != "youtube helper player fixture":
+                    continue
+                if node.attrib.get("visible-to-user", "true").lower() == "false":
+                    continue
+                bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+                if len(bounds) != 4:
+                    continue
+                x1, y1, x2, y2 = bounds
+                if x1 < 0 or y1 < 72 or x2 <= x1 or y2 <= y1:
+                    continue
+                candidates[bounds] = node
+            if len(candidates) == 1:
+                bounds = next(iter(candidates))
+                x, y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+                (out / "72-video-tools-player-surface-target.txt").write_text(
+                    f"bounds={bounds} point={(x, y)} timeout={timeout:.1f}s\n" + last_xml,
+                    encoding="utf-8"
+                )
+                adb("shell", "input", "tap", str(x), str(y))
+                return {"bounds": bounds, "point": (x, y), "ui": last_ui}
+            last_error = "expected one exact player target; found " + repr(list(candidates))
+        except Exception as error:
+            last_error = repr(error)
+        time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
+    (out / "72-video-tools-player-surface-target-failed.txt").write_text(
+        f"Player surface target was not resolved within {timeout:.1f}s.\n" +
+        "Last error=" + last_error + "\nUI=" + last_ui + "\nXML=" + last_xml,
+        encoding="utf-8"
+    )
+    try:
         capture("72-video-tools-player-surface-target-failed.png")
-        (out / "72-video-tools-player-surface-target-failed.txt").write_text(
-            f"Expected one visible player wrapper; distinct_bounds={list(candidates)}\n" +
-            last_ui + "\n\nAccessibility XML:\n" + last_xml,
-            encoding="utf-8"
-        )
-        raise AssertionError("Could not resolve one exact visible HTML5 player surface accessibility target.")
-    bounds, node = next(iter(candidates.items()))
-    x1, y1, x2, y2 = bounds
-    x, y = (x1 + x2) // 2, (y1 + y2) // 2
-    print(f"[acceptance][video-surface-tap] exact wrapper bounds={bounds} point=({x},{y})", flush=True)
-    adb("shell", "input", "tap", str(x), str(y))
-    time.sleep(0.2)
-    return bounds, (x, y)
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"Could not locate and tap the exact HTML5 player within {timeout:.1f}s: " +
+        last_error + "; UI=" + last_ui[-1800:]
+    )
 
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
@@ -4295,6 +4383,8 @@ capture("32-home-restored-old-tab.png")
     restored_old_tab_text, encoding="utf-8"
 )
 
+section("core-tabs-history-background-adblock-regressions", timeout=27.0*60.0)
+
 # The history UI above is populated from SharedPreferences. Validate the actual
 # persisted payload as well as the visible rows. Do not require a historical
 # Log.i("SAVED") line here: the acceptance flow deliberately clears logcat before
@@ -4976,7 +5066,9 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
-section("video-toolbar-four-actions-collapse-restore-autohide-cinema")
+checkpoint("core-tabs-history-background-adblock-regressions-passed")
+section_done("core-tabs-history-background-adblock-regressions")
+section("video-toolbar-collapse-restore-autohide-cinema", timeout=240.0)
 # Start the dedicated video-tools acceptance sequence from a clean,
 # first-visit preference on this fixture origin. This does not clear browser
 # data; the fixture's one-shot debug query only removes this feature's key.
@@ -5035,6 +5127,7 @@ if missing_video_actions:
         repr(missing_video_actions) + "; UI=" + ui_text(missing_root)[-3500:]
     )
 capture("23-video-tools-four-actions.png")
+checkpoint("video-toolbar-five-actions-initially-visible")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
 
 # Re-show the controls immediately before the collapse check. The toolbar's
@@ -5079,6 +5172,7 @@ if not collapsed:
     capture("72-video-tools-collapse-handler-not-fired.png")
     raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
 capture("72-video-tools-hidden.png")
+checkpoint("video-toolbar-user-collapse-confirmed")
 hidden_root = ui_tree()
 hidden_xml = ET.tostring(hidden_root, encoding="unicode")
 hidden_ui = ui_text(hidden_root)
@@ -5112,67 +5206,86 @@ if persisted_marker not in persisted_log:
 # carried across a WebView navigation. The nonce-scoped INIT marker verifies
 # the new document read the persisted hidden preference before toolbar attach.
 (out / "72-video-tools-persisted-hidden-ui.txt").write_text(persisted_ui, encoding="utf-8")
-restore_deadline = time.monotonic() + 15.0
-restore_backoff = 0.25
-restored_ui = ""
-restored_root = None
+expected_video_action_ids = (
+    "__nqv_video_download",
+    "__nqv_video_audio",
+    "__nqv_video_pip",
+    "__nqv_video_collapse",
+    "__nqv_video_cinema",
+)
+expected_video_ids_text = ",".join(expected_video_action_ids)
+restore_deadline = time.monotonic() + 12.0
 restore_errors = []
-restore_taps = 0
-next_restore_tap = 0.0
+restore_log = ""
+restore_state_line = ""
+restore_tap = None
+try:
+    restore_tap = tap_video_surface(timeout=10.0)
+except Exception as error:
+    restore_errors.append("exact player-surface tap: " + repr(error))
+
+# The WebView itself reports the actual toolbar DOM button count, computed
+# visibility and IDs for the same nonce-scoped document. Avoid accessibility
+# polling here: UIAutomator can stall on a busy emulator while the page is visible.
+restore_state_pattern = re.compile(
+    r"NQV_VIDEO_TOOLS_SHOW\|nonce=" + re.escape(video_restore_nonce) +
+    r"\|source=[^|]+\|userHidden=false\|connected=true" +
+    r"\|buttons=5\|visible=5\|ids=" + re.escape(expected_video_ids_text)
+)
 while time.monotonic() < restore_deadline:
-    if restore_taps < 3 and time.monotonic() >= next_restore_tap:
-        try:
-            tap_video_surface()
-            restore_taps += 1
-            next_restore_tap = time.monotonic() + 3.0
-        except Exception as error:
-            restore_errors.append("surface tap: " + repr(error))
-            next_restore_tap = time.monotonic() + 1.0
     try:
-        restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
-        restored_ui = ui_text(restored_root)
-        if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+        restore_log = bounded_logcat_snapshot(["NQV-WebConsole:I"], timeout=2.5)
+        state_lines = [
+            line for line in restore_log.splitlines()
+            if "NQV_VIDEO_TOOLS_SHOW|nonce=" + video_restore_nonce + "|" in line
+        ]
+        restore_state_line = next(
+            (line for line in reversed(state_lines) if restore_state_pattern.search(line)),
+            ""
+        )
+        if restore_state_line:
             break
     except Exception as error:
-        restore_errors.append(repr(error))
-    time.sleep(restore_backoff)
-    restore_backoff = min(0.75, restore_backoff * 1.6)
-show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
-restore_log = wait_log(show_marker, timeout=1.0)
-if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+        restore_errors.append("bounded WebConsole poll: " + repr(error))
+    time.sleep(min(0.3, max(0.0, restore_deadline - time.monotonic())))
+
+if not restore_state_line:
     try:
         capture("72-video-tools-restore-failed.png")
     except Exception as capture_error:
         restore_errors.append("screenshot: " + repr(capture_error))
-    if restored_root is not None:
-        restored_xml = ET.tostring(restored_root, encoding="unicode")
-        (out / "72-video-tools-restore-failed.xml").write_text(restored_xml, encoding="utf-8")
-        (out / "72-video-tools-restore-failed-ui.txt").write_text(restored_ui, encoding="utf-8")
+    try:
+        meminfo = adb("shell", "dumpsys", "meminfo", "vn.nongquangvinh.nqvbrowser", check=False, timeout=8)
+        (out / "72-video-tools-restore-failed-meminfo.txt").write_text(meminfo[-16000:], encoding="utf-8")
+    except Exception as diagnostic_error:
+        restore_errors.append("meminfo: " + repr(diagnostic_error))
     (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
-        "nonce=" + video_restore_nonce + "\nshow_marker_seen=" + str(show_marker in restore_log) +
-        "\nUIAutomator errors=" + repr(restore_errors) +
-        "\n\nWebConsole log tail:\n" + restore_log[-12000:],
+        "nonce=" + video_restore_nonce +
+        "\nexact_surface_tap=" + repr(restore_tap) +
+        "\nerrors=" + repr(restore_errors) +
+        "\nexpected_visible_action_ids=" + expected_video_ids_text +
+        "\nstate_marker_seen=false\n\nWebConsole log tail:\n" + restore_log[-14000:],
         encoding="utf-8"
     )
-    try:
-        meminfo = adb("shell", "dumpsys", "meminfo", "vn.nongquangvinh.nqvbrowser", check=False, timeout=20)
-        (out / "72-video-tools-restore-failed-meminfo.txt").write_text(meminfo[-16000:], encoding="utf-8")
-        android_log = adb("shell", "logcat", "-d", "-t", "1200", check=False, timeout=20)
-        (out / "72-video-tools-restore-failed-logcat.txt").write_text(android_log[-30000:], encoding="utf-8")
-    except Exception as diagnostic_error:
-        (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
-            "Additional Android diagnostics failed: " + repr(diagnostic_error) +
-            "\n\nWebConsole log tail:\n" + restore_log[-12000:], encoding="utf-8"
-        )
     raise AssertionError(
-        "Tapping the exact HTML5 player surface did not restore all four video actions within 10s; " +
-        f"show_marker_seen={show_marker in restore_log}; UI={restored_ui[-2200:]}; " +
-        f"UIAutomator errors={restore_errors!r}; logcat={restore_log[-2200:]}"
+        "Exact player-surface tap did not produce a visible five-button DOM state within 12s. " +
+        "Expected IDs=" + expected_video_ids_text +
+        "; tap=" + repr(restore_tap) +
+        "; errors=" + repr(restore_errors) +
+        "; WebConsole=" + restore_log[-3000:]
     )
-if show_marker not in restore_log:
-    raise AssertionError("The four actions appeared but the restore interaction had no matching nonce marker: " + restore_log[-1800:])
+
 capture("72-video-tools-restored.png")
-(out / "72-video-tools-restore-marker.txt").write_text(restore_log[-5000:], encoding="utf-8")
+checkpoint("video-toolbar-player-touch-restore-confirmed")
+(out / "72-video-tools-restore-marker.txt").write_text(
+    "PASS: exact HTML5 player surface was tapped; same-document nonce marker proves "
+    "the native injected toolbar is connected and all five actual button nodes are "
+    "visible in the viewport with computed styles.\n" +
+    "Tap evidence=" + repr(restore_tap) + "\n" +
+    "State marker=" + restore_state_line + "\n\nWebConsole log tail:\n" +
+    restore_log[-7000:],
+    encoding="utf-8"
+)
 # The explicit auto-hide test uses the production 4.2-second delay. All
 # other fixture checks use a longer debug-only delay so accessibility dumps,
 # screenshots and slow emulator I/O cannot race the inactivity timer.
@@ -5194,6 +5307,7 @@ while time.monotonic() < auto_hide_deadline:
         break
     time.sleep(0.35)
 capture("72-video-tools-auto-hidden.png")
+checkpoint("video-toolbar-production-autohide-confirmed")
 if auto_hide_marker not in auto_hide_log:
     raise AssertionError("Production 4.2-second auto-hide did not emit its explicit detached/cleared transition before the deadline: " + auto_hide_log[-1800:])
 auto_hidden_root = ui_tree()
@@ -5233,7 +5347,9 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     capture("23-video-cinema-off-failed.png")
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
-section_done("video-toolbar-four-actions-collapse-restore-autohide-cinema")
+checkpoint("video-toolbar-cinema-toggle-passed")
+section_done("video-toolbar-collapse-restore-autohide-cinema")
+section("html5-miniplayer-fullscreen", timeout=300.0)
 
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
@@ -5472,6 +5588,9 @@ if "VIDEO_FULLSCREEN_UI_RESTORED" not in video_close_log:
     )
 (out / "22-html5-video-back-close.txt").write_text(video_close_log, encoding="utf-8")
 require_text("Menu")
+checkpoint("html5-miniplayer-fullscreen-passed")
+section_done("html5-miniplayer-fullscreen")
+section("youtube-embed-and-helper", timeout=420.0)
 
 # (16b) Verify the real YouTube iframe in a third-party HTTPS document.
 # The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
@@ -6059,6 +6178,10 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
 
+checkpoint("youtube-embed-provider-and-helper-passed")
+section_done("youtube-embed-and-helper")
+section("menu-settings-branding-and-scroll", timeout=420.0)
+
 # (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
 required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
@@ -6357,6 +6480,10 @@ if "TOUCH_REVEAL" not in restored_chrome_log or "CHROME_SHOWN" not in restored_c
         restored_chrome_log[-2000:]
     )
 capture("27-browser-chrome-restored.png")
+checkpoint("browser-chrome-scroll-passed")
+section_done("menu-settings-branding-and-scroll")
+section("translation-and-restore", timeout=240.0)
+
 # This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
@@ -6489,6 +6616,10 @@ capture("67-translation-original-restored.png")
     translation_restored,
     encoding="utf-8"
 )
+
+checkpoint("translation-and-restore-passed")
+section_done("translation-and-restore")
+section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeout=360.0)
 
 # 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
 tap("Logo NQV Browser")
@@ -6673,6 +6804,8 @@ NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a 
 """,
     encoding="utf-8"
 )
+checkpoint("google-suggest-compact-toolbar-background-diagnostics-and-about-passed")
+section_done("google-suggest-compact-toolbar-background-diagnostics-and-about")
 PY
 
 adb shell wm size

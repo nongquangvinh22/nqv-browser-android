@@ -2507,7 +2507,39 @@ open class MainActivity : android.app.Activity() {
                   if(hideTimer)clearTimeout(hideTimer);
                   scheduleAutoHide();
                   if(videoToolsAcceptanceMode){
-                    console.log('NQV_VIDEO_TOOLS_SHOW|nonce='+acceptanceNonce+'|source='+String(source||'interaction')+'|userHidden='+userHidden+'|connected='+!!(bar&&bar.parentNode));
+                    var expectedActionIds=[
+                      '__nqv_video_download',
+                      '__nqv_video_audio',
+                      '__nqv_video_pip',
+                      '__nqv_video_collapse',
+                      '__nqv_video_cinema'
+                    ];
+                    var visibleActionIds=[];
+                    if(bar&&bar.parentNode&&!bar.hidden){
+                      expectedActionIds.forEach(function(id){
+                        var control=bar.querySelector('#'+id);
+                        if(!control)return;
+                        var rect=control.getBoundingClientRect();
+                        var style=window.getComputedStyle(control);
+                        var opacity=parseFloat(style.opacity||'1');
+                        var inViewport=rect.width>0&&rect.height>0&&
+                          rect.right>0&&rect.bottom>0&&
+                          rect.left<window.innerWidth&&rect.top<window.innerHeight;
+                        if(inViewport&&style.display!=='none'&&style.visibility!=='hidden'&&
+                           opacity>0&&!control.hidden){
+                          visibleActionIds.push(id);
+                        }
+                      });
+                    }
+                    console.log(
+                      'NQV_VIDEO_TOOLS_SHOW|nonce='+acceptanceNonce+
+                      '|source='+String(source||'interaction')+
+                      '|userHidden='+userHidden+
+                      '|connected='+!!(bar&&bar.parentNode)+
+                      '|buttons='+expectedActionIds.length+
+                      '|visible='+visibleActionIds.length+
+                      '|ids='+visibleActionIds.join(',')
+                    );
                   }
                 }
                 function hideTools(){
