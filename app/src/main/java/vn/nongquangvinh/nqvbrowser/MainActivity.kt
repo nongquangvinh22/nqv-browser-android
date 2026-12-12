@@ -1802,6 +1802,7 @@ open class MainActivity : android.app.Activity() {
                 if (query.length >= 2 && query.length <= 120) {
                     fetchGoogleSuggestions(query) { suggestions ->
                         if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                            android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}")
                             val json = JSONArray(suggestions).toString()
                             tab.webView.evaluateJavascript(
                                 "window.__nqvRenderSuggestions && window.__nqvRenderSuggestions($json)",
@@ -3179,6 +3180,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun hideOmniboxSuggestions() {
+        suggestionGeneration++
         suggestionRunnable?.let { uiHandler.removeCallbacks(it) }
         suggestionRunnable = null
         omniboxSuggestionsPopup?.dismiss()
