@@ -586,7 +586,7 @@ open class MainActivity : android.app.Activity() {
         }
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
             // Reserve a real toolbar row: the WebView/home logo must never render underneath it.
-            setMargins(dp(2), dp(52), dp(2), dp(2))
+            setMargins(dp(2), dp(56), dp(2), dp(2))
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -612,7 +612,7 @@ open class MainActivity : android.app.Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(3) })
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -677,8 +677,8 @@ open class MainActivity : android.app.Activity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(38), 1f))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(38), 1f).apply { marginEnd = dp(4) })
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
@@ -705,7 +705,7 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(3) })
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
         toolbarRoot.addView(FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
@@ -718,8 +718,8 @@ open class MainActivity : android.app.Activity() {
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
             setOnClickListener { showMoreMenu(toolbarRoot) }
-        }, LinearLayout.LayoutParams(dp(42), dp(42)))
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(46), Gravity.TOP).apply {
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP).apply {
             leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
     }
