@@ -1200,7 +1200,7 @@ open class MainActivity : android.app.Activity() {
                 if (activeTab === tab) {
                     setBrowserFullscreen(false)
                     startMediaMonitor(tab)
-                    addressInput.setText(if (isInternalStart(url)) "" else Uri.decode(url))
+                    addressInput.setText(if (isInternalStart(url)) "" else readableAddress(url))
                     addressInput.setSelection(addressInput.text.length)
                     updateHeader()
                 }
