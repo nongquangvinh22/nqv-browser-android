@@ -5311,6 +5311,15 @@ capture("72-video-tools-auto-hidden.png")
 checkpoint("video-toolbar-production-autohide-confirmed")
 if auto_hide_marker not in auto_hide_log:
     raise AssertionError("Production 4.2-second auto-hide did not emit its explicit detached/cleared transition before the deadline: " + auto_hide_log[-1800:])
+unexpected_media_reveals = [
+    line for line in auto_hide_log.splitlines()
+    if f"NQV_VIDEO_TOOLS_SHOW|nonce={video_autohide_nonce}|source=media-" in line
+]
+if unexpected_media_reveals:
+    raise AssertionError(
+        "Playback state changes must not be treated as user gestures or reset auto-hide: " +
+        repr(unexpected_media_reveals[-4:])
+    )
 auto_hidden_root = ui_tree()
 auto_hidden_xml = ET.tostring(auto_hidden_root, encoding="unicode")
 auto_hidden_ui = ui_text(auto_hidden_root)

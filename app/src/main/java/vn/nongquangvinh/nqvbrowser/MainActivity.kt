@@ -2743,16 +2743,14 @@ open class MainActivity : android.app.Activity() {
                       tapTarget.addEventListener(type,function(){showTools('surface-'+type,true);},{capture:true,passive:true});
                     });
                   }
-                  // Native media controls can consume/retarget pointer events.
-                  // Media state transitions are an additional reliable signal
-                  // that the user interacted with this exact video element.
-                  if(v && !v.__nqvToolsMediaTapBound){
-                    v.__nqvToolsMediaTapBound=true;
+                  // Native media controls can consume/retarget pointer events, so
+                  // observe real pointer/touch/click input on the video element.
+                  // Playback state changes are not user gestures and must never
+                  // restart the 4.2s inactivity timer or resurrect auto-hidden tools.
+                  if(v && !v.__nqvToolsVideoTapBound){
+                    v.__nqvToolsVideoTapBound=true;
                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
                       v.addEventListener(type,function(){showTools('video-'+type,true);},{capture:true,passive:true});
-                    });
-                    ['play','playing','pause'].forEach(function(type){
-                      v.addEventListener(type,function(){showTools('media-'+type,false);},true);
                     });
                   }
                   // WebView media controls may retarget events through the
