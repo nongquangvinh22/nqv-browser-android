@@ -3177,15 +3177,34 @@ settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
     for n in settings_tree.iter("node")
 )
-if "Phát nền" not in settings_text:
+BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+if BACKGROUND_SWITCH_LABEL not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
 def background_switch_checked():
     snapshot = ui_tree()
     matches = [
         node for node in snapshot.iter("node")
-        if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
+        if BACKGROUND_SWITCH_LABEL.casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
     ]
-    return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
+    if not matches:
+        capture("04-background-switch-control-missing.png")
+        raise AssertionError(
+            "The exact background playback switch is not present. " +
+            "The test may have navigated to a similarly named diagnostic action. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    checked_nodes = [
+        node for node in matches
+        if node.attrib.get("checked", "").lower() in ("true", "false")
+    ]
+    if not checked_nodes:
+        raise AssertionError(
+            "The exact background playback switch has no accessible checked state. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    return any(node.attrib.get("checked", "").lower() == "true" for node in checked_nodes)
 media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
 if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
     (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
@@ -3206,24 +3225,24 @@ capture("04-background-default-switch-on.png")
     "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
     encoding="utf-8"
 )
-tap("Phát nền")
+tap(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
     raise AssertionError("Explicit OFF was not reflected by the saved preference")
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
     raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
-tap("Phát nền")
+tap(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Background playback could not be explicitly re-enabled")
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
 (out / "04-background-default-preference.txt").write_text(
