@@ -4558,13 +4558,13 @@ if len(collapse_nodes) != 1:
         "Expected exactly one live accessibility leaf for the Thu gọn button; " +
         f"found={len(collapse_nodes)} UI={ui_text(collapse_root)[-1600:]} XML={collapse_xml[-2500:]}"
     )
-collapse_bounds = [int(v) for v in re.findall(r"-?\\d+", collapse_nodes[0].attrib.get("bounds", ""))]
+collapse_bounds = [int(v) for v in re.findall(r"-?\d+", collapse_nodes[0].attrib.get("bounds", ""))]
 if len(collapse_bounds) != 4 or collapse_nodes[0].attrib.get("visible-to-user", "true").lower() == "false":
     raise AssertionError("Thu gọn target is not a visible, bounded button: " + ET.tostring(collapse_nodes[0], encoding="unicode"))
 (out / "72-video-tools-collapse-target.txt").write_text(
     "Exact live button leaf tapped via tap(): bounds=" + repr(collapse_bounds) +
-    "\\nnode=" + ET.tostring(collapse_nodes[0], encoding="unicode") +
-    "\\npre-tap hierarchy=" + collapse_xml,
+    "\nnode=" + ET.tostring(collapse_nodes[0], encoding="unicode") +
+    "\npre-tap hierarchy=" + collapse_xml,
     encoding="utf-8"
 )
 tap("Thu gọn")
@@ -4585,11 +4585,11 @@ if any(label.casefold() in hidden_ui.casefold() for label in required_video_acti
     (out / "72-video-tools-hidden-ui.txt").write_text(hidden_ui, encoding="utf-8")
     raise AssertionError(
         "Video toolbar actions remained in the fresh accessibility hierarchy after the handler ran: " +
-        hidden_ui[-1800:] + "\\nXML=" + hidden_xml[-2500:]
+        hidden_ui[-1800:] + "\nXML=" + hidden_xml[-2500:]
     )
 (out / "72-video-tools-state.txt").write_text(
     "PASS: exact visible Thu gọn button was tapped; app logged connected=false/actions=cleared; " +
-    "fresh accessibility hierarchy contains none of the toolbar labels.\\n",
+    "fresh accessibility hierarchy contains none of the toolbar labels.\n",
     encoding="utf-8"
 )
 enter_url(FIXTURE_URL)
