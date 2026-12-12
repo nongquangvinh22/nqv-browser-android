@@ -32,6 +32,8 @@ class MediaPlaybackService : Service() {
         const val ACTION_PAUSE = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
         const val ACTION_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_STOP"
         const val ACTION_WEB_PLAYING = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_PLAYING"
+        const val ACTION_ARM = "vn.nongquangvinh.nqvbrowser.action.MEDIA_ARM"
+        private const val ACTION_TEST_SELF_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_TEST_SELF_STOP"
 
         private const val CHANNEL_ID = "nqv_media_playback"
         private const val NOTIFICATION_ID = 4107
@@ -43,6 +45,9 @@ class MediaPlaybackService : Service() {
         @Volatile private var retainedWebView: WebView? = null
         @Volatile var isPausedByUser: Boolean = false
             private set
+        @Volatile private var foregroundActive: Boolean = false
+
+        fun isForegroundActive(): Boolean = foregroundActive
 
         fun setActiveWebView(webView: WebView?) {
             retainedWebView = webView
@@ -72,10 +77,50 @@ class MediaPlaybackService : Service() {
             }
         }
 
-        fun resumeFromPage(context: Context) {
-            runCatching {
-                context.startService(Intent(context, MediaPlaybackService::class.java).setAction(ACTION_WEB_PLAYING))
-            }.onFailure { Log.e("NQV-MediaPlayback", "Unable to request media resume from page", it) }
+        fun arm(context: Context): Boolean = sendStartIntent(context, ACTION_ARM, "Sẵn sàng phát nền", "")
+
+        fun resumeFromPage(context: Context, title: String = "", pageUrl: String = ""): Boolean =
+            sendStartIntent(context, ACTION_WEB_PLAYING, title, pageUrl)
+
+        private fun sendStartIntent(context: Context, action: String, title: String, pageUrl: String): Boolean {
+            val intent = Intent(context, MediaPlaybackService::class.java).apply {
+                this.action = action
+                putExtra("title", title.take(90))
+                putExtra("url", pageUrl.take(180))
+            }
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    // Enter through the FGS API even if the in-process flag was true:
+                    // Android may have reclaimed the service between playback probes.
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                Log.i("NQV-MediaPlayback", "SERVICE_COMMAND_ACCEPTED action=$action foreground=$foregroundActive")
+                true
+            } catch (error: Exception) {
+                Log.e("NQV-MediaPlayback", "Unable to start/update media foreground service action=$action", error)
+                false
+            }
+        }
+
+        /**
+         * Debug-only lifecycle probe: the Activity asks this service to stop itself.
+         * It removes only the FGS component and deliberately leaves HTML media playing,
+         * allowing the Activity monitor to prove that it can rebuild the service.
+         */
+        fun requestRecoveryTestStop(context: Context): Boolean {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
+            return try {
+                context.startService(
+                    Intent(context, MediaPlaybackService::class.java).setAction(ACTION_TEST_SELF_STOP)
+                )
+                Log.i("NQV-MediaPlayback", "RECOVERY_TEST_STOP_REQUEST_ACCEPTED")
+                true
+            } catch (error: Exception) {
+                Log.e("NQV-MediaPlayback", "RECOVERY_TEST_STOP_REQUEST_REJECTED", error)
+                false
+            }
         }
 
         fun stop(context: Context) {
@@ -126,20 +171,69 @@ class MediaPlaybackService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_TEST_SELF_STOP -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                    Log.w("NQV-MediaPlayback", "RECOVERY_TEST_STOP_IGNORED_IN_RELEASE")
+                    return START_NOT_STICKY
+                }
+                Log.w(
+                    "NQV-MediaPlayback",
+                    "RECOVERY_TEST_SERVICE_SELF_STOP startId=" + startId +
+                        " foregroundActiveBeforeStop=" + foregroundActive +
+                        " localForegroundBeforeStop=" + isForeground +
+                        " playing=" + isPlaying +
+                        " retained=" + (retainedWebView != null)
+                )
+                // This Debug-only path simulates Android stopping the Service component,
+                // not the app process. Keep Activity/WebView and HTMLMediaElement alive so
+                // the Activity monitor can observe and rebuild the missing FGS.
+                releaseWakeLock()
+                mediaSession?.isActive = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                isForeground = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
             ACTION_PAUSE -> {
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
                 isPausedByUser = true
                 releaseWakeLock()
-
                 publishPlaybackState()
                 updateNotification()
             }
-            ACTION_PLAY, ACTION_WEB_PLAYING -> {
-                // WebView/Chromium requests and owns focus when HTMLMediaElement.play() runs.
+            ACTION_ARM -> {
+                mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: "Sẵn sàng phát nền"
+                pageUrl = intent?.getStringExtra("url").orEmpty()
+                isPlaying = false
+                isPausedByUser = false
+                mediaSession?.isActive = true
+                updateMediaMetadata()
+                startAsForeground(buildNotification())
+                publishPlaybackState()
+                updateNotification()
+                Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_ARMED notificationVisible=true")
+            }
+            ACTION_WEB_PLAYING -> {
+                mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
+                pageUrl = intent?.getStringExtra("url")?.takeIf { it.isNotBlank() } ?: pageUrl
+                // WebView/Chromium has already started this HTMLMediaElement and owns
+                // its AudioFocusDelegate. Never call play() again or request a second focus.
+                isPlaying = true
+                isPausedByUser = false
+                mediaSession?.isActive = true
+                updateMediaMetadata()
+                if (!isForeground) startAsForeground(buildNotification())
+                acquireWakeLock()
+                publishPlaybackState()
+                updateNotification()
+                Log.i("NQV-MediaPlayback", "WEB_MEDIA_PROMOTED_TO_FOREGROUND url=$pageUrl")
+            }
+            ACTION_PLAY -> {
                 playWebMedia()
                 isPlaying = true
                 isPausedByUser = false
+                mediaSession?.isActive = true
                 acquireWakeLock()
                 publishPlaybackState()
                 updateNotification()
@@ -147,9 +241,8 @@ class MediaPlaybackService : Service() {
             ACTION_START, null -> {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url").orEmpty()
-                // Promote to mediaPlayback foreground immediately. Chromium's WebView
-                // AudioFocusDelegate owns HTML media focus; a second service request
-                // would steal focus from the renderer and pause the actual page audio.
+                // The owner calls start() synchronously from the WebView "playing" event
+                // while Activity is visible. Chromium owns audio focus for HTML media.
                 isPlaying = true
                 isPausedByUser = false
                 mediaSession?.isActive = true
@@ -230,7 +323,8 @@ class MediaPlaybackService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         isForeground = true
-        Log.i("NQV-MediaPlayback", "Foreground notification published id=$NOTIFICATION_ID")
+        foregroundActive = true
+        Log.i("NQV-MediaPlayback", "FOREGROUND_ACTIVE type=mediaPlayback notification=$NOTIFICATION_ID")
     }
 
     private fun buildNotification(): Notification {
@@ -276,11 +370,15 @@ class MediaPlaybackService : Service() {
         builder
             .setSmallIcon(R.drawable.ic_nqv_notification)
             .setContentTitle(mediaTitle.ifBlank { "NQV Browser" })
-            .setContentText(if (isPlaying) "Đang phát nền · NQV Browser" else "Đã tạm dừng · NQV Browser")
+            .setContentText(when {
+                isPlaying -> "Đang phát nền · NQV Browser"
+                isPausedByUser -> "Đã tạm dừng · NQV Browser"
+                else -> "Sẵn sàng phát nền · NQV Browser"
+            })
             .setSubText(Uri.parse(pageUrl).host.orEmpty())
             .setCategory(Notification.CATEGORY_TRANSPORT)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .setOngoing(isPlaying)
+            .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
             .addAction(playPauseAction)
@@ -369,7 +467,7 @@ class MediaPlaybackService : Service() {
 
     private fun acquireWakeLock() {
         runCatching {
-            wakeLock?.let { if (!it.isHeld) it.acquire() }
+            wakeLock?.let { if (!it.isHeld) it.acquire(12L * 60L * 60L * 1000L) }
         }
     }
 
@@ -380,6 +478,12 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        // Capture the actual service state before cleanup. ACTION_TEST_SELF_STOP has
+        // already called stopForeground(), so the old isForeground flag alone cannot
+        // tell whether this instance really owned a foreground notification.
+        val foregroundWasActive = foregroundActive
+        val localForegroundWasActive = isForeground
+        val hadRetainedWebView = retainedWebView != null
         releaseWakeLock()
 
         mediaSession?.run {
@@ -388,8 +492,19 @@ class MediaPlaybackService : Service() {
         }
         mediaSession = null
         isForeground = false
+        foregroundActive = false
         isPausedByUser = false
         setActiveWebView(null)
+        val foregroundReset = !isForeground && !foregroundActive
+        val retainedCleared = retainedWebView == null
+        Log.i(
+            "NQV-MediaPlayback",
+            "SERVICE_DESTROYED foregroundActiveBeforeReset=" + foregroundWasActive +
+                " localForegroundBeforeReset=" + localForegroundWasActive +
+                " foregroundReset=" + foregroundReset +
+                " retainedBeforeReset=" + hadRetainedWebView +
+                " retainedCleared=" + retainedCleared
+        )
         super.onDestroy()
     }
 

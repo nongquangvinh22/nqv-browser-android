@@ -1,4 +1,4 @@
-name: NQV Browser 2.0.1 Emulator UI Verification
+name: NQV Browser 2.0.2 Emulator UI Verification
 
 on:
   push:
@@ -22,6 +22,16 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Validate translation WebView JavaScript
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test translation extraction script
+        run: |
+          node --check app/src/main/assets/nqv-translation-extract.js
+          node .github/scripts/test-translation-extractor.cjs
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -72,7 +82,12 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        timeout-minutes: 25
+        # The complete 34-section acceptance suite includes on-device translation,
+        # background-service recovery, and screenshot evidence. The 25-minute cap
+        # previously truncated the suite before its final sections. Individual
+        # waits are now monotonic-deadline bounded; this is the full-suite budget,
+        # not a substitute for fixing a stalled assertion.
+        timeout-minutes: 40
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -104,16 +119,16 @@ jobs:
         run: |
           mkdir -p release
           if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.1-debug.apk
+            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.2-debug.apk
           fi
 
       - name: Upload APK and emulator screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NQV-Browser-2.0.1-APK-and-Emulator-Screenshots
+          name: NQV-Browser-2.0.2-APK-and-Emulator-Screenshots
           path: |
-            release/NQV-Browser-2.0.1-debug.apk
+            release/NQV-Browser-2.0.2-debug.apk
             screenshots/
           if-no-files-found: warn
           retention-days: 14

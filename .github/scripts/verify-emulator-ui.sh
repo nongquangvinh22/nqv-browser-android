@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p screenshots
-FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture"
+FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture&input_probe=a/b:c=d"
 COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
 DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
 
@@ -111,6 +111,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 python3 - <<'PY'
 import hashlib
 import json
+import base64
 import csv
 import os
 import re
@@ -118,11 +119,54 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 out = Path("screenshots")
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
+video_guide_seen = False
+
+def parse_wm_size(output):
+    """Return the effective Android display size, preferring Override over Physical."""
+    pattern = re.compile(
+        r"(?im)^\s*(?:(Physical|Override)\s+)?size:\s*(\d+)\s*x\s*(\d+)\s*$"
+    )
+    matches = list(pattern.finditer(output))
+    if not matches:
+        return None
+    selected = next(
+        (match for match in matches if (match.group(1) or "").casefold() == "override"),
+        None
+    )
+    if selected is None:
+        selected = next(
+            (match for match in matches if (match.group(1) or "").casefold() == "physical"),
+            None
+        )
+    if selected is None:
+        selected = matches[-1]
+    return int(selected.group(2)), int(selected.group(3))
+
+
+# Keep this parser covered against real wm size output variants before touching UI.
+_wm_size_cases = (
+    ("Physical size: 1080x1920\nOverride size: 1080x2400", (1080, 2400)),
+    ("Physical size: 720x1600", (720, 1600)),
+    ("size: 800x1280", (800, 1280)),
+)
+for _wm_output, _wm_expected in _wm_size_cases:
+    _wm_actual = parse_wm_size(_wm_output)
+    if _wm_actual != _wm_expected:
+        raise AssertionError(
+            f"wm size parser regression: input={_wm_output!r} expected={_wm_expected} actual={_wm_actual}"
+        )
+(out / "wm-size-parser-tests.txt").write_text(
+    "PASS: Override is preferred when Physical and Override are both reported; "
+    "Physical-only and legacy unlabeled size output are also supported.\n",
+    encoding="utf-8"
+)
+
 ADB_TRANSIENT_ERRORS = (
     "device offline", "device not found", "error: closed",
     "connection refused", "no devices/emulators found", "failed to read response",
@@ -281,6 +325,49 @@ def ui_text(root=None):
         for node in root.iter("node")
     )
 
+def native_adblock_counter(root=None):
+    """Read the native shield count from its real clickable toolbar TextView."""
+    root = root if root is not None else ui_tree()
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        raise RuntimeError("Cannot read display bounds for native ad-block shield: " + wm_output)
+    _, screen_height = screen_size
+    candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.widget.TextView":
+            continue
+        description = node.attrib.get("content-desc", "").strip()
+        match = re.search(r"^Đã chặn\s+(\d+)\s+quảng cáo(?:\.|$)", description)
+        if not match:
+            continue
+        if node.attrib.get("clickable", "").lower() != "true":
+            continue
+        if node.attrib.get("visible-to-user", "").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        # This must be the native shield inside the top browser chrome, not a
+        # matching phrase in the WebView's page text or acceptance fixture.
+        if left < 0 or right <= left or bottom <= top or bottom > int(screen_height * 0.20):
+            continue
+        count = int(match.group(1))
+        native_text = node.attrib.get("text", "").strip()
+        if native_text and native_text != str(count):
+            continue
+        candidates.append((top, left, count, bounds, description, native_text))
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda row: (row[0], row[1]))
+    _, _, count, bounds, description, native_text = candidates[0]
+    return count, {
+        "bounds": bounds,
+        "description": description,
+        "text": native_text,
+    }
+
 def require_text(needle, attempts=8):
     for _ in range(attempts):
         visible = ui_text()
@@ -288,6 +375,74 @@ def require_text(needle, attempts=8):
             return visible
         time.sleep(0.8)
     raise AssertionError("Expected UI text not found: " + needle)
+
+def parse_media_recovery_evidence(log_text):
+    """Require a causally ordered Activity/WebView -> FGS -> MediaSession recovery chain."""
+    lines = log_text.splitlines()
+
+    def find_after(start, predicate):
+        return next((index for index in range(max(0, start), len(lines)) if predicate(lines[index])), -1)
+
+    destroyed_index = max(
+        (index for index, line in enumerate(lines)
+         if "SERVICE_DESTROYED foregroundActiveBeforeReset=true" in line
+         and "foregroundReset=true" in line and "retainedCleared=true" in line),
+        default=-1
+    )
+    probe_index = find_after(
+        destroyed_index + 1,
+        lambda line: "probe tabUrl=" in line and "jsResult=true" in line
+    ) if destroyed_index >= 0 else -1
+    monitor_index = find_after(
+        probe_index + 1,
+        lambda line: "FGS_RECOVERY_REQUIRED" in line
+    ) if probe_index >= 0 else -1
+    service_created_index = find_after(
+        monitor_index + 1,
+        lambda line: "MediaPlaybackService onCreate" in line
+    ) if monitor_index >= 0 else -1
+    foreground_index = find_after(
+        service_created_index + 1,
+        lambda line: "FOREGROUND_ACTIVE" in line
+    ) if service_created_index >= 0 else -1
+    session_index = find_after(
+        foreground_index + 1,
+        lambda line: "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true" in line
+    ) if foreground_index >= 0 else -1
+    owner_index = find_after(
+        session_index + 1,
+        lambda line: "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true" in line
+    ) if session_index >= 0 else -1
+
+    return {
+        "monitor_detected_loss": monitor_index >= 0,
+        "monitor_webview_playing": probe_index >= 0 and monitor_index > probe_index,
+        "service_recreated": service_created_index > monitor_index >= 0,
+        "foreground_active": foreground_index > service_created_index >= 0,
+        "monitor_session_playing": session_index > foreground_index >= 0,
+        "monitor_owner_verified": owner_index > session_index >= 0,
+    }
+
+
+# Guard this parser with positive and negative examples so both event order
+# and the actual WebView jsResult=true condition remain mandatory.
+_media_recovery_fixture = "\n".join([
+    "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true",
+    "probe tabUrl=https://fixture.test title=fixture jsResult=true enabled=true",
+    "FGS_RECOVERY_REQUIRED ownerChanged=false localActive=true",
+    "MediaPlaybackService onCreate",
+    "FOREGROUND_ACTIVE type=mediaPlayback notification=4107",
+    "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true",
+    "MEDIA_OWNER_VERIFIED serviceCommandAccepted=true foreground=true ownerChanged=false",
+])
+_media_recovery_fixture_result = parse_media_recovery_evidence(_media_recovery_fixture)
+if not all(_media_recovery_fixture_result.values()):
+    raise AssertionError("Media recovery evidence parser positive fixture failed: " +
+                         repr(_media_recovery_fixture_result))
+_media_recovery_negative_fixture = _media_recovery_fixture.replace("jsResult=true", "jsResult=false")
+if parse_media_recovery_evidence(_media_recovery_negative_fixture)["monitor_webview_playing"]:
+    raise AssertionError("Media recovery parser accepted a false WebView playback probe")
+
 
 def capture(name):
     target = out / name
@@ -344,24 +499,222 @@ def adb(*args, check=True, timeout=45):
         )
     return last_output
 
-def ui_tree():
-    # Emulator API 37 occasionally drops one uiautomator shell invocation while
-    # the WebView renderer is busy. Retry the accessibility snapshot itself;
-    # do not turn a missing UI tree into a pass or skip any UI assertion.
-    last_error = ""
-    for attempt in range(3):
-        dumped = adb("shell", "uiautomator", "dump", "/sdcard/nqv-window.xml", check=False)
+def bounded_adb_command(args, timeout=4.0, check=True):
+    """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
+    command = ["adb", "-s", ADB_DEVICE, *args]
+    try:
+        result = subprocess.run(
+            command, check=False, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"ADB command exceeded {timeout:.1f}s: {' '.join(args)}"
+        ) from error
+    if check and result.returncode != 0:
+        raise RuntimeError(
+            f"ADB command failed rc={result.returncode}: {' '.join(args)}; " +
+            result.stdout[-1800:]
+        )
+    return result.stdout
+
+def bounded_logcat_snapshot(tags, timeout=3.0):
+    """Read selected logcat tags without the generic ADB retry policy."""
+    return bounded_adb_command(
+        ["logcat", "-d", "-v", "time", "-s", *tags],
+        timeout=timeout
+    )
+
+def youtube_player_log_snapshot(timeout=3.0):
+    """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
+    return bounded_logcat_snapshot([
+        "NQV-WebConsole:I",
+        "NQV-MiniPlayer:I",
+        "NQV-AcceptanceFixture:I",
+        "NQV-YouTube-WebView:D",
+        "NQV-YOUTUBE-AD-TEST:I",
+        "NQV-Navigation:I",
+        "chromium:E",
+    ], timeout=timeout)
+
+def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
+    """Wait for a real log marker using a monotonic deadline and bounded logcat reads."""
+    deadline = time.monotonic() + timeout_seconds
+    last_log = ""
+    while time.monotonic() < deadline:
+        last_log = youtube_player_log_snapshot(timeout=3.0)
+        if any(marker in last_log for marker in markers):
+            return last_log, True
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+    return last_log, any(marker in last_log for marker in markers)
+
+def youtube_ui_snapshot(timeout=5.0):
+    """Obtain an accessibility snapshot without the generic multi-retry ADB wrapper."""
+    dump = subprocess.run(
+        ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-youtube-window.xml"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=timeout
+    )
+    if dump.returncode != 0:
+        raise RuntimeError("YouTube UIAutomator dump failed: " + dump.stdout[-1000:])
+    pulled = subprocess.run(
+        ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-youtube-window.xml", "/tmp/nqv-youtube-window.xml"],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=timeout
+    )
+    if pulled.returncode != 0:
+        raise RuntimeError("YouTube UIAutomator pull failed: " + pulled.stdout[-1000:])
+    root = ET.parse("/tmp/nqv-youtube-window.xml").getroot()
+    return ui_text(root), ET.tostring(root, encoding="unicode")
+
+def write_youtube_failure_artifacts(prefix, message, log_text):
+    """Write bounded log/UI/screenshot diagnostics; failure capture cannot hang CI."""
+    details = [message, "===== bounded player/app logs =====", log_text]
+    try:
+        visible, xml = youtube_ui_snapshot(timeout=5.0)
+        (out / (prefix + "-ui.txt")).write_text(visible, encoding="utf-8")
+        (out / (prefix + "-ui.xml")).write_text(xml, encoding="utf-8")
+        details.extend(["===== visible UI =====", visible, "===== accessibility XML =====", xml])
+    except Exception as error:
+        details.append("===== bounded UI snapshot unavailable =====\n" + repr(error))
+    try:
+        shot = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=7.0
+        )
+        if shot.returncode == 0 and len(shot.stdout) > 10000:
+            (out / (prefix + ".png")).write_bytes(shot.stdout)
+        else:
+            details.append(
+                "===== bounded screenshot unavailable =====\n" +
+                shot.stderr.decode("utf-8", errors="replace")[-1000:]
+            )
+    except Exception as error:
+        details.append("===== bounded screenshot unavailable =====\n" + repr(error))
+    (out / (prefix + "-diagnostics.txt")).write_text(
+        "\n\n".join(details), encoding="utf-8"
+    )
+
+def collect_ui_automator_failure_diagnostics(last_error):
+    """Capture bounded system evidence without converting a failed UI assertion into a pass."""
+    entries = ["UIAutomator last error: " + str(last_error)]
+    logcat_text = ""
+    pid_text = ""
+    commands = (
+        ("app-pid", ["shell", "pidof", "vn.nongquangvinh.nqvbrowser"], 4.0),
+        ("activity-last-anr", ["shell", "dumpsys", "activity", "lastanr"], 7.0),
+        ("activity-top", ["shell", "dumpsys", "activity", "top"], 7.0),
+        ("window-focus", ["shell", "dumpsys", "window", "windows"], 7.0),
+        ("input-dispatcher", ["shell", "dumpsys", "input"], 7.0),
+        ("cpuinfo", ["shell", "dumpsys", "cpuinfo"], 6.0),
+        ("logcat-main-system-crash", [
+            "logcat", "-d", "-b", "main", "-b", "system", "-b", "crash",
+            "-v", "threadtime", "-t", "1600"
+        ], 8.0),
+    )
+    for name, args, timeout in commands:
         try:
-            adb("pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml")
+            result = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, *args],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=timeout
+            )
+            payload = result.stdout[-60000:]
+            entries.append(f"===== {name} rc={result.returncode} =====\n{payload}")
+            if name == "app-pid":
+                pid_text = payload.strip()
+            if name == "logcat-main-system-crash":
+                logcat_text = payload
+        except Exception as error:
+            entries.append(f"===== {name} unavailable =====\n{repr(error)}")
+
+    if pid_text:
+        pid = pid_text.split()[0]
+        if pid.isdigit():
+            try:
+                result = subprocess.run(
+                    ["adb", "-s", ADB_DEVICE, "shell", "dumpsys", "meminfo", pid],
+                    check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=7.0
+                )
+                entries.append(f"===== app-meminfo pid={pid} rc={result.returncode} =====\n{result.stdout[-30000:]}")
+            except Exception as error:
+                entries.append("===== app-meminfo unavailable =====\n" + repr(error))
+
+    try:
+        shot = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8.0
+        )
+        if shot.returncode == 0 and shot.stdout.startswith(b"\x89PNG"):
+            (out / "ui-automator-failure-screen.png").write_bytes(shot.stdout)
+            entries.append(
+                f"Screenshot saved: ui-automator-failure-screen.png ({len(shot.stdout)} bytes)"
+            )
+        else:
+            entries.append(
+                "Screenshot unavailable rc=" + str(shot.returncode) + " stderr=" +
+                shot.stderr.decode("utf-8", errors="replace")[-1000:]
+            )
+    except Exception as error:
+        entries.append("Screenshot capture unavailable: " + repr(error))
+
+    joined = "\n\n".join(entries)
+    markers = (
+        "ANR in vn.nongquangvinh.nqvbrowser",
+        "Input dispatching timed out",
+        "Application Not Responding",
+        "am_anr",
+        "not responding",
+    )
+    anr_evidence = any(marker.casefold() in joined.casefold() for marker in markers)
+    (out / "ui-automator-failure-diagnostics.txt").write_text(
+        "ANR evidence markers present=" + str(anr_evidence) + "\n\n" + joined,
+        encoding="utf-8"
+    )
+    print(
+        "[acceptance][uiautomator-postmortem] ANR_EVIDENCE=" +
+        str(anr_evidence) + " APP_PID=" + (pid_text or "<not-running>") +
+        " screenshot=" + str((out / "ui-automator-failure-screen.png").exists()),
+        flush=True
+    )
+    return "ui-automator-failure-diagnostics.txt"
+
+
+def ui_tree():
+    # Keep the original 2 x 7s capture bound. On failure, collect Android
+    # process/ANR/window/input/logcat evidence before failing the same assertion.
+    last_error = ""
+    for attempt in range(2):
+        try:
+            dump = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=7.0
+            )
+            if dump.returncode != 0:
+                raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
+            pulled = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=7.0
+            )
+            if pulled.returncode != 0:
+                raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
             root = ET.parse("/tmp/nqv-window.xml").getroot()
             if root.tag != "hierarchy":
                 raise RuntimeError("Unexpected UIAutomator root: " + root.tag)
             return root
         except Exception as error:
-            last_error = str(error) + " | dump=" + dumped[-500:]
-            print(f"[acceptance] UIAutomator snapshot retry {attempt + 1}/3: {last_error}", flush=True)
-            time.sleep(2)
-    raise RuntimeError("Could not obtain a valid Android UI snapshot after 3 attempts: " + last_error)
+            last_error = repr(error)
+            print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
+            if attempt == 0:
+                time.sleep(0.5)
+    diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
+    raise RuntimeError(
+        "Could not obtain a valid Android UI snapshot within the unchanged 15s bound: " +
+        last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
+    )
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
@@ -369,11 +722,12 @@ def assert_expanded_video_host(evidence_prefix):
     # both the measured native layout and Android accessibility bounds cover the
     # display before capturing the restored/fullscreen evidence.
     layout_log = ""
-    for _ in range(40):
-        layout_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+    layout_deadline = time.monotonic() + 12.0
+    while time.monotonic() < layout_deadline:
+        layout_log = bounded_logcat_snapshot(["NQV-MiniPlayer:I"], timeout=3.0)
         if "MINI_PLAYER_EXPANDED_LAYOUT" in layout_log:
             break
-        time.sleep(0.25)
+        time.sleep(min(0.25, max(0.0, layout_deadline - time.monotonic())))
     layout_match = re.search(
         r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+) " +
         r"host=(\d+),(\d+)",
@@ -388,10 +742,10 @@ def assert_expanded_video_host(evidence_prefix):
         int(value) for value in layout_match.groups()
     ]
     wm_text = adb("shell", "wm", "size")
-    wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_text)
-    if not wm_match:
+    screen_size = parse_wm_size(wm_text)
+    if screen_size is None:
         raise AssertionError("Could not read display size after fullscreen restore: " + wm_text)
-    screen_width, screen_height = map(int, wm_match.groups())
+    screen_width, screen_height = screen_size
     tree = ui_tree()
     xml_text = ET.tostring(tree, encoding="unicode")
     fullscreen_node = next((
@@ -446,9 +800,263 @@ def assert_expanded_video_host(evidence_prefix):
     return layout_log
 
 
+VIDEO_TOOL_GUIDE_TITLE = "Thanh công cụ video NQV"
+VIDEO_TOOL_GUIDE_BUTTON = "TÔI ĐÃ HIỂU"
+VIDEO_TOOL_GUIDE_CONTENT = (
+    "Tải video",
+    "Nghe nền audio",
+    "Ghim video",
+    "Chế độ phim ảnh",
+)
+
+
+def video_toolbar_guide_dialog_present(root):
+    return any(
+        node.attrib.get("resource-id", "") == "android:id/alertTitle"
+        and node.attrib.get("text", "").strip().casefold() == VIDEO_TOOL_GUIDE_TITLE.casefold()
+        for node in root.iter("node")
+    )
+
+
+def video_toolbar_guide_button_point(root):
+    """Return bounds only for the visible, enabled AlertDialog positive button."""
+    size_text = adb("shell", "wm", "size")
+    screen = parse_wm_size(size_text)
+    if screen is None:
+        raise RuntimeError("Cannot read display size while resolving the video guide button: " + size_text)
+    screen_width, screen_height = screen
+    candidates = []
+    for node in root.iter("node"):
+        if (
+            node.attrib.get("resource-id", "") != "android:id/button1"
+            or node.attrib.get("class", "") != "android.widget.Button"
+            or node.attrib.get("text", "").strip().casefold() != VIDEO_TOOL_GUIDE_BUTTON.casefold()
+            or node.attrib.get("clickable", "false").lower() != "true"
+            or node.attrib.get("enabled", "false").lower() != "true"
+            or node.attrib.get("visible-to-user", "true").lower() == "false"
+        ):
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        # Dialog buttons sit above the gesture/navigation strip; allow the
+        # native AlertDialog's real bottom inset rather than generic WebView limits.
+        if (
+            left < 0 or top < 72 or right > screen_width or bottom > screen_height - 24
+            or right <= left or bottom <= top
+        ):
+            continue
+        candidates.append((left, top, right, bottom))
+    if len(candidates) != 1:
+        return None, (
+            f"expected exactly one visible clickable android:id/button1 node; found={len(candidates)}; "
+            f"screen={(screen_width, screen_height)}"
+        )
+    left, top, right, bottom = candidates[0]
+    return ((left + right) // 2, (top + bottom) // 2), {
+        "bounds": (left, top, right, bottom),
+        "screen": (screen_width, screen_height),
+        "resource_id": "android:id/button1",
+        "label": VIDEO_TOOL_GUIDE_BUTTON,
+    }
+
+
+def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=False, origin="native-ui"):
+    """
+    Observe and dismiss the real first-run Android AlertDialog.
+
+    This is intentionally separate from app code: it does not suppress the
+    tutorial or change its preference. It records the first display, clicks
+    the dialog's own positive button from a fresh accessibility snapshot, then
+    proves the window closed and the first-run preference was persisted.
+    """
+    global video_guide_seen
+    deadline = time.monotonic() + max(0.0, timeout)
+    last_root = root
+    last_text = ""
+    while True:
+        if last_root is None:
+            last_root = ui_tree()
+        if video_toolbar_guide_dialog_present(last_root):
+            last_text = ui_text(last_root)
+            if video_guide_seen:
+                capture("23-video-tools-guide-unexpected-repeat.png")
+                (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
+                    f"Guide reappeared after it had already been acknowledged. Origin={origin}\n" +
+                    last_text + "\n\nAccessibility XML:\n" +
+                    ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The one-time video toolbar guide reappeared after the first-run acknowledgement. " +
+                    last_text[-1800:]
+                )
+
+            missing = [
+                label for label in VIDEO_TOOL_GUIDE_CONTENT + (VIDEO_TOOL_GUIDE_BUTTON,)
+                if label.casefold() not in last_text.casefold()
+            ]
+            button_point, button_evidence = video_toolbar_guide_button_point(last_root)
+            if missing or button_point is None:
+                capture("23-video-tools-guide-incomplete.png")
+                (out / "23-video-tools-guide-incomplete.txt").write_text(
+                    f"Origin={origin}\nMissing content={missing!r}\nButton={button_evidence!r}\n" +
+                    last_text + "\n\nAccessibility XML:\n" +
+                    ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "First-run video guide is missing explanatory text or its real enabled positive button. " +
+                    f"missing={missing!r}; button={button_evidence!r}; UI={last_text[-1800:]}"
+                )
+
+            # Keep the initial dialog visible as a separate acceptance artifact.
+            capture("23-video-tools-first-run-guide.png")
+            (out / "23-video-tools-first-run-guide.txt").write_text(
+                f"First-run AlertDialog observed. Origin={origin}\n" +
+                f"Positive button evidence={button_evidence!r}\n" + last_text,
+                encoding="utf-8"
+            )
+            (out / "23-video-tools-first-run-guide.xml").write_text(
+                ET.tostring(last_root, encoding="unicode"),
+                encoding="utf-8"
+            )
+
+            # Re-resolve the exact AlertDialog button from a new hierarchy directly
+            # before tapping; never use the older bounds captured above.
+            fresh_root = ui_tree()
+            if not video_toolbar_guide_dialog_present(fresh_root):
+                capture("23-video-tools-guide-disappeared-before-ack.png")
+                raise AssertionError(
+                    "The first-run video guide disappeared before the acceptance runner could acknowledge it."
+                )
+            fresh_point, fresh_evidence = video_toolbar_guide_button_point(fresh_root)
+            if fresh_point is None:
+                capture("23-video-tools-guide-button-inaccessible.png")
+                raise AssertionError(
+                    "The first-run guide is present but its positive button cannot be resolved from fresh bounds: " +
+                    repr(fresh_evidence)
+                )
+            print(
+                "[acceptance][video-guide] first-run dialog observed; acknowledging actual "
+                f"android:id/button1 at {fresh_point}, evidence={fresh_evidence!r}",
+                flush=True
+            )
+            adb("shell", "input", "tap", str(fresh_point[0]), str(fresh_point[1]))
+
+            closed_root = None
+            closed = False
+            for _ in range(8):
+                closed_root = ui_tree()
+                if not video_toolbar_guide_dialog_present(closed_root):
+                    closed = True
+                    break
+                time.sleep(0.25)
+            if not closed:
+                capture("23-video-tools-guide-dismiss-failed.png")
+                (out / "23-video-tools-guide-dismiss-failed.txt").write_text(
+                    ui_text(closed_root) + "\n\nAccessibility XML:\n" +
+                    ET.tostring(closed_root, encoding="unicode"),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The native video toolbar guide remained open after tapping its positive button. " +
+                    ui_text(closed_root)[-1800:]
+                )
+
+            prefs_dump = adb(
+                "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                "cat", "shared_prefs/nqv_browser.xml", check=False
+            )
+            if not re.search(
+                r'<boolean\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"',
+                prefs_dump
+            ):
+                (out / "23-video-tools-guide-preference-failed.txt").write_text(
+                    "The app did not persist video_toolbar_guide_shown=true after displaying the real guide.\n" +
+                    prefs_dump,
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The first-run video guide closed, but its one-time preference was not persisted as true: " +
+                    prefs_dump[-1200:]
+                )
+
+            video_guide_seen = True
+            capture("23-video-tools-guide-dismissed.png")
+            (out / "23-video-tools-guide-dismissed.txt").write_text(
+                "PASS: the first-run guide was visibly presented and acknowledged through its native " +
+                "android:id/button1. The dialog window is absent from a fresh accessibility hierarchy.\n" +
+                f"Button={fresh_evidence!r}\nPreference:\n{prefs_dump}\n" +
+                "Remaining UI:\n" + ui_text(closed_root),
+                encoding="utf-8"
+            )
+            print("[acceptance][video-guide] first-run dialog dismissed and preference persisted", flush=True)
+            return True
+
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+        last_root = None
+
+    if required:
+        capture("23-video-tools-guide-missing.png")
+        (out / "23-video-tools-guide-missing.txt").write_text(
+            f"Expected first-run guide was not observed. Origin={origin}\n" +
+            ui_text(last_root) + "\n\nAccessibility XML:\n" +
+            ET.tostring(last_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "First-run video toolbar guide did not appear within the expected player transition. " +
+            ui_text(last_root)[-1800:]
+        )
+    return False
+
+
+def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-video-visit"):
+    """Prove the one-time guide stays dismissed on a later real fixture navigation."""
+    if not video_guide_seen:
+        raise AssertionError("Cannot test guide non-repetition before the first-run guide was acknowledged.")
+    deadline = time.monotonic() + timeout
+    observations = []
+    while True:
+        root = ui_tree()
+        visible = ui_text(root)
+        observations.append(visible)
+        if video_toolbar_guide_dialog_present(root):
+            capture("23-video-tools-guide-unexpected-repeat.png")
+            (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
+                f"Guide reappeared on {origin}.\n" + visible +
+                "\n\nAccessibility XML:\n" + ET.tostring(root, encoding="unicode"),
+                encoding="utf-8"
+            )
+            raise AssertionError(
+                "The video toolbar guide appeared again on a subsequent fixture visit. " +
+                visible[-1600:]
+            )
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.35)
+    capture("23-video-tools-guide-not-repeated.png")
+    (out / "23-video-tools-guide-not-repeated.txt").write_text(
+        f"PASS: no native AlertDialog titled {VIDEO_TOOL_GUIDE_TITLE!r} appeared during {timeout:.1f}s " +
+        f"of fresh UI snapshots on {origin}.\nObservations={len(observations)}\nLast UI:\n" +
+        observations[-1],
+        encoding="utf-8"
+    )
+    return observations[-1]
+
+
 def locate(needle, attempts=8):
     for _ in range(attempts):
         root = ui_tree()
+        if dismiss_video_toolbar_guide_if_present(
+            root=root, timeout=0.0, origin="generic-control-lookup:" + needle
+        ):
+            time.sleep(0.15)
+            continue
         candidates = []
         for node in root.iter("node"):
             parts = [
@@ -477,9 +1085,343 @@ def locate(needle, attempts=8):
         time.sleep(0.6)
     raise RuntimeError("UI element not found: " + needle)
 
+def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
+    """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
+    root = None
+    for _ in range(attempts):
+        root = ui_tree()
+        if dismiss_video_toolbar_guide_if_present(
+            root=root, timeout=0.0, origin="native-toolbar:" + needle
+        ):
+            time.sleep(0.15)
+            continue
+        point = visible_accessibility_center(root, needle)
+        if point is not None:
+            return point
+        time.sleep(0.2)
+
+    chrome_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    hidden_at = chrome_log.rfind("CHROME_HIDDEN")
+    shown_at = chrome_log.rfind("CHROME_SHOWN")
+    if hidden_at <= shown_at:
+        capture("native-toolbar-target-missing.png")
+        (out / "native-toolbar-target-missing.txt").write_text(
+            f"Requested native target={needle!r}\\n" +
+            "App log does not report a currently hidden toolbar.\\n\\n" +
+            ui_text(root) + "\\n\\nAccessibility XML:\\n" +
+            ET.tostring(root, encoding="unicode") + "\\n\\nChrome log:\\n" + chrome_log,
+            encoding="utf-8"
+        )
+        raise RuntimeError(
+            f"Native toolbar target {needle!r} is absent while app state is not CHROME_HIDDEN. " +
+            "Refusing a coordinate fallback. UI=" + ui_text(root)[-1800:] +
+            " Chrome log=" + chrome_log[-2500:]
+        )
+
+    suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
+    prefix = evidence_prefix or ("native-toolbar-restored-" + suffix)
+    print(f"[acceptance] {needle!r} missing while CHROME_HIDDEN; restoring through a safe WebView touch", flush=True)
+    tap_webview_gutter_to_reveal(prefix, required_label=needle)
+
+    # Fresh accessibility snapshot after animation; never reuse stale coordinates.
+    for _ in range(attempts):
+        root = ui_tree()
+        point = visible_accessibility_center(root, needle)
+        if point is not None:
+            return point
+        time.sleep(0.2)
+    capture(prefix + "-control-disappeared.png")
+    (out / (prefix + "-control-disappeared.txt")).write_text(
+        f"Native target={needle!r} disappeared after reveal.\\n" + ui_text(root) +
+        "\\n\\nChrome log:\\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Native toolbar target {needle!r} disappeared after reveal.")
+
+
+# Menu and destination navigation is a state machine, not a blind toggle.
+# The Chrome-style sheet is a Dialog above the Activity. Re-tapping its toolbar
+# button while the sheet is already open closes it; every menu action must first
+# inspect the live hierarchy so a previous dialog transition cannot invert state.
+MENU_ACTIONS = {
+    "tab mới", "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
+    "lịch sử duyệt web", "dấu trang", "tải xuống", "lưu hoặc bỏ dấu trang",
+    "trang chủ", "chia sẻ trang", "tìm trong trang", "dịch trang sang tiếng việt",
+    "tắt dịch trang", "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
+    "tắt trang web cho máy tính", "thêm vào màn hình chính", "cài đặt",
+    "giới thiệu", "tắt chặn quảng cáo", "bật chặn quảng cáo", "cập nhật danh sách chặn",
+}
+
+def menu_is_open(root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    quick_actions = [
+        node for node in root.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Menu nhanh:")
+    ]
+    return (
+        "Danh sách thao tác trong menu".casefold() in visible.casefold()
+        or len(quick_actions) >= 5
+    )
+
+HOME_SEARCH_ACCESSIBILITY_LABEL = "NQV Browser home search field"
+
+def home_search_accessibility_nodes(root):
+    matches = []
+    for node in root.iter("node"):
+        label = (
+            node.attrib.get("content-desc", "").strip()
+            or node.attrib.get("text", "").strip()
+        )
+        if label.casefold() != HOME_SEARCH_ACCESSIBILITY_LABEL.casefold():
+            continue
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top:
+            continue
+        matches.append((node, (left, top, right, bottom)))
+    return matches
+
+def has_home_search_control(root):
+    if any(
+        node.attrib.get("class") == "android.widget.EditText"
+        and node.attrib.get("visible-to-user", "true").lower() != "false"
+        for node in root.iter("node")
+    ):
+        return True
+    return len(home_search_accessibility_nodes(root)) == 1
+
+def start_page_is_active(root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    return (
+        "Logo NQV Browser trang chủ" in visible
+        and "NQV Browser" in visible
+        and has_home_search_control(root)
+        and "Tab đã mở" not in visible
+        and not menu_is_open(root)
+    )
+
+def destination_is_active(label, root=None):
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    folded = visible.casefold()
+    if menu_is_open(root):
+        return False
+    key = label.casefold()
+    if key == "trang chủ":
+        return start_page_is_active(root)
+    if key == "cài đặt":
+        return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
+    if key == "giới thiệu":
+        return "phiên bản 2.0.2" in folded and "logo nqv browser trong giới thiệu" in folded
+    if key == "lịch sử duyệt web":
+        return "lịch sử duyệt web" in folded and (
+            "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
+        )
+    if key == "dấu trang":
+        return "dấu trang" in folded and (
+            "nqv browser acceptance fixture" in folded or "chưa có dấu trang" in folded
+        )
+    if key == "tải xuống":
+        return "mở danh sách tải xuống" in folded or "nqv-browser-download-test" in folded
+    if key == "cửa hàng tiện ích":
+        return "cửa hàng tiện ích nqv" in folded
+    if key == "mở trình quản lý tab":
+        return "tab đã mở" in folded and "tìm tab theo tên hoặc địa chỉ" in folded
+    return False
+
+def wait_for_menu_state(expected_open, timeout=8.0):
+    deadline = time.monotonic() + timeout
+    last_root = None
+    while time.monotonic() < deadline:
+        last_root = ui_tree()
+        if menu_is_open(last_root) == expected_open:
+            return last_root
+        time.sleep(0.2)
+    state = "open" if expected_open else "closed"
+    capture("menu-state-transition-failed.png")
+    (out / "menu-state-transition-failed.txt").write_text(
+        f"Expected menu {state}.\nObserved menu_open={menu_is_open(last_root)}\n" +
+        ui_text(last_root) + "\n\n" + ET.tostring(last_root, encoding="unicode"),
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Menu did not become {state} within {timeout:.1f}s.")
+
+def ensure_menu_open():
+    root = ui_tree()
+    if menu_is_open(root):
+        print("[acceptance][state] menu already open; reusing current sheet", flush=True)
+        return root
+    x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
+    root = ui_tree()
+    if menu_is_open(root):
+        return root
+    point = visible_accessibility_center(root, "Menu NQV Browser")
+    if point is None:
+        x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
+    else:
+        x, y = point
+    print(f"[acceptance][menu] opening from fresh bounds ({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    return wait_for_menu_state(True, timeout=10.0)
+
+def exact_visible_center(root, label):
+    wm_output = adb("shell", "wm", "size")
+    screen = parse_wm_size(wm_output)
+    if screen is None:
+        return None
+    width, height = screen
+    candidates = []
+    for node in root.iter("node"):
+        exact = (
+            node.attrib.get("content-desc", "").strip().casefold() == label.casefold()
+            or node.attrib.get("text", "").strip().casefold() == label.casefold()
+        )
+        if not exact or node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if (
+            left < 0 or top < 72 or right > width or bottom > height - 72
+            or right <= left or bottom <= top
+        ):
+            continue
+        area = (right - left) * (bottom - top)
+        candidates.append((area, left, top, right, bottom))
+    if not candidates:
+        return None
+    _, left, top, right, bottom = min(candidates)
+    return ((left + right) // 2, (top + bottom) // 2)
+
+def locate_menu_action(label, max_swipes=10):
+    # A reopened sheet may retain its last scroll offset. Search both directions,
+    # refreshing the accessibility tree after every bounded gesture.
+    wm_output = adb("shell", "wm", "size")
+    size = parse_wm_size(wm_output)
+    if size is None:
+        raise RuntimeError("Cannot determine display size while locating menu row: " + wm_output)
+    width, height = size
+    x = width // 2
+    start_down, end_down = int(height * 0.80), int(height * 0.40)
+    start_up, end_up = end_down, start_down
+    last_text = ""
+    last_xml = ""
+    for direction, start_y, end_y in (
+        ("toward-bottom", start_down, end_down),
+        ("toward-top", start_up, end_up),
+    ):
+        for attempt in range(max_swipes + 1):
+            root = ui_tree()
+            point = exact_visible_center(root, label)
+            if point is not None:
+                return point
+            last_text = ui_text(root)
+            last_xml = ET.tostring(root, encoding="unicode")
+            if attempt == max_swipes:
+                break
+            print(
+                f"[acceptance][menu-scroll] target={label!r} direction={direction} "
+                f"gesture={attempt + 1}/{max_swipes}",
+                flush=True
+            )
+            adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "420")
+            time.sleep(0.35)
+    capture("menu-row-not-visible.png")
+    (out / "menu-row-not-visible.txt").write_text(
+        f"Menu action not visible: {label!r}\n\nUI:\n{last_text}\n\nXML:\n{last_xml}",
+        encoding="utf-8"
+    )
+    raise RuntimeError(f"Menu row did not become visible after scrolling both directions: {label}")
+
+def tap_menu_action(label, attempts=8):
+    root = ui_tree()
+    if destination_is_active(label, root):
+        print(f"[acceptance][state] destination already active; skipped duplicate action: {label}", flush=True)
+        return
+
+    ensure_menu_open()
+    locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
+    latest_root = ui_tree()
+    if not menu_is_open(latest_root):
+        ensure_menu_open()
+        latest_root = ui_tree()
+    point = exact_visible_center(latest_root, label)
+    if point is None:
+        locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
+        latest_root = ui_tree()
+        point = exact_visible_center(latest_root, label)
+    if point is None or not menu_is_open(latest_root):
+        capture("menu-action-pre-tap-state-failed.png")
+        (out / "menu-action-pre-tap-state-failed.txt").write_text(
+            f"target={label!r}\nmenu_open={menu_is_open(latest_root)}\n" +
+            ui_text(latest_root) + "\n\n" + ET.tostring(latest_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError(f"Refusing to tap {label!r}: menu or target was not verified.")
+    x, y = point
+    print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    wait_for_menu_state(False, timeout=10.0)
+    if label.casefold() == "trang chủ":
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            root = ui_tree()
+            if start_page_is_active(root):
+                print("[acceptance][state] new-tab start page confirmed", flush=True)
+                return
+            time.sleep(0.25)
+        capture("home-destination-not-ready.png")
+        (out / "home-destination-not-ready.txt").write_text(
+            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
+    time.sleep(0.5)
+
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
-    x, y = locate(needle, attempts)
+    folded = needle.casefold().strip()
+    if folded == "menu":
+        ensure_menu_open()
+        return
+    if folded in MENU_ACTIONS:
+        # "Cửa hàng tiện ích" also exists as a direct Settings-panel action.
+        # When that dialog is already open, it is not the similarly named Menu
+        # destination; tap the actual Settings control in the current dialog.
+        current_root = ui_tree()
+        current_text = ui_text(current_root)
+        if (
+            folded == "cửa hàng tiện ích"
+            and "Cửa hàng tiện ích · Userscript cho Android" in current_text
+            and "Cài đặt NQV Browser" in current_text
+            and not menu_is_open(current_root)
+        ):
+            x, y = locate(needle, attempts)
+            adb("shell", "input", "tap", str(x), str(y))
+            time.sleep(1.3)
+            return
+        tap_menu_action(needle, attempts=attempts)
+        return
+    if folded.startswith("mở trình quản lý tab"):
+        root = ui_tree()
+        if destination_is_active("Mở trình quản lý tab", root):
+            print("[acceptance][state] tab grid already active; skipped duplicate tap", flush=True)
+            return
+    native_targets = (
+        "mở trình quản lý tab", "thanh địa chỉ và tìm kiếm",
+        "đã chặn", "logo nqv browser"
+    )
+    if any(marker in folded for marker in native_targets):
+        x, y = ensure_native_toolbar_visible(needle, attempts=max(16, attempts))
+    else:
+        x, y = locate(needle, attempts)
     adb("shell", "input", "tap", str(x), str(y))
     time.sleep(1.3)
 
@@ -500,11 +1442,10 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     # Android may report both an override and physical panel size. UIAutomator
     # uses physical screen coordinates, so use the largest reported dimensions
     # instead of treating controls below a smaller override as off-screen.
-    size_matches = re.findall(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-    if not size_matches:
+    screen_size = parse_wm_size(size_text)
+    if screen_size is None:
         raise RuntimeError("Could not read display size for visible control lookup: " + size_text)
-    screen_width = max(int(width) for width, _ in size_matches)
-    screen_height = max(int(height) for _, height in size_matches)
+    screen_width, screen_height = screen_size
     candidates = []
     for node in root.iter("node"):
         parts = [
@@ -695,68 +1636,1301 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
         "; visible UI=" + last_text[-1800:]
     )
 
-def enter_url(url):
-    # Fullscreen chrome intentionally hides the address bar while the page is
-    # scrolled. Before URL entry, restore it with an upward WebView gesture and
-    # a page tap; then locate the accessible omnibox again. Never type into a
-    # guessed coordinate or silently skip the address-bar assertion.
-    try:
-        x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=2)
-    except RuntimeError:
-        print("[acceptance] address bar hidden; restoring browser chrome", flush=True)
-        adb("shell", "input", "swipe", "540", "650", "540", "1450", "550")
-        time.sleep(0.8)
-        try:
-            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=5)
-        except RuntimeError:
-            adb("shell", "input", "tap", "540", "1000")
-            time.sleep(0.8)
-            x, y = locate("Thanh địa chỉ và tìm kiếm", attempts=8)
-    adb("shell", "input", "tap", str(x), str(y), timeout=12)
-    # The Android input CLI can silently truncate long URI strings in a single
-    # text injection. Type short chunks sequentially, then verify the complete
-    # omnibox value before submitting navigation. Keep each key injection
-    # strictly bounded: one stalled ADB input must not pin the whole emulator
-    # acceptance job for minutes after an app restart.
-    chunk_size = 18
-    for chunk_index, offset in enumerate(range(0, len(url), chunk_size), start=1):
-        chunk = url[offset:offset + chunk_size]
-        # adb shell re-parses its remote command; escape shell control
-        # characters so query separators such as '&' reach Android's input
-        # command as literal URL bytes instead of backgrounding the shell.
-        shell_safe_chunk = chunk.replace("&", r"\&")
-        print(f"[acceptance] URL input chunk {chunk_index}/{(len(url) + chunk_size - 1) // chunk_size}", flush=True)
-        try:
-            adb("shell", "input", "text", shell_safe_chunk, timeout=12)
-        except Exception as error:
-            failure_ui = ""
-            try:
-                failure_ui = ui_text()
-                (out / "address-input-failure.txt").write_text(
-                    f"URL={url}\nchunk={chunk_index}\nerror={error}\n\nUI={failure_ui}",
-                    encoding="utf-8"
-                )
-                capture("address-input-failure.png")
-            except Exception as diagnostic_error:
-                print("[acceptance] address input diagnostics failed: " + str(diagnostic_error), flush=True)
-            raise RuntimeError(
-                f"Bounded ADB URL input failed at chunk {chunk_index}: {error}; UI={failure_ui[-1200:]}"
-            ) from error
-        time.sleep(0.12)
-    typed_ui = ui_text()
-    if url not in typed_ui:
-        raise AssertionError(
-            "Address bar did not receive the complete URL before navigation. "
-            "expected=" + url + "; visible UI=" + typed_ui[-1600:]
-        )
-    adb("shell", "input", "keyevent", "66")
-    time.sleep(4)
+def locate_start_page_search(root=None):
+    """
+    Resolve the unique in-page search control.
+    Prefer the real EditText node. Some WebView accessibility snapshots omit
+    unfocused input nodes, so the page also exposes a labelled <label for=q>
+    whose fresh accessibility bounds cover only the input side of the search row.
+    """
+    root = root if root is not None else ui_tree()
+    visible = ui_text(root)
+    if "Logo NQV Browser trang chủ" not in visible:
+        raise RuntimeError("Current WebView is not the NQV new-tab page; refusing a coordinate fallback")
+    screen_text = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(screen_text)
+    if screen_size is None:
+        raise RuntimeError("Could not read screen dimensions for new-tab search target: " + screen_text)
+    screen_width, screen_height = screen_size
+    web_left, web_top, web_right, web_bottom = webview_bounds(root)
 
+    edit_candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.widget.EditText":
+            continue
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        width, height = right-left, bottom-top
+        if (
+            width >= screen_width * 0.30 and height >= 32
+            and left >= web_left and top >= web_top
+            and right <= min(web_right, screen_width)
+            and bottom <= min(web_bottom, screen_height)
+        ):
+            edit_candidates.append((left, top, right, bottom))
+    if len(edit_candidates) == 1:
+        left, top, right, bottom = edit_candidates[0]
+        print(
+            f"[acceptance][home-search] resolved native WebView EditText bounds={edit_candidates[0]}",
+            flush=True
+        )
+        return (left+right)//2, (top+bottom)//2
+    if len(edit_candidates) > 1:
+        raise RuntimeError(
+            "Expected one home search EditText but found multiple visible candidates: " +
+            repr(edit_candidates) + "; UI=" + visible[-1800:]
+        )
+
+    labelled_fields = home_search_accessibility_nodes(root)
+    if len(labelled_fields) != 1:
+        raise RuntimeError(
+            "Home page is visible but its labelled search field is not uniquely accessible; "
+            f"expected label={HOME_SEARCH_ACCESSIBILITY_LABEL!r}, candidates={len(labelled_fields)}; " +
+            visible[-1800:]
+        )
+    node, bounds = labelled_fields[0]
+    left, top, right, bottom = bounds
+    if (
+        right-left < screen_width * 0.30 or bottom-top < 32
+        or left < web_left or top < web_top
+        or right > min(web_right, screen_width)
+        or bottom > min(web_bottom, screen_height)
+    ):
+        raise RuntimeError(
+            "The labelled home search field has invalid/stale bounds: " +
+            repr(bounds) + f"; WebView={(web_left,web_top,web_right,web_bottom)}"
+        )
+    # The label explicitly wraps the input (for=q), while the submit button is
+    # a sibling outside it. Its center therefore targets the text input itself,
+    # not an estimated screen coordinate or the adjacent submit button.
+    x, y = (left+right)//2, (top+bottom)//2
+    print(
+        f"[acceptance][home-search] resolved labelled input region bounds={bounds} tap=({x},{y})",
+        flush=True
+    )
+    return x, y
+
+def webview_bounds(root):
+    """Find the real on-screen WebView bounds from the current accessibility hierarchy."""
+    candidates = []
+    for node in root.iter("node"):
+        if node.attrib.get("class") != "android.webkit.WebView":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if right - left >= 200 and bottom - top >= 300:
+            candidates.append(((right-left)*(bottom-top), (left, top, right, bottom)))
+    if not candidates:
+        raise RuntimeError(
+            "No measurable android.webkit.WebView node in the current UI tree; UI=" + ui_text(root)[-1600:]
+        )
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def visible_accessibility_center(root, label):
+    """Return the center of a visible, non-zero accessibility node matching label."""
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        return None
+    screen_width, screen_height = screen_size
+    candidates = []
+    for node in root.iter("node"):
+        content = node.attrib.get("content-desc", "").strip()
+        text_value = node.attrib.get("text", "").strip()
+        if label.casefold() not in (content + " " + text_value).casefold():
+            continue
+        if node.attrib.get("visible-to-user", "").lower() == "false":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x1 < 0 or y1 < 72 or x2 > screen_width or y2 > screen_height - 72:
+            continue
+        if x2 <= x1 or y2 <= y1:
+            continue
+        candidates.append((-(x2-x1)*(y2-y1), (x1+x2)//2, (y1+y2)//2))
+    if not candidates:
+        return None
+    _, x, y = min(candidates)
+    return x, y
+
+
+
+def _navigation_event_records(navigation_log, event_marker):
+    """
+    Return (raw_line, parsed_fields) for every matching navigation event.
+
+    Android log producers may add source/tabId metadata before url=. Parse
+    key/value fields independent of their order so the acceptance contract
+    tracks the event payload rather than a brittle literal substring.
+    """
+    records = []
+    for line in navigation_log.splitlines():
+        marker_index = line.find(event_marker)
+        if marker_index < 0:
+            continue
+        payload = line[marker_index + len(event_marker):]
+        fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]*)=([^|\s]+)", payload))
+        if fields:
+            records.append((line, fields))
+    return records
+
+
+def _last_navigation_event(navigation_log, event_name):
+    marker = "ACTIVE_PAGE_" + event_name + "|"
+    records = _navigation_event_records(navigation_log, marker)
+    return records[-1][1] if records else None
+
+def _decode_navigation_event_url(value):
+    try:
+        return unquote(str(value or ""), errors="strict")
+    except Exception:
+        return ""
+
+
+def _is_http_navigation_url(value):
+    decoded = _decode_navigation_event_url(value)
+    try:
+        parsed = urlsplit(decoded)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+    except Exception:
+        return False
+
+
+def _is_expected_youtube_provider_redirect(requested_url, final_url):
+    """
+    A YouTube request may legitimately be replaced with Google's login,
+    consent, challenge, or unusual-traffic document on hosted CI IPs.
+    Do not generalize this exception to unrelated sites or arbitrary hosts.
+    """
+    try:
+        requested = urlsplit(requested_url)
+        final = urlsplit(_decode_navigation_event_url(final_url))
+        requested_host = (requested.hostname or "").lower()
+        final_host = (final.hostname or "").lower()
+        youtube_request = (
+            requested_host == "youtube.com"
+            or requested_host.endswith(".youtube.com")
+            or requested_host == "youtube-nocookie.com"
+            or requested_host.endswith(".youtube-nocookie.com")
+        )
+        if not youtube_request or final.scheme.lower() not in ("http", "https"):
+            return False
+        google_host = (
+            final_host == "google.com"
+            or final_host.endswith(".google.com")
+            or final_host == "googleusercontent.com"
+            or final_host.endswith(".googleusercontent.com")
+        )
+        youtube_host = (
+            final_host == "youtube.com"
+            or final_host.endswith(".youtube.com")
+            or final_host == "youtube-nocookie.com"
+            or final_host.endswith(".youtube-nocookie.com")
+        )
+        path = (final.path or "/").lower()
+        provider_interstitial = any(
+            marker in path for marker in (
+                "/sorry", "/challenge", "/signin", "/servicelogin",
+                "/consent", "/login", "/checkpoint"
+            )
+        )
+        auth_host = final_host in (
+            "accounts.google.com", "consent.google.com", "accounts.youtube.com"
+        )
+        return (google_host and (provider_interstitial or auth_host)) or (
+            youtube_host and provider_interstitial
+        )
+    except Exception:
+        return False
+
+
+
+def request_app_navigation_snapshot(timeout=3.5):
+    """
+    Ask the live Android Activity for one authoritative snapshot. This response
+    is generated after each request, so prior logcat clears cannot erase the
+    current active-tab/page/chrome/modal state.
+    """
+    # MainActivity and PrivateActivity use separate Android processes.
+    # A static WeakReference in the main process cannot see the private Activity.
+    # Select the receiver from the actual top-resumed Activity on every request.
+    activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
+    activity_lines = activity_dump.splitlines()
+    top_resumed_line = next((
+        line for line in activity_lines if "topResumedActivity" in line
+    ), "")
+    if not top_resumed_line:
+        top_resumed_line = next((
+            line for line in activity_lines if "mResumedActivity" in line
+        ), "")
+    private_process_active = (
+        ".PrivateActivity" in top_resumed_line
+        or "vn.nongquangvinh.nqvbrowser.PrivateActivity" in top_resumed_line
+    )
+    receiver_component = (
+        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+        if private_process_active
+        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    )
+    request_id = str(int(time.monotonic() * 1000000))
+    request_output = adb(
+        "shell", "am", "broadcast", "-n",
+        receiver_component,
+        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "--es", "requestId", request_id,
+        check=False
+    )
+    marker = "SNAPSHOT|" + request_id + "|"
+    snapshot = None
+    snapshot_log = ""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snapshot_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+        for line in reversed(snapshot_log.splitlines()):
+            index = line.find(marker)
+            if index < 0:
+                continue
+            payload = line[index + len(marker):].strip()
+            try:
+                candidate = json.loads(payload)
+            except Exception:
+                continue
+            if candidate.get("requestId") == request_id and candidate.get("ready") is True:
+                snapshot = candidate
+                break
+        if snapshot is not None:
+            break
+        time.sleep(0.12)
+
+    if snapshot is None:
+        raise RuntimeError(
+            "Foreground browser Activity did not answer its process-local navigation snapshot request; "
+            f"request={request_id}; broadcast={request_output[-1200:]}; log={snapshot_log[-2500:]}"
+        )
+
+    home_dom = None
+    home_dom_log = ""
+    if snapshot.get("pageKind") == "home":
+        dom_marker = "HOME_DOM|" + request_id + "|"
+        dom_deadline = time.monotonic() + min(2.2, timeout)
+        while time.monotonic() < dom_deadline:
+            home_dom_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+            for line in reversed(home_dom_log.splitlines()):
+                index = line.find(dom_marker)
+                if index < 0:
+                    continue
+                payload = line[index + len(dom_marker):].strip()
+                try:
+                    home_dom = json.loads(payload)
+                except Exception:
+                    home_dom = None
+                if home_dom is not None:
+                    break
+            if home_dom is not None and home_dom.get("ready") is True:
+                break
+            time.sleep(0.12)
+        snapshot["homeDom"] = home_dom
+        snapshot["homeDomLog"] = home_dom_log
+    snapshot["snapshotLog"] = snapshot_log
+    snapshot["snapshotRequest"] = request_output
+    print(
+        "[acceptance][navigation-snapshot] "
+        f"tab={snapshot.get('tabId')} kind={snapshot.get('pageKind')} "
+        f"url={snapshot.get('webViewUrl')} chrome={snapshot.get('chromeVisible')} "
+        f"address={snapshot.get('addressVisible')} modals={snapshot.get('modalKinds')}",
+        flush=True
+    )
+    return snapshot
+
+
+def _snapshot_rect(value):
+    if not isinstance(value, dict) or value.get("visible") is not True:
+        return None
+    try:
+        bounds = tuple(int(value[key]) for key in ("left", "top", "right", "bottom"))
+    except Exception:
+        return None
+    left, top, right, bottom = bounds
+    if right <= left or bottom <= top:
+        return None
+    return bounds
+
+
+def home_search_dom_point_from_snapshot(snapshot):
+    """
+    Convert the actual #q DOMRect using native WebView screen bounds from the
+    same live Activity snapshot. No PAGE_STARTED history or UIAutomator WebView
+    node is required. Still reject stale, hidden, offscreen or scale-mismatched
+    HTML input geometry.
+    """
+    dom = snapshot.get("homeDom") or {}
+    web_bounds = _snapshot_rect(snapshot.get("webViewBounds"))
+    required = ("left", "top", "width", "height", "viewportWidth", "viewportHeight", "dpr")
+    if dom.get("ready") is not True or dom.get("visible") is not True or not dom.get("labelOk"):
+        return None, "home-dom-not-ready-or-not-labelled:" + repr(dom)[:450]
+    if web_bounds is None:
+        return None, "native-webview-bounds-not-visible:" + repr(snapshot.get("webViewBounds"))
+    try:
+        left_css, top_css, width_css, height_css, viewport_width, viewport_height, dpr = [
+            float(dom[key]) for key in required
+        ]
+    except Exception:
+        return None, "home-dom-geometry-incomplete:" + repr(dom)[:450]
+    if min(width_css, height_css, viewport_width, viewport_height, dpr) <= 0:
+        return None, "home-dom-geometry-nonpositive:" + repr(dom)[:450]
+    if (
+        left_css < 0 or top_css < 0
+        or left_css + width_css > viewport_width + 2
+        or top_css + height_css > viewport_height + 2
+        or width_css < viewport_width * 0.25
+        or height_css < 20
+    ):
+        return None, "home-dom-input-outside-css-viewport:" + repr(dom)[:450]
+
+    web_left, web_top, web_right, web_bottom = web_bounds
+    web_width, web_height = web_right - web_left, web_bottom - web_top
+    scale_x = web_width / viewport_width
+    scale_y = web_height / viewport_height
+    scale_error = abs(scale_x - scale_y) / max(scale_x, scale_y)
+    dpr_error = max(abs(scale_x - dpr), abs(scale_y - dpr)) / max(scale_x, scale_y, dpr)
+    if scale_error > 0.15 or dpr_error > 0.22:
+        return None, (
+            f"home-dom-scale-mismatch scaleX={scale_x:.4f} scaleY={scale_y:.4f} "
+            f"dpr={dpr:.4f} viewport={(viewport_width,viewport_height)} webview={web_bounds}"
+        )
+
+    x = round(web_left + (left_css + width_css / 2.0) * scale_x)
+    y = round(web_top + (top_css + height_css / 2.0) * scale_y)
+    if not (web_left + 12 <= x <= web_right - 12 and web_top + 12 <= y <= web_bottom - 12):
+        return None, f"home-dom-screen-point-outside-webview point={(x,y)} bounds={web_bounds}"
+    evidence = {
+        "source": "Activity snapshot + current WebView DOMRect",
+        "tabId": snapshot.get("tabId"),
+        "document": dom.get("documentUrl"),
+        "page_url": snapshot.get("webViewUrl"),
+        "css_rect": (left_css, top_css, width_css, height_css),
+        "viewport": (viewport_width, viewport_height),
+        "device_pixel_ratio": dpr,
+        "scale": (scale_x, scale_y),
+        "webview_bounds": web_bounds,
+        "screen_point": (x, y),
+        "labelOk": dom.get("labelOk"),
+    }
+    print(
+        "[acceptance][home-search-state] resolved fresh app-owned DOMRect "
+        f"tab={snapshot.get('tabId')} css={evidence['css_rect']} "
+        f"webview={web_bounds} point={(x,y)}",
+        flush=True
+    )
+    return (x, y), evidence
+
+
+def native_omnibox_point_from_snapshot(root, snapshot):
+    """Resolve the actual native EditText bounds reported by the live Activity."""
+    if not snapshot.get("chromeVisible") or not snapshot.get("addressVisible"):
+        return None, "native-omnibox-not-visible-in-live-Activity"
+    point = visible_accessibility_center(root, "Thanh địa chỉ và tìm kiếm")
+    address_bounds = _snapshot_rect(snapshot.get("addressBounds"))
+    if address_bounds is None:
+        return None, "native-address-view-has-no-visible-bounds"
+    left, top, right, bottom = address_bounds
+    if right - left < 180 or bottom - top < 36:
+        return None, "native-address-view-bounds-too-small:" + repr(address_bounds)
+    if point is not None:
+        x, y = point
+        # The accessibility node must lie within the native EditText reported by
+        # the Activity. This prevents a stale node from a previous modal/tab.
+        if left - 8 <= x <= right + 8 and top - 8 <= y <= bottom + 8:
+            return (x, y), {
+                "source": "live native EditText accessibility node",
+                "tabId": snapshot.get("tabId"),
+                "bounds": address_bounds,
+                "accessibilityPoint": point,
+                "page_url": snapshot.get("webViewUrl"),
+            }
+    x, y = (left + right) // 2, (top + bottom) // 2
+    evidence = {
+        "source": "live Activity addressInput.getGlobalVisibleRect",
+        "tabId": snapshot.get("tabId"),
+        "bounds": address_bounds,
+        "screen_point": (x, y),
+        "page_url": snapshot.get("webViewUrl"),
+    }
+    return (x, y), evidence
+
+
+def dismiss_navigation_modal_if_known(root, snapshot):
+    """Dismiss only a modal whose exact owner/type is confirmed by the Activity."""
+    kinds = snapshot.get("modalKinds") or []
+    if not kinds:
+        return False
+    visible = ui_text(root)
+
+    if video_toolbar_guide_dialog_present(root):
+        dismiss_video_toolbar_guide_if_present(
+            root=root, timeout=1.0, required=True, origin="enter-url-state-machine"
+        )
+        return True
+
+    kind = kinds[-1]
+    if kind == "menu" or menu_is_open(root):
+        print("[acceptance][url-modal] closing verified NQV menu and waiting for removal", flush=True)
+        adb("shell", "input", "keyevent", "4")
+        wait_for_menu_state(False, timeout=8.0)
+        return True
+
+    allowed_buttons = {
+        "downloads": ("Đóng",),
+        "settings": ("Đóng", "Hủy"),
+        "tabs": ("Đóng",),
+        "history": ("Đóng",),
+        "bookmarks": ("Đóng",),
+        "dialog": ("Đóng", "Hủy", "Tôi đã hiểu"),
+    }
+    labels = allowed_buttons.get(kind)
+    if labels is None:
+        raise RuntimeError(
+            "A modal blocks navigation but its type is not safely dismissible: "
+            f"kind={kind!r}; allKinds={kinds!r}; UI={visible[-1800:]}"
+        )
+    selected = None
+    selected_label = None
+    for label in labels:
+        point = visible_accessibility_center(root, label)
+        if point is not None:
+            selected, selected_label = point, label
+            break
+    if selected is None:
+        raise RuntimeError(
+            "The active " + kind + " modal has no recognized, visible dismiss control; refusing to tap behind it. " +
+            f"buttons={labels!r}; UI={visible[-1800:]}"
+        )
+    fresh_root = ui_tree()
+    fresh_snapshot = request_app_navigation_snapshot(timeout=2.0)
+    if snapshot.get("tabId") != fresh_snapshot.get("tabId") or not (fresh_snapshot.get("modalKinds") or []):
+        return True
+    fresh_point = visible_accessibility_center(fresh_root, selected_label)
+    if fresh_point is None:
+        raise RuntimeError(
+            f"Modal dismiss control {selected_label!r} disappeared before tap; current UI=" +
+            ui_text(fresh_root)[-1500:]
+        )
+    print(
+        f"[acceptance][url-modal] dismissing verified {kind} modal through {selected_label!r} "
+        f"at fresh bounds {fresh_point}",
+        flush=True
+    )
+    adb("shell", "input", "tap", str(fresh_point[0]), str(fresh_point[1]))
+    for _ in range(20):
+        after = request_app_navigation_snapshot(timeout=1.2)
+        if not (after.get("modalKinds") or []):
+            return True
+        time.sleep(0.15)
+    raise AssertionError(
+        f"The {kind} modal remained open after tapping its own {selected_label!r} button; " +
+        repr(after.get("modalKinds"))
+    )
+
+
+def safe_page_tap_point(root):
+    """Choose a real point inside visible WebView content that avoids clickable controls."""
+    left, top, right, bottom = webview_bounds(root)
+    wm_output = adb("shell", "wm", "size")
+    screen_size = parse_wm_size(wm_output)
+    if screen_size is None:
+        raise RuntimeError("Cannot determine effective display size for WebView tap: " + wm_output)
+    screen_width, screen_height = screen_size
+
+    toolbar_bottom = 0
+    for node in root.iter("node"):
+        label = (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
+        if any(token in label for token in (
+            "logo nqv browser", "menu nqv browser", "mở trình quản lý tab"
+        )):
+            bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+            if len(bounds) == 4:
+                toolbar_bottom = max(toolbar_bottom, bounds[3])
+
+    safe_top = max(top + 72, toolbar_bottom + 36, int(screen_height * 0.16))
+    safe_bottom = min(bottom - 36, int(screen_height * 0.94))
+    clickables = []
+    for node in root.iter("node"):
+        if node.attrib.get("clickable", "").lower() != "true":
+            continue
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+            clickables.append(bounds)
+
+    # A tap on a random edge can fall outside the rounded WebView. Select from
+    # actual WebView bounds and avoid every accessibility node marked clickable.
+    x_fractions = (0.94, 0.06, 0.50, 0.86, 0.14)
+    y_fractions = (0.34, 0.50, 0.66, 0.80, 0.24)
+    for y_fraction in y_fractions:
+        y = int(safe_top + (safe_bottom - safe_top) * y_fraction)
+        for x_fraction in x_fractions:
+            x = int(left + (right-left) * x_fraction)
+            if not (left + 18 <= x < right - 18 and safe_top <= y <= safe_bottom):
+                continue
+            overlaps = any(
+                x >= x1 - 16 and x <= x2 + 16 and y >= y1 - 16 and y <= y2 + 16
+                for x1, y1, x2, y2 in clickables
+            )
+            if not overlaps:
+                return x, y, (left, top, right, bottom), wm_output
+    raise RuntimeError(
+        "No safe non-clickable point found inside WebView; " +
+        f"webview={(left,top,right,bottom)} toolbarBottom={toolbar_bottom} " +
+        f"safeY={(safe_top,safe_bottom)} clickables={clickables}; UI=" + ui_text(root)[-1800:]
+    )
+
+
+def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
+    """Exercise a real in-page tap and wait for the requested native chrome control."""
+    root_before = ui_tree()
+    x, y, bounds, wm_output = safe_page_tap_point(root_before)
+    log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
+    observed_before = log_before.count("TOUCH_UP_OBSERVED source=activity-window")
+    reveal_before = log_before.count("TOUCH_REVEAL source=activity-window")
+    shown_before = log_before.count("CHROME_SHOWN")
+    (out / (evidence_prefix + "-attempt.txt")).write_text(
+        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; wm={wm_output!r}\n",
+        encoding="utf-8"
+    )
+    adb("shell", "input", "tap", str(x), str(y))
+
+    final_log = ""
+    touch_reveal_deadline = time.monotonic() + 14.0
+    while time.monotonic() < touch_reveal_deadline:
+        final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
+        if (
+            final_log.count("TOUCH_UP_OBSERVED source=activity-window") > observed_before and
+            final_log.count("TOUCH_REVEAL source=activity-window") > reveal_before and
+            final_log.count("CHROME_SHOWN") > shown_before
+        ):
+            break
+        time.sleep(min(0.25, max(0.0, touch_reveal_deadline - time.monotonic())))
+    else:
+        capture(evidence_prefix + "-failed.png")
+        failed_tree = ui_tree()
+        (out / (evidence_prefix + "-failed.txt")).write_text(
+            ui_text(failed_tree) + "\n\nTap=(%d,%d) WebView=%r\nwm size:\n%s" %
+            (x, y, bounds, wm_output) + "\n\nChrome log:\n" + final_log,
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "Page tap did not complete TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> CHROME_SHOWN. " +
+            f"tap=({x},{y}) webview={bounds}; log=" + final_log[-3000:]
+        )
+
+    # Do not count the transition log alone. Wait for the requested native
+    # control to return to accessibility after its visibility animation.
+    required_point = None
+    last_tree = None
+    for _ in range(35):
+        last_tree = ui_tree()
+        required_point = visible_accessibility_center(last_tree, required_label)
+        if required_point is not None:
+            break
+        time.sleep(0.2)
+    if required_point is None:
+        capture(evidence_prefix + "-control-not-restored.png")
+        (out / (evidence_prefix + "-control-not-restored.txt")).write_text(
+            f"Required native control={required_label}\n" + ui_text(last_tree) +
+            "\n\nChrome log:\n" + final_log,
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            f"CHROME_SHOWN was logged but native control {required_label!r} never became accessible; UI=" +
+            ui_text(last_tree)[-1800:]
+        )
+    capture(evidence_prefix + ".png")
+    (out / (evidence_prefix + ".txt")).write_text(
+        f"PASS requiredControl={required_label!r} point=({x},{y}) webview={bounds} " +
+        f"restoredControl={required_point}\n" + final_log,
+        encoding="utf-8"
+    )
+    return x, y, bounds, final_log
+
+
+
+def set_focused_browser_input_exact(url, target, selected_state, private_mode=False):
+    """
+    Write the exact URL into the already tapped/focused real browser input.
+    The Debug-only Activity bridge reads the value back from the DOM/EditText;
+    no keyboard text synthesis, chunk timing or accessibility truncation is trusted.
+    """
+    if target not in ("home", "omnibox"):
+        raise ValueError("Unsupported browser input target: " + repr(target))
+    request_id = str(time.monotonic_ns())
+    expected_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+    component = (
+        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+        if private_mode
+        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    )
+    print(
+        f"[acceptance][url-input] exact bridge target={target} chars={len(url)} "
+        f"state={selected_state} private={private_mode}",
+        flush=True
+    )
+    broadcast_output = adb(
+        "shell", "am", "broadcast", "-n", component,
+        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT",
+        "--es", "requestId", request_id,
+        "--es", "target", target,
+        "--es", "valueB64", expected_b64,
+        timeout=12
+    )
+    deadline = time.monotonic() + 12.0
+    input_log = ""
+    input_match = None
+    while time.monotonic() < deadline:
+        input_log = bounded_logcat_snapshot(["NQV-AcceptanceInput:I"], timeout=3.0)
+        candidates = [
+            line for line in input_log.splitlines()
+            if f"INPUT_SET|id={request_id}|target={target}|" in line
+        ]
+        if candidates:
+            input_match = candidates[-1]
+            break
+        time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+
+    payload = ""
+    if input_match:
+        marker_index = input_match.find("INPUT_SET|")
+        if marker_index >= 0:
+            payload = input_match[marker_index:].strip()
+    fields = {}
+    for segment in payload.split("|")[1:]:
+        if "=" in segment:
+            key, value = segment.split("=", 1)
+            fields[key] = value
+    actual_value = ""
+    actual_b64 = fields.get("valueB64", "")
+    focused = fields.get("focused") == "true"
+    success = fields.get("success") == "true"
+    reason = fields.get("reason", "no-input-readback-before-12s-deadline")
+    actual_length = -1
+    if fields.get("id") == request_id and fields.get("target") == target:
+        try:
+            actual_length = int(fields.get("length", "-1"))
+            actual_value = base64.b64decode(actual_b64, validate=True).decode("utf-8")
+        except Exception as error:
+            reason += "; invalid-readback=" + repr(error)
+            success = False
+    else:
+        success = False
+    success = (
+        success and focused and actual_length == len(url) and
+        actual_b64 == expected_b64 and actual_value == url
+    )
+
+    evidence = (
+        "Debug-only browser input bridge exact read-back\n"
+        f"target={target}\nstate={selected_state}\nrequest_id={request_id}\n"
+        f"expected_length={len(url)}\nactual_length={len(actual_value)}\n"
+        f"focused={focused}\nsuccess={success}\nreason={reason}\n"
+        f"expected_base64={expected_b64}\nactual_base64={actual_b64}\n"
+        f"broadcast={broadcast_output}\nmatching_readback={input_match or '<none>'}\n"
+        f"captured_input_log={input_log}\n"
+    )
+    (out / "01-url-input-exact-readback.txt").write_text(evidence, encoding="utf-8")
+    if not success:
+        try:
+            visible, xml = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            visible, xml = "UI snapshot unavailable: " + repr(error), ""
+        (out / "01-url-input-exact-readback-failed.txt").write_text(
+            evidence + "\nVISIBLE UI:\n" + visible + "\nACCESSIBILITY XML:\n" + xml,
+            encoding="utf-8"
+        )
+        capture("01-url-input-exact-readback-failed.png")
+        raise AssertionError(
+            "Browser input bridge did not prove exact focused-field content before Enter: "
+            f"target={target}, state={selected_state}, focused={focused}, "
+            f"expected_length={len(url)}, actual_length={len(actual_value)}, reason={reason}. "
+            f"readback={input_match!r}; UI={visible[-1800:]}"
+        )
+    return input_match, evidence
+
+def enter_url(url):
+    """
+    Single navigation state machine driven by fresh MainActivity snapshots.
+    It handles: start page, native omnibox, hidden chrome, native modal panels
+    (video guide/menu/downloads/settings/history/tabs), cold relaunch, active-tab
+    switches, and return from the Android Downloads activity.
+
+    The Activity owns current-tab identity and page type; accessibility is used
+    only to resolve the currently displayed control/tap bounds. PAGE_STARTED and
+    old console logs are not used to decide which page is currently active.
+    """
+    deadline = time.monotonic() + 52.0
+    reverse_swipe_sent = False
+    touch_reveal_sent = False
+    selected_point = None
+    selected_home = False
+    selected_state = "pending"
+    selected_evidence = {}
+    last_snapshot = None
+    last_tree = None
+    last_visible = ""
+    last_reason = ""
+
+    while time.monotonic() < deadline:
+        snapshot = request_app_navigation_snapshot(timeout=3.0)
+        last_snapshot = snapshot
+        last_tree = ui_tree()
+        last_visible = ui_text(last_tree)
+
+        if not snapshot.get("activityForeground", False):
+            resumed = adb("shell", "dumpsys", "activity", "activities", check=False)
+            resumed_line = next((
+                line for line in resumed.splitlines()
+                if "mResumedActivity" in line or "topResumedActivity" in line
+            ), "")
+            resumed_lower = resumed_line.casefold()
+            if "download" in resumed_lower or "documentsui" in resumed_lower:
+                print(
+                    "[acceptance][url-state] Android Downloads activity is on top; returning to NQV Browser",
+                    flush=True
+                )
+                adb("shell", "input", "keyevent", "4")
+                time.sleep(0.45)
+                continue
+            raise RuntimeError(
+                "NQV Browser is not the resumed Activity; refusing to target a background window. " +
+                f"topActivity={resumed_line!r}; snapshot={snapshot!r}"
+            )
+
+        if snapshot.get("modalKinds"):
+            print(
+                "[acceptance][url-state] modal owner reported by Activity: " +
+                repr(snapshot.get("modalKinds")),
+                flush=True
+            )
+            dismiss_navigation_modal_if_known(last_tree, snapshot)
+            time.sleep(0.18)
+            reverse_swipe_sent = False
+            touch_reveal_sent = False
+            continue
+
+        page_kind = snapshot.get("pageKind")
+        tab_id = snapshot.get("tabId")
+        if not tab_id:
+            raise RuntimeError("MainActivity snapshot has no active tab id: " + repr(snapshot))
+
+        if page_kind == "home":
+            # A start page never uses the native omnibox, even if a stale native
+            # address node happens to remain in the accessibility hierarchy.
+            home_marker = "Logo NQV Browser trang chủ" in last_visible
+            if home_marker and has_home_search_control(last_tree):
+                try:
+                    point = locate_start_page_search(last_tree)
+                    using_home = True
+                    state = "home-search-accessibility"
+                    evidence = {
+                        "source": "live Activity activeTab=home + labelled home input",
+                        "tabId": tab_id,
+                        "page_url": snapshot.get("webViewUrl"),
+                        "screen_point": point,
+                        "activitySnapshot": snapshot,
+                    }
+                except Exception as error:
+                    dom_point, dom_evidence = home_search_dom_point_from_snapshot(snapshot)
+                    if dom_point is None:
+                        last_reason = "home accessibility bounds failed: " + str(error) + "; " + str(dom_evidence)
+                        point = None
+                    else:
+                        point, using_home, state, evidence = (
+                            dom_point, True, "home-search-live-DOMRect", dom_evidence
+                        )
+            else:
+                point, dom_evidence = home_search_dom_point_from_snapshot(snapshot)
+                using_home = True
+                state = "home-search-live-DOMRect"
+                evidence = dom_evidence
+                if point is None:
+                    last_reason = str(dom_evidence)
+
+            if point is not None:
+                selected_snapshot = request_app_navigation_snapshot(timeout=2.5)
+                fresh_tree = ui_tree()
+                if (
+                    selected_snapshot.get("tabId") != tab_id
+                    or selected_snapshot.get("pageKind") != "home"
+                    or selected_snapshot.get("activityForeground") is not True
+                    or selected_snapshot.get("modalKinds")
+                ):
+                    print("[acceptance][url-state] active home tab changed before tap; resolving again", flush=True)
+                    continue
+                fresh_point = None
+                if "home-marker" in ui_text(fresh_tree) or (
+                    "Logo NQV Browser trang chủ" in ui_text(fresh_tree)
+                    and has_home_search_control(fresh_tree)
+                ):
+                    try:
+                        fresh_point = locate_start_page_search(fresh_tree)
+                        state = "home-search-accessibility"
+                        evidence = {
+                            "source": "fresh accessibility bounds + live Activity state",
+                            "tabId": tab_id,
+                            "page_url": selected_snapshot.get("webViewUrl"),
+                            "screen_point": fresh_point,
+                        }
+                    except Exception:
+                        fresh_point, evidence = home_search_dom_point_from_snapshot(selected_snapshot)
+                        state = "home-search-live-DOMRect"
+                else:
+                    fresh_point, evidence = home_search_dom_point_from_snapshot(selected_snapshot)
+                    state = "home-search-live-DOMRect"
+                if fresh_point is None:
+                    print(
+                        "[acceptance][url-state] home target moved during fresh re-resolution; retrying: " +
+                        str(evidence),
+                        flush=True
+                    )
+                    continue
+                selected_point, selected_home, selected_state, selected_evidence = (
+                    fresh_point, True, state, evidence
+                )
+                break
+
+            print(
+                f"[acceptance][url-state] waiting for current home DOM: tab={tab_id} reason={last_reason}",
+                flush=True
+            )
+            time.sleep(0.25)
+            continue
+
+        if page_kind == "website":
+            if snapshot.get("chromeVisible") and snapshot.get("addressVisible"):
+                point, evidence = native_omnibox_point_from_snapshot(last_tree, snapshot)
+                if point is None:
+                    last_reason = str(evidence)
+                    print(
+                        f"[acceptance][url-state] toolbar shown but native EditText unavailable: {last_reason}",
+                        flush=True
+                    )
+                    time.sleep(0.2)
+                    continue
+                # Re-request the actual native EditText after all animation/layout
+                # changes, and verify the same active WebView is still selected.
+                fresh_snapshot = request_app_navigation_snapshot(timeout=2.5)
+                fresh_tree = ui_tree()
+                if (
+                    fresh_snapshot.get("tabId") != tab_id
+                    or fresh_snapshot.get("pageKind") != "website"
+                    or not fresh_snapshot.get("chromeVisible")
+                    or not fresh_snapshot.get("addressVisible")
+                    or fresh_snapshot.get("modalKinds")
+                ):
+                    continue
+                fresh_point, fresh_evidence = native_omnibox_point_from_snapshot(
+                    fresh_tree, fresh_snapshot
+                )
+                if fresh_point is None:
+                    last_reason = str(fresh_evidence)
+                    continue
+                selected_point, selected_home, selected_state, selected_evidence = (
+                    fresh_point, False, "native-omnibox-live-EditText", fresh_evidence
+                )
+                break
+
+            # The toolbar is hidden only when MainActivity says the active
+            # website chrome is hidden. Never infer it from a stale logcat line.
+            if not snapshot.get("chromeVisible") and not reverse_swipe_sent:
+                bounds = _snapshot_rect(snapshot.get("webViewBounds"))
+                if bounds is None:
+                    raise RuntimeError(
+                        "Activity says website chrome is hidden but has no live WebView bounds: " +
+                        repr(snapshot)
+                    )
+                left, top, right, bottom = bounds
+                x = (left + right) // 2
+                start_y = int(top + (bottom - top) * 0.28)
+                end_y = int(top + (bottom - top) * 0.68)
+                last_reason = (
+                    f"chrome hidden; reverse scroll using native WebView bounds={bounds} "
+                    f"from={(x,start_y)} to={(x,end_y)}"
+                )
+                print("[acceptance][url-state] " + last_reason, flush=True)
+                adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
+                reverse_swipe_sent = True
+                time.sleep(0.45)
+                continue
+
+            if not snapshot.get("chromeVisible") and reverse_swipe_sent and not touch_reveal_sent:
+                print(
+                    "[acceptance][url-state] reverse-scroll did not restore chrome; verifying page-touch reveal",
+                    flush=True
+                )
+                tap_webview_gutter_to_reveal("enter-url-toolbar-restored-by-page-tap")
+                touch_reveal_sent = True
+                continue
+
+            if not snapshot.get("chromeVisible"):
+                print(
+                    "[acceptance][url-state] waiting for app-reported CHROME_SHOWN after verified reveal",
+                    flush=True
+                )
+                time.sleep(0.2)
+                continue
+
+        else:
+            last_reason = (
+                f"unsupported active page kind={page_kind!r}; url={snapshot.get('webViewUrl')!r}; "
+                f"tabUrl={snapshot.get('tabUrl')!r}"
+            )
+            raise RuntimeError(
+                "The live Activity reports a non-home, non-website page; no omnibox target will be guessed. " +
+                last_reason + "; snapshot=" + repr(snapshot)
+            )
+
+    if selected_point is None:
+        capture("enter-url-input-state-failed.png")
+        (out / "enter-url-input-state-failed.txt").write_text(
+            f"URL={url}\nselectedState={selected_state}\nlastReason={last_reason}\n" +
+            f"snapshot={last_snapshot!r}\nUI={last_visible}\n\nAccessibility XML:\n" +
+            (ET.tostring(last_tree, encoding="unicode") if last_tree is not None else "<none>") +
+            "\n\nSnapshot log:\n" + str((last_snapshot or {}).get("snapshotLog", "")) +
+            "\n\nHome DOM log:\n" + str((last_snapshot or {}).get("homeDomLog", "")),
+            encoding="utf-8"
+        )
+        raise RuntimeError(
+            "No verified URL input became available from the live Activity state machine within 52 seconds; "
+            f"lastReason={last_reason}; snapshot={last_snapshot!r}; UI={last_visible[-1400:]}"
+        )
+
+    x, y = selected_point
+    print(
+        f"[acceptance][url-state] verified {selected_state} at fresh bounds ({x},{y}); " +
+        f"evidence={selected_evidence}",
+        flush=True
+    )
+    adb("shell", "input", "tap", str(x), str(y), timeout=12)
+
+    # ADB input text is unreliable for long URLs and punctuation on API 37.
+    # The selected control has just been tapped; now use the Debug bridge to set
+    # and read back the exact focused input value before any submit key is sent.
+    input_target = "home" if selected_home else "omnibox"
+    private_mode = bool((last_snapshot or {}).get("privateMode", False))
+    typed_input_log, input_evidence = set_focused_browser_input_exact(
+        url=url,
+        target=input_target,
+        selected_state=selected_state,
+        private_mode=private_mode
+    )
+    typed_tree = ui_tree()
+    typed_ui = ui_text(typed_tree)
+    if selected_home:
+        capture("01-home-search-url-entry.png")
+        (out / "01-home-search-url-entry.txt").write_text(
+            "Exact URL read back from the focused NQV home search DOM input before submit.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            input_evidence + "\nUI:\n" + typed_ui,
+            encoding="utf-8"
+        )
+    else:
+        capture("01-native-omnibox-url-entry.png")
+        (out / "01-native-omnibox-url-entry.txt").write_text(
+            "Exact URL read back from the focused native address EditText before submit.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            input_evidence + "\nUI:\n" + typed_ui,
+            encoding="utf-8"
+        )
+
+    # MainActivity state is authoritative before and after the actual edit.
+    baseline_snapshot = request_app_navigation_snapshot(timeout=2.5)
+    if baseline_snapshot.get("tabId") != selected_evidence.get("tabId", baseline_snapshot.get("tabId")):
+        raise AssertionError(
+            "Active tab changed after URL entry but before submit; refusing to submit into a different tab. " +
+            repr(baseline_snapshot)
+        )
+    baseline_page_url = (
+        selected_evidence.get("document")
+        or selected_evidence.get("page_url")
+        or baseline_snapshot.get("webViewUrl")
+        or ""
+    )
+    expected_navigation_url = quote(url, safe="-_.!~*'()")
+    native_download_route = url == "https://nqv-fixture.test/download-test.txt"
+    navigation_before_enter = adb(
+        "shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False
+    )
+    previous_started_records = _navigation_event_records(
+        navigation_before_enter, "ACTIVE_PAGE_STARTED|"
+    )
+    previous_finished_records = _navigation_event_records(
+        navigation_before_enter, "ACTIVE_PAGE_FINISHED|"
+    )
+    previous_main_frame_records = _navigation_event_records(
+        navigation_before_enter, "MAIN_FRAME_NAVIGATION_RECORDED|"
+    )
+    previous_started_lines = [line for line, _ in previous_started_records]
+    previous_finished_lines = [line for line, _ in previous_finished_records]
+    previous_main_frame_lines = [line for line, _ in previous_main_frame_records]
+    previous_submit_lines = [
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "ADDRESS_SUBMIT_RECEIVED|"
+        )
+        if fields.get("url") == expected_navigation_url
+    ]
+    previous_requested_lines = [
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "NAVIGATION_REQUESTED|"
+        )
+        if fields.get("url") == expected_navigation_url
+    ]
+    previous_download_lines = [
+        line for line, fields in _navigation_event_records(
+            navigation_before_enter, "NATIVE_DOWNLOAD_DISPATCHED|"
+        )
+        if fields.get("url") == expected_navigation_url
+    ]
+    expected_tab_id = str(selected_evidence.get("tabId") or baseline_snapshot.get("tabId") or "")
+    adb("shell", "input", "keyevent", "66")
+    navigation_after_enter = ""
+    navigation_started = False
+    matching_submit_line = ""
+    matching_requested_line = ""
+    matching_start_event = None
+    matching_start_line = ""
+    matching_finish_line = ""
+    matching_redirect_line = ""
+    matching_download_line = ""
+    matching_final_url = ""
+    final_snapshot = None
+    redirect_kind = "direct"
+    navigation_submit_deadline = time.monotonic() + 25.0
+    previous_submit_set = set(previous_submit_lines)
+    previous_requested_set = set(previous_requested_lines)
+    previous_started_set = set(previous_started_lines)
+    previous_finished_set = set(previous_finished_lines)
+    previous_main_frame_set = set(previous_main_frame_lines)
+    previous_download_set = set(previous_download_lines)
+
+    while time.monotonic() < navigation_submit_deadline:
+        navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
+
+        submit_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "ADDRESS_SUBMIT_RECEIVED|"
+            )
+            if fields.get("url") == expected_navigation_url
+            and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
+        ]
+        new_submit_records = [
+            (line, fields) for line, fields in submit_records
+            if line not in previous_submit_set
+        ]
+
+        requested_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "NAVIGATION_REQUESTED|"
+            )
+            if fields.get("url") == expected_navigation_url
+            and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
+        ]
+        new_requested_records = [
+            (line, fields) for line, fields in requested_records
+            if line not in previous_requested_set
+        ]
+
+        download_records = [
+            (line, fields) for line, fields in _navigation_event_records(
+                navigation_after_enter, "NATIVE_DOWNLOAD_DISPATCHED|"
+            )
+            if fields.get("url") == expected_navigation_url
+        ]
+        new_download_records = [
+            (line, fields) for line, fields in download_records
+            if line not in previous_download_set
+        ]
+
+        if native_download_route:
+            if new_submit_records and new_download_records:
+                matching_submit_line = new_submit_records[-1][0]
+                matching_requested_line = new_requested_records[-1][0] if new_requested_records else ""
+                matching_download_line = new_download_records[-1][0]
+                navigation_started = True
+                break
+        elif new_submit_records and new_requested_records:
+            # A request is accepted only after the exact input submission and
+            # exact top-level navigation request have both been observed anew.
+            # The destination may equal the requested URL or be a documented
+            # provider redirect. In either case, the final document must start,
+            # finish, and agree with a fresh Activity-owned WebView snapshot.
+            log_lines = navigation_after_enter.splitlines()
+            line_positions = {line: index for index, line in enumerate(log_lines)}
+            submit_position = line_positions.get(new_submit_records[-1][0], -1)
+            request_position = line_positions.get(new_requested_records[-1][0], -1)
+            chain_start_position = max(submit_position, request_position)
+
+            started_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "ACTIVE_PAGE_STARTED|"
+                )
+                if line not in previous_started_set
+                and fields.get("internalStart", "").lower() == "false"
+                and _is_http_navigation_url(fields.get("url"))
+                and line_positions.get(line, -1) > chain_start_position
+            ]
+            finished_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "ACTIVE_PAGE_FINISHED|"
+                )
+                if line not in previous_finished_set
+                and fields.get("internalStart", "").lower() == "false"
+                and _is_http_navigation_url(fields.get("url"))
+            ]
+            main_frame_records = [
+                (line, fields) for line, fields in _navigation_event_records(
+                    navigation_after_enter, "MAIN_FRAME_NAVIGATION_RECORDED|"
+                )
+                if line not in previous_main_frame_set
+                and (not fields.get("tabId") or not expected_tab_id or fields.get("tabId") == expected_tab_id)
+            ]
+
+            candidate_chain = None
+            for started_line, started_event in reversed(started_records):
+                destination_encoded = started_event.get("url", "")
+                destination_url = _decode_navigation_event_url(destination_encoded)
+                if not destination_url:
+                    continue
+
+                if destination_encoded == expected_navigation_url:
+                    candidate_kind = "direct"
+                    redirect_line = ""
+                elif _is_expected_youtube_provider_redirect(url, destination_encoded):
+                    # For an allowed YouTube provider interstitial, require a
+                    # fresh main-frame redirect record to the exact destination.
+                    redirect_matches = [
+                        (line, fields) for line, fields in main_frame_records
+                        if fields.get("url") == destination_encoded
+                        and line_positions.get(line, -1) > chain_start_position
+                        and line_positions.get(line, -1) < line_positions.get(started_line, -1)
+                    ]
+                    if not redirect_matches:
+                        continue
+                    candidate_kind = "provider-redirect"
+                    redirect_line = redirect_matches[-1][0]
+                else:
+                    continue
+
+                started_position = line_positions.get(started_line, -1)
+                finished_matches = [
+                    (line, fields) for line, fields in finished_records
+                    if fields.get("url") == destination_encoded
+                    and line_positions.get(line, -1) > started_position
+                ]
+                if not finished_matches:
+                    continue
+                finish_line, finish_event = finished_matches[-1]
+
+                candidate_chain = (
+                    started_line, started_event, finish_line, destination_encoded,
+                    candidate_kind, redirect_line
+                )
+                break
+
+            if candidate_chain is not None:
+                (
+                    started_line, started_event, finish_line, destination_encoded,
+                    candidate_kind, redirect_line
+                ) = candidate_chain
+                try:
+                    live_snapshot = request_app_navigation_snapshot(timeout=2.5)
+                except Exception as snapshot_error:
+                    print(
+                        "[acceptance][navigation] fresh destination snapshot not ready yet: " +
+                        repr(snapshot_error),
+                        flush=True
+                    )
+                    live_snapshot = None
+
+                live_url = str((live_snapshot or {}).get("webViewUrl") or "")
+                live_url_encoded = quote(live_url, safe="-_.!~*'()") if live_url else ""
+                live_tab_matches = (
+                    live_snapshot is not None
+                    and live_snapshot.get("tabId") == expected_tab_id
+                )
+                live_destination_matches = (
+                    live_tab_matches
+                    and live_snapshot.get("pageKind") == "website"
+                    and live_url_encoded == destination_encoded
+                )
+                if live_destination_matches:
+                    matching_submit_line = new_submit_records[-1][0]
+                    matching_requested_line = new_requested_records[-1][0]
+                    matching_start_event = started_event
+                    matching_start_line = started_line
+                    matching_finish_line = finish_line
+                    matching_redirect_line = redirect_line
+                    matching_final_url = destination_url
+                    redirect_kind = candidate_kind
+                    final_snapshot = live_snapshot
+                    navigation_started = True
+                    break
+
+        time.sleep(0.25)
+
+    (out / "01-url-navigation-started.txt").write_text(
+        f"NavigationStarted={navigation_started}\nInputState={selected_state}\n" +
+        f"BaselinePage={baseline_page_url}\nRequestedURL={url}\nExpectedRequest={expected_navigation_url}\n" +
+        f"RedirectKind={redirect_kind}\nFinalLoadedURL={matching_final_url}\n" +
+        f"Matching submit event={matching_submit_line!r}\n" +
+        f"Matching requested event={matching_requested_line!r}\n" +
+        f"Matching redirect main-frame event={matching_redirect_line!r}\n" +
+        f"Matching PAGE_STARTED event={matching_start_event!r}\n" +
+        f"Matching PAGE_FINISHED event={matching_finish_line!r}\n" +
+        f"Final Activity snapshot={final_snapshot!r}\n" +
+        f"Matching NATIVE_DOWNLOAD_DISPATCHED={matching_download_line!r}\n" +
+        "Navigation log:\n" + navigation_after_enter,
+        encoding="utf-8"
+    )
+    if not navigation_started:
+        capture("enter-url-submit-did-not-navigate.png")
+        raise AssertionError(
+            "The verified input did not complete a direct navigation or an accepted, loaded server redirect. " +
+            "Required: exact new ADDRESS_SUBMIT_RECEIVED + NAVIGATION_REQUESTED; then exact URL PAGE_STARTED/PAGE_FINISHED " +
+            "or a recognized YouTube provider redirect with matching MAIN_FRAME_NAVIGATION_RECORDED, " +
+            "PAGE_STARTED, PAGE_FINISHED, and live Activity WebView URL on the same tab. " +
+            f"expected={expected_navigation_url}; download={native_download_route}; " +
+            f"finalSnapshot={final_snapshot!r}; " + navigation_after_enter[-5000:]
+        )
+
+    if native_download_route:
+        (out / "01-native-download-dispatched.txt").write_text(
+            f"PASS native download route URL={url}\n" + matching_download_line + "\n" +
+            navigation_after_enter[-3500:],
+            encoding="utf-8"
+        )
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
 # first app launch is finishing. Choose Wait and keep the app foregrounded.
 dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
+# Verify the exact visible search placeholder and its accessibility semantics in DOM.
+home_search_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+(out / "01-home-search-dom-check.txt").write_text(home_search_log, encoding="utf-8")
+required_search_marker = (
+    "NQV_HOME_SEARCH_READY|placeholder=Tìm kiếm hoặc nhập địa chỉ web"
+    "|ariaLabel=Tìm kiếm hoặc nhập địa chỉ web|role=searchbox"
+)
+if required_search_marker not in home_search_log:
+    raise AssertionError(
+        "New-tab search field does not expose the exact Vietnamese hint, accessible label, "
+        "and searchbox role. WebView diagnostics: " + home_search_log[-2500:]
+    )
 capture("36-liquid-glass-controls.png")
 (out / "36-liquid-glass-accessibility.txt").write_text(ui_text(), encoding="utf-8")
 
@@ -773,46 +2947,49 @@ if "Logo NQV Browser trang chủ" not in start_page_text:
     raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
-# Check the precise browser chrome requested: shield/counter, omnibox,
-# and all five top-toolbar controls must be exposed to Android accessibility.
+# New-tab search owns the single search box. Native chrome is one row:
+# logo + tab counter + menu. The omnibox/shield appears only on web pages.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in tree.iter("node")
 )
-for label in ("Đã chặn", "Quay lại", "Tiến tới", "Trang chủ", "Menu"):
+# The Android WebView accessibility snapshot exposes the submit control,
+# while the input's placeholder/aria-label remains visible in the captured page image.
+# Keep the accessible aria-label in app HTML and validate the visible search action here.
+for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
+              "Mở trình quản lý tab", "Menu NQV Browser", "Tìm"):
     if label.casefold() not in visible.casefold():
-        raise AssertionError("Missing NQV browser control: " + label)
-# Verify the five browser controls occupy the upper toolbar region rather than a bottom dock.
+        raise AssertionError("Missing compact new-tab element: " + label)
 size_text = adb("shell", "wm", "size")
-size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", size_text)
-if not size_match:
-    raise AssertionError("Could not read emulator dimensions for top-toolbar layout check")
-screen_height = int(size_match.group(2))
-control_nodes = [
+screen_size = parse_wm_size(size_text)
+if screen_size is None:
+    raise AssertionError("Could not read emulator dimensions for compact-toolbar layout check: " + size_text)
+screen_height = screen_size[1]
+toolbar_nodes = [
     node for node in tree.iter("node")
     if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-           for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu"))
+           for label in ("Logo NQV Browser", "Mở trình quản lý tab", "Menu NQV Browser"))
 ]
-if len(control_nodes) < 5:
-    raise AssertionError("Not all five browser navigation controls were exposed")
-control_centers = []
-for node in control_nodes:
+if len(toolbar_nodes) < 3:
+    raise AssertionError("Compact top toolbar must expose logo, tab counter and menu")
+toolbar_centers = []
+for node in toolbar_nodes:
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) == 4:
-        control_centers.append((bounds[1] + bounds[3]) / 2)
-if not control_centers or max(control_centers) > screen_height * 0.42:
-    raise AssertionError("Browser controls were not confined to the upper 42% of the viewport: " + repr(control_centers))
+        toolbar_centers.append((bounds[1] + bounds[3]) / 2)
+if not toolbar_centers or max(toolbar_centers) > screen_height * 0.18:
+    raise AssertionError("Compact toolbar controls are not confined to one top row: " + repr(toolbar_centers))
 capture("45-top-toolbar.png")
 (out / "45-top-toolbar-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
-# Measure browser touch targets in density-independent pixels.
+# Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
 if not density_match:
     raise AssertionError("Could not read display density: " + density_text)
 density = float(density_match.group(1))
 touch_rows = ["control\twidth_dp\theight_dp"]
-for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản lý tab", "Menu", "Đã chặn"):
+for label in ("Mở trình quản lý tab", "Menu NQV Browser"):
     node = None
     for item in tree.iter("node"):
         value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
@@ -820,7 +2997,7 @@ for label in ("Quay lại", "Tiến tới", "Trang chủ", "Mở trình quản l
             node = item
             break
     if node is None:
-        raise AssertionError("Missing accessible touch target: " + label)
+        raise AssertionError("Missing accessible compact-toolbar touch target: " + label)
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) != 4:
         raise AssertionError("Could not read bounds for " + label)
@@ -865,9 +3042,22 @@ require_text("Menu")
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
+
+# The first-run guide may appear asynchronously after WebView commits the fixture.
+# Observe it for a short window here; ensure_native_toolbar_visible() and locate()
+# also run the same modal-aware handler if it appears a little later.
+dismiss_video_toolbar_guide_if_present(
+    timeout=1.0, required=False, origin="first-fixture-navigation"
+)
+
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
+page_toolbar_text = ui_text()
+for label in ("Đã chặn", "Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu NQV Browser"):
+    if label.casefold() not in page_toolbar_text.casefold():
+        raise AssertionError("Normal web-page compact toolbar is missing: " + label)
+capture("46-page-viewport.png")
+(out / "46-page-viewport-ui.txt").write_text(page_toolbar_text, encoding="utf-8")
 capture("02-tab-preview-page.png")
-(out / "46-page-viewport.png").write_bytes((out / "02-tab-preview-page.png").read_bytes())
 (out / "02-cosmetic-engine-ui.txt").write_text(ui_text(), encoding="utf-8")
 open_tabs_grid()
 time.sleep(1)
@@ -960,7 +3150,8 @@ if "adblock-rust" not in settings_text.lower():
     raise AssertionError("Settings do not identify Brave adblock-rust")
 if "GPL-3.0" not in settings_text or "MPL-2.0" not in settings_text:
     raise AssertionError("Settings do not show both Rust wrapper/resource licences")
-tap("Phát nền")
+# Do not tap the switch before reading it: tapping a Switch toggles its
+# state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
 settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
@@ -968,12 +3159,57 @@ settings_text = " ".join(
 )
 if "Phát nền" not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
-switch_nodes = [
-    n for n in settings_tree.iter("node")
-    if "Phát nền" in (n.attrib.get("text", "") + " " + n.attrib.get("content-desc", ""))
-]
-if not any(n.attrib.get("checked", "").lower() == "true" for n in switch_nodes):
-    raise AssertionError("Background playback setting did not become checked after the user toggle")
+def background_switch_checked():
+    snapshot = ui_tree()
+    matches = [
+        node for node in snapshot.iter("node")
+        if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
+    ]
+    return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
+media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
+if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
+    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    raise AssertionError(
+        "Fresh install migration did not explicitly persist background playback ON: " +
+        media_default_log[-3000:]
+    )
+if not background_switch_checked():
+    capture("04-background-default-switch-off.png")
+    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    raise AssertionError(
+        "Fresh install preference migration logged ON but Settings switch is not checked. UI=" +
+        ui_text()[-2500:]
+    )
+capture("04-background-default-switch-on.png")
+(out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+(out / "04-background-default-preference.txt").write_text(
+    "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
+    encoding="utf-8"
+)
+tap("Phát nền")
+if background_switch_checked():
+    raise AssertionError("Explicit OFF was not reflected by the saved preference")
+tap("Xong")
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Phát nền")
+if background_switch_checked():
+    raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
+tap("Phát nền")
+if not background_switch_checked():
+    raise AssertionError("Background playback could not be explicitly re-enabled")
+tap("Xong")
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Phát nền")
+if not background_switch_checked():
+    raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
+(out / "04-background-default-preference.txt").write_text(
+    "PASS: fresh install defaults ON; explicit OFF persists across Settings reopen; explicit ON also persists.\n",
+    encoding="utf-8"
+)
 
 # Verify desktop/mobile UA is applied in both directions before reload.
 scroll_until_visible("Luôn yêu cầu trang web cho máy tính")
@@ -1005,7 +3241,20 @@ capture("50-extension-store.png")
 tap("Bật userscript NQV Chế độ đọc")
 capture("51-userscript-installed.png")
 tap("Đóng")
+time.sleep(0.35)
+store_closed_text = ui_text()
+if "Cửa hàng tiện ích NQV" in store_closed_text:
+    capture("50-extension-store-dismiss-failed.png")
+    raise AssertionError("Userscript store dialog remained open after tapping Đóng")
+capture("50-extension-store-dismissed.png")
 tap("Xong")
+time.sleep(0.5)
+settings_closed_text = ui_text()
+if "Cài đặt NQV Browser" in settings_closed_text:
+    capture("50-settings-dismiss-failed.png")
+    raise AssertionError("Settings dialog remained open after tapping Xong")
+capture("50-settings-dismissed-before-url.png")
+(out / "50-settings-dismissed-before-url.txt").write_text(settings_closed_text, encoding="utf-8")
 
 # Load a local looping audio fixture, start it with a user tap, and confirm
 # that the foreground media service and persistent notification survive HOME.
@@ -1031,7 +3280,15 @@ scroll_until_visible("Cửa hàng tiện ích")
 tap("Cửa hàng tiện ích")
 tap("Bật userscript NQV Chế độ đọc")
 tap("Đóng")
+time.sleep(0.35)
+if "Cửa hàng tiện ích NQV" in ui_text():
+    capture("53-userscript-store-dismiss-failed.png")
+    raise AssertionError("Userscript store dialog remained open while disabling Reader")
 tap("Xong")
+time.sleep(0.5)
+if "Cài đặt NQV Browser" in ui_text():
+    capture("53-userscript-settings-dismiss-failed.png")
+    raise AssertionError("Settings dialog remained open after disabling Reader")
 enter_url(COOKIE_URL)
 time.sleep(2)
 userscript_off_text = ui_text()
@@ -1094,10 +3351,10 @@ media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-Media
 if "MEDIA_BRIDGE_HOOK_INSTALLED result=true" not in media_log:
     capture("04-media-bridge-hook-missing.png")
     raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
-if "MEDIA_PLAYING_EVENT serviceStarted=true" not in media_log:
+if "MEDIA_PLAYING_EVENT serviceCommandAccepted=true" not in media_log:
     capture("04-media-playing-event-missing.png")
     raise AssertionError(
-        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
+        "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Expected accepted FGS command marker. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
         media_log[-4000:]
     )
 # WebView's Chromium AudioFocusDelegate must retain the real Android focus lease.
@@ -1133,6 +3390,170 @@ if "MediaPlaybackService" not in services:
         media_log[-4000:] + "\n" + services[-3000:]
     )
 capture("04-background-foreground.png")
+
+# Remove only the foreground-service component, without force-stopping the app
+# or pausing HTMLMediaElement. Deliver a Debug-only explicit broadcast to a
+# receiver present only in app/src/debug; avoid relaunching/delivering an Activity
+# intent because Android may keep the existing top Activity and not execute the
+# test path that the runner expected.
+adb("logcat", "-c")
+service_stop_request = adb(
+    "shell", "am", "broadcast", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver",
+    "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP"
+)
+recovery_log = ""
+recovery_services = ""
+recovered = False
+service_was_destroyed = False
+monitor_detected_loss = False
+monitor_owner_verified = False
+monitor_session_playing = False
+monitor_webview_playing = False
+monitor_service_recreated = False
+monitor_foreground_active = False
+service_dump_foreground_active = False
+recovery_deadline = time.monotonic() + 40.0
+while time.monotonic() < recovery_deadline:
+    recovery_log = bounded_logcat_snapshot(["NQV-MediaPlayback:D"], timeout=3.0)
+    recovery_services = bounded_adb_command(
+        ["shell", "dumpsys", "activity", "services"], timeout=5.0, check=False
+    )
+    service_was_destroyed = service_was_destroyed or (
+        "RECOVERY_TEST_BROADCAST_RECEIVED" in recovery_log
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=true" in recovery_log
+        and "RECOVERY_TEST_BROADCAST accepted=true" in recovery_log
+        and "RECOVERY_TEST_STOP_REQUEST_ACCEPTED" in recovery_log
+        and "RECOVERY_TEST_SERVICE_SELF_STOP" in recovery_log
+        and "SERVICE_DESTROYED foregroundActiveBeforeReset=true" in recovery_log
+        and "foregroundReset=true" in recovery_log
+        and "retainedCleared=true" in recovery_log
+    )
+
+    # Logcat probe evidence is DEBUG (Log.d), and it is emitted immediately
+    # BEFORE FGS_RECOVERY_REQUIRED in the same evaluateJavascript callback.
+    # Parse the complete chronological chain after the explicit Service onDestroy.
+    recovery_evidence = parse_media_recovery_evidence(recovery_log)
+    monitor_detected_loss = monitor_detected_loss or recovery_evidence["monitor_detected_loss"]
+    monitor_owner_verified = monitor_owner_verified or recovery_evidence["monitor_owner_verified"]
+    monitor_session_playing = monitor_session_playing or recovery_evidence["monitor_session_playing"]
+    monitor_webview_playing = monitor_webview_playing or recovery_evidence["monitor_webview_playing"]
+    monitor_service_recreated = monitor_service_recreated or recovery_evidence["service_recreated"]
+    monitor_foreground_active = monitor_foreground_active or recovery_evidence["foreground_active"]
+
+    service_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService"
+    service_record_index = recovery_services.find(service_component)
+    service_record = (
+        recovery_services[service_record_index:service_record_index + 3500]
+        if service_record_index >= 0 else ""
+    )
+    service_dump_foreground_active = (
+        service_dump_foreground_active or
+        (service_record_index >= 0 and "isForeground=true" in service_record)
+    )
+
+    recovered = (
+        service_was_destroyed
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED" in recovery_log
+        and monitor_detected_loss
+        and monitor_webview_playing
+        and monitor_service_recreated
+        and monitor_foreground_active
+        and monitor_session_playing
+        and monitor_owner_verified
+        and service_dump_foreground_active
+    )
+    if recovered:
+        break
+    time.sleep(1)
+(out / "04-background-service-recovery.txt").write_text(
+    "Debug broadcast self-stop request:\\n" + service_stop_request +
+    "\\n\\nServiceDestroyed=" + str(service_was_destroyed) +
+    "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+    "\\nRecovered=" + str(recovered) +
+    "\\n\\nRecovery service dump:\\n" + recovery_services +
+    "\\n\\nNQV media recovery log:\\n" + recovery_log,
+    encoding="utf-8"
+)
+# Always release the Debug-only media bridge gate before reporting any assertion,
+# including teardown/recovery failures. This avoids leaving a test-only state latched
+# in a developer Debug session when the runner exits early.
+bridge_release_output = adb(
+    "shell", "am", "broadcast", "-n",
+    "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver",
+    "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE"
+)
+bridge_release_log = ""
+bridge_release_deadline = time.monotonic() + 7.0
+while time.monotonic() < bridge_release_deadline:
+    bridge_release_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=3.0)
+    if (
+        "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED" in bridge_release_log
+        and "RECOVERY_TEST_BRIDGE_RELEASED accepted=true" in bridge_release_log
+        and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=false" in bridge_release_log
+    ):
+        break
+    time.sleep(0.25)
+bridge_released = (
+    "RECOVERY_TEST_BRIDGE_RELEASE_RECEIVED" in bridge_release_log
+    and "RECOVERY_TEST_BRIDGE_RELEASED accepted=true" in bridge_release_log
+    and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=false" in bridge_release_log
+)
+(out / "04-background-service-bridge-release.txt").write_text(
+    "Release broadcast:\\n" + bridge_release_output +
+    "\\n\\nBridge released=" + str(bridge_released) +
+    "\\n\\nMedia playback log:\\n" + bridge_release_log,
+    encoding="utf-8"
+)
+
+if not service_was_destroyed:
+    capture("04-background-service-self-stop-failed.png")
+    raise AssertionError(
+        "The Debug broadcast probe did not actually destroy the service. Expected explicit receiver "
+        "delivery, media-bridge suppression=true, RECOVERY_TEST_SERVICE_SELF_STOP and "
+        "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true. "
+        "Broadcast output=" + service_stop_request[-1600:] +
+        "\\nLog=" + recovery_log[-5000:] +
+        "\\nRelease=" + bridge_release_log[-2500:] +
+        "\\nServices=" + recovery_services[-3000:]
+    )
+if not recovered:
+    capture("04-background-service-recovery-failed.png")
+    (out / "04-background-service-recovery-failed.txt").write_text(
+        "Bridge suppression release report:\\n" + bridge_release_log +
+        "\\n\\nMonitor detected loss=" + str(monitor_detected_loss) +
+        "\\nWebView probe jsResult=true=" + str(monitor_webview_playing) +
+        "\\nNew service onCreate=" + str(monitor_service_recreated) +
+        "\\nForeground active log=" + str(monitor_foreground_active) +
+        "\\nMediaSession STATE_PLAYING=" + str(monitor_session_playing) +
+        "\\nForeground Activity owner verified=" + str(monitor_owner_verified) +
+        "\\nService dump isForeground=true=" + str(service_dump_foreground_active) +
+        "\\n\\nRecovery log:\\n" + recovery_log,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "The Activity media monitor recovery chain was incomplete after real Service onDestroy. "
+        "Required in order: WebView probe jsResult=true, FGS_RECOVERY_REQUIRED, new MediaPlaybackService "
+        "onCreate, FOREGROUND_ACTIVE, MediaSession STATE_PLAYING, foreground owner verification, and "
+        "dumpsys isForeground=true. "
+        "Broadcast output=" + service_stop_request[-1600:] +
+        "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+        "\\nLog=" + recovery_log[-6500:] +
+        "\\nRelease=" + bridge_release_log[-2500:] +
+        "\\nServices=" + recovery_services[-3000:]
+    )
+if not bridge_released:
+    capture("04-background-service-bridge-release-failed.png")
+    raise AssertionError(
+        "Monitor recovery passed but the Debug-only bridge suppression flag was not released: " +
+        bridge_release_log[-2500:]
+    )
+capture("04-background-service-recovered.png")
+notification_after_recovery = adb("shell", "dumpsys", "notification", "--noredact", check=False)
+if "Acceptance Fixture" not in notification_after_recovery and "Đang phát nền" not in notification_after_recovery:
+    raise AssertionError("Recovered media FGS did not republish its playback notification")
+if "Tạm dừng" not in notification_after_recovery or "Dừng" not in notification_after_recovery:
+    raise AssertionError("Recovered media notification is missing Pause/Stop controls")
 adb("shell", "input", "keyevent", "3")
 time.sleep(4)
 capture("40-background-home.png")
@@ -1207,8 +3628,13 @@ adb("shell", "input", "keyevent", "26")
 adb("shell", "input", "keyevent", "82")
 time.sleep(2)
 adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
-adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
-time.sleep(3)
+# Clear the old process' WebView/DOM logs so the new launch can only be classified
+# from the document loaded after this force-stop. Do not reset app data or cookies.
+adb("logcat", "-c")
+relaunch_output = adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+if "Status: ok" not in relaunch_output:
+    raise AssertionError("MainActivity did not report a successful cold relaunch: " + relaunch_output)
+time.sleep(1)
 enter_url(COOKIE_URL)
 normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
 capture("09-cookie-persisted.png")
@@ -1244,18 +3670,29 @@ if ad_probe_point is None:
     encoding="utf-8"
 )
 # The in-page jump can auto-hide native browser chrome while scrolling.
-# Tap non-interactive explanatory copy just above the target so the toolbar is
-# visible before reading its counter; then refresh the target bounds.
-reveal_x = ad_probe_point[0]
-reveal_y = max(140, ad_probe_point[1] - 210)
-adb("shell", "input", "tap", str(reveal_x), str(reveal_y))
-time.sleep(0.5)
-chrome_baseline_ui = ui_text()
+# Restore the real native shield via the shared gate, never a guessed page point.
+ensure_native_toolbar_visible("Đã chặn", "10-ad-probe-toolbar-baseline")
+chrome_baseline_root = ui_tree()
+chrome_baseline_ui = ui_text(chrome_baseline_root)
+zero_counter, zero_shield_node = native_adblock_counter(chrome_baseline_root)
 (out / "10-ad-probe-toolbar-baseline.txt").write_text(chrome_baseline_ui, encoding="utf-8")
-if not re.search(r"Đã chặn\s+0\s+QC", chrome_baseline_ui):
+(out / "10-ad-probe-toolbar-baseline.xml").write_text(
+    ET.tostring(chrome_baseline_root, encoding="unicode"), encoding="utf-8"
+)
+(out / "10-ad-probe-native-shield-baseline.txt").write_text(
+    "Native shield node=" + repr(zero_shield_node) + "\nObserved counter=" + repr(zero_counter) +
+    "\nThe shield must be a visible clickable TextView within the top toolbar bounds.\n",
+    encoding="utf-8"
+)
+if zero_counter != 0:
     capture("10-ad-probe-toolbar-not-restored.png")
     chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-    raise AssertionError("Browser toolbar did not reveal a zero counter before the probe: " + chrome_baseline_ui[-1800:] + " CHROME_LOG " + chrome_log[-2500:])
+    raise AssertionError(
+        "Native browser shield did not expose a zero ad-block count before the explicit probe. " +
+        "This checks the real top-toolbar TextView, not WebView text. " +
+        f"nativeShield={zero_shield_node!r}; visibleUI={chrome_baseline_ui[-1800:]}; " +
+        "CHROME_LOG " + chrome_log[-2500:]
+    )
 if "Chưa gửi request thử" not in chrome_baseline_ui:
     raise AssertionError("Fixture did not start in the no-probe state: " + chrome_baseline_ui[-1800:])
 
@@ -1280,15 +3717,20 @@ deadline = time.time() + 15
 pre_log_ui = ""
 full_adblock_log = ""
 adblock_diagnostics = ""
+post_probe_root = None
+post_probe_counter = None
+post_probe_shield_node = None
 while time.time() < deadline:
-    pre_log_ui = ui_text()
+    post_probe_root = ui_tree()
+    pre_log_ui = ui_text(post_probe_root)
+    post_probe_counter, post_probe_shield_node = native_adblock_counter(post_probe_root)
     full_adblock_log = adb("shell", "logcat", "-d", "-v", "time", check=False)
     adblock_diagnostics = "\n".join(
         line for line in full_adblock_log.splitlines()
         if "NQV-AdblockRust" in line or "NQV-Adblock" in line
     )
     if ("Đã gửi request kiểm tra mới" in pre_log_ui
-            and re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui)
+            and post_probe_counter is not None and post_probe_counter > 0
             and "WEBVIEW_REQUEST" in adblock_diagnostics
             and "matched=true" in adblock_diagnostics
             and "nqv-browser-acceptance-ad-test.png" in adblock_diagnostics):
@@ -1296,21 +3738,29 @@ while time.time() < deadline:
     time.sleep(0.5)
 
 (out / "10-adblock-rust-diagnostics.txt").write_text(
-    "Visible counter before explicit probe:\n" + before_probe_ui +
-    "\n\nVisible counter after explicit probe:\n" + pre_log_ui +
+    "Visible native shield counter before explicit probe: " + str(zero_counter) +
+    "\nNative shield node before probe: " + repr(zero_shield_node) +
+    "\n\nVisible native shield counter after explicit probe: " + repr(post_probe_counter) +
+    "\nNative shield node after probe: " + repr(post_probe_shield_node) +
+    "\n\nVisible UI before explicit probe:\n" + before_probe_ui +
+    "\n\nVisible UI after explicit probe:\n" + pre_log_ui +
     "\n\nRust/WebView diagnostics:\n" + adblock_diagnostics,
+    encoding="utf-8"
+)
+(out / "10-ad-probe-native-shield-after.xml").write_text(
+    ET.tostring(post_probe_root, encoding="unicode") if post_probe_root is not None else "",
     encoding="utf-8"
 )
 (out / "10-adblock-full-logcat.txt").write_text(full_adblock_log, encoding="utf-8")
 if "Đã gửi request kiểm tra mới" not in pre_log_ui:
     capture("10-ad-probe-click-not-fired.png")
     raise AssertionError("The explicit ad-probe button did not fire its click handler: " + pre_log_ui[-1800:])
-if not re.search(r"Đã chặn\s+[1-9]\d*\s+QC", pre_log_ui):
+if post_probe_counter is None or post_probe_counter <= 0:
     capture("10-ad-probe-not-blocked.png")
     raise AssertionError(
-        "Fresh explicit doubleclick.net image probe was not blocked within 15s. " +
-        pre_log_ui[-1800:] + "\n--- adblock-rust diagnostics ---\n" +
-        adblock_diagnostics[-8000:]
+        "Fresh explicit doubleclick.net image probe did not increment the native top-toolbar shield. " +
+        f"nativeShield={post_probe_shield_node!r}; " + pre_log_ui[-1800:] +
+        "\n--- adblock-rust diagnostics ---\n" + adblock_diagnostics[-8000:]
     )
 if ("WEBVIEW_REQUEST" not in adblock_diagnostics or "matched=true" not in adblock_diagnostics
         or "nqv-browser-acceptance-ad-test.png" not in adblock_diagnostics):
@@ -1340,6 +3790,8 @@ capture("11-history-long-title-url.png")
 dismiss_dialog()
 
 # (2b) Home opens a fresh tab without replacing the page already in the tab strip.
+# Trang chủ is a menu row, not a standalone toolbar button.
+tap("Menu")
 tap("Trang chủ")
 time.sleep(1)
 tap("Mở trình quản lý tab")
@@ -1503,11 +3955,19 @@ enter_url("https://nqv-fixture.test/download-test.txt")
 time.sleep(2)
 capture("13-download-direct-navigation.png")
 download_listing = ""
-for _ in range(90):
-    download_listing = adb("shell", "ls", "-la", "/sdcard/Download", check=False)
+download_listing_deadline = time.monotonic() + 90.0
+download_listing_error = ""
+while time.monotonic() < download_listing_deadline:
+    try:
+        download_listing = bounded_adb_command(
+            ["shell", "ls", "-la", "/sdcard/Download"], timeout=4.0, check=False
+        )
+    except Exception as error:
+        download_listing_error = repr(error)
+        break
     if "nqv-browser-download-test" in download_listing.lower():
         break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, download_listing_deadline - time.monotonic())))
 if "nqv-browser-download-test" not in download_listing.lower():
     downloads_dump = adb("shell", "dumpsys", "download", check=False)
     full_log = adb("logcat", "-d", "-v", "time", check=False)
@@ -1540,18 +4000,26 @@ downloaded_bytes = b""
 downloaded_content = ""
 # DownloadManager may create the public destination before the transfer is
 # complete. Poll the actual bytes until the full expected payload is present.
-for _ in range(60):
-    subprocess.run(
-        ["adb", "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
+download_pull_deadline = time.monotonic() + 60.0
+download_pull_error = ""
+while time.monotonic() < download_pull_deadline:
+    try:
+        pull_result = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "pull", download_path, "/tmp/nqv-browser-downloaded-file.txt"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=8.0
+        )
+        if pull_result.returncode != 0:
+            download_pull_error = pull_result.stdout[-1000:]
+    except subprocess.TimeoutExpired as error:
+        download_pull_error = repr(error)
     local_download = Path("/tmp/nqv-browser-downloaded-file.txt")
     if local_download.exists():
         downloaded_bytes = local_download.read_bytes()
         downloaded_content = downloaded_bytes.decode("utf-8", errors="replace")
         if expected_payload in downloaded_content:
             break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, download_pull_deadline - time.monotonic())))
 if not downloaded_bytes or expected_payload not in downloaded_content:
     raise AssertionError(
         "Fresh public download did not reach the complete expected payload within 60s: " +
@@ -1578,8 +4046,10 @@ downloads_dump = adb("shell", "dumpsys", "download", check=False)
     "\n\nFull-buffer NQV app log lines:\n" + download_log,
     encoding="utf-8"
 )
-if "Saved via MediaStore id=" in download_log:
-    backend = "MediaStore public Downloads fallback"
+if "Saved debug fixture via MediaStore id=" in download_log:
+    backend = "Debug HTTPS fixture payload published through public MediaStore Downloads"
+elif "Saved via MediaStore id=" in download_log:
+    backend = "MediaStore public Downloads fallback for a real HTTP(S) URL"
 elif "Enqueued id=" in download_log:
     backend = "Android DownloadManager (enqueue recorded); payload completion independently verified from the fresh public file"
 else:
@@ -1629,17 +4099,15 @@ time.sleep(0.25)
 pre_touch_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 if "CHROME_HIDDEN" not in pre_touch_log:
     raise AssertionError("Could not re-hide browser chrome before touch-reveal test: " + pre_touch_log[-1500:])
-adb("logcat", "-c")
-adb("shell", "input", "tap", "540", "1000")
-time.sleep(0.5)
+tap_webview_gutter_to_reveal(
+    "15-fullscreen-restored-by-page-tap",
+    required_label="Menu NQV Browser"
+)
 restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
-if "CHROME_SHOWN" not in restored_log:
-    # The visibility transition may be emitted by scroll-up if the WebView
-    # reports the tap as a tiny gesture; verify the visible native controls too.
-    restored_text = ui_text()
-    if "Menu" not in restored_text:
-        raise AssertionError("Touching the page did not restore browser chrome: " + restored_log[-2500:])
+if ("TOUCH_UP_OBSERVED" not in restored_log or "TOUCH_REVEAL" not in restored_log
+        or "CHROME_SHOWN" not in restored_log):
+    raise AssertionError("Fullscreen page tap missed the full touch-reveal transition: " + restored_log[-2500:])
 require_text("Menu")
 capture("15-fullscreen-restored.png")
 
@@ -1722,11 +4190,12 @@ if "SERVE asset=nqv-youtube-ad-watchdog-test.html" not in route_log:
         route_log[-3000:]
     )
 result = ""
-for _ in range(12):
-    result = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
+watchdog_deadline = time.monotonic() + 10.0
+while time.monotonic() < watchdog_deadline:
+    result = bounded_logcat_snapshot(["NQV-YOUTUBE-AD-TEST:I"], timeout=3.0)
     if 'SYNTHETIC_AD_WATCHDOG="PASS"' in result or 'SYNTHETIC_AD_WATCHDOG="FAIL"' in result:
         break
-    time.sleep(0.5)
+    time.sleep(min(0.5, max(0.0, watchdog_deadline - time.monotonic())))
 (out / "06-youtube-ad-watchdog-test.txt").write_text(result, encoding="utf-8")
 if "ASSISTANT_ENTERED" not in result:
     capture("06-youtube-watchdog-not-entered.png")
@@ -1976,8 +4445,73 @@ capture("21-scroll-smoothness-after.png")
 (out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
-# This verifies the same fullscreen callback surface used by compatible video players.
+# Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
+guide_was_seen_before_video_visit = video_guide_seen
 enter_url(FIXTURE_URL)
+
+if not video_guide_seen:
+    dismiss_video_toolbar_guide_if_present(
+        timeout=10.0, required=True, origin="dedicated-html5-video-first-run-test"
+    )
+else:
+    assert_video_toolbar_guide_not_repeated(
+        timeout=4.0, origin="subsequent-html5-video-fixture-navigation"
+    )
+
+if not video_guide_seen:
+    raise AssertionError("The one-time video toolbar guide was never shown and acknowledged by the app")
+
+# If the dedicated player test was the first place where the guide appeared,
+# revisit the fixture after acknowledgement and prove the persisted preference
+# prevents a second display. Otherwise the navigation above already proved it.
+if not guide_was_seen_before_video_visit:
+    enter_url(FIXTURE_URL)
+    assert_video_toolbar_guide_not_repeated(
+        timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
+    )
+
+video_toolbar_text = ""
+required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
+for _ in range(20):
+    video_toolbar_text = ui_text()
+    if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
+        break
+    time.sleep(0.35)
+missing_video_actions = [
+    label for label in required_video_actions
+    if label.casefold() not in video_toolbar_text.casefold()
+]
+if missing_video_actions:
+    capture("23-video-tools-missing-actions.png")
+    raise AssertionError(
+        "Floating video toolbar is missing one or more of the four required actions: " +
+        repr(missing_video_actions) + "; UI=" + video_toolbar_text[-3500:]
+    )
+capture("23-video-tools-four-actions.png")
+(out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
+
+# Exercise Cinema on/off through the actual injected control and native console bridge.
+tap("Phim ảnh")
+cinema_log = ""
+for _ in range(20):
+    cinema_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_CINEMA_ON" in cinema_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_CINEMA_ON" not in cinema_log:
+    capture("23-video-cinema-on-failed.png")
+    raise AssertionError("Cinema control did not activate the page mode: " + cinema_log[-2500:])
+tap("Phim ảnh")
+for _ in range(20):
+    cinema_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_CINEMA_OFF" in cinema_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
+    capture("23-video-cinema-off-failed.png")
+    raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
+(out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
 # state changes; a hard-coded coordinate previously landed above the button.
@@ -1998,39 +4532,117 @@ if mini_play_point is None:
         "HTML5 mini-player button was not found inside the visible viewport. UI=" +
         mini_play_ui[-1800:]
     )
+# Preserve the exact accessibility target and display geometry used for the
+# real user tap. UIAutomator bounds are physical display coordinates; do not use
+# a guessed point or JavaScript-triggered click as a substitute for user input.
+mini_button_nodes = [
+    node for node in ET.fromstring(mini_play_xml).iter("node")
+    if (
+        node.attrib.get("text", "").strip().casefold() == "bắt đầu mini player html5"
+        or node.attrib.get("content-desc", "").strip().casefold() == "bắt đầu mini player html5"
+    )
+]
+if len(mini_button_nodes) != 1:
+    raise AssertionError(
+        "Expected exactly one exact HTML5 fixture button accessibility node; "
+        f"found={len(mini_button_nodes)} XML={mini_play_xml[-4000:]}"
+    )
+mini_button_bounds = [
+    int(value) for value in re.findall(r"-?\d+", mini_button_nodes[0].attrib.get("bounds", ""))
+]
+if len(mini_button_bounds) != 4:
+    raise AssertionError("HTML5 fixture button has no valid physical bounds: " + mini_play_xml[-3000:])
+bx1, by1, bx2, by2 = mini_button_bounds
+expected_button_center = ((bx1 + bx2) // 2, (by1 + by2) // 2)
+if expected_button_center != mini_play_point:
+    raise AssertionError(
+        "Tap point differs from the exact button node center: "
+        f"tap={mini_play_point} bounds={mini_button_bounds} center={expected_button_center}"
+    )
+mini_wm_size = adb("shell", "wm", "size")
+mini_screen_size = parse_wm_size(mini_wm_size)
+if mini_screen_size is None or not (
+    0 <= bx1 < bx2 <= mini_screen_size[0] and
+    72 <= by1 < by2 <= mini_screen_size[1] - 110
+):
+    raise AssertionError(
+        "HTML5 fixture button bounds are not inside the physical display: "
+        f"bounds={mini_button_bounds} screen={mini_screen_size} wm={mini_wm_size}"
+    )
 (out / "22-html5-fixture-button-accessibility.txt").write_text(
-    "Mini-player button visible at " + repr(mini_play_point) + "\n" + mini_play_ui,
+    "Mini-player button visible at " + repr(mini_play_point) +
+    "\nExact accessibility bounds=" + repr(mini_button_bounds) +
+    "\nVisibleToUser=" + mini_button_nodes[0].attrib.get("visible-to-user", "<omitted>") +
+    "\nPhysical display=" + repr(mini_screen_size) +
+    "\nwm size output:\n" + mini_wm_size +
+    "\nAccessibility UI:\n" + mini_play_ui +
+    "\nAccessibility XML:\n" + mini_play_xml,
     encoding="utf-8"
 )
-adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
-time.sleep(1)
 
+# The page's click/playing markers are console.log events and are recorded by
+# WebChromeClient.onConsoleMessage under NQV-WebConsole. HTML5_FULLSCREEN_SHOWN
+# is a separate native callback recorded under NQV-MiniPlayer. Read both logs:
+# the old test incorrectly searched for JS markers in the native-only tag.
+adb("logcat", "-c")
+adb("shell", "input", "tap", str(mini_play_point[0]), str(mini_play_point[1]))
+mini_native_log = ""
+mini_console_log = ""
 mini_log = ""
-for _ in range(30):
-    mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    if "HTML5_FULLSCREEN_SHOWN" in mini_log:
+mini_deadline = time.monotonic() + 20.0
+while time.monotonic() < mini_deadline:
+    merged_mini_log = youtube_player_log_snapshot(timeout=3.0)
+    mini_native_log = "\n".join(
+        line for line in merged_mini_log.splitlines() if "NQV-MiniPlayer" in line
+    )
+    mini_console_log = "\n".join(
+        line for line in merged_mini_log.splitlines() if "NQV-WebConsole" in line
+    )
+    mini_log = (
+        "===== NQV-WebConsole (HTML fixture JS events) =====\n" + mini_console_log +
+        "\n===== NQV-MiniPlayer (native fullscreen events) =====\n" + mini_native_log
+    )
+    if (
+        "NQV_MINI_PLAY_CLICK" in mini_console_log
+        and "NQV_MINI_VIDEO_PLAYING" in mini_console_log
+        and "HTML5_FULLSCREEN_SHOWN" in mini_native_log
+    ):
         break
-    time.sleep(0.5)
+    time.sleep(min(0.5, max(0.0, mini_deadline - time.monotonic())))
+(out / "22-html5-miniplayer-console-log.txt").write_text(mini_console_log, encoding="utf-8")
+(out / "22-html5-miniplayer-native-log.txt").write_text(mini_native_log, encoding="utf-8")
 (out / "22-html5-miniplayer-initial-log.txt").write_text(mini_log, encoding="utf-8")
 capture("22-html5-after-user-tap.png")
-if "NQV_MINI_PLAY_CLICK" not in mini_log:
-    raise AssertionError(
-        "HTML5 fixture button did not receive the user tap; expected NQV_MINI_PLAY_CLICK. Log=" +
-        mini_log[-3000:]
-    )
-if "NQV_MINI_VIDEO_PLAYING" not in mini_log:
-    raise AssertionError(
-        "HTML5 video did not start after the user tap; check media asset/readiness. Log=" +
-        mini_log[-3000:]
-    )
-if "HTML5_FULLSCREEN_SHOWN" not in mini_log:
+
+missing_mini_events = []
+if "NQV_MINI_PLAY_CLICK" not in mini_console_log:
+    missing_mini_events.append("NQV_MINI_PLAY_CLICK [NQV-WebConsole]")
+if "NQV_MINI_VIDEO_PLAYING" not in mini_console_log:
+    missing_mini_events.append("NQV_MINI_VIDEO_PLAYING [NQV-WebConsole]")
+if "HTML5_FULLSCREEN_SHOWN" not in mini_native_log:
+    missing_mini_events.append("HTML5_FULLSCREEN_SHOWN [NQV-MiniPlayer]")
+if missing_mini_events:
     failure_ui = ui_text()
-    (out / "22-html5-miniplayer-failure-ui.txt").write_text(failure_ui, encoding="utf-8")
+    (out / "22-html5-miniplayer-failure-ui.txt").write_text(
+        "Missing events=" + repr(missing_mini_events) +
+        "\nTap point=" + repr(mini_play_point) +
+        "\nButton bounds=" + repr(mini_button_bounds) +
+        "\nScreen=" + repr(mini_screen_size) +
+        "\nUI=" + failure_ui +
+        "\nNative log=" + mini_native_log +
+        "\nWebConsole log=" + mini_console_log,
+        encoding="utf-8"
+    )
     raise AssertionError(
-        "Video playback started, but Android WebChromeClient.onShowCustomView was not invoked. " +
-        "Fullscreen promise diagnostics=" + mini_log[-3000:] + "; UI=" + failure_ui[-1800:]
+        "HTML5 fixture interaction did not satisfy all independent signals: " +
+        repr(missing_mini_events) +
+        f"; tap={mini_play_point} buttonBounds={mini_button_bounds} screen={mini_screen_size}; " +
+        "NQV-WebConsole=" + mini_console_log[-2200:] +
+        "; NQV-MiniPlayer=" + mini_native_log[-2200:] +
+        "; UI=" + failure_ui[-1200:]
     )
 capture("22-html5-video-fullscreen.png")
+
 adb("shell", "input", "swipe", "540", "700", "540", "1250", "500")
 time.sleep(1)
 mini_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
@@ -2053,19 +4665,19 @@ def parse_node_bounds(node):
 native_root_bounds = parse_node_bounds(native_root_node)
 native_surface_bounds = parse_node_bounds(native_surface_node)
 native_wm = adb("shell", "wm", "size")
-native_wm_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", native_wm)
+native_wm_size = parse_wm_size(native_wm)
 native_geometry = re.search(
     r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
     mini_log
 )
-if not native_geometry or not native_wm_match or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
+if not native_geometry or native_wm_size is None or len(native_root_bounds) != 4 or len(native_surface_bounds) != 4:
     capture("22-html5-native-mini-geometry-failed.png")
     raise AssertionError(
         "Native mini-player geometry/accessibility evidence is incomplete: " +
         f"log={mini_log[-1800:]} root={native_root_bounds} surface={native_surface_bounds} wm={native_wm}"
     )
 native_width, native_height, native_video_height, logged_screen_width = map(int, native_geometry.groups())
-native_screen_width, native_screen_height = map(int, native_wm_match.groups())
+native_screen_width, native_screen_height = native_wm_size
 rx1, ry1, rx2, ry2 = native_root_bounds
 sx1, sy1, sx2, sy2 = native_surface_bounds
 native_surface_width, native_surface_height = sx2-sx1, sy2-sy1
@@ -2127,33 +4739,57 @@ capture("22-html5-miniplayer-expanded.png")
 )
 adb("shell", "input", "keyevent", "4")
 time.sleep(1)
+video_close_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+if "VIDEO_FULLSCREEN_UI_RESTORED" not in video_close_log:
+    capture("22-html5-video-back-close-failed.png")
+    (out / "22-html5-video-back-close-failed.txt").write_text(video_close_log, encoding="utf-8")
+    raise AssertionError(
+        "Back did not complete the native fullscreen UI restore before continuing. " +
+        video_close_log[-3500:]
+    )
+(out / "22-html5-video-back-close.txt").write_text(video_close_log, encoding="utf-8")
+require_text("Menu")
 
-# (16b) Verify YouTube integration while separating provider blocks from app failures.
-# First load a real YouTube iframe in a referrer-correct HTTPS page.
+# (16b) Verify the real YouTube iframe in a third-party HTTPS document.
+# The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
+# delivered through WebChromeClient under NQV-WebConsole; native callbacks use
+# NQV-MiniPlayer. Capture both streams and give every wait a monotonic deadline.
 tap("Trang chủ")
 adb("logcat", "-c")
 enter_url("https://nqv-fixture.test/youtube-embed-test.html")
+
 youtube_embed_log = ""
-youtube_embed_ui = ""
-for _ in range(60):
-    youtube_embed_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    if "NQV_YT_EMBED_READY" in youtube_embed_log or "NQV_YT_EMBED_ERROR" in youtube_embed_log:
+youtube_embed_log_error = ""
+youtube_embed_deadline = time.monotonic() + 40.0
+while time.monotonic() < youtube_embed_deadline:
+    try:
+        youtube_embed_log = youtube_player_log_snapshot(timeout=3.0)
+    except Exception as error:
+        youtube_embed_log_error = repr(error)
         break
-    time.sleep(1)
-(out / "23-youtube-embed-context-log.txt").write_text(youtube_embed_log, encoding="utf-8")
-if "NQV_YT_EMBED_READY" not in youtube_embed_log:
-    capture("23-youtube-embed-not-ready.png")
-    (out / "23-youtube-embed-ui.txt").write_text(ui_text(), encoding="utf-8")
-    raise AssertionError(
-        "YouTube IFrame API did not initialize inside the HTTPS test page. "
-        "Log=" + youtube_embed_log[-4000:]
-    )
-capture("23-youtube-embed-before-play.png")
-youtube_embed_code = None
-embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(101|150)", youtube_embed_log)
-if embed_error:
-    youtube_embed_code = embed_error.group(1)
-youtube_embed_ui = ui_text()
+    if any(marker in youtube_embed_log for marker in (
+        "NQV_YT_EMBED_READY",
+        "NQV_YT_EMBED_ERROR",
+        "NQV_YT_API_LOAD_ERROR",
+        "NQV_YT_API_ERROR",
+    )):
+        break
+    time.sleep(min(0.75, max(0.0, youtube_embed_deadline - time.monotonic())))
+
+(out / "23-youtube-embed-context-log.txt").write_text(
+    "Captured NQV-WebConsole + NQV-MiniPlayer + fixture/network diagnostics.\n" +
+    youtube_embed_log +
+    ("\nBOUNDED_LOGCAT_ERROR=" + youtube_embed_log_error if youtube_embed_log_error else ""),
+    encoding="utf-8"
+)
+embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
+youtube_embed_code = embed_error.group(1) if embed_error else None
+youtube_embed_ready = "NQV_YT_EMBED_READY" in youtube_embed_log
+youtube_embed_api_failed = (
+    "NQV_YT_API_LOAD_ERROR" in youtube_embed_log or
+    "NQV_YT_API_ERROR" in youtube_embed_log
+)
+
 bot_gate_markers = (
     "sign in to confirm you're not a bot",
     "confirm you're not a bot",
@@ -2165,34 +4801,141 @@ google_bot_gate_markers = (
     "unusual traffic from your computer network",
     "recaptcha",
 )
-embed_bot_gate = any(marker in youtube_embed_ui.casefold() for marker in bot_gate_markers)
+youtube_embed_ui = ""
+try:
+    youtube_embed_ui, youtube_embed_xml = youtube_ui_snapshot(timeout=5.0)
+    (out / "23-youtube-embed-ui.txt").write_text(
+        youtube_embed_ui + "\n\n" + youtube_embed_xml, encoding="utf-8"
+    )
+except Exception as error:
+    (out / "23-youtube-embed-ui.txt").write_text(
+        "Bounded UI snapshot unavailable: " + repr(error), encoding="utf-8"
+    )
+embed_bot_gate = any(
+    marker in youtube_embed_ui.casefold()
+    for marker in bot_gate_markers + google_bot_gate_markers
+)
 embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
+
+# Prove the fix is exercised by a cold third-party iframe navigation. The
+# embed document and IFrame API bootstrap must pass the app's trusted-core gate
+# before any READY/provider result can be considered.
+youtube_core_allow_lines = [
+    line for line in youtube_embed_log.splitlines()
+    if "NQV-YouTube-WebView" in line and "CORE_ALLOW" in line
+]
+youtube_core_filtered_lines = [
+    line for line in youtube_embed_log.splitlines()
+    if "NQV-YouTube-WebView" in line and "CORE_FILTERED" in line
+]
+youtube_embed_request_allowed = any("/embed/" in line for line in youtube_core_allow_lines)
+youtube_iframe_api_allowed = any("/iframe_api" in line for line in youtube_core_allow_lines)
+youtube_core_resource_evidence = (
+    "YouTube iframe core-resource allowlist evidence\n" +
+    f"embed_request_allowed={youtube_embed_request_allowed}\n" +
+    f"iframe_api_allowed={youtube_iframe_api_allowed}\n\n" +
+    "CORE_ALLOW:\n" + "\n".join(youtube_core_allow_lines) +
+    "\n\nCORE_FILTERED:\n" + "\n".join(youtube_core_filtered_lines) +
+    "\n\nFull captured logs:\n" + youtube_embed_log
+)
+(out / "23-youtube-embed-core-resource-allowlist.txt").write_text(
+    youtube_core_resource_evidence, encoding="utf-8"
+)
+if not youtube_embed_request_allowed or not youtube_iframe_api_allowed:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-core-resource-not-allowed",
+        "The app did not log CORE_ALLOW for both the iframe /embed/ document and /iframe_api bootstrap. " +
+        "The embedded player's core resources may still be reaching adblock-rust.",
+        youtube_core_resource_evidence + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube iframe resource allowlist regression: " +
+        f"embed_allowed={youtube_embed_request_allowed}, api_allowed={youtube_iframe_api_allowed}. " +
+        youtube_core_resource_evidence[-5000:]
+    )
+
+if youtube_embed_api_failed:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-api-load-failed",
+        "YouTube IFrame API script failed to load or initialize. This is an app/network test failure, not a provider embed-policy result.",
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube IFrame API failed before player initialization. Inspect CORE_ALLOW/CORE_FILTERED, " +
+        "RESOURCE_ERROR and Chromium log evidence. " + youtube_embed_log[-5000:]
+    )
+
+if youtube_embed_code and youtube_embed_code not in ("101", "150"):
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-unexpected-error",
+        "YouTube IFrame API returned an unclassified player error code=" + youtube_embed_code,
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+    )
+    raise AssertionError(
+        "YouTube embed returned unexpected IFrame API error code=" + youtube_embed_code +
+        "; only known embed restriction codes 101/150 are classed as provider limitations."
+    )
+
+if not youtube_embed_ready and not embed_provider_blocked:
+    write_youtube_failure_artifacts(
+        "23-youtube-embed-not-ready",
+        "No READY, known provider ERROR or recognized provider challenge arrived before the 40s monotonic deadline. " +
+        "Every logcat read is independently capped at 3s.",
+        youtube_embed_log + "\n\nUI=" + youtube_embed_ui +
+        ("\nLogcat error=" + youtube_embed_log_error if youtube_embed_log_error else "")
+    )
+    raise AssertionError(
+        "YouTube IFrame API produced no READY or recognized provider restriction within 40s. " +
+        "See 23-youtube-embed-not-ready-diagnostics.txt. " + youtube_embed_log[-5000:]
+    )
+
 if embed_provider_blocked:
     (out / "23-youtube-embed-provider-blocked.txt").write_text(
-        "YouTube IFrame API initialized, but the provider did not allow playback in this emulator session.\n"
-        f"iframe_error_code={youtube_embed_code or 'none'}\n"
-        f"bot_gate_visible={embed_bot_gate}\n"
-        "The provider restriction/challenge is recorded as an external limitation; "
-        "the separate HTML5 WebChromeClient mini-player test remains mandatory.\n"
-        + youtube_embed_log[-5000:] + "\n\nUI=\n" + youtube_embed_ui,
+        "YouTube reported a known embed-policy error or provider challenge.\n" +
+        f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+        f"bot_gate_visible={embed_bot_gate}\n" +
+        "This external provider restriction does not skip the separate HTML5 WebChromeClient mini-player or local helper acceptance.\n\n" +
+        youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
         encoding="utf-8"
     )
 else:
-    for _ in range(25):
-        youtube_embed_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "NQV_YT_VIDEO_PLAYING" in youtube_embed_log:
-            break
-        time.sleep(1)
-    (out / "23-youtube-embed-playback-log.txt").write_text(youtube_embed_log, encoding="utf-8")
+    capture("23-youtube-embed-before-play.png")
+    youtube_embed_log, _ = wait_for_youtube_log(
+        ["NQV_YT_VIDEO_PLAYING", "NQV_YT_EMBED_ERROR"], 20.0
+    )
+    (out / "23-youtube-embed-playback-log.txt").write_text(
+        youtube_embed_log, encoding="utf-8"
+    )
+    embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
+    youtube_embed_code = embed_error.group(1) if embed_error else None
     if "NQV_YT_VIDEO_PLAYING" not in youtube_embed_log:
-        capture("23-youtube-embed-not-playing.png")
-        youtube_embed_ui = ui_text()
-        if not any(marker in youtube_embed_ui.casefold() for marker in bot_gate_markers):
-            raise AssertionError(
-                "YouTube embed neither played nor returned a recognized provider restriction. "
-                "UI=" + youtube_embed_ui[-2200:] + "; log=" + youtube_embed_log[-4000:]
+        try:
+            youtube_embed_ui, _ = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            youtube_embed_ui = "Bounded UI snapshot unavailable: " + repr(error)
+        embed_bot_gate = any(
+            marker in youtube_embed_ui.casefold()
+            for marker in bot_gate_markers + google_bot_gate_markers
+        )
+        if youtube_embed_code in ("101", "150") or embed_bot_gate:
+            embed_provider_blocked = True
+            (out / "23-youtube-embed-provider-blocked.txt").write_text(
+                "The IFrame API initialized, but the provider refused playback in this emulator session.\n" +
+                f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+                f"bot_gate_visible={embed_bot_gate}\n" +
+                youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
+                encoding="utf-8"
             )
-        embed_provider_blocked = True
+        else:
+            write_youtube_failure_artifacts(
+                "23-youtube-embed-not-playing",
+                "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
+                youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+            )
+            raise AssertionError(
+                "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
+                youtube_embed_log[-5000:] + "\nUI=" + youtube_embed_ui[-2200:]
+            )
     else:
         capture("23-youtube-video-playing.png")
 
@@ -2207,10 +4950,20 @@ youtube_native_log = ""
 youtube_page_ui = ""
 youtube_helper_injected = False
 google_bot_gate = False
-for _ in range(60):
-    youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-    youtube_native_log = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-    youtube_page_ui = ui_text()
+youtube_page_deadline = time.monotonic() + 40.0
+next_youtube_ui_probe = 0.0
+while time.monotonic() < youtube_page_deadline:
+    youtube_page_log = youtube_player_log_snapshot(timeout=3.0)
+    youtube_native_log = "\n".join(
+        line for line in youtube_page_log.splitlines()
+        if "NQV-YOUTUBE-AD-TEST" in line
+    )
+    if time.monotonic() >= next_youtube_ui_probe:
+        try:
+            youtube_page_ui, _ = youtube_ui_snapshot(timeout=5.0)
+        except Exception as error:
+            youtube_page_ui = "Bounded UI snapshot unavailable: " + repr(error)
+        next_youtube_ui_probe = time.monotonic() + 5.0
     youtube_helper_injected = (
         "ASSISTANT_ENTERED host=" in youtube_native_log and
         "youtube.com" in youtube_native_log and
@@ -2219,7 +4972,7 @@ for _ in range(60):
     google_bot_gate = any(marker in youtube_page_ui.casefold() for marker in google_bot_gate_markers)
     if youtube_helper_injected or google_bot_gate:
         break
-    time.sleep(1)
+    time.sleep(min(0.75, max(0.0, youtube_page_deadline - time.monotonic())))
 (out / "23-youtube-helper-install-log.txt").write_text(
     "Native injection record:\\n" + youtube_native_log +
     "\\n\\nWebView helper console:\\n" + youtube_page_log,
@@ -2263,11 +5016,7 @@ if youtube_helper_injected:
         # When YouTube actually serves a playable page, verify its real player.
         capture("23-youtube-player-playing.png")
         adb("shell", "input", "swipe", "540", "800", "540", "980", "650")
-        for _ in range(15):
-            youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "NQV_YT_MINI_ACTIVE" in youtube_page_log:
-                break
-            time.sleep(0.5)
+        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_ACTIVE"], 12.0)
         (out / "23-youtube-mini-player-log.txt").write_text(youtube_page_log, encoding="utf-8")
         if "NQV_YT_MINI_ACTIVE" not in youtube_page_log:
             capture("23-youtube-mini-player-failed.png")
@@ -2277,11 +5026,7 @@ if youtube_helper_injected:
             )
         capture("23-youtube-mini-player.png")
         adb("shell", "input", "swipe", "800", "980", "800", "800", "600")
-        for _ in range(12):
-            youtube_page_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "NQV_YT_MINI_RESTORED" in youtube_page_log:
-                break
-            time.sleep(0.5)
+        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_RESTORED"], 10.0)
         if "NQV_YT_MINI_RESTORED" not in youtube_page_log:
             capture("23-youtube-mini-player-restore-failed.png")
             raise AssertionError(
@@ -2329,10 +5074,17 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     helper_native_log = ""
     helper_console_log = ""
     fixture_route_log = ""
-    for _ in range(20):
-        helper_native_log = adb("logcat", "-d", "-s", "NQV-YOUTUBE-AD-TEST:I", check=False)
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        fixture_route_log = adb("logcat", "-d", "-s", "NQV-AcceptanceFixture:I", check=False)
+    helper_install_deadline = time.monotonic() + 15.0
+    while time.monotonic() < helper_install_deadline:
+        helper_console_log = youtube_player_log_snapshot(timeout=3.0)
+        helper_native_log = "\n".join(
+            line for line in helper_console_log.splitlines()
+            if "NQV-YOUTUBE-AD-TEST" in line
+        )
+        fixture_route_log = "\n".join(
+            line for line in helper_console_log.splitlines()
+            if "NQV-AcceptanceFixture" in line
+        )
         if (
             "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" in fixture_route_log and
             "ASSISTANT_ENTERED host=www.youtube.com" in helper_native_log and
@@ -2340,7 +5092,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
             "NQV_YT_MINI_BOUND" in helper_console_log
         ):
             break
-        time.sleep(0.5)
+        time.sleep(min(0.5, max(0.0, helper_install_deadline - time.monotonic())))
     (out / "23-youtube-helper-fixture-install-log.txt").write_text(
         "Fixture route:\n" + fixture_route_log +
         "\n\nNative helper log:\n" + helper_native_log +
@@ -2382,11 +5134,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-play-button-not-visible.png")
         raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
     adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
-    for _ in range(20):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "NQV_YT_VIDEO_PLAYING" in helper_console_log:
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(["NQV_YT_VIDEO_PLAYING"], 15.0)
     if "NQV_YT_VIDEO_PLAYING" not in helper_console_log:
         capture("23-youtube-helper-fixture-not-playing.png")
         raise AssertionError("Helper fixture video did not reach PLAYING: " + helper_console_log[-3000:])
@@ -2429,14 +5177,9 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     adb("shell", "logcat", "-c")
     adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
     retry_button_used = False
-    for _ in range(30):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if (
-            "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log or
-            "NQV_YT_MINI_NATIVE_RETRY_OFFERED" in helper_console_log
-        ):
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(
+        ["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED", "NQV_YT_MINI_NATIVE_RETRY_OFFERED"], 18.0
+    )
     if "NQV_YT_NATIVE_FULLSCREEN_REQUEST" not in helper_console_log:
         capture("23-youtube-helper-fixture-mini-failed.png")
         raise AssertionError("YouTube helper did not request native fullscreen on downward swipe: " + helper_console_log[-3500:])
@@ -2461,11 +5204,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         capture("23-youtube-helper-native-retry-button.png")
         adb("shell", "input", "tap", str(retry_point[0]), str(retry_point[1]))
         retry_button_used = True
-        for _ in range(30):
-            helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-            if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" in helper_console_log:
-                break
-            time.sleep(0.5)
+        helper_console_log, _ = wait_for_youtube_log(["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"], 18.0)
 
     if (
         "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log or
@@ -2503,12 +5242,12 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     mini_root_bounds = node_bounds(mini_root_node)
     mini_surface_bounds = node_bounds(mini_surface_node)
     wm_size_text = adb("shell", "wm", "size")
-    wm_size_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", wm_size_text)
+    wm_size = parse_wm_size(wm_size_text)
     native_geometry = re.search(
         r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
         helper_console_log
     )
-    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or not wm_size_match or not native_geometry:
+    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or wm_size is None or not native_geometry:
         capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
         raise AssertionError(
             "Native YouTube mini-player evidence is incomplete: " +
@@ -2517,7 +5256,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
         )
     root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
     surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
-    screen_width, screen_height = map(int, wm_size_match.groups())
+    screen_width, screen_height = wm_size
     logged_width, logged_height, logged_video_height, logged_screen_width = map(int, native_geometry.groups())
     surface_width = surface_x2 - surface_x1
     surface_height = surface_y2 - surface_y1
@@ -2554,11 +5293,7 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     )
     adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]),
         str(mini_point[0]), str(up_y), "500")
-    for _ in range(30):
-        helper_console_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
-        if "MINI_PLAYER_EXPANDED" in helper_console_log:
-            break
-        time.sleep(0.5)
+    helper_console_log, _ = wait_for_youtube_log(["MINI_PLAYER_EXPANDED"], 18.0)
     if "MINI_PLAYER_EXPANDED" not in helper_console_log:
         capture("23-youtube-helper-fixture-restore-failed.png")
         raise AssertionError(
@@ -2644,6 +5379,17 @@ if len(quick_action_nodes) != 5 or quick_action_labels != required_quick_actions
         "; UI=" + menu_open_text[-2500:]
     )
 capture("24-full-menu.png")
+# Idempotency check: calling the state gate twice while the sheet is open
+# must reuse the current dialog, never tap the toolbar toggle and close it.
+if not menu_is_open(ui_tree()):
+    raise AssertionError("Menu sheet disappeared before the idempotency check")
+ensure_menu_open()
+if not menu_is_open(ui_tree()):
+    raise AssertionError("ensure_menu_open() toggled an already-open menu closed")
+(out / "24-menu-idempotency.txt").write_text(
+    "PASS: ensure_menu_open() recognized an already-open sheet and did not tap the toolbar toggle.\n",
+    encoding="utf-8"
+)
 (out / "55-glass-menu.png").write_bytes((out / "24-full-menu.png").read_bytes())
 
 # The menu is a real ScrollView, so UIAutomator only reports visible rows at
@@ -2658,6 +5404,8 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ trang",
     "Tìm trong trang",
+    "Dịch trang sang tiếng Việt",
+    "Trang chủ",
     "Cửa hàng tiện ích",
     "Yêu cầu trang web cho máy tính",
     "Thêm vào màn hình chính",
@@ -2719,6 +5467,7 @@ required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
+    "Dịch trang sang tiếng Việt",
     "Luôn yêu cầu trang web cho máy tính",
     "Cửa hàng tiện ích · Userscript cho Android",
     "Tự bỏ qua quảng cáo video YouTube",
@@ -2765,9 +5514,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.1")
+scroll_until_visible("Phiên bản 2.0.2")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0.1", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.2", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -2812,10 +5561,10 @@ enter_url(FIXTURE_URL)
 tap("Đi tới kiểm tra chặn quảng cáo")
 time.sleep(0.8)
 chrome_scroll_wm = adb("shell", "wm", "size")
-chrome_scroll_match = re.search(r"(?:Override )?size:\s*(\d+)x(\d+)", chrome_scroll_wm)
-if not chrome_scroll_match:
+chrome_scroll_size = parse_wm_size(chrome_scroll_wm)
+if chrome_scroll_size is None:
     raise AssertionError("Could not read emulator size for real chrome-hide swipe: " + chrome_scroll_wm)
-chrome_scroll_width, chrome_scroll_height = map(int, chrome_scroll_match.groups())
+chrome_scroll_width, chrome_scroll_height = chrome_scroll_size
 chrome_swipe_x = int(chrome_scroll_width * 0.82)
 chrome_swipe_start_y = int(chrome_scroll_height * 0.78)
 chrome_swipe_end_y = int(chrome_scroll_height * 0.38)
@@ -2866,8 +5615,8 @@ capture("26-browser-chrome-hidden.png")
 
 # Touching the page while the toolbar is hidden must restore it. The separate
 # repeated-scroll section above also verifies SCROLL_UP -> CHROME_SHOWN.
-adb("shell", "input", "tap", "540", "1050")
-time.sleep(1)
+tap_webview_gutter_to_reveal("27-browser-chrome-restored-by-page-tap")
+time.sleep(0.5)
 restored_chrome_text = ui_text()
 (out / "27-browser-chrome-restored-ui.txt").write_text(restored_chrome_text, encoding="utf-8")
 required_restored_labels = ("Thanh địa chỉ và tìm kiếm", "Mở trình quản lý tab", "Menu")
@@ -2888,6 +5637,136 @@ capture("27-browser-chrome-restored.png")
 # This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
+# Verify a real English page is translated by the on-device ML Kit engine,
+# the preference is reflected in Settings, and the original DOM text is restored.
+translation_url = "https://nqv-fixture.test/translation-test.html"
+enter_url(translation_url)
+translation_source = "Good morning. Welcome to the NQV Browser translation test page."
+translation_before = ui_text()
+if translation_source not in translation_before:
+    capture("67-translation-source-missing.png")
+    raise AssertionError("English translation fixture did not load its source sentence: " + translation_before[-2500:])
+capture("67-translation-source-english.png")
+adb("logcat", "-c")
+tap("Menu")
+tap("Dịch trang sang tiếng Việt")
+translation_log = ""
+translation_failure_ui = ""
+translation_failure = False
+translation_failure_markers = (
+    "TRANSLATION_REQUEST_REJECTED",
+    "TRANSLATION_EXTRACT_CALLBACK_NULL",
+    "TRANSLATION_EXTRACT_SCRIPT_FAILED",
+    "TRANSLATION_EXTRACT_RESULT_PARSE_FAILED",
+    "TRANSLATION_EXTRACT_RESULT_INVALID",
+    "TRANSLATION_STAGE_FAILED",
+    "TRANSLATION_STAGE_TIMEOUT",
+    "TRANSLATION_FAILED",
+    "TRANSLATION_RESULT_INVALID",
+    "TRANSLATION_DOM_APPLY_FAILED",
+)
+translation_deadline = time.monotonic() + 120.0
+next_translation_ui_probe = 0.0
+while time.monotonic() < translation_deadline:
+    # Include DEBUG/INFO/WARN/ERROR: the page extractor and staged ML Kit
+    # diagnostics intentionally emit at different Android log priorities.
+    translation_log = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=3.0)
+    if "TRANSLATION_APPLIED source=en nodes=" in translation_log:
+        break
+    failed_stage = next((marker for marker in translation_failure_markers if marker in translation_log), None)
+    if failed_stage is not None:
+        translation_failure = True
+        break
+    if time.monotonic() >= next_translation_ui_probe:
+        try:
+            translation_failure_ui, _ = youtube_ui_snapshot(timeout=4.0)
+        except Exception as error:
+            translation_failure_ui = "Bounded translation UI probe unavailable: " + repr(error)
+        next_translation_ui_probe = time.monotonic() + 4.0
+        if any(message in translation_failure_ui for message in ("Không thể dịch", "Lỗi ở bước", "Quá thời gian ở bước")):
+            translation_failure = True
+            break
+    time.sleep(min(0.75, max(0.0, translation_deadline - time.monotonic())))
+if translation_failure:
+    capture("67-translation-failed.png")
+    (out / "67-translation-diagnostics.txt").write_text(
+        "Translation pipeline stopped before TRANSLATION_APPLIED.\\n" +
+        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Page translation pipeline failed before DOM apply. "
+        "The last emitted stage marker identifies whether WebView extraction, language ID, "
+        "model download, translation or DOM apply failed: " +
+        translation_log[-6000:] + "\\n" + translation_failure_ui[-1800:]
+    )
+if "TRANSLATION_APPLIED source=en nodes=" not in translation_log:
+    capture("67-translation-timeout.png")
+    (out / "67-translation-timeout.txt").write_text(
+        "Translation deadline elapsed without TRANSLATION_APPLIED.\\n" +
+        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "ML Kit did not finish translating the English fixture within the unchanged 120s acceptance deadline. "
+        "Last stage diagnostics: " + translation_log[-6000:] +
+        "\\n" + translation_failure_ui[-1800:]
+    )
+translation_after = ui_text()
+if translation_source in translation_after or "chào buổi sáng" not in translation_after.casefold():
+    capture("67-translation-result-invalid.png")
+    raise AssertionError(
+        "The page did not visibly change from English to Vietnamese. UI=" +
+        translation_after[-3000:] + "\\nTranslation log=" + translation_log[-3000:]
+    )
+(out / "67-translation-page-result.txt").write_text(
+    "PASS: on-device ML Kit identified source=en and applied Vietnamese text nodes.\\n" +
+    translation_log + "\\n\\nBefore:\\n" + translation_before +
+    "\\n\\nAfter:\\n" + translation_after,
+    encoding="utf-8"
+)
+capture("67-translation-page-vietnamese.png")
+
+tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+translation_settings_root = ui_tree()
+translation_settings_nodes = [
+    node for node in translation_settings_root.iter("node")
+    if "dịch trang sang tiếng việt" in (
+        node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+    ).casefold()
+]
+if not any(node.attrib.get("checked", "").lower() == "true" for node in translation_settings_nodes):
+    capture("67-translation-settings-not-enabled.png")
+    raise AssertionError(
+        "The Settings translation switch did not reflect the enabled preference: " +
+        ui_text(translation_settings_root)[-2500:]
+    )
+capture("67-translation-settings-enabled.png")
+tap("Xong")
+tap("Menu")
+tap("Tắt dịch trang")
+translation_restored = ""
+translation_restore_deadline = time.monotonic() + 12.0
+while time.monotonic() < translation_restore_deadline:
+    try:
+        translation_restored, _ = youtube_ui_snapshot(timeout=4.0)
+    except Exception as error:
+        translation_restored = "Bounded UI probe unavailable: " + repr(error)
+    if translation_source in translation_restored:
+        break
+    time.sleep(min(0.5, max(0.0, translation_restore_deadline - time.monotonic())))
+if translation_source not in translation_restored:
+    capture("67-translation-restore-failed.png")
+    raise AssertionError("Turning translation off did not restore the original English text: " + translation_restored[-3000:])
+capture("67-translation-original-restored.png")
+(out / "67-translation-restore.txt").write_text(
+    "PASS: turning page translation off restored the original English DOM text.\\n" +
+    translation_restored,
+    encoding="utf-8"
+)
+
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu")
 scroll_until_visible("Giới thiệu", exact_only=True)
@@ -2897,14 +5776,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0.1" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0.1")
+if "Phiên bản 2.0.2" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.2")
 package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
-if "versionName=2.0.1" not in package_metadata or "versionCode=9" not in package_metadata:
+if "versionName=2.0.2" not in package_metadata or "versionCode=10" not in package_metadata:
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
-    raise AssertionError("APK package metadata does not match versionName=2.0.1 / versionCode=9")
+    raise AssertionError("APK package metadata does not match versionName=2.0.2 / versionCode=10")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.1, versionCode=9\\n" +
+    "Expected versionName=2.0.2, versionCode=10\\n" +
     "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
@@ -2915,7 +5794,7 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0.1 emulator evidence index
+    """NQV Browser 2.0.2 emulator evidence index
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -2928,7 +5807,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0.1)
+13 Version: 07-about-version.png (2.0.2)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
@@ -2947,6 +5826,10 @@ capture("07-about-version.png")
 28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
+31 Toolbar navigation: live accessibility bounds and shared ensure_native_toolbar_visible gate; no fixed-coordinate fallbacks.
+32 Translation: 67-translation-source-english.png, 67-translation-page-vietnamese.png, 67-translation-settings-enabled.png, 67-translation-original-restored.png, 67-translation-page-result.txt
+33 Media service recovery: 04-background-service-recovered.png, 04-background-service-recovery.txt (service-only stop while the page audio and Activity remain active)
+34 Navigation idempotency: 24-menu-idempotency.txt, menu-state-transition-failed.txt when applicable
 NOTE: The mini-player fixture verifies the generic HTML5 WebChromeClient custom-view path. It does not prove that every YouTube page/player version exposes that path.
 NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a real video ad was served by YouTube.
 """,

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Emulator-only service lifecycle injector. This component is absent from Release. -->
+        <receiver
+            android:name=".MediaPlaybackRecoveryTestReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".PrivateNavigationAcceptanceTestReceiver"
+            android:process=":private"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".NavigationAcceptanceTestReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
