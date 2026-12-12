@@ -1311,6 +1311,14 @@ open class MainActivity : android.app.Activity() {
 
             override fun onReceivedTitle(view: WebView, title: String?) {
                 if (!title.isNullOrBlank()) {
+                    if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+                        Uri.parse(view.url.orEmpty()).host.equals("nqv-fixture.test", ignoreCase = true)
+                    ) {
+                        android.util.Log.i(
+                            "NQV-AcceptanceFixture",
+                            "TITLE_RECEIVED title=${title.take(240)} url=${view.url}"
+                        )
+                    }
                     tab.title = title
                     if (activeTab === tab) updateHeader()
                 }
