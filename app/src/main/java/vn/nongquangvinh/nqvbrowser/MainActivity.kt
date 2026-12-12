@@ -2422,6 +2422,19 @@ open class MainActivity : android.app.Activity() {
                     tapTarget.__nqvToolsTapBound=true;
                     tapTarget.addEventListener('click',showTools,{passive:true});
                     tapTarget.addEventListener('touchstart',showTools,{passive:true});
+                   }
+                   // Native HTML5 media controls can retarget touch events into
+                   // the video element's UA shadow tree, bypassing its parent.
+                   // Listen directly on the media element and reveal on playback
+                   // start as a reliable fallback for the first user tap.
+                   if(v && !v.__nqvToolsMediaTapBound){
+                     v.__nqvToolsMediaTapBound=true;
+                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
+                       v.addEventListener(type,showTools,{capture:true,passive:true});
+                     });
+                     v.addEventListener('play',showTools);
+                     v.addEventListener('playing',showTools);
+                   }
                   }
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
@@ -2902,7 +2915,7 @@ open class MainActivity : android.app.Activity() {
         }
         if (!privateMode && mediaPlaybackTab == null) MediaPlaybackService.setActiveWebView(tab.webView)
         tabs.forEach { it.webView.visibility = if (it === tab) View.VISIBLE else View.GONE }
-        addressInput.setText(if (isInternalStart(tab.url)) "" else tab.url)
+        addressInput.setText(if (isInternalStart(tab.url)) "" else readableAddress(tab.url))
         progressBar.visibility = View.GONE
         setBrowserFullscreen(false)
         startMediaMonitor(tab)
