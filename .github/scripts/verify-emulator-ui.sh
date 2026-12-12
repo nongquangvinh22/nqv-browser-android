@@ -149,8 +149,19 @@ def section_done(name):
 def acceptance_excepthook(error_type, error, traceback):
     if active_section:
         stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        evidence = sorted(
+            (p for p in out.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+        recent = [f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+                  for p in evidence[:40]]
         with last_section_path.open("a", encoding="utf-8") as marker:
             marker.write(f"{stamp} FAIL {active_section}: {error!r}" + chr(10))
+            marker.write("LATEST EVIDENCE (newest first):" + chr(10))
+            marker.write(chr(10).join(recent) + chr(10))
+        print("[acceptance][failure-evidence] newest artifacts:", flush=True)
+        for item in recent: print("[acceptance][failure-evidence] " + item, flush=True)
     _previous_excepthook(error_type, error, traceback)
 
 sys.excepthook = acceptance_excepthook
