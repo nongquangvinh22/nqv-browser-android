@@ -4543,6 +4543,11 @@ if missing_video_actions:
 capture("23-video-tools-four-actions.png")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
 
+# Re-show the controls immediately before the collapse check. The toolbar's
+# 4.2s auto-hide timer can expire while screenshots/accessibility dumps run;
+# never tap a stale virtual node from an already auto-hidden toolbar.
+tap("YouTube helper player fixture")
+time.sleep(0.15)
 # 2.0.3: prove the collapse gesture targets the exact live button leaf, then
 # require an app-side collapse marker as well as a fresh accessibility snapshot.
 collapse_root = ui_tree()
@@ -4567,8 +4572,13 @@ if len(collapse_bounds) != 4 or collapse_nodes[0].attrib.get("visible-to-user", 
     "\npre-tap hierarchy=" + collapse_xml,
     encoding="utf-8"
 )
-tap("Thu gọn")
-time.sleep(0.5)
+# Use the just-read live bounds directly. A second generic locate() would
+# spend another accessibility-dump cycle and could cross the auto-hide deadline.
+collapse_x = (collapse_bounds[0] + collapse_bounds[2]) // 2
+collapse_y = (collapse_bounds[1] + collapse_bounds[3]) // 2
+print(f"[acceptance][tap] Thu gọn (fresh exact leaf at {collapse_x},{collapse_y})", flush=True)
+adb("shell", "input", "tap", str(collapse_x), str(collapse_y))
+time.sleep(0.35)
 collapse_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if "NQV_VIDEO_TOOLS_COLLAPSED|connected=false|actions=cleared" not in collapse_log:
     capture("72-video-tools-collapse-handler-not-fired.png")
