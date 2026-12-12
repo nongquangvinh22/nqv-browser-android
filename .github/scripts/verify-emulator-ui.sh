@@ -4543,14 +4543,55 @@ if missing_video_actions:
 capture("23-video-tools-four-actions.png")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
 
-# 2.0.3: the page toolbar must be dismissible, persistent, and recoverable by tapping the video.
+# 2.0.3: prove the collapse gesture targets the exact live button leaf, then
+# require an app-side collapse marker as well as a fresh accessibility snapshot.
+collapse_root = ui_tree()
+collapse_xml = ET.tostring(collapse_root, encoding="unicode")
+collapse_nodes = [
+    node for node in collapse_root.iter("node")
+    if node.attrib.get("text", "").strip().casefold() == "thu gọn"
+    or node.attrib.get("content-desc", "").strip().casefold() == "thu gọn"
+]
+if len(collapse_nodes) != 1:
+    capture("72-video-tools-collapse-target-failed.png")
+    raise AssertionError(
+        "Expected exactly one live accessibility leaf for the Thu gọn button; " +
+        f"found={len(collapse_nodes)} UI={ui_text(collapse_root)[-1600:]} XML={collapse_xml[-2500:]}"
+    )
+collapse_bounds = [int(v) for v in re.findall(r"-?\\d+", collapse_nodes[0].attrib.get("bounds", ""))]
+if len(collapse_bounds) != 4 or collapse_nodes[0].attrib.get("visible-to-user", "true").lower() == "false":
+    raise AssertionError("Thu gọn target is not a visible, bounded button: " + ET.tostring(collapse_nodes[0], encoding="unicode"))
+(out / "72-video-tools-collapse-target.txt").write_text(
+    "Exact live button leaf tapped via tap(): bounds=" + repr(collapse_bounds) +
+    "\\nnode=" + ET.tostring(collapse_nodes[0], encoding="unicode") +
+    "\\npre-tap hierarchy=" + collapse_xml,
+    encoding="utf-8"
+)
 tap("Thu gọn")
-time.sleep(0.4)
+time.sleep(0.5)
+collapse_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_VIDEO_TOOLS_COLLAPSED|connected=false|actions=cleared" not in collapse_log:
+    capture("72-video-tools-collapse-handler-not-fired.png")
+    raise AssertionError(
+        "The exact Thu gọn accessibility button was tapped, but the page-side collapse handler did not report success. " +
+        collapse_log[-2500:]
+    )
 capture("72-video-tools-hidden.png")
-hidden_ui = ui_text()
-if any(label.casefold() in hidden_ui.casefold() for label in required_video_actions):
-    raise AssertionError("Video tools remained accessible after the explicit collapse action: " + hidden_ui[-1800:])
-(out / "72-video-tools-state.txt").write_text("PASS: explicit collapse removed all four toolbar actions from visible UI.\\n", encoding="utf-8")
+hidden_root = ui_tree()
+hidden_xml = ET.tostring(hidden_root, encoding="unicode")
+hidden_ui = ui_text(hidden_root)
+if any(label.casefold() in hidden_ui.casefold() for label in required_video_actions) or "Công cụ video NQV Browser" in hidden_ui:
+    (out / "72-video-tools-hidden.xml").write_text(hidden_xml, encoding="utf-8")
+    (out / "72-video-tools-hidden-ui.txt").write_text(hidden_ui, encoding="utf-8")
+    raise AssertionError(
+        "Video toolbar actions remained in the fresh accessibility hierarchy after the handler ran: " +
+        hidden_ui[-1800:] + "\\nXML=" + hidden_xml[-2500:]
+    )
+(out / "72-video-tools-state.txt").write_text(
+    "PASS: exact visible Thu gọn button was tapped; app logged connected=false/actions=cleared; " +
+    "fresh accessibility hierarchy contains none of the toolbar labels.\\n",
+    encoding="utf-8"
+)
 enter_url(FIXTURE_URL)
 time.sleep(1.5)
 capture("72-video-tools-persisted-hidden.png")
