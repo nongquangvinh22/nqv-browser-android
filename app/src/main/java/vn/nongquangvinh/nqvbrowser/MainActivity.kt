@@ -4285,6 +4285,9 @@ open class MainActivity : android.app.Activity() {
             SimpleMediaPlayer · Apache-2.0
             https://github.com/RcuDev/SimpleMediaPlayer
 
+            Solipsism Browser · MPL-2.0
+            https://github.com/Kenneth-Cho-InfoSec/Solipsism
+
             Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
             Các bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
 
