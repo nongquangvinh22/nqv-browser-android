@@ -4678,6 +4678,9 @@ while time.monotonic() < auto_hide_deadline:
         break
     time.sleep(0.35)
 capture("72-video-tools-auto-hidden.png")
+auto_hide_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_VIDEO_TOOLS_COLLAPSED|reason=auto-timeout|connected=false|actions=cleared" not in auto_hide_log:
+    raise AssertionError("Production auto-hide timer did not fire its explicit auto-timeout transition marker: " + auto_hide_log[-1800:])
 if any(label.casefold() in auto_hidden_ui.casefold() for label in required_video_actions):
     raise AssertionError("Video toolbar did not auto-hide after the production 4.2-second inactivity timeout: " + auto_hidden_ui[-1800:])
 # Return to the stable long-delay fixture for cinema and subsequent checks.
