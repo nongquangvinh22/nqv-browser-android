@@ -6739,35 +6739,63 @@ tap("Logo NQV Browser")
 time.sleep(1.2)
 enter_url(FIXTURE_URL)
 tap("Thanh địa chỉ và tìm kiếm")
-adb("shell", "input", "text", "nqv%sbrowser")
+# Use the same query whose live provider response was verified from the home search.
+# The debug bridge replaces the focused EditText value exactly; no duplicate
+# keyboard append/retry is allowed to mutate the query under test.
+omnibox_input_match, omnibox_input_evidence = set_focused_browser_input_exact(
+    "youtube", "omnibox", "native-omnibox-live-EditText"
+)
+(out / "71-google-suggestions-omnibox-input.txt").write_text(
+    omnibox_input_evidence + "\nmatching_readback=" + str(omnibox_input_match),
+    encoding="utf-8"
+)
 omnibox_suggest_deadline = time.monotonic() + 15.0
 omnibox_tree = None
 omnibox_suggest_node = None
-omnibox_retyped = False
+omnibox_suggest_log = ""
+omnibox_suggest_xml = ""
 while time.monotonic() < omnibox_suggest_deadline:
+    omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
     omnibox_tree = ui_tree()
     omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
-        if "⌕" in node.attrib.get("text", "") and "nqv browser" in node.attrib.get("text", "").casefold()), None)
-    if omnibox_suggest_node is not None: break
-    if not omnibox_retyped and time.monotonic() >= omnibox_suggest_deadline - 10.0:
-        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-        adb("shell", "input", "text", "nqv%sbrowser")
-        omnibox_retyped = True
+        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()
+        and node.attrib.get("clickable", "").casefold() == "true"
+        and node.attrib.get("enabled", "true").casefold() == "true"
+        and len(re.findall(r"-?\\d+", node.attrib.get("bounds", ""))) == 4), None)
+    if omnibox_suggest_node is not None and "GOOGLE_SUGGESTIONS_SHOWN" in omnibox_suggest_log:
+        break
     time.sleep(0.35)
+if omnibox_tree is not None:
+    omnibox_suggest_xml = ET.tostring(omnibox_tree, encoding="unicode")
+omnibox_suggest_ui = ui_text(omnibox_tree) if omnibox_tree is not None else ui_text()
 capture("71-google-suggestions-omnibox.png")
-omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
-if len(omnibox_suggest_bounds) != 4:
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+if len(omnibox_suggest_bounds) != 4 or "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    (out / "71-google-suggestions-omnibox-failed.txt").write_text(
+        "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\\n" +
+        "Input exact-readback:\\n" + omnibox_input_evidence +
+        "\\nNative suggestion log:\\n" + omnibox_suggest_log +
+        "\\nUI:\\n" + omnibox_suggest_ui +
+        "\\nAccessibility XML:\\n" + omnibox_suggest_xml,
+        encoding="utf-8"
+    )
     capture("71-google-suggestions-omnibox-click-failed.png")
-    raise AssertionError("Native omnibox Google suggestions were not exposed as tappable rows: " + ui_text()[-2500:])
+    raise AssertionError(
+        "Native omnibox did not expose a real, tappable Google suggestion for the verified query youtube. " +
+        "Expected GOOGLE_SUGGESTIONS_SHOWN and a clickable ⌕ youtube row. " +
+        "log=" + omnibox_suggest_log[-3000:] + "; UI=" + omnibox_suggest_ui[-2500:]
+    )
 adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
     str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
 time.sleep(1.8)
 omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
-if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "nqv" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
+if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "youtube" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
     raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
 omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
 if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
     raise AssertionError("Native omnibox did not render Google suggestions: " + omnibox_suggest_log[-3000:])
 (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
 
