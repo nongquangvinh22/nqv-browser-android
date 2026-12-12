@@ -52,6 +52,10 @@ class MediaPlaybackService : Service() {
         @Volatile private var diagnosticStopReason: String = "Chưa có dữ liệu dừng"
 
         fun sessionDiagnostic(): String = if (sessionActiveSnapshot) "ACTIVE" else "INACTIVE"
+        fun isNotificationVisible(context: Context): Boolean = runCatching {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.activeNotifications.any { it.id == NOTIFICATION_ID }
+        }.getOrDefault(false)
         fun wakeLockDiagnostic(): String = if (wakeLockHeldSnapshot) "HELD" else "RELEASED"
         fun lastDiagnosticEvent(): String = diagnosticEvent
         fun lastStopReason(): String = diagnosticStopReason
