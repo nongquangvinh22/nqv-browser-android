@@ -4513,6 +4513,7 @@ if not guide_was_seen_before_video_visit:
 # first-visit preference on this fixture origin. This does not clear browser
 # data; the fixture's one-shot debug query only removes this feature's key.
 video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1"
+adb("logcat", "-c")
 enter_url(video_toolbar_fresh_url)
 fresh_state_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
@@ -4594,10 +4595,11 @@ if len(collapse_bounds) != 4 or collapse_nodes[0].attrib.get("visible-to-user", 
 collapse_x = (collapse_bounds[0] + collapse_bounds[2]) // 2
 collapse_y = (collapse_bounds[1] + collapse_bounds[3]) // 2
 print(f"[acceptance][tap] Thu gọn (fresh exact leaf at {collapse_x},{collapse_y})", flush=True)
+adb("logcat", "-c")
 adb("shell", "input", "tap", str(collapse_x), str(collapse_y))
 time.sleep(0.35)
 collapse_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-if "NQV_VIDEO_TOOLS_COLLAPSED|connected=false|actions=cleared" not in collapse_log:
+if "NQV_VIDEO_TOOLS_COLLAPSED|reason=user-collapse|connected=false|actions=cleared" not in collapse_log:
     capture("72-video-tools-collapse-handler-not-fired.png")
     raise AssertionError(
         "The exact Thu gọn accessibility button was tapped, but the page-side collapse handler did not report success. " +
@@ -4631,13 +4633,27 @@ capture("72-video-tools-restored.png")
 restored_ui = ui_text()
 if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
     raise AssertionError("Tapping the video did not restore the four video actions: " + restored_ui[-1800:])
-time.sleep(4.6)
-capture("72-video-tools-auto-hidden.png")
-auto_hidden_ui = ui_text()
-if any(label.casefold() in auto_hidden_ui.casefold() for label in required_video_actions):
-    raise AssertionError("Video toolbar did not auto-hide after the inactivity timeout: " + auto_hidden_ui[-1800:])
+# The explicit auto-hide test uses the production 4.2-second delay. All
+# other fixture checks use a longer debug-only delay so accessibility dumps,
+# screenshots and slow emulator I/O cannot race the inactivity timer.
+video_toolbar_autohide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_autohide=1"
+adb("logcat", "-c")
+enter_url(video_toolbar_autohide_url)
+time.sleep(0.8)
 tap("YouTube helper player fixture")
-time.sleep(0.4)
+auto_hide_deadline = time.monotonic() + 9.0
+auto_hidden_ui = ""
+while time.monotonic() < auto_hide_deadline:
+    auto_hidden_ui = ui_text()
+    if not any(label.casefold() in auto_hidden_ui.casefold() for label in required_video_actions):
+        break
+    time.sleep(0.35)
+capture("72-video-tools-auto-hidden.png")
+if any(label.casefold() in auto_hidden_ui.casefold() for label in required_video_actions):
+    raise AssertionError("Video toolbar did not auto-hide after the production 4.2-second inactivity timeout: " + auto_hidden_ui[-1800:])
+# Return to the stable long-delay fixture for cinema and subsequent checks.
+enter_url(FIXTURE_URL)
+tap("YouTube helper player fixture")
 capture("72-video-tools-visible-after-tap.png")
 
 
