@@ -2339,7 +2339,16 @@ open class MainActivity : android.app.Activity() {
                 }
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
-                try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                // The debug acceptance URL resets the preference BEFORE this
+                // native-injected script reads it. Resetting it later from page
+                // JavaScript is too late: this closure would keep stale userHidden.
+                var freshVideoToolsTest=new URLSearchParams(location.search).get('nqv_video_tools_fresh')==='1';
+                if(freshVideoToolsTest){
+                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  console.log('NQV_VIDEO_TOOLS_FRESH_STATE');
+                }else{
+                  try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                }
                 function detachTools(){
                   if(!bar)return;
                   // WebView/UiAutomator may retain virtual accessibility descendants
