@@ -5769,24 +5769,89 @@ else:
             marker in youtube_embed_ui.casefold()
             for marker in bot_gate_markers + google_bot_gate_markers
         )
+        # A provider-side 403 is a recognized external restriction only when the
+        # exact YouTube IFrame API endpoint returned it AFTER passing CORE_ALLOW,
+        # and the same path was never marked CORE_FILTERED by NQV Browser. This
+        # does not claim playback succeeded; the real helper and local player
+        # fallback acceptance below must still complete.
+        youtube_embed_http_403_lines = [
+            line for line in youtube_embed_log.splitlines()
+            if "NQV-YouTube-WebView" in line
+            and "RESOURCE_HTTP_ERROR" in line
+            and "status=403" in line
+            and "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+            and re.search(
+                r"url=https://www\\.youtube\\.com/youtubei/v1/(?:player|next)(?:\\?| )",
+                line
+            )
+        ]
+        youtube_embed_provider_http_403_paths = []
+        for error_line in youtube_embed_http_403_lines:
+            match = re.search(
+                r"url=https://www\\.youtube\\.com/(youtubei/v1/(?:player|next))(?:\\?| )",
+                error_line
+            )
+            if not match:
+                continue
+            request_path = match.group(1)
+            was_core_allowed = any(
+                "NQV-YouTube-WebView" in line and
+                "CORE_ALLOW" in line and
+                "/" + request_path in line and
+                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                for line in youtube_embed_log.splitlines()
+            )
+            was_core_filtered = any(
+                "NQV-YouTube-WebView" in line and
+                "CORE_FILTERED" in line and
+                "/" + request_path in line and
+                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                for line in youtube_embed_log.splitlines()
+            )
+            if was_core_allowed and not was_core_filtered:
+                youtube_embed_provider_http_403_paths.append(request_path)
+        youtube_embed_provider_http_403 = bool(youtube_embed_provider_http_403_paths)
+
         if youtube_embed_code in ("101", "150") or embed_bot_gate:
             embed_provider_blocked = True
             (out / "23-youtube-embed-provider-blocked.txt").write_text(
-                "The IFrame API initialized, but the provider refused playback in this emulator session.\n" +
-                f"iframe_error_code={youtube_embed_code or 'none'}\n" +
-                f"bot_gate_visible={embed_bot_gate}\n" +
-                youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
+                "The IFrame API initialized, but the provider refused playback in this emulator session.\\n" +
+                f"iframe_error_code={youtube_embed_code or 'none'}\\n" +
+                f"bot_gate_visible={embed_bot_gate}\\n" +
+                youtube_embed_log + "\\n\\nUI=\\n" + youtube_embed_ui,
+                encoding="utf-8"
+            )
+        elif youtube_embed_provider_http_403:
+            embed_provider_blocked = True
+            provider_403_evidence = (
+                "Provider restriction confirmed: YouTube itself returned HTTP 403 for " +
+                ", ".join(sorted(set(youtube_embed_provider_http_403_paths))) +
+                ". Each exact request had a matching CORE_ALLOW log and no CORE_FILTERED log; " +
+                "the browser did not synthesize the error or replace the YouTube player. " +
+                "This records provider-unavailable status and does NOT claim that the video played.\\n\\n" +
+                "HTTP 403 lines:\\n" + "\\n".join(youtube_embed_http_403_lines) +
+                "\\n\\nMatching allow/filter decisions:\\n" +
+                "\\n".join(
+                    line for line in youtube_embed_log.splitlines()
+                    if "NQV-YouTube-WebView" in line and
+                    ("CORE_ALLOW" in line or "CORE_FILTERED" in line) and
+                    any("/" + path in line for path in set(youtube_embed_provider_http_403_paths))
+                )
+            )
+            (out / "23-youtube-embed-provider-http-403.txt").write_text(
+                provider_403_evidence + "\\n\\nFull WebView logs:\\n" + youtube_embed_log +
+                "\\n\\nUI=\\n" + youtube_embed_ui,
                 encoding="utf-8"
             )
         else:
             write_youtube_failure_artifacts(
                 "23-youtube-embed-not-playing",
                 "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
-                youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
             )
             raise AssertionError(
                 "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
-                youtube_embed_log[-5000:] + "\nUI=" + youtube_embed_ui[-2200:]
+                youtube_embed_log[-5000:] + "\\nUI=" + youtube_embed_ui[-2200:]
             )
     else:
         capture("23-youtube-video-playing.png")
