@@ -595,9 +595,95 @@ def write_youtube_failure_artifacts(prefix, message, log_text):
         "\n\n".join(details), encoding="utf-8"
     )
 
+def collect_ui_automator_failure_diagnostics(last_error):
+    """Capture bounded system evidence without converting a failed UI assertion into a pass."""
+    entries = ["UIAutomator last error: " + str(last_error)]
+    logcat_text = ""
+    pid_text = ""
+    commands = (
+        ("app-pid", ["shell", "pidof", "vn.nongquangvinh.nqvbrowser"], 4.0),
+        ("activity-last-anr", ["shell", "dumpsys", "activity", "lastanr"], 7.0),
+        ("activity-top", ["shell", "dumpsys", "activity", "top"], 7.0),
+        ("window-focus", ["shell", "dumpsys", "window", "windows"], 7.0),
+        ("input-dispatcher", ["shell", "dumpsys", "input"], 7.0),
+        ("cpuinfo", ["shell", "dumpsys", "cpuinfo"], 6.0),
+        ("logcat-main-system-crash", [
+            "logcat", "-d", "-b", "main", "-b", "system", "-b", "crash",
+            "-v", "threadtime", "-t", "1600"
+        ], 8.0),
+    )
+    for name, args, timeout in commands:
+        try:
+            result = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, *args],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=timeout
+            )
+            payload = result.stdout[-60000:]
+            entries.append(f"===== {name} rc={result.returncode} =====\n{payload}")
+            if name == "app-pid":
+                pid_text = payload.strip()
+            if name == "logcat-main-system-crash":
+                logcat_text = payload
+        except Exception as error:
+            entries.append(f"===== {name} unavailable =====\n{repr(error)}")
+
+    if pid_text:
+        pid = pid_text.split()[0]
+        if pid.isdigit():
+            try:
+                result = subprocess.run(
+                    ["adb", "-s", ADB_DEVICE, "shell", "dumpsys", "meminfo", pid],
+                    check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=7.0
+                )
+                entries.append(f"===== app-meminfo pid={pid} rc={result.returncode} =====\n{result.stdout[-30000:]}")
+            except Exception as error:
+                entries.append("===== app-meminfo unavailable =====\n" + repr(error))
+
+    try:
+        shot = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8.0
+        )
+        if shot.returncode == 0 and shot.stdout.startswith(b"\x89PNG"):
+            (out / "ui-automator-failure-screen.png").write_bytes(shot.stdout)
+            entries.append(
+                f"Screenshot saved: ui-automator-failure-screen.png ({len(shot.stdout)} bytes)"
+            )
+        else:
+            entries.append(
+                "Screenshot unavailable rc=" + str(shot.returncode) + " stderr=" +
+                shot.stderr.decode("utf-8", errors="replace")[-1000:]
+            )
+    except Exception as error:
+        entries.append("Screenshot capture unavailable: " + repr(error))
+
+    joined = "\n\n".join(entries)
+    markers = (
+        "ANR in vn.nongquangvinh.nqvbrowser",
+        "Input dispatching timed out",
+        "Application Not Responding",
+        "am_anr",
+        "not responding",
+    )
+    anr_evidence = any(marker.casefold() in joined.casefold() for marker in markers)
+    (out / "ui-automator-failure-diagnostics.txt").write_text(
+        "ANR evidence markers present=" + str(anr_evidence) + "\n\n" + joined,
+        encoding="utf-8"
+    )
+    print(
+        "[acceptance][uiautomator-postmortem] ANR_EVIDENCE=" +
+        str(anr_evidence) + " APP_PID=" + (pid_text or "<not-running>") +
+        " screenshot=" + str((out / "ui-automator-failure-screen.png").exists()),
+        flush=True
+    )
+    return "ui-automator-failure-diagnostics.txt"
+
+
 def ui_tree():
-    # Keep accessibility capture recoverable on transient emulator stalls, but
-    # never let the generic 45s x 3-retry ADB wrapper multiply a UI wait.
+    # Keep the original 2 x 7s capture bound. On failure, collect Android
+    # process/ANR/window/input/logcat evidence before failing the same assertion.
     last_error = ""
     for attempt in range(2):
         try:
@@ -624,7 +710,11 @@ def ui_tree():
             print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
             if attempt == 0:
                 time.sleep(0.5)
-    raise RuntimeError("Could not obtain a valid Android UI snapshot within 15s: " + last_error)
+    diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
+    raise RuntimeError(
+        "Could not obtain a valid Android UI snapshot within the unchanged 15s bound: " +
+        last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
+    )
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
@@ -4649,6 +4739,16 @@ capture("22-html5-miniplayer-expanded.png")
 )
 adb("shell", "input", "keyevent", "4")
 time.sleep(1)
+video_close_log = adb("logcat", "-d", "-s", "NQV-MiniPlayer:I", check=False)
+if "VIDEO_FULLSCREEN_UI_RESTORED" not in video_close_log:
+    capture("22-html5-video-back-close-failed.png")
+    (out / "22-html5-video-back-close-failed.txt").write_text(video_close_log, encoding="utf-8")
+    raise AssertionError(
+        "Back did not complete the native fullscreen UI restore before continuing. " +
+        video_close_log[-3500:]
+    )
+(out / "22-html5-video-back-close.txt").write_text(video_close_log, encoding="utf-8")
+require_text("Menu")
 
 # (16b) Verify the real YouTube iframe in a third-party HTTPS document.
 # The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
