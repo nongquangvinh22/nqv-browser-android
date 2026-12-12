@@ -4217,6 +4217,10 @@ open class MainActivity : android.app.Activity() {
         val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         val notifications = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
         val savedDiagnostics = getSharedPreferences("nqv_media_diagnostics", Context.MODE_PRIVATE)
+        val latestExit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager)
+                .getHistoricalProcessExitReasons(packageName, 0, 3).firstOrNull()
+        } else null
         val text = buildString {
             appendLine("Phiên bản: $browserVersion")
             appendLine("Cài đặt Phát nền: " + if (backgroundPlaybackEnabled()) "BẬT" else "TẮT")
@@ -4236,6 +4240,9 @@ open class MainActivity : android.app.Activity() {
                 ", session=" + savedDiagnostics.getBoolean("media_session_active", false) +
                 ", wakeLock=" + savedDiagnostics.getBoolean("wake_lock_held", false))
             appendLine("Thời điểm cập nhật: " + savedDiagnostics.getLong("updated_at", 0L))
+            appendLine("Lý do thoát tiến trình gần nhất: " + (latestExit?.let {
+                "reason=${it.reason}, status=${it.status}, description=${it.description}, time=${it.timestamp}"
+            } ?: "Android 10 hoặc chưa có dữ liệu"))
             appendLine()
             append("Trên Vivo/OriginOS: vào Thông tin ứng dụng → Pin, cho phép chạy nền/khởi động tự động nếu hệ thống cung cấp. Tên mục có thể khác theo phiên bản OriginOS. Chẩn đoán này không thể xác nhận firmware có giữ tiến trình sau khi khóa màn hình; cần thử trên Vivo thật.")
         }
