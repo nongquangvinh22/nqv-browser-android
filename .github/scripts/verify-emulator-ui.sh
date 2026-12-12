@@ -4760,8 +4760,8 @@ while time.monotonic() < restore_deadline:
         restore_errors.append(repr(error))
     time.sleep(restore_backoff)
     restore_backoff = min(0.75, restore_backoff * 1.6)
-restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
+restore_log = wait_log(show_marker, timeout=1.0)
 if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
     try:
         capture("72-video-tools-restore-failed.png")
