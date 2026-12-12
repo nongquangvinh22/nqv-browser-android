@@ -2323,8 +2323,10 @@ open class MainActivity : android.app.Activity() {
                 currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
         val freshVideoToolsAcceptanceReset =
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_fresh") == "1"
+        val videoToolsAutoHideTestMode =
+            videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") == "1"
         val videoToolsAutoHideDelayMs =
-            if (videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") != "1") 30_000 else 4_200
+            if (videoToolsAcceptanceMode && !videoToolsAutoHideTestMode) 30_000 else 4_200
         val script = """
             (function(){
               try{
@@ -2353,6 +2355,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
+                var deferInitialAutoHide=${videoToolsAutoHideTestMode};
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
@@ -2412,7 +2415,7 @@ open class MainActivity : android.app.Activity() {
                   },${videoToolsAutoHideDelayMs});
                 }
                 function showTools(){
-                  userHidden=false;autoHidden=false;
+                  userHidden=false;autoHidden=false;deferInitialAutoHide=false;
                   try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
                   attachTools();
                   if(hideTimer)clearTimeout(hideTimer);
@@ -2511,7 +2514,7 @@ open class MainActivity : android.app.Activity() {
                   }
                   if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
                   attachTools();
-                  if(!hideTimer)scheduleAutoHide();
+                  if(!hideTimer&&!deferInitialAutoHide)scheduleAutoHide();
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
                   var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
