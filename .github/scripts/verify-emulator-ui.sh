@@ -127,17 +127,32 @@ COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8")
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 video_guide_seen = False
 last_section_path = out / "last-section.txt"
+active_section = None
+_previous_excepthook = sys.excepthook
 
 def section(name):
+    global active_section
+    active_section = name
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    last_section_path.write_text(f"{stamp} START {name}\\n", encoding="utf-8")
+    last_section_path.write_text(f"{stamp} START {name}" + chr(10), encoding="utf-8")
     print(f"[acceptance][section][start] {stamp} {name}", flush=True)
 
 def section_done(name):
+    global active_section
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     with last_section_path.open("a", encoding="utf-8") as marker:
-        marker.write(f"{stamp} PASS {name}\\n")
+        marker.write(f"{stamp} PASS {name}" + chr(10))
     print(f"[acceptance][section][pass] {stamp} {name}", flush=True)
+    active_section = None
+
+def acceptance_excepthook(error_type, error, traceback):
+    if active_section:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        with last_section_path.open("a", encoding="utf-8") as marker:
+            marker.write(f"{stamp} FAIL {active_section}: {error!r}" + chr(10))
+    _previous_excepthook(error_type, error, traceback)
+
+sys.excepthook = acceptance_excepthook
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -693,23 +708,23 @@ def collect_ui_automator_failure_diagnostics(last_error):
     return "ui-automator-failure-diagnostics.txt"
 
 
-def ui_tree():
-    # Keep the original 2 x 7s capture bound. On failure, collect Android
-    # process/ANR/window/input/logcat evidence before failing the same assertion.
+def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
+    # Full-suite callers retain 2 x 7s. Focused video polling uses one short
+    # bounded attempt, then retries under its own monotonic deadline.
     last_error = ""
-    for attempt in range(2):
+    for attempt in range(attempts):
         try:
             dump = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=command_timeout
             )
             if dump.returncode != 0:
                 raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
             pulled = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=command_timeout
             )
             if pulled.returncode != 0:
                 raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
@@ -720,11 +735,13 @@ def ui_tree():
         except Exception as error:
             last_error = repr(error)
             print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
-            if attempt == 0:
+            if attempt + 1 < attempts:
                 time.sleep(0.5)
+    if not collect_failure:
+        raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error)
     diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
     raise RuntimeError(
-        "Could not obtain a valid Android UI snapshot within the unchanged 15s bound: " +
+        f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
         last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
     )
 
@@ -1416,6 +1433,46 @@ def tap_menu_action(label, attempts=8):
         )
         raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
     time.sleep(0.5)
+
+def tap_video_surface(attempts=8):
+    """Tap the exact visible HTML5 player container, not its nearby heading/button."""
+    candidates = {}
+    last_ui = ""
+    last_xml = ""
+    for _ in range(attempts):
+        root = ui_tree()
+        last_ui = ui_text(root)
+        last_xml = ET.tostring(root, encoding="unicode")
+        for node in root.iter("node"):
+            if node.attrib.get("text", "").strip().casefold() != "youtube helper player fixture":
+                continue
+            if node.attrib.get("visible-to-user", "true").lower() == "false":
+                continue
+            bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+            if len(bounds) != 4:
+                continue
+            x1, y1, x2, y2 = bounds
+            if x1 < 0 or y1 < 72 or x2 <= x1 or y2 <= y1:
+                continue
+            candidates[bounds] = node
+        if len(candidates) == 1:
+            break
+        time.sleep(0.35)
+    if len(candidates) != 1:
+        capture("72-video-tools-player-surface-target-failed.png")
+        (out / "72-video-tools-player-surface-target-failed.txt").write_text(
+            f"Expected one visible player wrapper; distinct_bounds={list(candidates)}\n" +
+            last_ui + "\n\nAccessibility XML:\n" + last_xml,
+            encoding="utf-8"
+        )
+        raise AssertionError("Could not resolve one exact visible HTML5 player surface accessibility target.")
+    bounds, node = next(iter(candidates.items()))
+    x1, y1, x2, y2 = bounds
+    x, y = (x1 + x2) // 2, (y1 + y2) // 2
+    print(f"[acceptance][video-surface-tap] exact wrapper bounds={bounds} point=({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(0.2)
+    return bounds, (x, y)
 
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
@@ -4545,7 +4602,7 @@ if "NQV_VIDEO_TOOLS_READY" not in ready_log:
     raise AssertionError("Video page loaded but the app never reported an initially visible toolbar: " + ready_log[-2500:])
 # A real tap on the actual player surface must reveal/refresh the controls,
 # including when the persisted user-hidden preference was set on an earlier visit.
-tap("YouTube helper player fixture")
+tap_video_surface()
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
 video_toolbar_text = ""
 video_toolbar_deadline = time.monotonic() + 20.0
@@ -4650,18 +4707,71 @@ if any(label.casefold() in hidden_ui.casefold() for label in required_video_acti
     "fresh accessibility hierarchy contains none of the toolbar labels.\n",
     encoding="utf-8"
 )
-enter_url(FIXTURE_URL)
-time.sleep(1.5)
+video_restore_nonce = "restore-203"
+video_toolbar_restore_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + video_restore_nonce
+adb("logcat", "-c")
+enter_url(video_toolbar_restore_url)
+time.sleep(1.0)
 capture("72-video-tools-persisted-hidden.png")
-persisted_ui = ui_text()
+persisted_root = ui_tree()
+persisted_ui = ui_text(persisted_root)
+persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if any(label.casefold() in persisted_ui.casefold() for label in required_video_actions):
     raise AssertionError("Video toolbar hidden preference did not survive fixture reload: " + persisted_ui[-1800:])
-tap("YouTube helper player fixture")
-time.sleep(0.4)
-capture("72-video-tools-restored.png")
-restored_ui = ui_text()
+if f"NQV_VIDEO_TOOLS_INIT|nonce={video_restore_nonce}|persisted_hidden=true|video_found=true" not in persisted_log:
+    raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-1800:])
+tap_video_surface()
+restore_deadline = time.monotonic() + 10.0
+restore_backoff = 0.25
+restored_ui = ""
+restored_root = None
+restore_errors = []
+while time.monotonic() < restore_deadline:
+    try:
+        restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
+        restored_ui = ui_text(restored_root)
+        if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+            break
+    except Exception as error:
+        restore_errors.append(repr(error))
+    time.sleep(restore_backoff)
+    restore_backoff = min(0.75, restore_backoff * 1.6)
+restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
 if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
-    raise AssertionError("Tapping the video did not restore the four video actions: " + restored_ui[-1800:])
+    try:
+        capture("72-video-tools-restore-failed.png")
+    except Exception as capture_error:
+        restore_errors.append("screenshot: " + repr(capture_error))
+    if restored_root is not None:
+        restored_xml = ET.tostring(restored_root, encoding="unicode")
+        (out / "72-video-tools-restore-failed.xml").write_text(restored_xml, encoding="utf-8")
+        (out / "72-video-tools-restore-failed-ui.txt").write_text(restored_ui, encoding="utf-8")
+    (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
+        "nonce=" + video_restore_nonce + "\nshow_marker_seen=" + str(show_marker in restore_log) +
+        "\nUIAutomator errors=" + repr(restore_errors) +
+        "\n\nWebConsole log tail:\n" + restore_log[-12000:],
+        encoding="utf-8"
+    )
+    try:
+        meminfo = adb("shell", "dumpsys", "meminfo", "vn.nongquangvinh.nqvbrowser", check=False, timeout=20)
+        (out / "72-video-tools-restore-failed-meminfo.txt").write_text(meminfo[-16000:], encoding="utf-8")
+        android_log = adb("shell", "logcat", "-d", "-t", "1200", check=False, timeout=20)
+        (out / "72-video-tools-restore-failed-logcat.txt").write_text(android_log[-30000:], encoding="utf-8")
+    except Exception as diagnostic_error:
+        (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
+            "Additional Android diagnostics failed: " + repr(diagnostic_error) +
+            "\n\nWebConsole log tail:\n" + restore_log[-12000:], encoding="utf-8"
+        )
+    raise AssertionError(
+        "Tapping the exact HTML5 player surface did not restore all four video actions within 10s; " +
+        f"show_marker_seen={show_marker in restore_log}; UI={restored_ui[-2200:]}; " +
+        f"UIAutomator errors={restore_errors!r}; logcat={restore_log[-2200:]}"
+    )
+if show_marker not in restore_log:
+    raise AssertionError("The four actions appeared but the restore interaction had no matching nonce marker: " + restore_log[-1800:])
+capture("72-video-tools-restored.png")
+(out / "72-video-tools-restore-marker.txt").write_text(restore_log[-5000:], encoding="utf-8")
 # The explicit auto-hide test uses the production 4.2-second delay. All
 # other fixture checks use a longer debug-only delay so accessibility dumps,
 # screenshots and slow emulator I/O cannot race the inactivity timer.
