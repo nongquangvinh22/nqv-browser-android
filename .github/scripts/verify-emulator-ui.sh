@@ -5804,6 +5804,19 @@ tap("Tìm kiếm hoặc nhập địa chỉ web")
 adb("shell", "input", "text", "youtube")
 time.sleep(3.5)
 capture("71-google-suggestions-home.png")
+home_suggest_tree = ui_tree()
+home_suggest_node = next((node for node in home_suggest_tree.iter("node")
+    if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()), None)
+home_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
+if len(home_suggest_bounds) != 4:
+    capture("71-google-suggestions-home-click-failed.png")
+    raise AssertionError("Google home suggestions were not exposed as a tappable result: " + ui_text()[-2500:])
+adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
+    str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in home_suggest_selected.get("webViewUrl", "") or "youtube" not in home_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a Google home suggestion did not navigate to the selected query: " + repr(home_suggest_selected))
 home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
 if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
@@ -5817,6 +5830,19 @@ tap("Thanh địa chỉ và tìm kiếm")
 adb("shell", "input", "text", "nqv%sbrowser")
 time.sleep(3.5)
 capture("71-google-suggestions-omnibox.png")
+omnibox_tree = ui_tree()
+omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
+    if "⌕" in node.attrib.get("text", "") and "nqv browser" in node.attrib.get("text", "").casefold()), None)
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+if len(omnibox_suggest_bounds) != 4:
+    capture("71-google-suggestions-omnibox-click-failed.png")
+    raise AssertionError("Native omnibox Google suggestions were not exposed as tappable rows: " + ui_text()[-2500:])
+adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
+    str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "nqv" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
 omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
 if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
