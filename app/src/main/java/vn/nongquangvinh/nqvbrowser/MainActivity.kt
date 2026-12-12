@@ -1118,7 +1118,7 @@ open class MainActivity : android.app.Activity() {
                     injectNativeCosmeticRules(view, url)
                 }
                 if (activeTab === tab) {
-                    addressInput.setText(if (isInternalStart(url)) "" else Uri.decode(url))
+                    addressInput.setText(if (isInternalStart(url)) "" else readableAddress(url))
                     updateHeader()
                 }
             }
@@ -3289,6 +3289,23 @@ open class MainActivity : android.app.Activity() {
         navigate(value)
     }
 
+    private fun readableAddress(rawUrl: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        if (!uri.isHierarchical || uri.scheme.isNullOrBlank()) return Uri.decode(rawUrl)
+        val result = StringBuilder().append(uri.scheme).append("://").append(uri.encodedAuthority.orEmpty())
+            .append(Uri.decode(uri.encodedPath.orEmpty()))
+        uri.encodedQuery?.let { encoded ->
+            val decoded = encoded.split("&").joinToString("&") { part ->
+                val pair = part.split("=", limit = 2)
+                Uri.decode(pair[0].replace("+", " ")) +
+                    if (pair.size > 1) "=" + Uri.decode(pair[1].replace("+", " ")) else ""
+            }
+            result.append('?').append(decoded)
+        }
+        uri.encodedFragment?.let { result.append('#').append(Uri.decode(it)) }
+        return result.toString()
+    }
+
     private fun searchBaseUrl(): String = when (prefs.getString("search_engine", "Google")) {
         "Bing" -> "https://www.bing.com/search?q="
         "DuckDuckGo" -> "https://duckduckgo.com/?q="
@@ -4196,6 +4213,7 @@ open class MainActivity : android.app.Activity() {
     private fun showMediaPlaybackDiagnostics() {
         val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         val notifications = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val savedDiagnostics = getSharedPreferences("nqv_media_diagnostics", Context.MODE_PRIVATE)
         val text = buildString {
             appendLine("Phiên bản: $browserVersion")
             appendLine("Cài đặt Phát nền: " + if (backgroundPlaybackEnabled()) "BẬT" else "TẮT")
@@ -4207,8 +4225,12 @@ open class MainActivity : android.app.Activity() {
             appendLine("Không tối ưu pin: " + if (Build.VERSION.SDK_INT >= 23 && power.isIgnoringBatteryOptimizations(packageName)) "Được miễn" else "Chưa được miễn")
             appendLine("WebView owner: " + if (mediaPlaybackTab != null) "Đã gán" else "Chưa gán")
             appendLine("Audio focus: do Chromium/WebView quản lý; NQV không gửi yêu cầu focus thứ hai.")
-            appendLine("Sự kiện gần nhất: " + MediaPlaybackService.lastDiagnosticEvent())
-            appendLine("Lý do dừng gần nhất: " + MediaPlaybackService.lastStopReason())
+            appendLine("Sự kiện gần nhất: " + (savedDiagnostics.getString("last_event", null) ?: MediaPlaybackService.lastDiagnosticEvent()))
+            appendLine("Lý do dừng gần nhất: " + (savedDiagnostics.getString("last_stop_reason", null) ?: MediaPlaybackService.lastStopReason()))
+            appendLine("Trạng thái lần ghi cuối: service=" + savedDiagnostics.getBoolean("service_foreground", false) +
+                ", session=" + savedDiagnostics.getBoolean("media_session_active", false) +
+                ", wakeLock=" + savedDiagnostics.getBoolean("wake_lock_held", false))
+            appendLine("Thời điểm cập nhật: " + savedDiagnostics.getLong("updated_at", 0L))
             appendLine()
             append("Trên Vivo/OriginOS: vào Thông tin ứng dụng → Pin, cho phép chạy nền/khởi động tự động nếu hệ thống cung cấp. Tên mục có thể khác theo phiên bản OriginOS. Chẩn đoán này không thể xác nhận firmware có giữ tiến trình sau khi khóa màn hình; cần thử trên Vivo thật.")
         }
