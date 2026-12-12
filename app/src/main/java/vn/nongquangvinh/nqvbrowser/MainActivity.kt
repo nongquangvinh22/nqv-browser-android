@@ -152,8 +152,18 @@ open class MainActivity : android.app.Activity() {
     }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
+    private data class VideoSurfaceBounds(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float
+    )
+
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab: BrowserTab? = null
+    private val videoSurfaceBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
+    private var videoSurfaceTapDownTab: BrowserTab? = null
+    private var videoSurfaceTapDownInside = false
     private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -209,7 +219,22 @@ open class MainActivity : android.app.Activity() {
         emptyMap(), ByteArrayInputStream(ByteArray(0))
     )
 
+    private fun isPointInsideVideoSurface(tab: BrowserTab, rawX: Float, rawY: Float): Boolean {
+        val bounds = videoSurfaceBoundsByTab[tab] ?: return false
+        val web = tab.webView
+        if (web.visibility != View.VISIBLE || !web.isShown || web.width <= 0 || web.height <= 0) {
+            return false
+        }
+        val location = IntArray(2)
+        web.getLocationOnScreen(location)
+        val x = (rawX - location[0]) / web.width.toFloat()
+        val y = (rawY - location[1]) / web.height.toFloat()
+        return x >= bounds.left && x <= bounds.right &&
+            y >= bounds.top && y <= bounds.bottom
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        var nativeVideoRevealTab: BrowserTab? = null
         if (::webContainer.isInitialized) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -223,12 +248,23 @@ open class MainActivity : android.app.Activity() {
                             event.rawY >= location[1] &&
                             event.rawY < location[1] + webContainer.height
                     } else false
+                    videoSurfaceTapDownTab = activeTab
+                    videoSurfaceTapDownInside = activeTab?.let {
+                        isPointInsideVideoSurface(it, event.rawX, event.rawY)
+                    } == true
                 }
                 MotionEvent.ACTION_UP -> {
                     val dx = if (pageTapDownX.isNaN()) Float.MAX_VALUE
                         else kotlin.math.abs(event.rawX - pageTapDownX)
                     val dy = if (pageTapDownY.isNaN()) Float.MAX_VALUE
                         else kotlin.math.abs(event.rawY - pageTapDownY)
+                    val candidate = videoSurfaceTapDownTab
+                    if (videoSurfaceTapDownInside && candidate != null &&
+                        candidate === activeTab && dx <= dp(12) && dy <= dp(12) &&
+                        isPointInsideVideoSurface(candidate, event.rawX, event.rawY)
+                    ) {
+                        nativeVideoRevealTab = candidate
+                    }
                     if (!browserChromeVisible &&
                         fullscreenCustomView == null &&
                         miniPlayer == null &&
@@ -260,17 +296,42 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownX = Float.NaN
                     pageTapDownY = Float.NaN
                     pageTapDownInsideWeb = false
+                    videoSurfaceTapDownTab = null
+                    videoSurfaceTapDownInside = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     pageTapDownX = Float.NaN
                     pageTapDownY = Float.NaN
                     pageTapDownInsideWeb = false
+                    videoSurfaceTapDownTab = null
+                    videoSurfaceTapDownInside = false
                 }
             }
         }
-        // Never consume the gesture: WebView links, controls, forms and scripts
-        // still receive the original event after the toolbar visibility update.
-        return super.dispatchTouchEvent(event)
+        // Let Chromium receive the original tap. The native fallback is posted only
+        // after dispatch so HTML controls and page scripts retain normal interaction.
+        val handled = super.dispatchTouchEvent(event)
+        nativeVideoRevealTab?.let { owner ->
+            owner.webView.post {
+                if (owner === activeTab && owner in tabs && !isFinishing && !isDestroyed) {
+                    android.util.Log.i(
+                        "NQV-VideoTools",
+                        "NATIVE_SURFACE_TAP_DISPATCHED|tabId=${owner.id.take(8)}"
+                    )
+                    owner.webView.evaluateJavascript(
+                        "(function(){var c=window.__nqvVideoToolsController;" +
+                            "if(c&&typeof c.show==='function'){c.show('native-video-surface-touch',true);return 'shown';}" +
+                            "return 'controller-missing';})()"
+                    ) { result ->
+                        android.util.Log.i(
+                            "NQV-VideoTools",
+                            "NATIVE_SURFACE_TAP_RESULT result=$result"
+                        )
+                    }
+                }
+            }
+        }
+        return handled
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1127,6 +1188,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 // Keep the count: subresource callbacks can race onPageStarted.
                 // Per-navigation state is cleared before the main-frame request.
+                videoSurfaceBoundsByTab.remove(tab)
                 tab.url = url
                 tab.thumbnailDirty = true
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
@@ -1888,6 +1950,28 @@ open class MainActivity : android.app.Activity() {
                     )
                 }
             }
+            message.startsWith("NQV_VIDEO_TOOLS_BOUNDS|") -> {
+                val payload = message.substringAfter('|').trim()
+                if (payload == "clear") {
+                    videoSurfaceBoundsByTab.remove(tab)
+                    if (videoSurfaceTapDownTab === tab) {
+                        videoSurfaceTapDownTab = null
+                        videoSurfaceTapDownInside = false
+                    }
+                } else if (tab in tabs) {
+                    val values = payload.split(',').map { it.trim().toFloatOrNull() }
+                    val bounds = values.mapNotNull { it }
+                    if (bounds.size == 4 && bounds.all { it.isFinite() && it in -4f..4f } &&
+                        bounds[2] > bounds[0] && bounds[3] > bounds[1]
+                    ) {
+                        videoSurfaceBoundsByTab[tab] = VideoSurfaceBounds(
+                            bounds[0], bounds[1], bounds[2], bounds[3]
+                        )
+                    } else {
+                        videoSurfaceBoundsByTab.remove(tab)
+                    }
+                }
+            }
             message == "NQV_VIDEO_TOOLS_READY" || message.startsWith("NQV_VIDEO_TOOLS_READY|nonce=") -> {
                 val nonce = message.substringAfter("|nonce=", "")
                 android.util.Log.i(
@@ -2440,6 +2524,23 @@ open class MainActivity : android.app.Activity() {
                 var deferInitialAutoHide=${videoToolsAutoHideTestMode};
                 var videoToolsAutoHideDelayMs=${videoToolsAutoHideDelayMs};
                 var positionRunning=false;
+                var nativeBoundsKey='';
+                function reportNativeVideoBounds(rect){
+                  var width=Math.max(1,window.innerWidth||1);
+                  var height=Math.max(1,window.innerHeight||1);
+                  var key=[rect.left/width,rect.top/height,rect.right/width,rect.bottom/height]
+                    .map(function(value){return Number(value).toFixed(5);}).join(',');
+                  if(key!==nativeBoundsKey){
+                    nativeBoundsKey=key;
+                    console.log('NQV_VIDEO_TOOLS_BOUNDS|'+key);
+                  }
+                }
+                function clearNativeVideoBounds(){
+                  if(nativeBoundsKey!=='clear'){
+                    nativeBoundsKey='clear';
+                    console.log('NQV_VIDEO_TOOLS_BOUNDS|clear');
+                  }
+                }
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
@@ -2491,6 +2592,18 @@ open class MainActivity : android.app.Activity() {
                   bar.hidden=false;
                   bar.style.display='flex';
                 }
+                function positionToolsOnVideo(){
+                  if(!bar)return;
+                  var video=findVideo();
+                  if(!video)return;
+                  var rect=video.getBoundingClientRect();
+                  if(rect.bottom<0||rect.top>innerHeight||rect.right<0||rect.left>innerWidth)return;
+                  var width=bar.getBoundingClientRect().width||300;
+                  var left=Math.max(6,Math.min(innerWidth-width-6,rect.right-width-7));
+                  var top=Math.max(6,Math.min(innerHeight-44,rect.top+7));
+                  bar.style.left=left+'px';
+                  bar.style.top=top+'px';
+                }
                 function scheduleAutoHide(){
                   if(hideTimer)clearTimeout(hideTimer);
                   hideTimer=setTimeout(function(){
@@ -2504,6 +2617,7 @@ open class MainActivity : android.app.Activity() {
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
                   try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
                   attachTools();
+                  positionToolsOnVideo();
                   if(hideTimer)clearTimeout(hideTimer);
                   scheduleAutoHide();
                   if(videoToolsAcceptanceMode){
@@ -2613,10 +2727,11 @@ open class MainActivity : android.app.Activity() {
                   positionRunning=true;
                   try{
                   var v=findVideo();
-                  if(!v){window.__nqvActiveVideo=null;detachTools('no-video');return;}
+                  if(!v){clearNativeVideoBounds();window.__nqvActiveVideo=null;detachTools('no-video');return;}
                   window.__nqvActiveVideo=v;
                   var r=v.getBoundingClientRect();
-                  if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){detachTools('offscreen-video');return;}
+                  if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){clearNativeVideoBounds();detachTools('offscreen-video');return;}
+                  reportNativeVideoBounds(r);
                   // Always bind the video-surface reveal gesture, even while the
                   // toolbar is hidden. Previously the early return below skipped
                   // these listeners for userHidden/autoHidden states, making the
@@ -2665,10 +2780,7 @@ open class MainActivity : android.app.Activity() {
                   if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
                   attachTools();
                   if(!hideTimer&&!deferInitialAutoHide)scheduleAutoHide();
-                  var bw=bar.getBoundingClientRect().width||300;
-                  var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
-                  var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
-                  bar.style.left=left+'px';bar.style.top=top+'px';
+                  positionToolsOnVideo();
                   if(!readySent){readySent=true;console.log('NQV_VIDEO_TOOLS_READY|nonce='+acceptanceNonce);}
                   }finally{positionRunning=false;}
                 }

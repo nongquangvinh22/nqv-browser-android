@@ -5214,7 +5214,6 @@ expected_video_action_ids = (
     "__nqv_video_cinema",
 )
 expected_video_ids_text = ",".join(expected_video_action_ids)
-restore_deadline = time.monotonic() + 12.0
 restore_errors = []
 restore_log = ""
 restore_state_line = ""
@@ -5223,13 +5222,15 @@ try:
     restore_tap = tap_video_surface(timeout=10.0)
 except Exception as error:
     restore_errors.append("exact player-surface tap: " + repr(error))
+# The 12s assertion window starts after adb has completed the real surface tap.
+restore_deadline = time.monotonic() + 12.0
 
 # The WebView itself reports the actual toolbar DOM button count, computed
 # visibility and IDs for the same nonce-scoped document. Avoid accessibility
 # polling here: UIAutomator can stall on a busy emulator while the page is visible.
 restore_state_pattern = re.compile(
     r"NQV_VIDEO_TOOLS_SHOW\|nonce=" + re.escape(video_restore_nonce) +
-    r"\|source=[^|]+\|userHidden=false\|connected=true" +
+    r"\|source=native-video-surface-touch\|userHidden=false\|connected=true" +
     r"\|buttons=5\|visible=5\|ids=" + re.escape(expected_video_ids_text)
 )
 while time.monotonic() < restore_deadline:
