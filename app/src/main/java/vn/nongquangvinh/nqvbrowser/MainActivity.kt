@@ -2342,15 +2342,36 @@ open class MainActivity : android.app.Activity() {
                 try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
                 function detachTools(){
                   if(!bar)return;
-                  // Removing the toolbar (rather than only changing opacity/display)
-                  // guarantees its buttons disappear from WebView's accessibility tree.
+                  // WebView/UiAutomator may retain virtual accessibility descendants
+                  // for a removed DOM subtree. Clear every exposed label and text BEFORE
+                  // detaching, so even a stale virtual node cannot announce old actions.
                   bar.setAttribute('aria-hidden','true');
                   bar.setAttribute('inert','');
                   bar.style.display='none';
+                  bar.removeAttribute('aria-label');
+                  bar.removeAttribute('role');
+                  Array.from(bar.querySelectorAll('button')).forEach(function(b){
+                    b.disabled=true;
+                    b.removeAttribute('aria-label');
+                    b.textContent='';
+                  });
                   if(bar.parentNode)bar.parentNode.removeChild(bar);
+                  console.log('NQV_VIDEO_TOOLS_COLLAPSED|connected=false|actions=cleared');
                 }
                 function attachTools(){
                   if(!bar)return;
+                  bar.setAttribute('role','toolbar');
+                  bar.setAttribute('aria-label','Công cụ video NQV Browser');
+                  Array.from(bar.querySelectorAll('button')).forEach(function(b){
+                    b.disabled=false;
+                    var label=b.getAttribute('data-nqv-label')||'';
+                    var icon=b.getAttribute('data-nqv-icon')||'';
+                    b.setAttribute('aria-label',label);
+                    if(!b.childNodes.length){
+                      var mark=document.createElement('span');mark.className='nqv-icon';mark.textContent=icon;
+                      b.appendChild(mark);b.appendChild(document.createTextNode(label));
+                    }
+                  });
                   if(!bar.parentNode)document.body.appendChild(bar);
                   bar.removeAttribute('aria-hidden');
                   bar.removeAttribute('inert');
@@ -2383,6 +2404,8 @@ open class MainActivity : android.app.Activity() {
                   function button(id,icon,label,handler){
                     var b=document.createElement('button');b.id=id;b.type='button';
                     b.setAttribute('aria-label',label);
+                    b.setAttribute('data-nqv-label',label);
+                    b.setAttribute('data-nqv-icon',icon);
                     var mark=document.createElement('span');mark.className='nqv-icon';mark.textContent=icon;
                     b.appendChild(mark);b.appendChild(document.createTextNode(label));
                     b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();handler();},true);
