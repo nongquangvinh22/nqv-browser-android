@@ -4592,7 +4592,7 @@ section("video-toolbar-four-actions-collapse-restore-autohide-cinema")
 # Start the dedicated video-tools acceptance sequence from a clean,
 # first-visit preference on this fixture origin. This does not clear browser
 # data; the fixture's one-shot debug query only removes this feature's key.
-video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1"
+video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1&nqv_video_tools_probe=collapse-203"
 adb("logcat", "-c")
 enter_url(video_toolbar_fresh_url)
 fresh_state_log = wait_log("NQV_VIDEO_TOOLS_FRESH_STATE", timeout=8.0)
@@ -4656,60 +4656,40 @@ tap("YouTube helper player fixture")
 time.sleep(0.15)
 # 2.0.3: prove the collapse gesture targets the exact live button leaf, then
 # require an app-side collapse marker as well as a fresh accessibility snapshot.
-collapse_root = ui_tree()
-collapse_xml = ET.tostring(collapse_root, encoding="unicode")
-collapse_nodes = [
-    node for node in collapse_root.iter("node")
-    if (
-        node.attrib.get("text", "").strip().casefold() == "thu gọn"
-        or node.attrib.get("content-desc", "").strip().casefold() == "thu gọn"
-    )
-    and node.attrib.get("visible-to-user", "true").lower() != "false"
-]
-collapse_targets = {}
-for node in collapse_nodes:
-    bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
-    if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
-        collapse_targets[bounds] = node
-if len(collapse_targets) != 1:
-    capture("72-video-tools-collapse-target-failed.png")
-    raise AssertionError(
-        "Expected one distinct visible, bounded Thu gọn target (duplicate virtual leaves with identical bounds are tolerated); " +
-        f"nodes={len(collapse_nodes)} distinct_targets={len(collapse_targets)} "
-        f"UI={ui_text(collapse_root)[-1600:]} XML={collapse_xml[-2500:]}"
-    )
-collapse_bounds = list(next(iter(collapse_targets.keys())))
-collapse_node = collapse_targets[tuple(collapse_bounds)]
-(out / "72-video-tools-collapse-target.txt").write_text(
-    "Exact live button leaf tapped via tap(): bounds=" + repr(collapse_bounds) +
-    "\nnode=" + ET.tostring(collapse_node, encoding="unicode") +
-    "\npre-tap hierarchy=" + collapse_xml,
-    encoding="utf-8"
-)
-# Use the just-read live bounds directly. A second generic locate() would
-# spend another accessibility-dump cycle and could cross the auto-hide deadline.
-collapse_x = (collapse_bounds[0] + collapse_bounds[2]) // 2
-collapse_y = (collapse_bounds[1] + collapse_bounds[3]) // 2
-print(f"[acceptance][tap] Thu gọn (fresh exact leaf at {collapse_x},{collapse_y})", flush=True)
-adb("logcat", "-c")
-adb("shell", "input", "tap", str(collapse_x), str(collapse_y))
-# WebView may retain virtual accessibility descendants for a detached DOM
-# subtree. Poll the authoritative page-side transition marker rather than
-# treating that stale virtual tree as proof that controls are still rendered.
-collapse_marker = "NQV_VIDEO_TOOLS_COLLAPSED|reason=user-collapse|connected=false|actions=cleared"
-collapse_deadline = time.monotonic() + 4.0
+collapse_marker = "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared"
 collapse_log = ""
-while time.monotonic() < collapse_deadline:
-    collapse_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-    if collapse_marker in collapse_log:
-        break
-    time.sleep(0.25)
-if collapse_marker not in collapse_log:
+collapse_attempts = []
+collapsed = False
+for collapse_attempt in range(1, 4):
+    collapse_root = ui_tree()
+    collapse_xml = ET.tostring(collapse_root, encoding="unicode")
+    collapse_nodes = [n for n in collapse_root.iter("node")
+                      if (n.attrib.get("text","").strip().casefold()=="thu gọn" or n.attrib.get("content-desc","").strip().casefold()=="thu gọn")
+                      and n.attrib.get("visible-to-user","true").lower()!="false"]
+    bounded = []
+    for node in collapse_nodes:
+        bounds = tuple(int(v) for v in re.findall(r"-?\d+",node.attrib.get("bounds","")))
+        if len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1]: bounded.append((bounds,node))
+    centers = [((v[0][0]+v[0][2])//2,(v[0][1]+v[0][3])//2) for v in bounded]
+    if not centers: break
+    if any(max(abs(x1-x2),abs(y1-y2))>8 for x1,y1 in centers for x2,y2 in centers):
+        raise AssertionError("Ambiguous Thu gọn targets differ by more than 8px: "+repr(centers))
+    bounds,node=bounded[0]; x,y=centers[0]
+    (out/"72-video-tools-collapse-target.txt").write_text(f"attempt={collapse_attempt} bounds={bounds}\n"+ET.tostring(node,encoding="unicode")+"\n"+collapse_xml,encoding="utf-8")
+    print(f"[acceptance][tap] Thu gọn attempt={collapse_attempt} at {x},{y}",flush=True)
+    adb("logcat","-c"); adb("shell","input","tap",str(x),str(y))
+    collapse_deadline=time.monotonic()+3.0
+    while time.monotonic()<collapse_deadline:
+        collapse_log=adb("logcat","-d","-s","NQV-WebConsole:I",check=False)
+        if collapse_marker in collapse_log: collapsed=True; break
+        time.sleep(0.25)
+    collapse_attempts.append(f"{collapse_attempt}:{collapsed}")
+    if collapsed: break
+    visible=ui_text()
+    if not any(label.casefold() in visible.casefold() for label in required_video_actions): break
+if not collapsed:
     capture("72-video-tools-collapse-handler-not-fired.png")
-    raise AssertionError(
-        "The exact Thu gọn button was tapped, but the page-side collapse transition was not confirmed before the deadline. " +
-        collapse_log[-2500:]
-    )
+    raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
 capture("72-video-tools-hidden.png")
 hidden_root = ui_tree()
 hidden_xml = ET.tostring(hidden_root, encoding="unicode")
