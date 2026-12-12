@@ -6828,9 +6828,35 @@ for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus
         raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
 (out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
 tap("Đóng")
+time.sleep(0.35)
+settings_after_diagnostics_tree = ui_tree()
+settings_after_diagnostics_text = ui_text(settings_after_diagnostics_tree)
+if "Cài đặt NQV Browser" not in settings_after_diagnostics_text:
+    capture("73-background-diagnostics-dismiss-failed.png")
+    raise AssertionError(
+        "Closing background diagnostics did not return to the still-open Settings dialog: " +
+        settings_after_diagnostics_text[-2500:]
+    )
+capture("73-background-diagnostics-dismissed.png")
+# The diagnostics screen is a child dialog opened from Settings. Close the
+# parent Settings dialog as well before targeting the main browser toolbar.
+tap("Xong")
+time.sleep(0.35)
+browser_toolbar_after_settings_tree = ui_tree()
+browser_toolbar_after_settings_text = ui_text(browser_toolbar_after_settings_tree)
+if "Cài đặt NQV Browser" in browser_toolbar_after_settings_text or not any(
+    node.attrib.get("content-desc", "") == "Menu NQV Browser"
+    for node in browser_toolbar_after_settings_tree.iter("node")
+):
+    capture("73-background-diagnostics-settings-close-failed.png")
+    raise AssertionError(
+        "Settings did not fully dismiss or the main Menu toolbar target did not return: " +
+        browser_toolbar_after_settings_text[-2500:]
+    )
+capture("73-background-diagnostics-settings-closed.png")
 
 # About/version and copyright are checked last, after the browser feature tests.
-tap("Menu")
+tap("Menu NQV Browser")
 scroll_until_visible("Giới thiệu", exact_only=True)
 tap("Giới thiệu")
 root = ui_tree()
