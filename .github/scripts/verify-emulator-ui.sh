@@ -4517,9 +4517,24 @@ enter_url(video_toolbar_fresh_url)
 fresh_state_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if "NQV_FIXTURE_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
     raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
+# READY is emitted only after findVideo() finds an on-screen video and
+# attachTools() has made the toolbar visible on the first visit.
+ready_log = ""
+ready_deadline = time.monotonic() + 8.0
+while time.monotonic() < ready_deadline:
+    ready_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_TOOLS_READY" in ready_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_TOOLS_READY" not in ready_log:
+    capture("23-video-tools-initial-ready-missing.png")
+    raise AssertionError("Video page loaded but the app never reported an initially visible toolbar: " + ready_log[-2500:])
+# A real tap on the actual player surface must reveal/refresh the controls,
+# including when the persisted user-hidden preference was set on an earlier visit.
+tap("YouTube helper player fixture")
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
 video_toolbar_text = ""
-for _ in range(24):
+for _ in range(12):
     video_toolbar_text = ui_text()
     if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
         break
