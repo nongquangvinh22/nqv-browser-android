@@ -113,7 +113,14 @@ body.helper-test-mode #youtube-helper-state{display:block;min-height:24px;margin
  document.getElementById('cookie-status').textContent=cookieState;
  const titleSuffix='NQV Browser Acceptance Fixture — Long title for history truncation and tab grid verification';
  document.title=cookieState+' · '+titleSuffix;
- window.addEventListener('error',function(e){document.title='FIXTURE_JS_ERROR · '+String(e.message||'unknown')+' · '+titleSuffix;});
+ window.addEventListener('error',function(e){
+    const message=String(e.message||'unknown');
+    console.error('NQV_FIXTURE_WINDOW_ERROR message='+message+
+      ' source='+String(e.filename||'')+
+      ' line='+String(e.lineno||0)+
+      ' column='+String(e.colno||0));
+    document.title='FIXTURE_JS_ERROR · '+message+' · '+titleSuffix;
+  });
  // Only the explicit write_cookie fixture URL sets a durable cookie.
  // The plain fixture URL is safe to use for tab-grid/favicon tests.
  if(location.search.includes('write_cookie')){
