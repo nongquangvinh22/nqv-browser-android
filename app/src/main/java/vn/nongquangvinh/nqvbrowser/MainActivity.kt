@@ -2482,8 +2482,6 @@ open class MainActivity : android.app.Activity() {
                      ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
                        v.addEventListener(type,showTools,{capture:true,passive:true});
                      });
-                     v.addEventListener('play',showTools);
-                     v.addEventListener('playing',showTools);
                    }
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
