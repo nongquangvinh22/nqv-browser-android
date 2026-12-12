@@ -126,6 +126,18 @@ FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 video_guide_seen = False
+last_section_path = out / "last-section.txt"
+
+def section(name):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    last_section_path.write_text(f"{stamp} START {name}\\n", encoding="utf-8")
+    print(f"[acceptance][section][start] {stamp} {name}", flush=True)
+
+def section_done(name):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} PASS {name}\\n")
+    print(f"[acceptance][section][pass] {stamp} {name}", flush=True)
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -4509,6 +4521,7 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
+section("video-toolbar-four-actions-collapse-restore-autohide-cinema")
 # Start the dedicated video-tools acceptance sequence from a clean,
 # first-visit preference on this fixture origin. This does not clear browser
 # data; the fixture's one-shot debug query only removes this feature's key.
@@ -4535,11 +4548,19 @@ if "NQV_VIDEO_TOOLS_READY" not in ready_log:
 tap("YouTube helper player fixture")
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
 video_toolbar_text = ""
-for _ in range(12):
+video_toolbar_deadline = time.monotonic() + 20.0
+last_player_refresh = 0.0
+while time.monotonic() < video_toolbar_deadline:
     video_toolbar_text = ui_text()
     if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
         break
-    time.sleep(0.25)
+    # If the toolbar auto-hid while the emulator was dumping accessibility,
+    # perform another genuine player-surface tap before the shared deadline.
+    if time.monotonic() - last_player_refresh >= 2.0:
+        tap("YouTube helper player fixture")
+        last_player_refresh = time.monotonic()
+    else:
+        time.sleep(0.25)
 missing_video_actions = [
     label for label in required_video_actions
     if label.casefold() not in video_toolbar_text.casefold()
@@ -4678,6 +4699,7 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     capture("23-video-cinema-off-failed.png")
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+section_done("video-toolbar-four-actions-collapse-restore-autohide-cinema")
 
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
