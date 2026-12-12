@@ -176,6 +176,7 @@ class MediaPlaybackService : Service() {
                 isPausedByUser = false
                 releaseWakeLock()
                 mediaSession?.isActive = false
+                sessionActiveSnapshot = false
 
                 setActiveWebView(null)
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -202,6 +203,7 @@ class MediaPlaybackService : Service() {
                 // the Activity monitor can observe and rebuild the missing FGS.
                 releaseWakeLock()
                 mediaSession?.isActive = false
+                sessionActiveSnapshot = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
                 stopSelf()
@@ -276,6 +278,9 @@ class MediaPlaybackService : Service() {
             getSharedPreferences("nqv_media_diagnostics", Context.MODE_PRIVATE).edit()
                 .putString("last_event", diagnosticEvent)
                 .putString("last_stop_reason", diagnosticStopReason)
+                .putBoolean("service_foreground", foregroundActive)
+                .putBoolean("media_session_active", sessionActiveSnapshot)
+                .putBoolean("wake_lock_held", wakeLockHeldSnapshot)
                 .putLong("updated_at", System.currentTimeMillis())
                 .apply()
         }
@@ -509,7 +514,7 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
-        recordDiagnostic("onDestroy: service instance destroyed", "Service bị hệ thống hoặc ứng dụng kết thúc")
+        recordDiagnostic("onDestroy: service instance destroyed", null)
         // Capture the actual service state before cleanup. ACTION_TEST_SELF_STOP has
         // already called stopForeground(), so the old isForeground flag alone cannot
         // tell whether this instance really owned a foreground notification.
@@ -531,6 +536,7 @@ class MediaPlaybackService : Service() {
         setActiveWebView(null)
         val foregroundReset = !isForeground && !foregroundActive
         val retainedCleared = retainedWebView == null
+        recordDiagnostic("Service destroyed; foregroundReset=$foregroundReset retainedCleared=$retainedCleared", null)
         Log.i(
             "NQV-MediaPlayback",
             "SERVICE_DESTROYED foregroundActiveBeforeReset=" + foregroundWasActive +
