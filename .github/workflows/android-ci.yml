@@ -39,12 +39,15 @@ jobs:
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
-          opening = "python3 - <<'PY'\\n"
-          if source.count(opening) != 1:
-              raise SystemExit("Expected exactly one embedded Python acceptance payload")
-          start = source.index(opening) + len(opening)
-          end = source.index("\\nPY\\n", start)
-          payload = source[start:end]
+          lines = source.splitlines()
+          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          if len(starts) != 1:
+              raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
+          start = starts[0]
+          ends = [i for i in range(start + 1, len(lines)) if lines[i].strip() == "PY"]
+          if not ends:
+              raise SystemExit("Embedded Python acceptance payload has no closing PY marker")
+          payload = "\\n".join(lines[start + 1:ends[0]])
           tree = ast.parse(payload, filename=str(path) + "::embedded-python")
           imported = {
               alias.name.split(".")[0]
