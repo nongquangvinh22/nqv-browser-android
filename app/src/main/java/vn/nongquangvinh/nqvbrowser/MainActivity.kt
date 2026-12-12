@@ -2435,7 +2435,6 @@ open class MainActivity : android.app.Activity() {
                      v.addEventListener('play',showTools);
                      v.addEventListener('playing',showTools);
                    }
-                  }
                   var bw=bar.getBoundingClientRect().width||300;
                   var left=Math.max(6,Math.min(innerWidth-bw-6,r.right-bw-7));
                   var top=Math.max(6,Math.min(innerHeight-44,r.top+7));
