@@ -4509,19 +4509,21 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
-# The toolbar deliberately auto-hides after 4.2 seconds of inactivity. The
-# first-run guide and the no-repeat observation can outlast that timer. Re-open
-# it with the same real video-surface tap a user would perform before asserting
-# that its four actions are visible; the separate collapse/auto-hide/persistence
-# checks below continue to verify those behaviours independently.
-tap("YouTube helper player fixture")
-video_toolbar_text = ""
+# Start the dedicated video-tools acceptance sequence from a clean,
+# first-visit preference on this fixture origin. This does not clear browser
+# data; the fixture's one-shot debug query only removes this feature's key.
+video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1"
+enter_url(video_toolbar_fresh_url)
+fresh_state_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_FIXTURE_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
+    raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
-for _ in range(20):
+video_toolbar_text = ""
+for _ in range(24):
     video_toolbar_text = ui_text()
     if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
         break
-    time.sleep(0.35)
+    time.sleep(0.25)
 missing_video_actions = [
     label for label in required_video_actions
     if label.casefold() not in video_toolbar_text.casefold()
