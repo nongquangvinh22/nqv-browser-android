@@ -178,3 +178,23 @@ Emulator không thay thế kiểm thử trên Vivo X200 Pro/OriginOS. Cần ki�
 
 Trường tìm kiếm duy nhất của trang tab mới có nhãn truy cập riêng, NQV Browser home search field, gắn trực tiếp với phần tử input. Acceptance ưu tiên node EditText thực tế; khi WebView không xuất node input chưa focus, runner lấy bounds mới của nhãn label for q, chạm vùng input có thể xác minh, nhập URL rồi xác nhận toàn bộ URL xuất hiện trước khi gửi. Không dùng điểm chạm đoán theo tỷ lệ màn hình.
 - **HTML5 video mini-player acceptance:** runner chạm tâm accessibility bounds thật của nút fixture; `NQV_MINI_PLAY_CLICK` và `NQV_MINI_VIDEO_PLAYING` được đọc từ tag `NQV-WebConsole` (JavaScript console của trang), còn `HTML5_FULLSCREEN_SHOWN` được đọc riêng từ `NQV-MiniPlayer` (native WebChromeClient). Hai log channel được xác minh độc lập trước khi tiếp tục test mini-player native.
+
+
+## Nghiệm thu phát hành 2.0.2
+
+Đối chiếu mã nguồn và APK: `versionName=2.0.2`, `versionCode=10`, package `vn.nongquangvinh.nqvbrowser`. Ảnh `07-about-version.png` trong artifact cho thấy mục **Giới thiệu** hiển thị Phiên bản 2.0.2 và © Nông Quang Vinh; `31-settings-version-copyright.png` là ảnh đối chiếu bổ sung.
+
+Emulator UI Verification tạo artifact `NQV-Browser-2.0.2-APK-and-Emulator-Screenshots` gồm APK debug, ảnh chụp màn hình và log/Accessibility evidence. Tám nhóm nghiệm thu được tập hợp như sau:
+
+| Nhóm | Phạm vi được kiểm chứng | Ảnh/log trong artifact Emulator |
+|---|---|---|
+| 1. Nhập URL và điều hướng | Ô tìm kiếm Trang chủ và omnibox native, kiểm tra URL nhập/đọc lại và trạng thái điều hướng mới. | `01-home-search-url-entry.png`, `01-native-omnibox-url-entry.png`, `01-url-navigation-started.txt`, `navigation-state-snapshot.txt` |
+| 2. Tab và riêng tư | Lưới/tìm/chuyển/đóng tab, cookie thường/ẩn danh, lịch sử riêng tư không lưu, bookmark và giữ tab cũ khi mở Trang chủ. | `02-tab-grid.png`, `03-tab-switched.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `32-home-preserves-tab-grid.png` |
+| 3. Chặn quảng cáo và YouTube | Nhật ký chặn ghi nhận quy tắc `adblock-rust`; trang YouTube desktop/embed và helper được kiểm tra trong WebView. | `10-ad-block-log.png`, `33-youtube-desktop-page.png`, `23-youtube-embed-ui.txt`, `06-youtube-ad-watchdog-test.txt` |
+| 4. Tải xuống | DownloadManager hiển thị tệp hoàn tất; runner xác minh nội dung, số byte và tệp được xuất bản. | `13-download-manager.png`, `13-download-content.txt`, `13-download-system-diagnostics.txt` |
+| 5. Phát nền và phục hồi service | Foreground service, MediaSession/notification và nhánh tự phục hồi khi service-only stop trong khi Activity/WebView vẫn tồn tại. | `04-background-service-recovered.png`, `04-background-service-recovery.txt`, `05-background-notification.png`, `05-screen-off-media-service.txt`, `42-background-audio-focus.txt` |
+| 6. Mini-player và công cụ video | HTML5 native mini-player, thu nhỏ/mở rộng cùng custom surface, bốn nút video và bật/tắt Chế độ phim ảnh. | `22-html5-video-fullscreen.png`, `22-html5-miniplayer.png`, `22-html5-miniplayer-expanded.png`, `23-video-tools-four-actions.png`, `23-video-cinema-toggle-log.txt` |
+| 7. Dịch trang ML Kit | Nhận diện English, tải mô hình en→vi, áp dụng bản dịch vào DOM; tắt dịch khôi phục nguyên văn. | `67-translation-source-english.png`, `67-translation-page-vietnamese.png`, `67-translation-settings-enabled.png`, `67-translation-original-restored.png`, `67-translation-page-result.txt` |
+| 8. Giao diện và thương hiệu | Toolbar một hàng, Liquid Glass, trạng thái version và dòng bản quyền trong Giới thiệu. | `45-top-toolbar.png`, `36-liquid-glass-controls.png`, `07-about-version.png`, `31-settings-version-copyright.png`, `app-metadata.txt` |
+
+**Giới hạn kiểm chứng:** CI/emulator không xác nhận âm thanh thật còn phát trên Vivo X200 Pro khi OriginOS khóa màn hình hoặc áp dụng chính sách pin; việc đó cần thử trên máy thật. YouTube embed được nạp trong WebView nhưng Google trả trang yêu cầu đăng nhập/xác minh bot (mã player 150 trong lần chạy này), nên không tuyên bố đã phát video YouTube thật. Watchdog quảng cáo dùng fixture DOM tổng hợp. Mini-player native được xác minh trên fixture HTML5; khả năng PiP và hành vi player YouTube còn phụ thuộc ROM/website.
