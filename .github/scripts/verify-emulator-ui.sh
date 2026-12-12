@@ -4735,33 +4735,32 @@ if persisted_marker not in persisted_log:
 # carried across a WebView navigation. The nonce-scoped INIT marker verifies
 # the new document read the persisted hidden preference before toolbar attach.
 (out / "72-video-tools-persisted-hidden-ui.txt").write_text(persisted_ui, encoding="utf-8")
-tap_video_surface()
 restore_deadline = time.monotonic() + 15.0
-    restore_backoff = 0.25
-    restored_ui = ""
-    restored_root = None
-    restore_errors = []
-    restore_taps = 0
-    next_restore_tap = 0.0
-    while time.monotonic() < restore_deadline:
-        if restore_taps < 3 and time.monotonic() >= next_restore_tap:
-            try:
-                tap_video_surface()
-                restore_taps += 1
-                next_restore_tap = time.monotonic() + 3.0
-            except Exception as error:
-                restore_errors.append("surface tap: " + repr(error))
-                next_restore_tap = time.monotonic() + 1.0
+restore_backoff = 0.25
+restored_ui = ""
+restored_root = None
+restore_errors = []
+restore_taps = 0
+next_restore_tap = 0.0
+while time.monotonic() < restore_deadline:
+    if restore_taps < 3 and time.monotonic() >= next_restore_tap:
         try:
-            restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
-            restored_ui = ui_text(restored_root)
-            if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
-                break
+            tap_video_surface()
+            restore_taps += 1
+            next_restore_tap = time.monotonic() + 3.0
         except Exception as error:
-            restore_errors.append(repr(error))
-        time.sleep(restore_backoff)
-        restore_backoff = min(0.75, restore_backoff * 1.6)
-    restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+            restore_errors.append("surface tap: " + repr(error))
+            next_restore_tap = time.monotonic() + 1.0
+    try:
+        restored_root = ui_tree(attempts=1, command_timeout=3.0, collect_failure=False)
+        restored_ui = ui_text(restored_root)
+        if all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
+            break
+    except Exception as error:
+        restore_errors.append(repr(error))
+    time.sleep(restore_backoff)
+    restore_backoff = min(0.75, restore_backoff * 1.6)
+restore_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 show_marker = f"NQV_VIDEO_TOOLS_SHOW|nonce={video_restore_nonce}|"
 if not all(label.casefold() in restored_ui.casefold() for label in required_video_actions):
     try:
