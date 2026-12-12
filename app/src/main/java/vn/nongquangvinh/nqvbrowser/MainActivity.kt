@@ -1570,8 +1570,8 @@ open class MainActivity : android.app.Activity() {
         val callback = fullscreenCustomViewCallback
         android.util.Log.i(
             "NQV-MiniPlayer",
-            "VIDEO_FULLSCREEN_CLOSE_BEGIN mini=\${mini != null} expanded=\${fullscreen != null} " +
-                "viewParent=\${view.parent?.javaClass?.simpleName ?: "none"}"
+            "VIDEO_FULLSCREEN_CLOSE_BEGIN mini=${mini != null} expanded=${fullscreen != null} " +
+                "viewParent=${view.parent?.javaClass?.simpleName ?: "none"}"
         )
 
         // Detach each owned surface directly. A recursive findViewWithTag() on the
