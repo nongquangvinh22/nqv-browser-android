@@ -1054,7 +1054,7 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
             preference_deadline = time.monotonic() + 5.0
             while time.monotonic() < preference_deadline:
                 prefs_dump = adb(
-                    "shell", "run-as", "vn.nongquangvinh22.nqvbrowser",
+                    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
                     "cat", "shared_prefs/nqv_browser.xml", check=False
                 )
                 preference_observations.append(
