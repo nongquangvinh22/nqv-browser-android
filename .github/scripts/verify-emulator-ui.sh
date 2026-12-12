@@ -918,6 +918,19 @@ def video_guide_runtime_diagnostics():
     )
     return "Shared preferences:\n" + prefs_dump + "\nApp event log:\n" + log_dump[-9000:]
 
+def shared_pref_boolean_is_true(xml_text, key):
+    """Read a named Android SharedPreferences boolean from its actual XML document."""
+    try:
+        preference_root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return False
+    return any(
+        node.attrib.get("name") == key and
+        node.attrib.get("value", "").strip().casefold() == "true"
+        for node in preference_root.findall("boolean")
+    )
+
+
 
 def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=False, origin="native-ui"):
     """
@@ -1046,17 +1059,6 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     (ui_text(closed_root)[-1800:] if closed_root is not None else repr(close_errors[-3:]))
                 )
 
-            def preference_is_true(xml_text):
-                try:
-                    preference_root = ET.fromstring(xml_text)
-                except ET.ParseError:
-                    return False
-                return any(
-                    node.attrib.get("name") == "video_toolbar_guide_shown" and
-                    node.attrib.get("value", "").strip().casefold() == "true"
-                    for node in preference_root.findall("boolean")
-                )
-
             prefs_dump = ""
             preference_observations = []
             preference_deadline = time.monotonic() + 5.0
@@ -1066,16 +1068,16 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     "cat", "shared_prefs/nqv_browser.xml", check=False
                 )
                 preference_observations.append(
-                    f"{time.monotonic():.3f}s key_present={preference_is_true(prefs_dump)} bytes={len(prefs_dump)}"
+                    f"{time.monotonic():.3f}s key_present={shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown")} bytes={len(prefs_dump)}"
                 )
-                if preference_is_true(prefs_dump):
+                if shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown"):
                     break
                 time.sleep(0.25)
 
             guide_event_log = adb(
                 "logcat", "-d", "-s", "NQV-VideoTools:I", check=False
             )
-            if not preference_is_true(prefs_dump):
+            if not shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown"):
                 (out / "23-video-tools-guide-preference-failed.txt").write_text(
                     "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\\n" +
                     "\\n".join(preference_observations) + "\\n\\n" +
@@ -3260,9 +3262,59 @@ if "NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce not in first_guide_ready:
         "First fixture navigation did not report NQV_VIDEO_TOOLS_READY for nonce " +
         first_guide_nonce + ": " + first_guide_ready[-1800:]
     )
-dismiss_video_toolbar_guide_if_present(
-    timeout=25.0, required=True, origin="first-fixture-navigation:" + first_guide_nonce
+# The initial fixture navigation above is the first real visit: the navigation
+# state machine already observed, acknowledged and persisted the native guide.
+# This nonce-scoped follow-up must therefore be skipped, not shown a second time.
+if not video_guide_seen:
+    raise AssertionError(
+        "The initial fixture visit did not present and acknowledge the first-run video guide. " +
+        video_guide_runtime_diagnostics()
+    )
+first_guide_evidence = (
+    out / "23-video-tools-first-run-guide.png",
+    out / "23-video-tools-guide-dismissed.txt",
 )
+missing_guide_evidence = [path.name for path in first_guide_evidence if not path.is_file()]
+if missing_guide_evidence:
+    raise AssertionError(
+        "The first-run guide was not fully evidenced before its repeat-prevention probe: " +
+        repr(missing_guide_evidence)
+    )
+guide_skip_marker = "GUIDE_SKIP reason=already-acknowledged nonce=" + first_guide_nonce
+guide_skip_log = ""
+guide_skip_deadline = time.monotonic() + 8.0
+while time.monotonic() < guide_skip_deadline:
+    guide_skip_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
+    if guide_skip_marker in guide_skip_log:
+        break
+    time.sleep(0.25)
+if guide_skip_marker not in guide_skip_log:
+    raise AssertionError(
+        "The follow-up video fixture did not emit the expected already-acknowledged GUIDE_SKIP event. " +
+        guide_skip_marker + "\\n" + guide_skip_log[-5000:] +
+        "\\n" + video_guide_runtime_diagnostics()
+    )
+followup_guide_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+if not shared_pref_boolean_is_true(followup_guide_prefs, "video_toolbar_guide_shown"):
+    raise AssertionError(
+        "The guide follow-up emitted GUIDE_SKIP but the persisted SharedPreferences boolean is not true. " +
+        followup_guide_prefs[-3000:]
+    )
+assert_video_toolbar_guide_not_repeated(
+    timeout=4.0, origin="nonce-scoped-follow-up-after-first-run-acknowledgement"
+)
+(out / "23-video-tools-guide-follow-up-skip.txt").write_text(
+    "PASS: initial fixture visit presented the real native guide, acknowledged it, " +
+    "and persisted video_toolbar_guide_shown=true. A later nonce-scoped fixture visit " +
+    "emitted GUIDE_SKIP reason=already-acknowledged and no guide dialog reappeared.\\n\\n" +
+    guide_skip_log[-5000:] + "\\n\\nShared preferences:\\n" +
+    followup_guide_prefs,
+    encoding="utf-8"
+)
+
 
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 page_toolbar_text = ui_text()
