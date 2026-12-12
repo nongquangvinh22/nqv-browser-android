@@ -5807,7 +5807,7 @@ capture("71-google-suggestions-home.png")
 home_suggest_tree = ui_tree()
 home_suggest_node = next((node for node in home_suggest_tree.iter("node")
     if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()), None)
-home_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
+home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
 if len(home_suggest_bounds) != 4:
     capture("71-google-suggestions-home-click-failed.png")
     raise AssertionError("Google home suggestions were not exposed as a tappable result: " + ui_text()[-2500:])
@@ -5833,7 +5833,7 @@ capture("71-google-suggestions-omnibox.png")
 omnibox_tree = ui_tree()
 omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
     if "⌕" in node.attrib.get("text", "") and "nqv browser" in node.attrib.get("text", "").casefold()), None)
-omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
 if len(omnibox_suggest_bounds) != 4:
     capture("71-google-suggestions-omnibox-click-failed.png")
     raise AssertionError("Native omnibox Google suggestions were not exposed as tappable rows: " + ui_text()[-2500:])
