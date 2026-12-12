@@ -5814,7 +5814,7 @@ tap("Logo NQV Browser")
 time.sleep(1.2)
 enter_url(FIXTURE_URL)
 tap("Thanh địa chỉ và tìm kiếm")
-adb("shell", "input", "text", "nqv browser")
+adb("shell", "input", "text", "nqv%sbrowser")
 time.sleep(3.5)
 capture("71-google-suggestions-omnibox.png")
 omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
@@ -5882,6 +5882,10 @@ capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 2.0.3 emulator evidence index
+2.0.3-01 Compact chrome / safe area / URL display: 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
+2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
+2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
+2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
