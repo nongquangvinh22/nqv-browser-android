@@ -19,22 +19,23 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 08 | Logo NQV mới có mặt ở adaptive launcher icon, thanh đầu trang, trang chủ, About và shortcut ghim; ảnh sắc nét, không còn logo xanh lá cũ | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 | 09 | Trang web dài: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm; không che/cắt nội dung | `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` | Chưa nghiệm thu |
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
-| 11 | Giao diện sáng tự nhiên, thanh URL trắng, khiên xanh “Đã chặn N QC”, hàng công cụ phía trên WebView đủ 5 nút, không có thanh đáy và các vùng chạm có kích thước hợp lý | `01-start-page.png`, `01-start-page-ui.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
-| 12 | Brave adblock-rust JNI: network rules, exceptions, redirect/rewrite, cosmetic selectors/scriptlets; EasyList/EasyPrivacy/uBlock/AdGuard tự cập nhật; YouTube helper; có nguồn/giấy phép | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
-| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.2 | `07-about-version.png` | Chờ Emulator 2.0.2 |
+| 11 | Giao diện Liquid Glass pastel Kính Sáng và navy Kính Tối; dock viên thuốc nổi ở đáy có Quay lại/Tiến tới/địa chỉ-khiên/Tải lại/tab/menu; viên bảo vệ nhỏ luôn ở đỉnh; dock ẩn thu hồi 64dp vùng WebView; vùng chạm chính tối thiểu 48dp | `01-start-page.png`, `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `14-bottom-dock-viewport-measurements.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
+| 12 | Brave adblock-rust JNI dùng network rules/exceptions và cosmetic selectors tương thích; duy nhất subscription 1Hosts Lite MPL-2.0; resource GPL scriptlet/redirect không đóng gói; YouTube helper được nghiệm thu riêng và không tuyên bố chặn mọi in-stream ads | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
+| 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.3, nguồn/giấy phép và © Nông Quang Vinh | `07-about-version.png`, `07-third-party-licenses.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 
 ## Nhận diện thương hiệu 1.3.3
 
 - Nguồn logo: `app/src/main/res/drawable/nqv_logo.png` — ảnh do chủ dự án cung cấp trong repository.
-- Manifest dùng `@mipmap/ic_nqv_browser` với adaptive icon XML (Android 10+); cùng bitmap được dùng ở thanh đầu trang, trang chủ WebView, hộp thoại Giới thiệu và shortcut ghim.
+- Manifest dùng `@mipmap/ic_nqv_browser` với adaptive icon XML (Android 10+); cùng bitmap được dùng trong viên khiên NQV nhỏ, trang chủ WebView, hộp thoại Giới thiệu và shortcut ghim.
 - Emulator phải chụp launcher icon, trang chủ và About; accessibility tree phải chứa nhãn logo trang chủ và logo About. Không đánh dấu đạt nếu chỉ nhìn thấy tên ứng dụng.
-- UI được viết bằng Android Views/HTML nội bộ của NQV Browser; không chép mã Chromium. Các giấy phép MPL-2.0/GPL-3.0 hiện hữu và thư viện adblock-rust tiếp tục được giữ nguyên.
+- UI được viết bằng Android Views/HTML nội bộ của NQV Browser; không chép mã Chromium. Engine wrapper MPL-2.0 giữ nguyên; subscription 1Hosts Lite MPL-2.0. Resource GPL-3.0 đi kèm AAR bị overlay bằng resource catalog [] và phải được CI kiểm tra trong APK.
 
 ## Screenshot/evidence từ Emulator UI Verification
 
 - `00-launcher-icon.png` — NQV Browser trong app drawer.
-- `01-start-page.png`, `01-start-page-ui.txt` — màn hình chính và accessibility dump.
+- `01-start-page.png`, `01-start-page-ui.txt` — màn hình chính Liquid Glass Kính Sáng và accessibility dump.
+- `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `45-bottom-dock-ui.xml` — dock đáy một hàng và viên khiên bảo vệ ở đỉnh.
 - `02-tab-preview-page.png`, `02-tab-grid.png`, `02-tab-search-ui.txt` — trang tab mẫu, lưới và kết quả tìm.
 - `03-tab-closed.png`, `03-tab-switched.png` — sau khi đóng/chuyển tab.
 - `touch-targets.tsv` — kích thước dp của 6 vùng chạm chính.
@@ -44,7 +45,8 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png` — cookie mới/lưu/riêng tư.
 - `10-ad-block-log.png`, `10-ad-block-log-ui.txt` — request fixture bị chặn và nhật ký.
 - `11-history-long-title-url.png`, `12-bookmarks.png`, `13-download-manager.png` — lịch sử, dấu trang, tải xuống.
-- `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` — toolbar ẩn/hiện.
+- `14-bottom-glass-dock-visible-before-scroll.png`, `14-bottom-glass-dock-hidden-after-scroll.png`, `14-bottom-dock-viewport-measurements.txt/json` — số đo dock 56dp, bottom inset 64dp → 0dp, viewport WebView trước/sau.
+- `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` — dock ẩn/hiện qua cuộn và chạm mép trên.
 - `16-incognito-window.png`, `18-private-bookmarks.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png` — quy trình ẩn danh.
 - `19-private-bookmark-visible-in-normal-profile.png` — bookmark lưu từ private xuất hiện ở profile thường.
 - `20-filter-cache-files.txt`, `20-engine-settings.png` — các cache bộ lọc, số list/rules và attribution.
@@ -263,3 +265,16 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 - SimpleMediaPlayer — Apache-2.0: tham khảo Media3 background playback; không sao chép mã.
 - Solipsism Browser — MPL-2.0: tham khảo browser Kotlin/WebView còn có phát hành gần đây; không sao chép mã.
 - Không chép mã nguồn GPL-3.0 từ dự án trình duyệt khác. Thành phần/tài nguyên GPL-3.0 đang được kéo theo từ dependency hiện hữu phải khai báo minh bạch trong THIRD_PARTY_NOTICES và rà soát riêng; không được gắn nhãn MIT/Apache.
+
+## Bổ sung nghiệm thu mẫu Gemini Liquid Glass
+
+| ID | Kiểm tra bổ sung | Bằng chứng emulator bắt buộc |
+|---|---|---|
+| 21 | Trang chủ Kính Sáng: hero “Không gian Kính Lỏng”, ngày, Xin chào/Khám phá ngay, tìm kiếm, bốn yêu thích, báo cáo quyền riêng tư, đề xuất, logo NQV và copyright | `01-start-page.png`, `01-home-search-dom-check.txt`, `01-start-page-ui.txt` |
+| 22 | Trang chủ Kính Tối dùng nền navy và card kính xám/chữ sáng; công tắc mặt trăng/mặt trời đổi theme, lưu qua khởi động lại | `72-home-glass-dark.png`, `72-home-glass-theme-state.txt`, `73-home-glass-light-restored.png` |
+| 23 | Dock kính nổi ở đáy có sáu control; viên bảo vệ nhỏ ở đỉnh; các control cùng một hàng và vùng chạm tối thiểu 48dp | `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `touch-targets.tsv` |
+| 24 | Chạm viên khiên mở Khiên NQV; blocked/tracker counters phải khớp các record thực tế, không dựng MB tiết kiệm hay phần trăm tăng tốc nếu thiếu dữ liệu | `74-nqv-shield-panel.png`, `74-shield-real-counters.txt` |
+| 25 | Menu kính nổi nằm phía trên dock, gồm Chế độ đọc, Thêm dấu trang, Chặn quảng cáo/Chặn theo dõi, Tải lại và Cài đặt NQV; chia sẻ liên kết có khi ở trang web | `47-native-toolbar-menu-open.png`, `75-glass-menu-ui.txt` |
+| 26 | Màn hình tab nền kính tối mờ có thumbnail, nút đóng từng tab, Thẻ mới và Xong | `02-tab-grid.png`, `76-tabs-glass-dark.png`, `02-tab-search-ui.txt` |
+| 27 | Trang web công khai (không phải fixture nội bộ) được mở trong WebView; dock không chồng hoặc cắt nội dung; có thể ẩn để tăng viewport và hiện lại bằng chạm mép trên | `77-public-website.png`, `14-bottom-dock-viewport-measurements.txt`, `27-browser-chrome-restored.png` |
+| 28 | Nguồn subscription được xác minh giấy phép trước khi tải/cache; legacy GPL/CC-BY-SA cache không được nạp; validator, privacy counter và bộ lọc có unit test | `78-filter-license-validation.txt`, `78-filter-cache-files.txt`, `testDebugUnitTest` report |
