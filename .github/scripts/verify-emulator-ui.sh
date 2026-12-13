@@ -3471,8 +3471,10 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(0.5)
 # Return to the original home tab before normal navigation acceptance continues.
 capture("49-settings-dismissed.png")
-# Verify the exact visible search placeholder and its accessibility semantics in DOM.
-home_search_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+# Verify the exact visible search placeholder and accessibility semantics in the
+# WebView log captured BEFORE the deliberate logcat clear used to isolate native touch.
+# Re-reading current logcat here would be empty by design after the toolbar press test.
+home_search_log = home_touch_runtime
 (out / "01-home-search-dom-check.txt").write_text(home_search_log, encoding="utf-8")
 required_search_marker = (
     "NQV_HOME_SEARCH_READY|placeholder=Tìm kiếm hoặc nhập địa chỉ web"
@@ -3480,8 +3482,15 @@ required_search_marker = (
 )
 if required_search_marker not in home_search_log:
     raise AssertionError(
-        "New-tab search field does not expose the exact Vietnamese hint, accessible label, "
-        "and searchbox role. WebView diagnostics: " + home_search_log[-2500:]
+        "New-tab search field did not expose the exact Vietnamese hint, accessible label, "
+        "and searchbox role before the native touch log reset. WebView diagnostics: " +
+        home_search_log[-2500:]
+    )
+home_after_settings_root = ui_tree()
+if not has_home_search_control(home_after_settings_root) or not start_page_is_active(home_after_settings_root):
+    raise AssertionError(
+        "Start page/search field did not remain accessible after closing Settings: " +
+        ui_text(home_after_settings_root)[-1800:]
     )
 capture("36-liquid-glass-controls.png")
 (out / "36-liquid-glass-accessibility.txt").write_text(ui_text(), encoding="utf-8")
