@@ -3168,13 +3168,12 @@ open class MainActivity : android.app.Activity() {
                     });
                   }catch(e){}
                   // Native SharedPreferences is authoritative; reconcile all
-                  // Web storage copies before the toolbar is attached.
-                  if(nativeHiddenAtInjection){
-                    try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
-                    try{sessionStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
-                    try{document.cookie='nqv_video_tools_hidden=1; path=/; max-age=31536000; SameSite=Lax';}catch(e){}
-                  }
-                  return nativeHiddenAtInjection||stored||sessionStored||cookieStored;
+                  // Web storage copies (both hidden and visible) before toolbar attach.
+                  var nativeValue=nativeHiddenAtInjection?'1':'0';
+                  try{localStorage.setItem('nqv_video_tools_hidden',nativeValue);}catch(e){}
+                  try{sessionStorage.setItem('nqv_video_tools_hidden',nativeValue);}catch(e){}
+                  try{document.cookie='nqv_video_tools_hidden='+nativeValue+'; path=/; max-age=31536000; SameSite=Lax';}catch(e){}
+                  return nativeHiddenAtInjection;
                 }
                 function persistVideoToolsHiddenPreference(hidden){
                   var value=hidden?'1':'0',localOk=false,sessionOk=false,cookieOk=false;
