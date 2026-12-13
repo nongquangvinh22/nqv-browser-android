@@ -13,10 +13,14 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.webkit.WebView
+import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
  * Foreground media-playback service for HTML audio/video hosted in the browser WebView.
@@ -150,7 +154,9 @@ class MediaPlaybackService : Service() {
 
     private var mediaTitle = "Đang phát media"
     private var pageUrl = ""
-    private var isPlaying = true
+    private var isPlaying = false
+    private var playProbeGeneration = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
     override fun onCreate() {
@@ -175,6 +181,7 @@ class MediaPlaybackService : Service() {
         }
         when (intent?.action) {
             ACTION_STOP -> {
+                playProbeGeneration++
                 recordDiagnostic("ACTION_STOP received", "Người dùng nhấn Dừng")
                 pauseWebMedia(resetPosition = true)
                 isPausedByUser = false
@@ -214,6 +221,7 @@ class MediaPlaybackService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
+                playProbeGeneration++
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
                 isPausedByUser = true
@@ -234,6 +242,7 @@ class MediaPlaybackService : Service() {
                 Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_ARMED notificationVisible=true")
             }
             ACTION_WEB_PLAYING -> {
+                playProbeGeneration++
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url")?.takeIf { it.isNotBlank() } ?: pageUrl
                 // WebView/Chromium has already started this HTMLMediaElement and owns
@@ -249,13 +258,16 @@ class MediaPlaybackService : Service() {
                 Log.i("NQV-MediaPlayback", "WEB_MEDIA_PROMOTED_TO_FOREGROUND url=$pageUrl")
             }
             ACTION_PLAY -> {
-                playWebMedia()
-                isPlaying = true
+                // Notification/MediaSession Play is only a request. Chromium may reject
+                // HTMLMediaElement.play() without transient user activation; do not claim
+                // Playing or hold the wake lock until WebView state confirms playback.
                 isPausedByUser = false
+                isPlaying = false
                 mediaSession?.isActive = true
-                acquireWakeLock()
+                releaseWakeLock()
                 publishPlaybackState()
                 updateNotification()
+                playWebMedia()
             }
             ACTION_START, null -> {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
@@ -298,15 +310,17 @@ class MediaPlaybackService : Service() {
             )
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    playWebMedia()
-                    isPlaying = true
+                    playProbeGeneration++
+                    isPlaying = false
                     isPausedByUser = false
-                    acquireWakeLock()
+                    releaseWakeLock()
                     publishPlaybackState()
                     updateNotification()
+                    playWebMedia()
                 }
 
                 override fun onPause() {
+                    playProbeGeneration++
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
                     isPausedByUser = true
@@ -317,6 +331,7 @@ class MediaPlaybackService : Service() {
                 }
 
                 override fun onStop() {
+                    playProbeGeneration++
                     pauseWebMedia(resetPosition = true)
                     isPlaying = false
                     isPausedByUser = false
@@ -469,21 +484,99 @@ class MediaPlaybackService : Service() {
         )
     }
 
-    private fun evaluateMedia(script: String) {
-        val webView = retainedWebView ?: return
-        runCatching {
-            webView.post {
-                if (!webView.isAttachedToWindow && !webView.isShown) {
-                    // Hidden WebViews remain valid while an app is in the background.
-                }
-                webView.evaluateJavascript(script, null)
+    private fun evaluateMedia(script: String, onResult: ((String?) -> Unit)? = null) {
+        val webView = retainedWebView
+        if (webView == null) {
+            onResult?.invoke(null)
+            return
+        }
+        mainHandler.post {
+            runCatching {
+                // Hidden WebViews remain valid while the application is in background;
+                // JavaScript evaluation must still be marshalled onto the UI thread.
+                webView.evaluateJavascript(script) { result -> onResult?.invoke(result) }
+            }.onFailure { error ->
+                Log.w("NQV-MediaPlayback", "WEBVIEW_MEDIA_EVALUATION_FAILED", error)
+                onResult?.invoke(null)
             }
         }
     }
 
     private fun playWebMedia() {
+        val generation = ++playProbeGeneration
+        val webView = retainedWebView
+        if (webView == null) {
+            completePlayProbe(generation, foundMedia = 0, playingMedia = 0, probeAvailable = false)
+            return
+        }
         evaluateMedia(
-            "(function(){document.querySelectorAll('audio,video').forEach(function(m){try{var p=m.play();if(p&&p.catch)p.catch(function(){});}catch(e){}});})()"
+            "(function(){var items=Array.from(document.querySelectorAll('audio,video'));" +
+                "items.forEach(function(m){try{var p=m.play();if(p&&typeof p.catch==='function'){" +
+                "p.catch(function(e){try{console.warn('NQV_MEDIA_PLAY_REJECTED|'+String(e&&e.name||'Error'));}catch(ignore){}});}" +
+                "}catch(e){try{console.warn('NQV_MEDIA_PLAY_REJECTED|'+String(e&&e.name||'Error'));}catch(ignore){}}});" +
+                "return items.length;})()"
+        )
+        // Let Chromium process the play promise / playing event, then inspect the
+        // actual HTMLMediaElement state. A rejected autoplay request stays PAUSED.
+        mainHandler.postDelayed({
+            if (generation == playProbeGeneration) probeActualMediaState(generation)
+        }, 650L)
+    }
+
+    private fun probeActualMediaState(generation: Long) {
+        evaluateMedia(
+            "(function(){var a=Array.from(document.querySelectorAll('audio,video'));" +
+                "return JSON.stringify({found:a.length,playing:a.filter(function(m){" +
+                "return !m.paused&&!m.ended&&m.readyState>=2;}).length});})()"
+        ) { encoded ->
+            if (generation != playProbeGeneration) return@evaluateMedia
+            val payload = runCatching {
+                val decoded = JSONTokener(encoded ?: "null").nextValue() as? String
+                    ?: return@runCatching null
+                JSONObject(decoded)
+            }.getOrNull()
+            if (payload == null) {
+                completePlayProbe(generation, foundMedia = 0, playingMedia = 0, probeAvailable = false)
+            } else {
+                completePlayProbe(
+                    generation,
+                    foundMedia = payload.optInt("found", 0),
+                    playingMedia = payload.optInt("playing", 0),
+                    probeAvailable = true
+                )
+            }
+        }
+    }
+
+    private fun completePlayProbe(
+        generation: Long,
+        foundMedia: Int,
+        playingMedia: Int,
+        probeAvailable: Boolean
+    ) {
+        if (generation != playProbeGeneration) return
+        isPlaying = probeAvailable && foundMedia > 0 && playingMedia > 0
+        isPausedByUser = false
+        if (isPlaying) {
+            acquireWakeLock()
+            recordDiagnostic(
+                "Notification Play confirmed by WebView HTML media state",
+                null
+            )
+        } else {
+            releaseWakeLock()
+            val reason = when {
+                !probeAvailable -> "Không đọc được trạng thái media từ WebView"
+                foundMedia == 0 -> "Trang không còn phần tử audio/video"
+                else -> "Chromium chưa xác nhận media đang phát; có thể bị từ chối autoplay hoặc đang chờ dữ liệu"
+            }
+            recordDiagnostic("Notification Play was not confirmed by WebView", reason)
+        }
+        publishPlaybackState()
+        updateNotification()
+        Log.i(
+            "NQV-MediaPlayback",
+            "PLAY_REQUEST_PROBED|available=$probeAvailable|found=$foundMedia|playing=$playingMedia|confirmed=$isPlaying"
         )
     }
 
