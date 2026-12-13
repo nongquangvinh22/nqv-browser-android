@@ -4826,19 +4826,23 @@ open class MainActivity : android.app.Activity() {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(28f, true)
+            background = solidGlassSurface(28f)
             setPadding(dp(14), dp(8), dp(14), dp(10))
             clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "Menu NQV Browser"
         }
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         titles.addView(TextView(this).apply {
             text = "NQV Browser"; textSize = 17f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(textPrimary); includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
         titles.addView(TextView(this).apply {
             text = "Công cụ và cài đặt"; textSize = 11.5f; setTextColor(textSecondary); includeFontPadding = false
             setPadding(0, dp(3), 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
         header.addView(titles, LinearLayout.LayoutParams(0, dp(48), 1f))
         header.addView(TextView(this).apply {
@@ -4910,8 +4914,14 @@ open class MainActivity : android.app.Activity() {
         sheet.addView(quick)
 
         val scroll = ScrollView(this).apply {
-            isFillViewport = false; clipToPadding = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFillViewport = false
+            isSmoothScrollingEnabled = false
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             contentDescription = "Danh sách thao tác trong menu"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
@@ -4942,13 +4952,14 @@ open class MainActivity : android.app.Activity() {
             }
             row.addView(ImageView(this).apply {
                 setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)
-                scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Biểu tượng menu: $label"
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(17) })
             row.addView(TextView(this).apply {
-                text = label; contentDescription = label
+                text = label
                 textSize = 14.5f; setTextColor(textPrimary); gravity = Gravity.CENTER_VERTICAL
                 includeFontPadding = false; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(0, -1, 1f))
             content.addView(row, LinearLayout.LayoutParams(-1, dp(52)))
         }
@@ -4962,6 +4973,9 @@ open class MainActivity : android.app.Activity() {
             if (privateMode) switchBrowsingMode() else openPrivateMode()
         }
         if (privateMode) action(R.drawable.ic_menu_close, "Đóng phiên ẩn danh", "Đóng phiên ẩn danh") { closePrivateSession() }
+
+        divider("CÀI ĐẶT VÀ THÔNG TIN"); section("CÀI ĐẶT VÀ THÔNG TIN")
+        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt") { showSettings() }
 
         divider("LỊCH SỬ VÀ TỆP"); section("LỊCH SỬ VÀ TỆP")
         action(R.drawable.ic_menu_history, "Lịch sử duyệt web", "Lịch sử duyệt web") { showHistory() }
@@ -4989,7 +5003,6 @@ open class MainActivity : android.app.Activity() {
         val trackerLabel = if (protectionEnabled) "Chặn theo dõi Đang bật" else "Chặn theo dõi Đang tắt"
         action(R.drawable.ic_menu_shield, adLabel, adLabel) { toggleAdBlock() }
         action(R.drawable.ic_menu_shield, trackerLabel, trackerLabel) { toggleAdBlock() }
-        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt") { showSettings() }
         action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
@@ -5000,6 +5013,9 @@ open class MainActivity : android.app.Activity() {
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            decorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            decorView.contentDescription = "Menu NQV Browser"
+            decorView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
             setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
             addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             attributes = attributes.apply {
@@ -5446,8 +5462,10 @@ open class MainActivity : android.app.Activity() {
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(28f, true)
+            background = solidGlassSurface(28f)
             setPadding(dp(14), dp(14), dp(14), dp(12))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "NQV Browser · Nội dung cài đặt"
         }
         fun addSection(label: String) {
             panel.addView(TextView(this).apply {
@@ -6523,6 +6541,19 @@ open class MainActivity : android.app.Activity() {
         minimumHeight = dp(48)
         isClickable = true
         isFocusable = true
+    }
+
+    private fun solidGlassSurface(radius: Float): GradientDrawable {
+        val colors = if (darkGlassEnabled) {
+            intArrayOf(Color.rgb(30, 40, 59), Color.rgb(20, 29, 46))
+        } else {
+            intArrayOf(Color.rgb(250, 252, 255), Color.rgb(235, 242, 251))
+        }
+        val stroke = if (darkGlassEnabled) Color.rgb(92, 111, 145) else Color.rgb(210, 221, 237)
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), stroke)
+        }
     }
 
     private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable {
