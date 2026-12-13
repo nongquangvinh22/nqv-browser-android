@@ -2055,6 +2055,102 @@ def scroll_until_visible(needle, max_swipes=10, exact_only=False):
         time.sleep(0.7)
     raise RuntimeError("Could not scroll control into visible viewport: " + needle)
 
+def scroll_menu_until_visible(needle, max_swipes=16):
+    """Scroll the actual menu ScrollView with measured bounds until its exact row is visible."""
+    trace = []
+    previous_signature = None
+    stagnant = 0
+    for attempt in range(max_swipes + 1):
+        root = ui_tree()
+        if not menu_is_open(root):
+            raise RuntimeError(
+                "Menu closed while searching for " + needle + "; current UI=" + ui_text(root)[-1800:]
+            )
+        point, visible_text, xml_text = locate_visible(needle, exact_only=True)
+        if point is not None:
+            (out / "settings-menu-scroll-trace.txt").write_text(
+                "\n".join(trace) + f"\nPASS target={needle!r} point={point} swipes={attempt}\n",
+                encoding="utf-8"
+            )
+            (out / "settings-menu-target-visible.xml").write_text(xml_text, encoding="utf-8")
+            return point
+
+        scroll_view = next((
+            node for node in root.iter("node")
+            if node.attrib.get("class") == "android.widget.ScrollView"
+            and node.attrib.get("content-desc", "").strip() == "Danh sách thao tác trong menu"
+            and node.attrib.get("scrollable", "").lower() == "true"
+        ), None)
+        if scroll_view is None:
+            (out / "settings-menu-scroll-failed.txt").write_text(
+                "The real menu ScrollView is absent or not scrollable.\n" + visible_text +
+                "\n\nAccessibility XML:\n" + xml_text,
+                encoding="utf-8"
+            )
+            raise RuntimeError("Menu action ScrollView is not available while searching for " + needle)
+
+        bounds = [int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            raise RuntimeError("Menu ScrollView has invalid bounds: " + repr(scroll_view.attrib))
+        left, top, right, bottom = bounds
+        if right - left < 100 or bottom - top < 300:
+            raise RuntimeError("Menu ScrollView bounds are too small to scroll: " + repr(bounds))
+
+        rows = []
+        for child in scroll_view.iter("node"):
+            if child is scroll_view:
+                continue
+            label = (
+                child.attrib.get("content-desc", "").strip()
+                or child.attrib.get("text", "").strip()
+            )
+            if not label:
+                continue
+            row_bounds = [int(value) for value in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
+            if len(row_bounds) == 4 and row_bounds[3] > top and row_bounds[1] < bottom:
+                rows.append((row_bounds[1], row_bounds[3], label))
+        signature = (
+            tuple((label, y1, y2) for y1, y2, label in rows[-8:]),
+            bounds,
+        )
+        trace.append(
+            f"attempt={attempt} target={needle!r} scrollBounds={bounds} "
+            f"visibleRows={rows[-6:]} signatureChanged={signature != previous_signature}"
+        )
+        if signature == previous_signature:
+            stagnant += 1
+        else:
+            stagnant = 0
+        previous_signature = signature
+
+        # Long, measured gestures stay inside the ScrollView and avoid the fixed
+        # header/quick-action strip. If a center swipe is intercepted by a row,
+        # alternate near the right gutter without using a fixed target tap.
+        x = right - 24 if stagnant else (left + right) // 2
+        start_y = bottom - 120
+        end_y = top + 120
+        if start_y <= end_y:
+            raise RuntimeError("Menu ScrollView has no safe vertical swipe span: " + repr(bounds))
+        adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
+        time.sleep(0.65)
+
+    root = ui_tree()
+    point, visible_text, xml_text = locate_visible(needle, exact_only=True)
+    (out / "settings-menu-scroll-trace.txt").write_text(
+        "\n".join(trace) + f"\nFAIL target={needle!r} finalPoint={point}\n",
+        encoding="utf-8"
+    )
+    (out / "settings-menu-scroll-failed.txt").write_text(
+        visible_text + "\n\nAccessibility XML:\n" + xml_text,
+        encoding="utf-8"
+    )
+    capture("settings-menu-scroll-failed.png")
+    raise RuntimeError(
+        "Could not scroll the menu ScrollView to exact row " + needle +
+        "; trace=" + repr(trace[-6:]) + "; UI=" + visible_text[-1800:]
+    )
+
+
 def dismiss_system_anr(max_attempts=8):
     """Recover a wedged emulator HOME process without dismissing app/test failures."""
     def anr_visible():
@@ -3893,7 +3989,7 @@ section("settings-background-preferences", timeout=420.0)
 
 # Enable the app's background media feature from Settings.
 tap("Menu")
-scroll_until_visible("Cài đặt", exact_only=True)
+scroll_menu_until_visible("Cài đặt", max_swipes=16)
 tap("Cài đặt")
 settings_text = ""
 settings_tree = None
