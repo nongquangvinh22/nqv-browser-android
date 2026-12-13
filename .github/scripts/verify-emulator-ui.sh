@@ -7358,6 +7358,8 @@ for menu_label in ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng c�
 capture("75-glass-menu.png")
 (out / "75-glass-menu-ui.txt").write_text(menu_ui, encoding="utf-8")
 tap("Đóng menu")
+tap("Chuyển sang Kính Tối")
+time.sleep(0.65)
 tap("Mở trình quản lý tab")
 tabs_glass_ui = ui_text()
 if "Tab đã mở" not in tabs_glass_ui or "Thẻ mới" not in tabs_glass_ui or "Xong" not in tabs_glass_ui:
@@ -7365,6 +7367,8 @@ if "Tab đã mở" not in tabs_glass_ui or "Thẻ mới" not in tabs_glass_ui or
 capture("76-tabs-glass-dark.png")
 (out / "76-tabs-glass-ui.txt").write_text(tabs_glass_ui, encoding="utf-8")
 tap("Xong")
+tap("Chuyển sang Kính Sáng")
+time.sleep(0.65)
 
 # Open a public website independently of the in-repo acceptance fixture.
 public_url = "https://example.com"
