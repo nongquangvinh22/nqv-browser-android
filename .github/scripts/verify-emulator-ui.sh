@@ -5298,17 +5298,20 @@ if 'SYNTHETIC_AD_WATCHDOG="PASS"' not in result:
     raise AssertionError("Local YouTube synthetic ad watchdog returned FAIL: " + result[-4000:])
 capture("06-youtube-page.png")
 
-# (12) Wait for the native engine to cache all required online filter sources.
-# Inspect app-private cache files rather than reading a stale Settings TextView.
+# (12) Verify the currently approved, permissively licensed native filter source.
+# The 2.0.3 licensing migration intentionally removed the old GPL/CC-BY-SA
+# EasyList/uAssets/AdGuard subscriptions. The single required online source is
+# 1Hosts Lite (MPL-2.0); do not reintroduce the retired cache expectations.
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
+scroll_until_visible("Brave adblock-rust")
 settings_text = ui_text()
 require_adblock_resource_disclosure(settings_text, "native-filter-cache-settings")
-for label in ("EasyList", "uBlock Origin", "AdGuard"):
+for label in ("Brave adblock-rust", "1Hosts Lite", "MPL-2.0"):
     if label.casefold() not in settings_text.casefold():
         (out / "settings-filter-provider-attribution-failed.txt").write_text(settings_text, encoding="utf-8")
-        raise AssertionError("Rust filter provider attribution missing: " + label + "; text=" + settings_text[-3000:])
+        raise AssertionError("Approved Rust filter provider attribution missing: " + label + "; text=" + settings_text[-3000:])
 tap("Xong")
 
 def cached_filter_files():
@@ -5318,16 +5321,18 @@ def cached_filter_files():
     )
     return sorted(name.strip() for name in listing.splitlines() if name.strip().endswith(".txt"))
 
+required_filter_files = {"1hosts-lite.txt"}
 cached_filters = []
 for attempt in range(180):
     cached_filters = cached_filter_files()
-    if len(cached_filters) >= 4:
+    if required_filter_files.issubset(set(cached_filters)):
         break
     time.sleep(2)
 
-if len(cached_filters) < 4:
-    # Trigger a user-visible manual refresh once, while retaining existing cache.
+if not required_filter_files.issubset(set(cached_filters)):
+    # Trigger one explicit refresh through the user-facing Settings action.
     tap("Menu")
+    scroll_until_visible("Cài đặt", exact_only=True)
     tap("Cài đặt")
     try:
         tap("Cập nhật danh sách lọc ngay", attempts=4)
@@ -5336,13 +5341,10 @@ if len(cached_filters) < 4:
     tap("Xong")
     for attempt in range(180):
         cached_filters = cached_filter_files()
-        if len(cached_filters) >= 4:
+        if required_filter_files.issubset(set(cached_filters)):
             break
         time.sleep(2)
 
-required_filter_files = {
-    "easylist.txt", "easyprivacy.txt", "ubo-filters.txt", "adguard-base.txt"
-}
 filter_cache_listing = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
     "ls", "-l", "files/nqv-adblock-rust", check=False
@@ -5370,12 +5372,10 @@ if not required_filter_files.issubset(set(cached_filters)):
         encoding="utf-8"
     )
     raise AssertionError(
-        "The four required filter subscriptions were not cached: " + repr(cached_filters) +
+        "The approved 1Hosts Lite subscription was not cached: " + repr(cached_filters) +
         "\nDirectory listing:\n" + filter_cache_listing +
         "\nFilter updater log:\n" + filter_log[-8000:]
     )
-if len(cached_filters) < 4:
-    raise AssertionError("Required filter cache count is below four: " + repr(cached_filters))
 (out / "20-filter-cache-files.txt").write_text(
     "\n".join(cached_filters) + "\n\n" + filter_cache_listing +
     "\n\nPer-file line/byte counts:\n" + filter_cache_details,
@@ -5386,15 +5386,17 @@ if len(cached_filters) < 4:
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
+scroll_until_visible("Brave adblock-rust")
 engine_text = ui_text()
 list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
 rule_match = re.search("Số quy tắc: *([0-9]+)", engine_text)
 loaded_count = int(list_match.group(1)) if list_match else 0
 rule_count = int(rule_match.group(1)) if rule_match else 0
-if loaded_count < 4 or rule_count < 1000:
+if loaded_count < 1 or rule_count < 1000:
     raise AssertionError(
         f"Filter engine status is incomplete: lists={loaded_count}, rules={rule_count}"
     )
+require_adblock_resource_disclosure(engine_text, "native-filter-cache-engine-settings")
 capture("20-engine-settings.png")
 (out / "20-engine-settings-ui.txt").write_text(engine_text, encoding="utf-8")
 tap("Xong")
