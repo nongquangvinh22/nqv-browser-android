@@ -1893,6 +1893,12 @@ open class MainActivity : android.app.Activity() {
 
     private fun handleWebConsoleMessage(tab: BrowserTab, message: String) {
         when {
+            message.startsWith("NQV_HOME_LIQUID_TOUCH_DOWN|") ||
+                message.startsWith("NQV_VIDEO_TOUCH_DOWN|") -> {
+                if (::root.isInitialized && root.isAttachedToWindow) {
+                    root.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                }
+            }
             message == "NQV_HOME_INCOGNITO" -> openPrivateMode()
             message.startsWith("NQV_HOME_SUGGEST|") -> {
                 val query = Uri.decode(message.substringAfter('|')).trim()
