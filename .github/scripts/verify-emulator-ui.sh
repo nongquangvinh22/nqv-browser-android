@@ -133,7 +133,7 @@ startup_media_migration_log = (
     if startup_migration_log_path.exists() else ""
 )
 (out / "04-background-migration-startup-log.txt").write_text(
-    "Captured immediately after MainActivity launch and before feature tests clear logcat.\\n" +
+    "Captured immediately after MainActivity launch and before feature tests clear logcat.\n" +
     startup_media_migration_log,
     encoding="utf-8"
 )
@@ -150,7 +150,7 @@ suite_started_at = time.monotonic()
 suite_deadline = suite_started_at + 40.0 * 60.0
 last_section_path.write_text(
     time.strftime("%Y-%m-%dT%H:%M:%S%z") +
-    " HARNESS_START phase=pre-section checkpoint=python-acceptance-start\\n",
+    " HARNESS_START phase=pre-section checkpoint=python-acceptance-start\n",
     encoding="utf-8"
 )
 _previous_excepthook = sys.excepthook
@@ -249,8 +249,8 @@ def acceptance_excepthook(error_type, error, traceback):
         marker.write("LATEST EVIDENCE (newest first):" + chr(10))
         marker.write(chr(10).join(recent) + chr(10))
     (out / "acceptance-failure-summary.txt").write_text(
-        f"time={stamp}\\nphase={phase}\\ncheckpoint={last_checkpoint}\\nerror={error!r}\\n\\n" +
-        formatted + "\\n\\nLATEST EVIDENCE\\n" + "\\n".join(recent),
+        f"time={stamp}\nphase={phase}\ncheckpoint={last_checkpoint}\nerror={error!r}\n\n" +
+        formatted + "\n\nLATEST EVIDENCE\n" + "\n".join(recent),
         encoding="utf-8"
     )
     print(
@@ -474,8 +474,8 @@ def require_adblock_resource_disclosure(settings_text, context):
         return settings_text
     filename = re.sub(r"[^a-z0-9-]+", "-", context.casefold()).strip("-")
     evidence = (
-        f"context={context}\\nmissing={missing!r}\\n"
-        f"expected_disclosure={ADBLOCK_RESOURCE_DISCLOSURE}\\n\\n"
+        f"context={context}\nmissing={missing!r}\n"
+        f"expected_disclosure={ADBLOCK_RESOURCE_DISCLOSURE}\n\n"
         f"actual_settings_text={settings_text}"
     )
     (out / f"settings-resource-disclosure-{filename}-failed.txt").write_text(
@@ -485,7 +485,7 @@ def require_adblock_resource_disclosure(settings_text, context):
         capture(f"settings-resource-disclosure-{filename}-failed.png")
     except Exception as capture_error:
         with (out / f"settings-resource-disclosure-{filename}-failed.txt").open("a", encoding="utf-8") as fh:
-            fh.write("\\nScreenshot capture failed: " + repr(capture_error))
+            fh.write("\nScreenshot capture failed: " + repr(capture_error))
     raise AssertionError(
         f"Settings resource/license disclosure is inconsistent in {context}; "
         f"missing={missing!r}; actual={settings_text[-4000:]}"
@@ -1280,7 +1280,7 @@ for _fixture_xml, _expected_value in _background_pref_parser_cases:
             f"expected={_expected_value!r} actual={_actual_value!r}"
         )
 (out / "04-background-pref-parser-tests.txt").write_text(
-    "PASS: boolean parser distinguishes true, false, missing, malformed-value, and invalid XML.\\n",
+    "PASS: boolean parser distinguishes true, false, missing, malformed-value, and invalid XML.\n",
     encoding="utf-8"
 )
 
@@ -1310,8 +1310,8 @@ def wait_for_background_playback_preference(expected, stage, timeout=5.0):
         time.sleep(0.25)
     raise AssertionError(
         f"background_playback_enabled did not persist {expected!r} at {stage} "
-        f"within {timeout:.1f}s.\\nObservations:\\n" +
-        "\\n".join(observations) + "\\nSharedPreferences XML:\\n" +
+        f"within {timeout:.1f}s.\nObservations:\n" +
+        "\n".join(observations) + "\nSharedPreferences XML:\n" +
         last_xml[-5000:]
     )
 
@@ -1467,16 +1467,16 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
             )
             if not shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown"):
                 (out / "23-video-tools-guide-preference-failed.txt").write_text(
-                    "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\\n" +
-                    "\\n".join(preference_observations) + "\\n\\n" +
-                    prefs_dump + "\\n\\nApp event log:\\n" + guide_event_log[-9000:] +
-                    "\\n\\nRuntime evidence:\\n" + video_guide_runtime_diagnostics(),
+                    "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\n" +
+                    "\n".join(preference_observations) + "\n\n" +
+                    prefs_dump + "\n\nApp event log:\n" + guide_event_log[-9000:] +
+                    "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
                     "The first-run video guide closed, but its one-time preference was not persisted as true " +
                     "within the 5-second persistence window. " + prefs_dump[-1200:] +
-                    "\\nGuide event log: " + guide_event_log[-1800:]
+                    "\nGuide event log: " + guide_event_log[-1800:]
                 )
 
             video_guide_seen = True
@@ -1613,8 +1613,8 @@ def locate(needle, attempts=8):
         xml_snapshot = ET.tostring(snapshot, encoding="unicode")
         (out / xml_name).write_text(xml_snapshot, encoding="utf-8")
         (out / text_name).write_text(
-            "Needle: " + needle + "\\nVisible accessibility text:\\n" +
-            ui_text(snapshot) + "\\n\\nAccessibility XML:\\n" + xml_snapshot,
+            "Needle: " + needle + "\nVisible accessibility text:\n" +
+            ui_text(snapshot) + "\n\nAccessibility XML:\n" + xml_snapshot,
             encoding="utf-8"
         )
         evidence = screenshot_name + ", " + xml_name + ", " + text_name
@@ -1644,12 +1644,12 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     if runtime_state.get("chromeVisible") is True:
         capture("native-toolbar-target-missing.png")
         (out / "native-toolbar-target-missing.txt").write_text(
-            f"Requested native target={needle!r}\\n" +
+            f"Requested native target={needle!r}\n" +
             "The live Activity reports chromeVisible=true, but the control is absent " +
-            "from fresh accessibility snapshots. Refusing a coordinate fallback.\\n\\n" +
-            "Runtime snapshot:\\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
-            "\\n\\nVisible accessibility text:\\n" + ui_text(root) +
-            "\\n\\nAccessibility XML:\\n" + ET.tostring(root, encoding="unicode"),
+            "from fresh accessibility snapshots. Refusing a coordinate fallback.\n\n" +
+            "Runtime snapshot:\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
+            "\n\nVisible accessibility text:\n" + ui_text(root) +
+            "\n\nAccessibility XML:\n" + ET.tostring(root, encoding="unicode"),
             encoding="utf-8"
         )
         raise RuntimeError(
@@ -1677,8 +1677,8 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
         time.sleep(0.2)
     capture(prefix + "-control-disappeared.png")
     (out / (prefix + "-control-disappeared.txt")).write_text(
-        f"Native target={needle!r} disappeared after reveal.\\n" + ui_text(root) +
-        "\\n\\nChrome log:\\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
+        f"Native target={needle!r} disappeared after reveal.\n" + ui_text(root) +
+        "\n\nChrome log:\n" + adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False),
         encoding="utf-8"
     )
     raise RuntimeError(f"Native toolbar target {needle!r} disappeared after reveal.")
@@ -1938,8 +1938,8 @@ def tap_menu_action(label, attempts=8):
             time.sleep(0.25)
         capture("settings-destination-not-ready.png")
         (out / "settings-destination-not-ready.txt").write_text(
-            "Settings action did not open the expected dialog after menu closure.\\n" +
-            ui_text(root) + "\\n\\n" + ET.tostring(root, encoding="unicode"),
+            "Settings action did not open the expected dialog after menu closure.\n" +
+            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
             encoding="utf-8"
         )
         raise RuntimeError("Cài đặt action closed the menu but the Settings dialog did not become ready.")
@@ -3673,10 +3673,10 @@ while not start_page_is_active(startup_root) and time.monotonic() < startup_dead
     startup_root = ui_tree()
 if not start_page_is_active(startup_root):
     startup_diagnostics = (
-        "visible_text=" + ui_text(startup_root) + "\\n\\n" +
-        "pidof=" + adb("shell", "pidof", "vn.nongquangvinh.nqvbrowser", check=False) + "\\n\\n" +
-        "activity_dump=" + adb("shell", "dumpsys", "activity", "activities", check=False)[-12000:] + "\\n\\n" +
-        "crash_buffer=" + adb("logcat", "-d", "-b", "crash", check=False)[-12000:] + "\\n\\n" +
+        "visible_text=" + ui_text(startup_root) + "\n\n" +
+        "pidof=" + adb("shell", "pidof", "vn.nongquangvinh.nqvbrowser", check=False) + "\n\n" +
+        "activity_dump=" + adb("shell", "dumpsys", "activity", "activities", check=False)[-12000:] + "\n\n" +
+        "crash_buffer=" + adb("logcat", "-d", "-b", "crash", check=False)[-12000:] + "\n\n" +
         "runtime_and_browser_logs=" + adb("logcat", "-d", "-s", "AndroidRuntime:E", "NQV-LiquidTouch:I", "NQV-MediaPlayback:I", check=False)[-12000:]
     )
     (out / "startup-foreground-diagnostics.txt").write_text(startup_diagnostics, encoding="utf-8")
@@ -3719,7 +3719,7 @@ while time.monotonic() < home_deadline:
 if home_after_settings_root is None or not start_page_is_active(home_after_settings_root):
     capture("49-settings-return-home-failed.png")
     (out / "49-settings-return-home-failed.txt").write_text(
-        ui_text(home_after_settings_root) + "\\n\\n" +
+        ui_text(home_after_settings_root) + "\n\n" +
         ET.tostring(home_after_settings_root, encoding="unicode"),
         encoding="utf-8"
     )
@@ -3938,8 +3938,8 @@ while time.monotonic() < guide_skip_deadline:
 if guide_skip_marker not in guide_skip_log:
     raise AssertionError(
         "The follow-up video fixture did not emit the expected already-acknowledged GUIDE_SKIP event. " +
-        guide_skip_marker + "\\n" + guide_skip_log[-5000:] +
-        "\\n" + video_guide_runtime_diagnostics()
+        guide_skip_marker + "\n" + guide_skip_log[-5000:] +
+        "\n" + video_guide_runtime_diagnostics()
     )
 followup_guide_prefs = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
@@ -3956,8 +3956,8 @@ assert_video_toolbar_guide_not_repeated(
 (out / "23-video-tools-guide-follow-up-skip.txt").write_text(
     "PASS: initial fixture visit presented the real native guide, acknowledged it, " +
     "and persisted video_toolbar_guide_shown=true. A later nonce-scoped fixture visit " +
-    "emitted GUIDE_SKIP reason=already-acknowledged and no guide dialog reappeared.\\n\\n" +
-    guide_skip_log[-5000:] + "\\n\\nShared preferences:\\n" +
+    "emitted GUIDE_SKIP reason=already-acknowledged and no guide dialog reappeared.\n\n" +
+    guide_skip_log[-5000:] + "\n\nShared preferences:\n" +
     followup_guide_prefs,
     encoding="utf-8"
 )
@@ -4203,8 +4203,8 @@ while time.monotonic() < settings_disclosure_deadline:
     time.sleep(0.5)
 if ADBLOCK_RESOURCE_DISCLOSURE.casefold() not in settings_text.casefold():
     (out / "settings-resource-disclosure-initial-failed.txt").write_text(
-        f"scroll_error={settings_scroll_error}\\n" +
-        f"deadline_seconds=35\\nactual_settings_text={settings_text}\\n",
+        f"scroll_error={settings_scroll_error}\n" +
+        f"deadline_seconds=35\nactual_settings_text={settings_text}\n",
         encoding="utf-8"
     )
     try:
@@ -4260,7 +4260,7 @@ def background_switch_checked():
 # corroborating evidence, but the persisted value below is authoritative.
 media_default_log = startup_media_migration_log
 (out / "04-background-default-log.txt").write_text(
-    "Startup migration log captured before any test logcat clear.\\n" +
+    "Startup migration log captured before any test logcat clear.\n" +
     media_default_log,
     encoding="utf-8"
 )
@@ -4270,7 +4270,7 @@ background_default_prefs = wait_for_background_playback_preference(
 if not background_switch_checked():
     capture("04-background-default-switch-off.png")
     (out / "04-background-default-preference-failed.txt").write_text(
-        "The actual nqv_browser.xml preference is true, but the Settings switch is unchecked.\\n" +
+        "The actual nqv_browser.xml preference is true, but the Settings switch is unchecked.\n" +
         background_default_prefs + "\nUI:\n" + ui_text()[-3000:],
         encoding="utf-8"
     )
@@ -4281,7 +4281,7 @@ if not background_switch_checked():
 capture("04-background-default-switch-on.png")
 (out / "04-background-default-preference.txt").write_text(
     "PASS: fresh emulator install explicitly persists background_playback_enabled=true in "
-    "shared_prefs/nqv_browser.xml and Settings renders checked.\\n\\n" +
+    "shared_prefs/nqv_browser.xml and Settings renders checked.\n\n" +
     background_default_prefs,
     encoding="utf-8"
 )
@@ -4325,12 +4325,12 @@ background_on_reopened_prefs = wait_for_background_playback_preference(
 )
 (out / "04-background-default-preference.txt").write_text(
     "PASS: fresh install persists ON; explicit OFF persists in SharedPreferences and Settings; "
-    "explicit ON persists in SharedPreferences and Settings after reopening.\\n\\n" +
-    "===== fresh install ON =====\\n" + background_default_prefs +
-    "\\n===== explicit OFF =====\\n" + background_off_prefs +
-    "\\n===== OFF after Settings reopen =====\\n" + background_off_reopened_prefs +
-    "\\n===== explicit ON =====\\n" + background_on_prefs +
-    "\\n===== ON after Settings reopen =====\\n" + background_on_reopened_prefs,
+    "explicit ON persists in SharedPreferences and Settings after reopening.\n\n" +
+    "===== fresh install ON =====\n" + background_default_prefs +
+    "\n===== explicit OFF =====\n" + background_off_prefs +
+    "\n===== OFF after Settings reopen =====\n" + background_off_reopened_prefs +
+    "\n===== explicit ON =====\n" + background_on_prefs +
+    "\n===== ON after Settings reopen =====\n" + background_on_reopened_prefs,
     encoding="utf-8"
 )
 
@@ -4349,7 +4349,7 @@ if "DESKTOP_UA_APPLIED enabled=false" not in desktop_off_log:
     raise AssertionError("Desktop-site switch did not restore mobile UA: " + desktop_off_log[-3000:])
 capture("47-desktop-site-off.png")
 (out / "49-desktop-site-toggle.txt").write_text(
-    "DESKTOP ON LOG\\n" + desktop_on_log + "\\n\\nDESKTOP OFF LOG\\n" + desktop_off_log,
+    "DESKTOP ON LOG\n" + desktop_on_log + "\n\nDESKTOP OFF LOG\n" + desktop_off_log,
     encoding="utf-8"
 )
 section_done("settings-background-preferences")
@@ -4390,12 +4390,12 @@ userscript_tree = ui_tree()
 userscript_page_text = ui_text(userscript_tree)
 userscript_log = adb("shell", "logcat", "-d", "-s", "NQV-Userscripts:I", check=False)
 if "Bật hoặc tắt chế độ đọc NQV" not in userscript_page_text or "INJECTED id=nqv-reader-mode" not in userscript_log:
-    (out / "54-userscript-install-log.txt").write_text(userscript_page_text + "\\n" + userscript_log, encoding="utf-8")
+    (out / "54-userscript-install-log.txt").write_text(userscript_page_text + "\n" + userscript_log, encoding="utf-8")
     raise AssertionError("Enabled Reader userscript did not inject into its matching page: " + userscript_log[-2500:])
 capture("52-userscript-reader-tool-injected.png")
 (out / "54-userscript-install-log.txt").write_text(
-    "Userscript DOM visible on matching fixture page.\\n" + userscript_page_text +
-    "\\n\\nNative injection log:\\n" + userscript_log,
+    "Userscript DOM visible on matching fixture page.\n" + userscript_page_text +
+    "\n\nNative injection log:\n" + userscript_log,
     encoding="utf-8"
 )
 # Disable the floating helper before the remaining media/scroll checks.
@@ -4493,7 +4493,7 @@ if "MEDIA_PLAYING_EVENT serviceCommandAccepted=true" not in media_log:
 audio_focus_dump = adb("shell", "dumpsys", "audio", check=False)
 if "AudioFocusDelegate" not in audio_focus_dump:
     (out / "04-audio-focus-owner-missing.txt").write_text(
-        "Chromium AudioFocusDelegate is not present in the Android audio-focus dump.\\n" +
+        "Chromium AudioFocusDelegate is not present in the Android audio-focus dump.\n" +
         audio_focus_dump,
         encoding="utf-8"
     )
@@ -4508,8 +4508,8 @@ if "AUDIO_FOCUS_REQUEST" in media_log:
         media_log[-3000:]
     )
 (out / "42-background-audio-focus.txt").write_text(
-    "PASS: Android audio focus remains owned by WebView Chromium AudioFocusDelegate.\\n" +
-    "MediaPlaybackService does not request a competing focus lease.\\n\\n" +
+    "PASS: Android audio focus remains owned by WebView Chromium AudioFocusDelegate.\n" +
+    "MediaPlaybackService does not request a competing focus lease.\n\n" +
     audio_focus_dump,
     encoding="utf-8"
 )
@@ -4597,12 +4597,12 @@ while time.monotonic() < recovery_deadline:
         break
     time.sleep(1)
 (out / "04-background-service-recovery.txt").write_text(
-    "Debug broadcast self-stop request:\\n" + service_stop_request +
-    "\\n\\nServiceDestroyed=" + str(service_was_destroyed) +
-    "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
-    "\\nRecovered=" + str(recovered) +
-    "\\n\\nRecovery service dump:\\n" + recovery_services +
-    "\\n\\nNQV media recovery log:\\n" + recovery_log,
+    "Debug broadcast self-stop request:\n" + service_stop_request +
+    "\n\nServiceDestroyed=" + str(service_was_destroyed) +
+    "\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+    "\nRecovered=" + str(recovered) +
+    "\n\nRecovery service dump:\n" + recovery_services +
+    "\n\nNQV media recovery log:\n" + recovery_log,
     encoding="utf-8"
 )
 # Always release the Debug-only media bridge gate before reporting any assertion,
@@ -4630,9 +4630,9 @@ bridge_released = (
     and "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSION=false" in bridge_release_log
 )
 (out / "04-background-service-bridge-release.txt").write_text(
-    "Release broadcast:\\n" + bridge_release_output +
-    "\\n\\nBridge released=" + str(bridge_released) +
-    "\\n\\nMedia playback log:\\n" + bridge_release_log,
+    "Release broadcast:\n" + bridge_release_output +
+    "\n\nBridge released=" + str(bridge_released) +
+    "\n\nMedia playback log:\n" + bridge_release_log,
     encoding="utf-8"
 )
 
@@ -4643,22 +4643,22 @@ if not service_was_destroyed:
         "delivery, media-bridge suppression=true, RECOVERY_TEST_SERVICE_SELF_STOP and "
         "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true. "
         "Broadcast output=" + service_stop_request[-1600:] +
-        "\\nLog=" + recovery_log[-5000:] +
-        "\\nRelease=" + bridge_release_log[-2500:] +
-        "\\nServices=" + recovery_services[-3000:]
+        "\nLog=" + recovery_log[-5000:] +
+        "\nRelease=" + bridge_release_log[-2500:] +
+        "\nServices=" + recovery_services[-3000:]
     )
 if not recovered:
     capture("04-background-service-recovery-failed.png")
     (out / "04-background-service-recovery-failed.txt").write_text(
-        "Bridge suppression release report:\\n" + bridge_release_log +
-        "\\n\\nMonitor detected loss=" + str(monitor_detected_loss) +
-        "\\nWebView probe jsResult=true=" + str(monitor_webview_playing) +
-        "\\nNew service onCreate=" + str(monitor_service_recreated) +
-        "\\nForeground active log=" + str(monitor_foreground_active) +
-        "\\nMediaSession STATE_PLAYING=" + str(monitor_session_playing) +
-        "\\nForeground Activity owner verified=" + str(monitor_owner_verified) +
-        "\\nService dump isForeground=true=" + str(service_dump_foreground_active) +
-        "\\n\\nRecovery log:\\n" + recovery_log,
+        "Bridge suppression release report:\n" + bridge_release_log +
+        "\n\nMonitor detected loss=" + str(monitor_detected_loss) +
+        "\nWebView probe jsResult=true=" + str(monitor_webview_playing) +
+        "\nNew service onCreate=" + str(monitor_service_recreated) +
+        "\nForeground active log=" + str(monitor_foreground_active) +
+        "\nMediaSession STATE_PLAYING=" + str(monitor_session_playing) +
+        "\nForeground Activity owner verified=" + str(monitor_owner_verified) +
+        "\nService dump isForeground=true=" + str(service_dump_foreground_active) +
+        "\n\nRecovery log:\n" + recovery_log,
         encoding="utf-8"
     )
     raise AssertionError(
@@ -4667,10 +4667,10 @@ if not recovered:
         "onCreate, FOREGROUND_ACTIVE, MediaSession STATE_PLAYING, foreground owner verification, and "
         "dumpsys isForeground=true. "
         "Broadcast output=" + service_stop_request[-1600:] +
-        "\\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
-        "\\nLog=" + recovery_log[-6500:] +
-        "\\nRelease=" + bridge_release_log[-2500:] +
-        "\\nServices=" + recovery_services[-3000:]
+        "\nMonitorDetectedLoss=" + str(monitor_detected_loss) +
+        "\nLog=" + recovery_log[-6500:] +
+        "\nRelease=" + bridge_release_log[-2500:] +
+        "\nServices=" + recovery_services[-3000:]
     )
 if not bridge_released:
     capture("04-background-service-bridge-release-failed.png")
@@ -4743,15 +4743,15 @@ if "AUDIO_FOCUS_REQUEST" in screen_off_media_log:
         screen_off_media_log[-3000:]
     )
 (out / "42-background-audio-focus.txt").write_text(
-    "PASS: Chromium AudioFocusDelegate remains in the Android audio-focus stack during screen-off.\\n" +
-    "MediaPlaybackService publishes MediaSession/notification and does not request focus itself.\\n\\n" +
-    screen_off_media_log + "\\n\\n" + screen_off_audio,
+    "PASS: Chromium AudioFocusDelegate remains in the Android audio-focus stack during screen-off.\n" +
+    "MediaPlaybackService publishes MediaSession/notification and does not request focus itself.\n\n" +
+    screen_off_media_log + "\n\n" + screen_off_audio,
     encoding="utf-8"
 )
 (out / "43-background-task-lifecycle.txt").write_text(
-    "Home transition: foreground MediaPlaybackService remained listed.\\n" +
-    "Activity task dismissal and process-kill semantics must be tested on device; force-stop is intentionally not expected to preserve playback.\\n" +
-    screen_off_services + "\\n" + screen_off_media_log,
+    "Home transition: foreground MediaPlaybackService remained listed.\n" +
+    "Activity task dismissal and process-kill semantics must be tested on device; force-stop is intentionally not expected to preserve playback.\n" +
+    screen_off_services + "\n" + screen_off_media_log,
     encoding="utf-8"
 )
 adb("shell", "input", "keyevent", "26")
@@ -4934,7 +4934,7 @@ if "NQV Browser Acceptance Fixture" not in home_grid_text:
     raise AssertionError("Pressing Home removed the previously open acceptance tab: " + home_grid_text[-2500:])
 capture("32-home-preserves-tab-grid.png")
 (out / "32-home-tab-retention.txt").write_text(
-    "PASS: Home opened a new tab and the original acceptance fixture remained in the tab grid.\\n" +
+    "PASS: Home opened a new tab and the original acceptance fixture remained in the tab grid.\n" +
     home_grid_text,
     encoding="utf-8"
 )
@@ -4953,8 +4953,8 @@ retained_tab_node = next((
 if retained_tab_node is None:
     (out / "32-home-tab-selector-failed.txt").write_text(
         "Expected a retained tab-grid card with accessibility role 'Chuyển đến tab' "
-        "and stable fixture identity 'NQV Browser Acceptance Fixture'.\\n\\n" +
-        ui_text(home_grid_root) + "\\n\\n" + home_grid_xml,
+        "and stable fixture identity 'NQV Browser Acceptance Fixture'.\n\n" +
+        ui_text(home_grid_root) + "\n\n" + home_grid_xml,
         encoding="utf-8"
     )
     capture("32-home-tab-selector-failed.png")
@@ -4964,8 +4964,8 @@ if retained_tab_node is None:
     )
 retained_tab_label = retained_tab_node.attrib["content-desc"]
 (out / "32-home-retained-tab-selector.txt").write_text(
-    "Selected retained tab using its current accessibility label:\\n" +
-    retained_tab_label + "\\n",
+    "Selected retained tab using its current accessibility label:\n" +
+    retained_tab_label + "\n",
     encoding="utf-8"
 )
 tap(retained_tab_label, attempts=4)
@@ -5590,15 +5590,15 @@ shown_transitions = smooth_log.count("CHROME_SHOWN")
 if hidden_transitions > 4 or shown_transitions > 4:
     raise AssertionError(
         "Browser toolbar flapped more than once per user gesture: " +
-        f"hidden={hidden_transitions} shown={shown_transitions}\\n" + smooth_log[-3000:]
+        f"hidden={hidden_transitions} shown={shown_transitions}\n" + smooth_log[-3000:]
     )
 if hidden_transitions < 3 or shown_transitions < 3:
     raise AssertionError(
         "Toolbar did not follow repeated user scroll directions reliably: " +
-        f"hidden={hidden_transitions} shown={shown_transitions}\\n" + smooth_log[-3000:]
+        f"hidden={hidden_transitions} shown={shown_transitions}\n" + smooth_log[-3000:]
     )
 (out / "21-scroll-chrome-transitions.txt").write_text(
-    f"CHROME_HIDDEN={hidden_transitions}\\nCHROME_SHOWN={shown_transitions}\\n" + smooth_log,
+    f"CHROME_HIDDEN={hidden_transitions}\nCHROME_SHOWN={shown_transitions}\n" + smooth_log,
     encoding="utf-8"
 )
 frame_stats = adb("shell", "dumpsys", "gfxinfo", "vn.nongquangvinh.nqvbrowser", check=False)
@@ -5780,8 +5780,8 @@ if missing_video_actions:
     missing_root = ui_tree()
     missing_xml = ET.tostring(missing_root, encoding="unicode")
     (out / "23-video-tools-missing-actions.txt").write_text(
-        "Missing actions: " + repr(missing_video_actions) + "\\n" +
-        ui_text(missing_root) + "\\n\\nAccessibility XML:\\n" + missing_xml,
+        "Missing actions: " + repr(missing_video_actions) + "\n" +
+        ui_text(missing_root) + "\n\nAccessibility XML:\n" + missing_xml,
         encoding="utf-8"
     )
     (out / "23-video-tools-missing-actions.xml").write_text(missing_xml, encoding="utf-8")
@@ -6500,10 +6500,10 @@ else:
         if youtube_embed_code in ("101", "150") or embed_bot_gate:
             embed_provider_blocked = True
             (out / "23-youtube-embed-provider-blocked.txt").write_text(
-                "The IFrame API initialized, but the provider refused playback in this emulator session.\\n" +
-                f"iframe_error_code={youtube_embed_code or 'none'}\\n" +
-                f"bot_gate_visible={embed_bot_gate}\\n" +
-                youtube_embed_log + "\\n\\nUI=\\n" + youtube_embed_ui,
+                "The IFrame API initialized, but the provider refused playback in this emulator session.\n" +
+                f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+                f"bot_gate_visible={embed_bot_gate}\n" +
+                youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
                 encoding="utf-8"
             )
         elif youtube_embed_provider_http_403:
@@ -6513,10 +6513,10 @@ else:
                 ", ".join(sorted(set(youtube_embed_provider_http_403_paths))) +
                 ". Each exact request had a matching CORE_ALLOW log and no CORE_FILTERED log; " +
                 "the browser did not synthesize the error or replace the YouTube player. " +
-                "This records provider-unavailable status and does NOT claim that the video played.\\n\\n" +
-                "HTTP 403 lines:\\n" + "\\n".join(youtube_embed_http_403_lines) +
-                "\\n\\nMatching allow/filter decisions:\\n" +
-                "\\n".join(
+                "This records provider-unavailable status and does NOT claim that the video played.\n\n" +
+                "HTTP 403 lines:\n" + "\n".join(youtube_embed_http_403_lines) +
+                "\n\nMatching allow/filter decisions:\n" +
+                "\n".join(
                     line for line in youtube_embed_log.splitlines()
                     if "NQV-YouTube-WebView" in line and
                     ("CORE_ALLOW" in line or "CORE_FILTERED" in line) and
@@ -6524,19 +6524,19 @@ else:
                 )
             )
             (out / "23-youtube-embed-provider-http-403.txt").write_text(
-                provider_403_evidence + "\\n\\nFull WebView logs:\\n" + youtube_embed_log +
-                "\\n\\nUI=\\n" + youtube_embed_ui,
+                provider_403_evidence + "\n\nFull WebView logs:\n" + youtube_embed_log +
+                "\n\nUI=\n" + youtube_embed_ui,
                 encoding="utf-8"
             )
         else:
             write_youtube_failure_artifacts(
                 "23-youtube-embed-not-playing",
                 "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
-                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
+                youtube_embed_log + "\n\nUI=" + youtube_embed_ui
             )
             raise AssertionError(
                 "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
-                youtube_embed_log[-5000:] + "\\nUI=" + youtube_embed_ui[-2200:]
+                youtube_embed_log[-5000:] + "\nUI=" + youtube_embed_ui[-2200:]
             )
     else:
         capture("23-youtube-video-playing.png")
@@ -6568,7 +6568,7 @@ def pause_active_media_before_youtube_ui_transition():
     if not observed_states or observed_states[-1] != ("3", "true", "true"):
         (out / "23-youtube-preflight-media-quiesce.txt").write_text(
             "No active app-owned STATE_PLAYING MediaSession immediately before the YouTube UI phase; "
-            "no pause command was needed.\\n" + tag_log[-5000:],
+            "no pause command was needed.\n" + tag_log[-5000:],
             encoding="utf-8"
         )
         return
@@ -6700,8 +6700,8 @@ while time.monotonic() < youtube_page_deadline:
         break
     time.sleep(min(0.75, max(0.0, youtube_page_deadline - time.monotonic())))
 (out / "23-youtube-helper-install-log.txt").write_text(
-    "Native injection record:\\n" + youtube_native_log +
-    "\\n\\nWebView helper console:\\n" + youtube_page_log,
+    "Native injection record:\n" + youtube_native_log +
+    "\n\nWebView helper console:\n" + youtube_page_log,
     encoding="utf-8"
 )
 # Capture the real top-level YouTube desktop request separately from the synthetic fixture.
@@ -6710,11 +6710,11 @@ youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I"
 youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
 capture("33-youtube-desktop-page.png")
 (out / "33-youtube-desktop-layout.txt").write_text(
-    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\\n" +
+    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\n" +
     "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
-    "\\nViewport compatibility log:\\n" + youtube_desktop_viewport_log +
-    "\\nCore resource decisions:\\n" + youtube_desktop_core_log +
-    "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
+    "\nViewport compatibility log:\n" + youtube_desktop_viewport_log +
+    "\nCore resource decisions:\n" + youtube_desktop_core_log +
+    "\nAccessibility/UI:\n" + youtube_desktop_ui,
     encoding="utf-8"
 )
 if "DESKTOP_UA_APPLIED enabled=true" not in youtube_desktop_viewport_log:
@@ -7064,12 +7064,12 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     restore_mode = "native WebChromeClient custom-view surface; trusted-click retry=" + str(retry_button_used)
     pixel_frames_identical = mini_digest == restored_digest
     (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
-        "YouTube helper native mini-player path: PASS\\n" +
-        "Path: " + restore_mode + "\\n" +
-        "Native WebChromeClient HTML5 path: separately mandatory in section 22.\\n" +
-        f"Mini geometry: {mini_bounds_width}x{mini_bounds_height}; expanded host: {expanded_host_width}x{expanded_host_height}.\\n" +
-        f"Mini screenshot SHA-256={mini_digest}\\nRestored screenshot SHA-256={restored_digest}\\n" +
-        f"Pixel frames identical={pixel_frames_identical} (not used as a layout proxy).\\n" +
+        "YouTube helper native mini-player path: PASS\n" +
+        "Path: " + restore_mode + "\n" +
+        "Native WebChromeClient HTML5 path: separately mandatory in section 22.\n" +
+        f"Mini geometry: {mini_bounds_width}x{mini_bounds_height}; expanded host: {expanded_host_width}x{expanded_host_height}.\n" +
+        f"Mini screenshot SHA-256={mini_digest}\nRestored screenshot SHA-256={restored_digest}\n" +
+        f"Pixel frames identical={pixel_frames_identical} (not used as a layout proxy).\n" +
         helper_console_log, encoding="utf-8"
     )
     (out / "23-youtube-playback-status.txt").write_text(
@@ -7447,39 +7447,39 @@ while time.monotonic() < translation_deadline:
 if translation_failure:
     capture("67-translation-failed.png")
     (out / "67-translation-diagnostics.txt").write_text(
-        "Translation pipeline stopped before TRANSLATION_APPLIED.\\n" +
-        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        "Translation pipeline stopped before TRANSLATION_APPLIED.\n" +
+        translation_log + "\n\nUI probe:\n" + translation_failure_ui,
         encoding="utf-8"
     )
     raise AssertionError(
         "Page translation pipeline failed before DOM apply. "
         "The last emitted stage marker identifies whether WebView extraction, language ID, "
         "model download, translation or DOM apply failed: " +
-        translation_log[-6000:] + "\\n" + translation_failure_ui[-1800:]
+        translation_log[-6000:] + "\n" + translation_failure_ui[-1800:]
     )
 if "TRANSLATION_APPLIED source=en nodes=" not in translation_log:
     capture("67-translation-timeout.png")
     (out / "67-translation-timeout.txt").write_text(
-        "Translation deadline elapsed without TRANSLATION_APPLIED.\\n" +
-        translation_log + "\\n\\nUI probe:\\n" + translation_failure_ui,
+        "Translation deadline elapsed without TRANSLATION_APPLIED.\n" +
+        translation_log + "\n\nUI probe:\n" + translation_failure_ui,
         encoding="utf-8"
     )
     raise AssertionError(
         "ML Kit did not finish translating the English fixture within the unchanged 120s acceptance deadline. "
         "Last stage diagnostics: " + translation_log[-6000:] +
-        "\\n" + translation_failure_ui[-1800:]
+        "\n" + translation_failure_ui[-1800:]
     )
 translation_after = ui_text()
 if translation_source in translation_after or "chào buổi sáng" not in translation_after.casefold():
     capture("67-translation-result-invalid.png")
     raise AssertionError(
         "The page did not visibly change from English to Vietnamese. UI=" +
-        translation_after[-3000:] + "\\nTranslation log=" + translation_log[-3000:]
+        translation_after[-3000:] + "\nTranslation log=" + translation_log[-3000:]
     )
 (out / "67-translation-page-result.txt").write_text(
-    "PASS: on-device ML Kit identified source=en and applied Vietnamese text nodes.\\n" +
-    translation_log + "\\n\\nBefore:\\n" + translation_before +
-    "\\n\\nAfter:\\n" + translation_after,
+    "PASS: on-device ML Kit identified source=en and applied Vietnamese text nodes.\n" +
+    translation_log + "\n\nBefore:\n" + translation_before +
+    "\n\nAfter:\n" + translation_after,
     encoding="utf-8"
 )
 capture("67-translation-page-vietnamese.png")
@@ -7542,10 +7542,10 @@ translation_restore_valid = (
 if not translation_restore_valid:
     capture("67-translation-restore-failed.png")
     (out / "67-translation-restore-failed.txt").write_text(
-        "The explicit OFF action did not produce a verified native WebView DOM restore callback.\\n" +
+        "The explicit OFF action did not produce a verified native WebView DOM restore callback.\n" +
         "Expected: a new TRANSLATION_RESTORED marker with allOriginalsRestored=true, " +
-        "translatedFlag=false and failureCount=0.\\n\\n" +
-        "Marker: " + translation_restore_marker + "\\n\\nLog:\\n" + translation_restore_log[-12000:],
+        "translatedFlag=false and failureCount=0.\n\n" +
+        "Marker: " + translation_restore_marker + "\n\nLog:\n" + translation_restore_log[-12000:],
         encoding="utf-8"
     )
     raise AssertionError(
@@ -7556,8 +7556,8 @@ if not translation_restore_valid:
 capture("67-translation-original-restored.png")
 (out / "67-translation-restore.txt").write_text(
     "PASS: the real WebView callback verified every saved original text node was restored " +
-    "after the explicit translation OFF action; translatedFlag=false; failureCount=0.\\n" +
-    translation_restore_marker + "\\n\\n" + translation_restore_log[-8000:],
+    "after the explicit translation OFF action; translatedFlag=false; failureCount=0.\n" +
+    translation_restore_marker + "\n\n" + translation_restore_log[-8000:],
     encoding="utf-8"
 )
 
@@ -7605,7 +7605,7 @@ home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", che
 if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
     raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
+(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\n" + home_suggest_log, encoding="utf-8")
 # Return to the home page before testing the native address field on a website.
 tap("Logo NQV Browser")
 time.sleep(1.2)
@@ -7665,9 +7665,9 @@ if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or 
     raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
 omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
 if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
-    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\n\nOMNIBOX LOG\n" + omnibox_suggest_log, encoding="utf-8")
     raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\n\nOMNIBOX LOG\n" + omnibox_suggest_log, encoding="utf-8")
 
 
 # Verify readable URL display while retaining the exact encoded navigation target.
@@ -7677,7 +7677,7 @@ capture("70-url-display-decoding.png")
 decoded_address = ui_text()
 if "nhạc remix" not in decoded_address.casefold():
     raise AssertionError("Address bar did not decode the URL query for display: " + decoded_address[-1800:])
-(out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\\nDisplayed UI: " + decoded_address, encoding="utf-8")
+(out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\nDisplayed UI: " + decoded_address, encoding="utf-8")
 
 # Check compact chrome and reserved home safe area from actual UI bounds.
 tap("Logo NQV Browser")
@@ -7841,8 +7841,8 @@ if "versionName=2.0.3" not in package_metadata or "versionCode=11" not in packag
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
     raise AssertionError("APK package metadata does not match versionName=2.0.3 / versionCode=11")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.3, versionCode=11\\n" +
-    "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
+    "Expected versionName=2.0.3, versionCode=11\n" +
+    "\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
 if "© Nông Quang Vinh" not in visible_text:
