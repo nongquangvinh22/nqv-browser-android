@@ -5590,14 +5590,29 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(3), dp(14), dp(3), dp(2))
         })
 
+        // Give the large Settings surface an explicit accessibility pane/root.
+        // On Android 15's UiTestAutomationBridge, a long, scrollable translucent
+        // AlertDialog could otherwise intermittently return a null active root
+        // even while the Activity window remained focused and responsive.
+        panel.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        panel.contentDescription = "NQV Browser · Nội dung cài đặt"
         val scroll = ScrollView(this).apply {
             isFillViewport = false
+            isSmoothScrollingEnabled = false
+            contentDescription = "Danh sách cài đặt NQV Browser"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             addView(panel)
         }
-        showGlassDialog(AlertDialog.Builder(this)
+        val settingsDialog = showGlassDialog(AlertDialog.Builder(this)
             .setTitle("Cài đặt NQV Browser")
             .setView(scroll)
             .setPositiveButton("Xong", null))
+        settingsDialog.window?.decorView?.apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+        }
     }
 
     private fun showMediaPlaybackDiagnostics() {
