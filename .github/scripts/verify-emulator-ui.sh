@@ -3691,8 +3691,8 @@ tap("Cài đặt")
 settings_text = ui_text()
 if "adblock-rust" not in settings_text.lower():
     raise AssertionError("Settings do not identify Brave adblock-rust")
-if "GPL-3.0" not in settings_text or "MPL-2.0" not in settings_text:
-    raise AssertionError("Settings do not show both Rust wrapper/resource licences")
+if "MPL-2.0" not in settings_text or "Resource catalog dự án rỗng" not in settings_text:
+    raise AssertionError("Settings do not show the MPL-2.0 engine and project-owned resource catalog")
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
@@ -4872,7 +4872,7 @@ tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
-for label in ("adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+for label in ("adblock-rust", "MPL-2.0", "Resource catalog dự án rỗng", "EasyList", "uBlock Origin", "AdGuard"):
     if label.casefold() not in settings_text.casefold():
         raise AssertionError("Rust engine/settings attribution missing: " + label)
 tap("Xong")
@@ -6607,7 +6607,7 @@ capture("29-settings-high-contrast.png")
 # footer. These checks use the visible TextView, not an off-screen aggregate.
 scroll_until_visible("Brave adblock-rust")
 engine_settings_text = ui_text()
-for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Origin", "AdGuard"):
+for label in ("Brave adblock-rust", "MPL-2.0", "Resource catalog dự án rỗng", "EasyList", "uBlock Origin", "AdGuard"):
     if label.casefold() not in engine_settings_text.casefold():
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
@@ -7093,7 +7093,7 @@ capture("07-about-version.png")
 tap("Nguồn & giấy phép mã nguồn mở")
 license_text = ui_text()
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser"):
+for license_label in ("MPL-2.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser", "Resource catalog adblock/resources.json"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")

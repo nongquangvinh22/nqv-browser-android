@@ -4608,7 +4608,7 @@ open class MainActivity : android.app.Activity() {
                 "Engine adblock-rust · MPL-2.0\nResource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
                 "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
-                    "Cosmetic selectors từ filter lists; resource scriptlet/redirect GPL không đóng gói\n" +
+                    "Cosmetic selectors từ filter lists; resource scriptlet/redirect upstream không đóng gói\n" +
                     "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
@@ -4699,7 +4699,7 @@ open class MainActivity : android.app.Activity() {
             https://github.com/mlm-games/adblock-rs-kt-wrapper
 
             Resource catalog adblock/resources.json
-            Dữ liệu [] do NQV tự tạo; thay thế asset GPL-3.0 của AAR và được CI kiểm tra trong APK.
+            Dữ liệu [] do NQV tự tạo; thay thế resource asset của AAR và được CI kiểm tra trong APK.
             Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / các quy tắc redirect cần tài nguyên không được đóng gói.
 
             NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
