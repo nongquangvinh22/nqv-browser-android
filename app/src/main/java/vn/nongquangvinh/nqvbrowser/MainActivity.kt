@@ -3569,11 +3569,26 @@ open class MainActivity : android.app.Activity() {
         val recentPreview = JSONObject.quote(if (previewBase64.isNotEmpty()) "data:image/jpeg;base64,$previewBase64" else "")
         val acceptanceDebug =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val defaultFavorites = JSONArray().apply {
+            put("https://www.google.com")
+            put("https://www.youtube.com")
+            put("https://www.wikipedia.org")
+            put("https://vnexpress.net")
+        }
+        val favoriteUrls = runCatching {
+            val saved = JSONArray(prefs.getString("home_favorites", "[]"))
+            if (saved.length() == 4) saved else defaultFavorites
+        }.getOrDefault(defaultFavorites)
+        val favoritesJsonForScript = JSONObject.quote(favoriteUrls.toString())
+        val initialBlockedCount = tab.blockedCount
+        val initialTrackerCount = trackerBlockedCount(tab)
+        val initialShieldState = if (prefs.getBoolean("adblock_enabled", true)) "Khiên đang bật" else "Khiên đang tắt"
+        val themeName = if (darkGlassEnabled) "dark" else "light"
 
         val htmlTemplate = """
-            <!doctype html><html lang="vi"><head><meta charset="utf-8">
+            <!doctype html><html lang="vi" data-theme="__DARK_THEME__"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-            <meta name="color-scheme" content="light"><title>NQV Browser</title>
+            <meta name="color-scheme" content="light dark"><title>NQV Browser</title>
             <style>
             :root{--ink:#20334a;--muted:#6d7c91;--glass:rgba(255,255,255,.55);--line:rgba(255,255,255,.86);
               --shadow:0 18px 42px rgba(40,63,111,.12);--accent:#16875d;--accent-soft:#dff5e9}
@@ -3792,6 +3807,29 @@ open class MainActivity : android.app.Activity() {
             </main>
             <script>
             (function(){
+              var today=document.getElementById('today-date');
+              if(today){
+                today.textContent=new Date().toLocaleDateString('vi-VN',{
+                  weekday:'long',day:'2-digit',month:'long',year:'numeric'
+                });
+              }
+              var initialFavorites=JSON.parse(__FAVORITES_JSON__);
+              document.querySelectorAll('[data-favorite-index]').forEach(function(item){
+                var index=Number(item.getAttribute('data-favorite-index'));
+                var candidate=initialFavorites[index];
+                if(typeof candidate==='string' && /^https:\/\//i.test(candidate)) item.href=candidate;
+              });
+              window.__nqvUpdatePrivacyStats=function(blocked,trackers,enabled){
+                var ads=document.getElementById('nqv-ads-blocked');
+                var tracker=document.getElementById('nqv-trackers-blocked');
+                var status=document.getElementById('privacy-status');
+                if(ads)ads.textContent=String(Math.max(0,Number(blocked)||0));
+                if(tracker)tracker.textContent=String(Math.max(0,Number(trackers)||0));
+                if(status)status.textContent=enabled?'Khiên đang bật':'Khiên đang tắt';
+              };
+              document.getElementById('edit-favorites').addEventListener('click',function(){
+                console.log('NQV_HOME_EDIT_FAVORITES');
+              });
               var searchInput=document.getElementById('q');
               var searchField=document.getElementById('search-field');
               var suggestionBox=document.getElementById('nqv-home-suggestions');
@@ -3919,6 +3957,11 @@ open class MainActivity : android.app.Activity() {
             .replace("__CONTINUE_URL__", recentUrl)
             .replace("__CONTINUE_TITLE__", recentTitle)
             .replace("__CONTINUE_PREVIEW__", recentPreview)
+            .replace("__DARK_THEME__", themeName)
+            .replace("__FAVORITES_JSON__", favoritesJsonForScript)
+            .replace("__BLOCKED_COUNT__", initialBlockedCount.toString())
+            .replace("__TRACKER_COUNT__", initialTrackerCount.toString())
+            .replace("__ADBLOCK_ACTIVE__", initialShieldState)
         tab.startPageHtml = html
         android.util.Log.i(
             "NQV-StartPage",
