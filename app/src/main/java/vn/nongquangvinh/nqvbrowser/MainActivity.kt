@@ -5386,7 +5386,8 @@ open class MainActivity : android.app.Activity() {
 
         addSection("PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN")
         val backgroundSwitch = Switch(this).apply {
-            text = "Phát nền khi chuyển ứng dụng hoặc khóa màn hình"
+            text = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+            contentDescription = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
