@@ -842,7 +842,7 @@ open class MainActivity : android.app.Activity() {
             isClickable = true
             isFocusable = true
             contentDescription = "Số yêu cầu bị chặn trên trang. Chạm để xem khiên NQV."
-            setOnClickListener { showProtectionPanel() }
+            setOnClickListener { showBlockedRequests() }
         }
         addressShield = FrameLayout(this).apply {
             isClickable = true
@@ -862,7 +862,7 @@ open class MainActivity : android.app.Activity() {
             }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(6); marginEnd = dp(2)
             })
-            setOnClickListener { showProtectionPanel() }
+            setOnClickListener { showBlockedRequests() }
         }
         // The live blocked count is shown in the top protection island. Keeping
         // a second counter inside the address capsule needlessly steals input width.
@@ -965,7 +965,7 @@ open class MainActivity : android.app.Activity() {
             isClickable = true
             isFocusable = true
             contentDescription = "Khiên NQV Đang Hoạt Động"
-            setOnClickListener { showProtectionPanel() }
+            setOnClickListener { showBlockedRequests() }
         }
         protectionText = TextView(this).apply {
             text = "●  Khiên Bật"
@@ -4381,7 +4381,7 @@ open class MainActivity : android.app.Activity() {
         protectionText.setTextColor(if (enabled) Color.WHITE else Color.rgb(255, 205, 170))
         protectionCount.text = count.toString()
         protectionPill.contentDescription =
-            "Khiên NQV $enabledText. Đã chặn $count yêu cầu; nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem chi tiết."
+            "Khiên NQV $enabledText. Đã chặn $count yêu cầu; nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
         addressShield.contentDescription = "Khiên bảo vệ NQV: $enabledText"
         blockStatus.contentDescription =
             "Đã chặn $count yêu cầu trên trang này. Nhận diện $trackerCount yêu cầu theo dõi."
