@@ -76,8 +76,13 @@ internal object NqvLiquidTouchStyler {
                     // Never steal the address field, WebView gestures or progress drawing.
                     index++
                 }
-                child is CompoundButton || child is AbsSeekBar -> {
-                    // Keep native drag/toggle handling intact; only add a soft halo.
+                child is CompoundButton -> {
+                    // Preserve native toggle handling but add a small spring and touch lens.
+                    attachPassive(child, springScale = true)
+                    index++
+                }
+                child is AbsSeekBar -> {
+                    // Keep slider scrubbing precise; use only the passive finger glow.
                     attachPassive(child, springScale = false)
                     index++
                 }
@@ -107,7 +112,7 @@ internal object NqvLiquidTouchStyler {
                 }
                 else -> {
                     if (child.isClickable || child.isLongClickable) {
-                        attachPassive(child, springScale = false)
+                        attachPassive(child, springScale = child.isClickable)
                     }
                     if (child is ViewGroup) installInto(child, state)
                     index++
@@ -152,6 +157,20 @@ internal object NqvLiquidTouchStyler {
     private fun attachPassive(view: View, springScale: Boolean) {
         if (passiveViews.containsKey(view)) return
         val halo = NqvTouchHaloDrawable(view.resources.displayMetrics.density)
+        val scaleXSpring = if (springScale) SpringAnimation(view, DynamicAnimation.SCALE_X).apply {
+            spring = SpringForce(1f).setDampingRatio(0.68f).setStiffness(780f)
+        } else null
+        val scaleYSpring = if (springScale) SpringAnimation(view, DynamicAnimation.SCALE_Y).apply {
+            spring = SpringForce(1f).setDampingRatio(0.68f).setStiffness(780f)
+        } else null
+        fun animateScale(target: Float) {
+            val forceX = SpringForce(target).setDampingRatio(0.68f).setStiffness(780f)
+            val forceY = SpringForce(target).setDampingRatio(0.68f).setStiffness(780f)
+            scaleXSpring?.spring = forceX
+            scaleYSpring?.spring = forceY
+            scaleXSpring?.animateToFinalPosition(target)
+            scaleYSpring?.animateToFinalPosition(target)
+        }
         passiveViews[view] = halo
         view.overlay.add(halo)
         view.addOnLayoutChangeListener { changed, _, _, _, _, _, _, _, _ ->
@@ -159,8 +178,19 @@ internal object NqvLiquidTouchStyler {
         }
         view.setOnTouchListener { target, event ->
             halo.onTouch(event)
-            if (springScale && event.actionMasked == MotionEvent.ACTION_DOWN) {
-                target.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            if (springScale) {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> animateScale(1.025f)
+                    MotionEvent.ACTION_UP -> {
+                        animateScale(1f)
+                        if (event.x >= 0f && event.x <= target.width &&
+                            event.y >= 0f && event.y <= target.height
+                        ) {
+                            target.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> animateScale(1f)
+                }
             }
             false
         }
@@ -172,6 +202,8 @@ internal object NqvLiquidTouchStyler {
             override fun onViewDetachedFromWindow(v: View) {
                 v.overlay.remove(halo)
                 v.setOnTouchListener(null)
+                scaleXSpring?.cancel()
+                scaleYSpring?.cancel()
                 passiveViews.remove(v)
             }
         })
