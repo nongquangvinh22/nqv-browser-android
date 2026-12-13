@@ -99,6 +99,32 @@ jobs:
           sha256sum "$APK"
           ls -lh "$APK"
 
+      - name: Verify bundled adblock resources contain no upstream GPL payload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          apk = Path("app/build/outputs/apk/debug/app-debug.apk")
+          with ZipFile(apk) as archive:
+              asset = archive.read("assets/adblock/resources.json")
+              if asset != b"[]":
+                  raise SystemExit(
+                      "APK must contain the NQV-owned empty adblock Resource array; "
+                      f"found {len(asset)} bytes instead."
+                  )
+              names = set(archive.namelist())
+              forbidden = [
+                  name for name in names
+                  if name.endswith("LICENSES/GPL-3.0.txt")
+                  or name.endswith("AdblockAndroid-LICENSE.txt")
+              ]
+              if forbidden:
+                  raise SystemExit("Unexpected unapproved license payloads in APK: " + repr(forbidden))
+          print("PASS: APK ships only the NQV-owned empty adblock resource catalog; no GPL/legacy LGPL notice asset.")
+          PY
+
       - name: Lưu APK cài đặt được
         uses: actions/upload-artifact@v4
         with:

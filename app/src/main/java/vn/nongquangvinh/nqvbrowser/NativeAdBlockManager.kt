@@ -19,7 +19,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
 
-/** Brave adblock-rust JNI engine, including the wrapper's full cosmetic/scriptlet/redirect resources. */
+/** Brave adblock-rust JNI engine. Uses network filters and CSS selectors without bundling the upstream GPL scriptlet/redirect resource pack. */
 object NativeAdBlockManager {
     private const val TAG = "NQV-AdblockRust"
     private const val PREFS = "nqv_browser"
@@ -178,9 +178,19 @@ object NativeAdBlockManager {
         return runCatching {
             val json = context.assets.open("adblock/resources.json")
                 .bufferedReader(Charsets.UTF_8).use { it.readText() }
-            target.loadResources(json)
+            // This path is shadowed by the project-owned [] asset in app/src/main/assets.
+            // The published AAR's bundled resources.json contains GPL-3.0 scriptlet assets;
+            // refuse to load it if Gradle ever stops applying the app-over-library overlay.
+            check(json.trim() == "[]") {
+                "Refusing non-project adblock resource payload; expected the approved empty Resource array."
+            }
+            val loaded = target.loadResources(json)
+            if (loaded) {
+                Log.i(TAG, "RESOURCE_CATALOG_LOADED projectOwned=true resources=0 upstreamGplPayload=false")
+            }
+            loaded
         }.onFailure {
-            Log.e(TAG, "Không đọc được adblock/resources.json", it)
+            Log.e(TAG, "Không nạp được resource catalog dự án adblock-rust", it)
         }.getOrDefault(false)
     }
 

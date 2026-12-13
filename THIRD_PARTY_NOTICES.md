@@ -8,7 +8,8 @@
 - Engine: Brave adblock-rust 0.13.x, called through Kotlin/JNI.
 - Wrapper license: Mozilla Public License 2.0 (MPL-2.0); see [LICENSES/MPL-2.0.txt](LICENSES/MPL-2.0.txt).
 - The published AAR supplies prebuilt Android native libraries. Build uses JDK 21.
-- The wrapper's `adblock/resources.json` scriptlet/redirect resource asset is packaged and loaded by NQV Browser. The asset is licensed GPL-3.0; see [LICENSES/GPL-3.0.txt](LICENSES/GPL-3.0.txt).
+- The published AAR contains an upstream `assets/adblock/resources.json` with GPL-3.0 scriptlet/redirect data. NQV Browser deliberately does **not** redistribute that payload: `app/src/main/assets/adblock/resources.json` overlays it with the project-owned empty JSON Resource array `[]`, and CI inspects the built APK to enforce the exact two-byte asset.
+- The native adblock-rust network engine, downloaded filter subscriptions, and CSS selector rules remain active. Resource-dependent `+js(...)` scriptlets and `$redirect` replacements are intentionally not bundled; this is the explicit trade-off to exclude the GPL resource pack.
 - NQV Browser does not copy GPL-3.0 application source from other browser projects. The YouTube page helper in NQV is project-owned code.
 
 MPL-2.0 wrapper source and notices: https://github.com/mlm-games/adblock-rs-kt-wrapper
@@ -51,4 +52,4 @@ NQV Browser application and branding: **© Nông Quang Vinh**.
 
 NQV Browser 2.0.3 adds project-owned Google Suggest integration and browser/video UI changes. It does not vendor code from GPL-3.0 browser projects. Google Suggest is accessed over HTTPS at runtime; no Google client source is bundled.
 
-The existing io.github.mlm-games:adblock:0.1.3 wrapper and its bundled adblock/resources.json remain separately attributed above: wrapper MPL-2.0; resource asset GPL-3.0. This is an upstream transitive resource already present in the 2.0.2 dependency graph, not source copied from another browser. It must not be represented as MIT/Apache-2.0.
+The AAR's transitive GPL-3.0 resource asset is overridden by the project-owned empty array before packaging and is verified by Android CI. It is not present in the distributed APK.
