@@ -3004,6 +3004,17 @@ open class MainActivity : android.app.Activity() {
 
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
+        val ownerTab = tabs.firstOrNull { it.webView === web }
+        val origin = buildString {
+            append(currentUri.scheme.orEmpty().lowercase(Locale.ROOT))
+            append("://")
+            append(currentUri.host.orEmpty().lowercase(Locale.ROOT))
+            if (currentUri.port != -1) append(":").append(currentUri.port)
+        }
+        val originDigest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(origin.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val nativePreferenceKey = ownerTab?.let { "video_toolbar_hidden_${it.id}_$originDigest" }
         val videoToolsAcceptanceMode =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                 currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
@@ -3017,6 +3028,33 @@ open class MainActivity : android.app.Activity() {
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") == "1"
         val videoToolsAutoHideDelayMs =
             if (videoToolsAcceptanceMode && !videoToolsAutoHideTestMode) 30_000 else 4_200
+        // Native state is authoritative across WebView reloads. Scope it to both
+        // the browser tab and the web origin so one site cannot affect another.
+        if (ownerTab != null && nativePreferenceKey != null) {
+            val freshResetRequested = freshVideoToolsAcceptanceReset
+            if (freshResetRequested) {
+                prefs.edit().putBoolean(nativePreferenceKey, false).commit()
+            }
+            val nativeHidden = prefs.getBoolean(nativePreferenceKey, false)
+            web.addJavascriptInterface(object {
+                @android.webkit.JavascriptInterface
+                fun persistHidden(hidden: Boolean): Boolean {
+                    val committed = prefs.edit().putBoolean(nativePreferenceKey, hidden).commit()
+                    val readBack = prefs.getBoolean(nativePreferenceKey, !hidden)
+                    android.util.Log.i(
+                        "NQV-VideoTools",
+                        "NATIVE_PREF_WRITE|tab=${ownerTab.id.take(8)}|origin=${origin}|hidden=$hidden|commit=$committed|readback=$readBack"
+                    )
+                    return committed && readBack == hidden
+                }
+            }, "__nqvVideoToolbarNative")
+            android.util.Log.i(
+                "NQV-VideoTools",
+                "NATIVE_PREF_READ|tab=${ownerTab.id.take(8)}|origin=${origin}|hidden=$nativeHidden|freshReset=$freshResetRequested|key=$nativePreferenceKey"
+            )
+        }
+        val nativeHiddenAtInjection = if (ownerTab != null && nativePreferenceKey != null)
+            prefs.getBoolean(nativePreferenceKey, false) else false
         val script = """
             (function(){
               try{
@@ -3060,6 +3098,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
+                var nativeHiddenAtInjection=${nativeHiddenAtInjection};
                 var videoToolsAcceptanceMode=${videoToolsAcceptanceMode};
                 var acceptanceNonce='${videoToolsAcceptanceNonce}';
                 var deferInitialAutoHide=${videoToolsAutoHideTestMode};
@@ -3128,7 +3167,14 @@ open class MainActivity : android.app.Activity() {
                       return part.trim()==='nqv_video_tools_hidden=1';
                     });
                   }catch(e){}
-                  return stored||sessionStored||cookieStored;
+                  // Native SharedPreferences is authoritative; reconcile all
+                  // Web storage copies before the toolbar is attached.
+                  if(nativeHiddenAtInjection){
+                    try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                    try{sessionStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                    try{document.cookie='nqv_video_tools_hidden=1; path=/; max-age=31536000; SameSite=Lax';}catch(e){}
+                  }
+                  return nativeHiddenAtInjection||stored||sessionStored||cookieStored;
                 }
                 function persistVideoToolsHiddenPreference(hidden){
                   var value=hidden?'1':'0',localOk=false,sessionOk=false,cookieOk=false;
@@ -3149,9 +3195,16 @@ open class MainActivity : android.app.Activity() {
                       return part.trim()==='nqv_video_tools_hidden='+value;
                     });
                   }catch(e){}
+                  var nativeOk=false;
+                  try{
+                    if(window.__nqvVideoToolbarNative&&typeof window.__nqvVideoToolbarNative.persistHidden==='function'){
+                      nativeOk=window.__nqvVideoToolbarNative.persistHidden(!!hidden)===true;
+                      nativeHiddenAtInjection=!!hidden;
+                    }
+                  }catch(e){console.warn('NQV_VIDEO_TOOLS_NATIVE_PREFERENCE_ERROR '+String(e));}
                   console.log('NQV_VIDEO_TOOLS_PREFERENCE_WRITE|hidden='+value+
-                    '|localStorage='+localOk+'|sessionStorage='+sessionOk+'|cookie='+cookieOk);
-                  return localOk||sessionOk||cookieOk;
+                    '|localStorage='+localOk+'|sessionStorage='+sessionOk+'|cookie='+cookieOk+'|native='+nativeOk);
+                  return localOk||sessionOk||cookieOk||nativeOk;
                 }
                 if(freshVideoToolsTest){
                   persistVideoToolsHiddenPreference(false);
