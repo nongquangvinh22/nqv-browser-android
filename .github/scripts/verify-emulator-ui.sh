@@ -5909,9 +5909,76 @@ else:
     else:
         capture("23-youtube-video-playing.png")
 
+def pause_active_media_before_youtube_ui_transition():
+    """Pause already-verified fixture playback before the costly third-party YouTube UI phase.
+
+    The real background-playback and MediaSession recovery assertions have already
+    completed earlier in the suite. Keeping that looping fixture alive while YouTube
+    builds a large WebView accessibility tree needlessly competes for emulator CPU.
+    This sends Android's genuine MEDIA_PAUSE transport key and requires a new
+    app-owned STATE_PAUSED publication; it never changes app preferences or skips
+    any later playback/recovery assertion.
+    """
+    tag_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+    state_pattern = re.compile(
+        r"MEDIA_SESSION_STATE_PUBLISHED state=(\\d+) playing=(true|false) active=(true|false)"
+    )
+    observed_states = state_pattern.findall(tag_log)
+    if not observed_states or observed_states[-1] != ("3", "true", "true"):
+        (out / "23-youtube-preflight-media-quiesce.txt").write_text(
+            "No active app-owned STATE_PLAYING MediaSession immediately before the YouTube UI phase; "
+            "no pause command was needed.\\n" + tag_log[-5000:],
+            encoding="utf-8"
+        )
+        return
+
+    paused_publications_before = tag_log.count(
+        "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
+    )
+    adb("shell", "input", "keyevent", "127")  # Android KEYCODE_MEDIA_PAUSE.
+    deadline = time.monotonic() + 12.0
+    latest_log = tag_log
+    while time.monotonic() < deadline:
+        latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+        states = state_pattern.findall(latest_log)
+        paused_publications_after = latest_log.count(
+            "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
+        )
+        if (
+            states and states[-1][0] == "2" and states[-1][1] == "false" and
+            paused_publications_after > paused_publications_before
+        ):
+            (out / "23-youtube-preflight-media-quiesce.txt").write_text(
+                "PASS: Android KEYCODE_MEDIA_PAUSE reached NQV MediaSession; "
+                "a new STATE_PAUSED publication was observed before the YouTube UI phase.\\n" +
+                "States before=" + repr(observed_states[-3:]) +
+                "\\nStates after=" + repr(states[-3:]) +
+                "\\n" + latest_log[-5000:],
+                encoding="utf-8"
+            )
+            # Let the WebView compositor settle after the media surface stops.
+            time.sleep(1.0)
+            return
+        time.sleep(0.4)
+
+    (out / "23-youtube-preflight-media-quiesce-failed.txt").write_text(
+        "Android KEYCODE_MEDIA_PAUSE did not publish a new STATE_PAUSED state.\\n" +
+        "Before states=" + repr(observed_states[-5:]) +
+        "\\nAfter states=" + repr(state_pattern.findall(latest_log)[-8:]) +
+        "\\n" + latest_log[-8000:],
+        encoding="utf-8"
+    )
+    capture("23-youtube-preflight-media-quiesce-failed.png")
+    raise AssertionError(
+        "The previously accepted fixture MediaSession remained PLAYING after Android MEDIA_PAUSE; "
+        "refusing to start the heavy YouTube accessibility phase. " + latest_log[-2500:]
+    )
+
+
 # Navigate to the real youtube.com origin. MainActivity installs the helper on
 # top-level youtube.com pages. Hosted runners can be redirected to Google's
 # reCAPTCHA interstitial before the YouTube document/JS context is delivered.
+pause_active_media_before_youtube_ui_transition()
 tap("Trang chủ")
 adb("logcat", "-c")
 enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop")
