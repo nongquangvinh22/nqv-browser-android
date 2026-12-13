@@ -6711,10 +6711,11 @@ translation_failure_markers = (
     "TRANSLATION_DOM_APPLY_FAILED",
 )
 translation_deadline = time.monotonic() + 120.0
-next_translation_ui_probe = 0.0
 while time.monotonic() < translation_deadline:
-    # Include DEBUG/INFO/WARN/ERROR: the page extractor and staged ML Kit
-    # diagnostics intentionally emit at different Android log priorities.
+    # Translation progress and failures are emitted by the app-owned staged
+    # pipeline. Do not repeatedly dump the full WebView accessibility hierarchy
+    # while ML Kit/model download is busy: those snapshots are non-authoritative
+    # for DOM translation and can starve the WebView/UIAutomation owner.
     translation_log = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=3.0)
     if "TRANSLATION_APPLIED source=en nodes=" in translation_log:
         break
@@ -6722,15 +6723,6 @@ while time.monotonic() < translation_deadline:
     if failed_stage is not None:
         translation_failure = True
         break
-    if time.monotonic() >= next_translation_ui_probe:
-        try:
-            translation_failure_ui, _ = youtube_ui_snapshot(timeout=4.0)
-        except Exception as error:
-            translation_failure_ui = "Bounded translation UI probe unavailable: " + repr(error)
-        next_translation_ui_probe = time.monotonic() + 4.0
-        if any(message in translation_failure_ui for message in ("Không thể dịch", "Lỗi ở bước", "Quá thời gian ở bước")):
-            translation_failure = True
-            break
     time.sleep(min(0.75, max(0.0, translation_deadline - time.monotonic())))
 if translation_failure:
     capture("67-translation-failed.png")
@@ -6790,25 +6782,62 @@ if not any(node.attrib.get("checked", "").lower() == "true" for node in translat
     )
 capture("67-translation-settings-enabled.png")
 tap("Xong")
+# Record a baseline so only the callback caused by the explicit OFF action can pass.
+translation_restore_log_before = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=4.0)
+translation_restore_markers_before = translation_restore_log_before.count("TRANSLATION_RESTORED")
 tap("Menu")
 tap("Tắt dịch trang")
-translation_restored = ""
-translation_restore_deadline = time.monotonic() + 12.0
+translation_restore_log = ""
+translation_restore_marker = ""
+translation_restore_deadline = time.monotonic() + 20.0
 while time.monotonic() < translation_restore_deadline:
-    try:
-        translation_restored, _ = youtube_ui_snapshot(timeout=4.0)
-    except Exception as error:
-        translation_restored = "Bounded UI probe unavailable: " + repr(error)
-    if translation_source in translation_restored:
+    translation_restore_log = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=4.0)
+    restore_lines = [
+        line for line in translation_restore_log.splitlines()
+        if "TRANSLATION_RESTORED expected=" in line
+    ]
+    if len(restore_lines) > translation_restore_markers_before:
+        translation_restore_marker = restore_lines[-1]
+        if (
+            "TRANSLATION_TOGGLE enabled=false" in translation_restore_log and
+            "allOriginalsRestored=true" in translation_restore_marker and
+            "translatedFlag=false" in translation_restore_marker and
+            "failureCount=0" in translation_restore_marker
+        ):
+            break
+        # A callback arrived but reports a real restore failure; do not retry it
+        # into a pass. Preserve the evidence and fail this acceptance point.
         break
     time.sleep(min(0.5, max(0.0, translation_restore_deadline - time.monotonic())))
-if translation_source not in translation_restored:
+
+translation_restore_valid = (
+    bool(translation_restore_marker) and
+    len([line for line in translation_restore_log.splitlines()
+         if "TRANSLATION_RESTORED expected=" in line]) > translation_restore_markers_before and
+    "TRANSLATION_TOGGLE enabled=false" in translation_restore_log and
+    "allOriginalsRestored=true" in translation_restore_marker and
+    "translatedFlag=false" in translation_restore_marker and
+    "failureCount=0" in translation_restore_marker
+)
+if not translation_restore_valid:
     capture("67-translation-restore-failed.png")
-    raise AssertionError("Turning translation off did not restore the original English text: " + translation_restored[-3000:])
+    (out / "67-translation-restore-failed.txt").write_text(
+        "The explicit OFF action did not produce a verified native WebView DOM restore callback.\\n" +
+        "Expected: a new TRANSLATION_RESTORED marker with allOriginalsRestored=true, " +
+        "translatedFlag=false and failureCount=0.\\n\\n" +
+        "Marker: " + translation_restore_marker + "\\n\\nLog:\\n" + translation_restore_log[-12000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Turning translation off did not restore every saved original WebView text node. " +
+        "UIAutomator is not used as a proxy for the DOM restoration assertion. " +
+        "Marker=" + translation_restore_marker + "; log=" + translation_restore_log[-4000:]
+    )
 capture("67-translation-original-restored.png")
 (out / "67-translation-restore.txt").write_text(
-    "PASS: turning page translation off restored the original English DOM text.\\n" +
-    translation_restored,
+    "PASS: the real WebView callback verified every saved original text node was restored " +
+    "after the explicit translation OFF action; translatedFlag=false; failureCount=0.\\n" +
+    translation_restore_marker + "\\n\\n" + translation_restore_log[-8000:],
     encoding="utf-8"
 )
 
