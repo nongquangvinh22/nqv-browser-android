@@ -4908,7 +4908,7 @@ open class MainActivity : android.app.Activity() {
         dialog = AlertDialog.Builder(this)
             .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
-            .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
+            .setPositiveButton("＋ Thẻ mới") { _, _ -> createTab() }
             .setNegativeButton("Xong", null)
             .create()
         dialog.show()
