@@ -298,10 +298,11 @@ open class MainActivity : android.app.Activity() {
                                 "insideWeb=$insideWebPage web=${location[0]},${location[1]}," +
                                 "${location[0] + webContainer.width},${location[1] + webContainer.height}"
                         )
-                        if (insideWebPage) {
+                        val topEdgeReveal = insideWebPage && y <= location[1] + dp(64)
+                        if (topEdgeReveal) {
                             android.util.Log.d(
                                 "NQV-BrowserChrome",
-                                "TOUCH_REVEAL source=activity-window x=$x y=$y"
+                                "TOUCH_REVEAL source=top-edge x=$x y=$y"
                             )
                             setBrowserFullscreen(false)
                         }
@@ -606,6 +607,10 @@ open class MainActivity : android.app.Activity() {
             } else 0.0)
             .put("webViewportTopMarginPx", viewportParams?.topMargin ?: 0)
             .put("webViewportTopMarginDp", ((viewportParams?.topMargin ?: 0) / density).toInt())
+            .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
+            .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
+            .put("toolbarBounds", rectSnapshot(toolbarRoot))
+            .put("protectionPillBounds", rectSnapshot(protectionPill))
             .put("chromeVisible", chromeVisible)
             .put("toolbarAlpha", toolbarRoot.alpha.toDouble())
             .put("toolbarTranslationY", toolbarRoot.translationY.toDouble())
@@ -945,6 +950,14 @@ open class MainActivity : android.app.Activity() {
             includeFontPadding = false
             setPadding(dp(5), 0, 0, 0)
         }
+        protectionPill.addView(ImageView(this).apply {
+            setImageResource(R.drawable.nqv_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Logo NQV Browser"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { createTab() }
+        }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) })
         protectionPill.addView(protectionText)
         protectionPill.addView(protectionCount)
         root.addView(protectionPill, FrameLayout.LayoutParams(
@@ -4179,6 +4192,8 @@ open class MainActivity : android.app.Activity() {
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
+        val onStartPage = activeTab?.let { isInternalStart(it.url) } == true
+        addressInput.hint = if (onStartPage) "Tìm kiếm hoặc nhập" else "Tìm kiếm hoặc nhập địa chỉ web"
         val canBack = activeTab?.webView?.canGoBack() == true
         val canForward = activeTab?.webView?.canGoForward() == true
         backButton.isEnabled = canBack
