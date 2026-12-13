@@ -3882,6 +3882,11 @@ if ADBLOCK_RESOURCE_DISCLOSURE.casefold() not in settings_text.casefold():
         f"scroll_error={settings_scroll_error}; actual={settings_text[-4000:]}"
     )
 require_adblock_resource_disclosure(settings_text, "background-preference-settings")
+# The disclosure is near the bottom of Settings, while the background switch is
+# above it. Re-resolve the exact switch label after scrolling back into view;
+# never assume a previous accessibility tree still represents the same viewport.
+BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8)
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
@@ -3889,7 +3894,6 @@ settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
     for n in settings_tree.iter("node")
 )
-BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
 if BACKGROUND_SWITCH_LABEL not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
 def background_switch_checked():
