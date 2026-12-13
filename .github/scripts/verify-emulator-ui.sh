@@ -672,22 +672,13 @@ def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
     return last_log, any(marker in last_log for marker in markers)
 
 def youtube_ui_snapshot(timeout=5.0):
-    """Obtain an accessibility snapshot without the generic multi-retry ADB wrapper."""
-    dump = subprocess.run(
-        ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-youtube-window.xml"],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, timeout=timeout
+    """Obtain a bounded YouTube-page accessibility snapshot with short local recovery."""
+    attempts = 3
+    per_attempt = max(1.5, min(3.0, timeout / 2.0))
+    root = uiautomator_snapshot(
+        "nqv-youtube-window", attempts=attempts, command_timeout=per_attempt,
+        total_timeout=timeout
     )
-    if dump.returncode != 0:
-        raise RuntimeError("YouTube UIAutomator dump failed: " + dump.stdout[-1000:])
-    pulled = subprocess.run(
-        ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-youtube-window.xml", "/tmp/nqv-youtube-window.xml"],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, timeout=timeout
-    )
-    if pulled.returncode != 0:
-        raise RuntimeError("YouTube UIAutomator pull failed: " + pulled.stdout[-1000:])
-    root = ET.parse("/tmp/nqv-youtube-window.xml").getroot()
     return ui_text(root), ET.tostring(root, encoding="unicode")
 
 def write_youtube_failure_artifacts(prefix, message, log_text):
@@ -804,47 +795,112 @@ def collect_ui_automator_failure_diagnostics(last_error):
     return "ui-automator-failure-diagnostics.txt"
 
 
-def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
-    # Full-suite callers retain 2 x 7s. Focused video polling uses one short
-    # bounded attempt, then retries under its own monotonic deadline.
-    check_acceptance_deadline("uiautomator-dump")
-    last_error = ""
+def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0):
+    """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
+    Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
+    mistaken for the current screen. Retries are bounded by both this operation and the
+    active acceptance phase; no assertion or UI target is skipped.
+    """
+    check_acceptance_deadline("uiautomator-recovery-start:" + remote_prefix)
+    operation_budget = min(total_timeout, check_acceptance_deadline("uiautomator-recovery-budget:" + remote_prefix))
+    recovery_deadline = time.monotonic() + operation_budget
+    backoffs = (0.55, 1.0, 1.7, 2.5, 3.0)
+    last_error = "no snapshot attempt completed"
     for attempt in range(attempts):
-        bounded_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-attempt"))
+        remaining = recovery_deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        token = f"{os.getpid()}-{time.monotonic_ns()}-{attempt + 1}"
+        remote_path = f"/sdcard/{remote_prefix}-{token}.xml"
+        local_path = Path("/tmp") / f"{remote_prefix}-{token}.xml"
+        dump_output = ""
+        pull_output = ""
         try:
+            dump_timeout = min(command_timeout, remaining, check_acceptance_deadline("uiautomator-dump:" + remote_prefix))
             dump = subprocess.run(
-                ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
+                ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", remote_path],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=bounded_timeout
+                text=True, timeout=dump_timeout
             )
-            check_acceptance_deadline("uiautomator-dump-complete")
+            dump_output = dump.stdout[-800:]
+            check_acceptance_deadline("uiautomator-dump-complete:" + remote_prefix)
             if dump.returncode != 0:
-                raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
-            pull_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-pull"))
+                raise RuntimeError(f"dump rc={dump.returncode}: {dump_output}")
+            remaining = recovery_deadline - time.monotonic()
+            if remaining <= 0.05:
+                raise RuntimeError("snapshot recovery budget expired after dump")
+            pull_timeout = min(command_timeout, remaining, check_acceptance_deadline("uiautomator-pull:" + remote_prefix))
             pulled = subprocess.run(
-                ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
+                ["adb", "-s", ADB_DEVICE, "pull", remote_path, str(local_path)],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, timeout=pull_timeout
             )
-            check_acceptance_deadline("uiautomator-pull-complete")
+            pull_output = pulled.stdout[-800:]
+            check_acceptance_deadline("uiautomator-pull-complete:" + remote_prefix)
             if pulled.returncode != 0:
-                raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
-            root = ET.parse("/tmp/nqv-window.xml").getroot()
-            if root.tag != "hierarchy":
-                raise RuntimeError("Unexpected UIAutomator root: " + root.tag)
+                raise RuntimeError(f"pull rc={pulled.returncode}: {pull_output}")
+            xml_bytes = local_path.read_bytes() if local_path.is_file() else b""
+            if len(xml_bytes) < 128:
+                raise RuntimeError(
+                    f"empty/short UIAutomator XML bytes={len(xml_bytes)}; " +
+                    f"dump={dump_output!r}; pull={pull_output!r}"
+                )
+            root = ET.fromstring(xml_bytes)
+            if root.tag != "hierarchy" or len(root) == 0:
+                raise RuntimeError(
+                    f"invalid UIAutomator hierarchy root={root.tag!r} children={len(root)} bytes={len(xml_bytes)}"
+                )
+            print(
+                f"[acceptance][uiautomator] valid snapshot attempt={attempt + 1}/{attempts} " +
+                f"bytes={len(xml_bytes)} source={remote_prefix}",
+                flush=True
+            )
             return root
+        except TimeoutError:
+            raise
         except Exception as error:
-            last_error = repr(error)
-            print(f"[acceptance] bounded UIAutomator attempt {attempt + 1}/{attempts}: {last_error}", flush=True)
-            if attempt + 1 < attempts:
-                time.sleep(0.5)
-    if not collect_failure:
-        raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error)
-    diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
+            last_error = (
+                repr(error) + f"; dump={dump_output!r}; pull={pull_output!r}; " +
+                f"attempt={attempt + 1}/{attempts}"
+            )
+            print(
+                f"[acceptance][uiautomator-recovery] attempt={attempt + 1}/{attempts} " +
+                f"error={last_error[-1200:]}",
+                flush=True
+            )
+        finally:
+            try:
+                if local_path.exists():
+                    local_path.unlink()
+            except OSError:
+                pass
+        if attempt + 1 < attempts:
+            remaining = recovery_deadline - time.monotonic()
+            if remaining > 0.05:
+                time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
     raise RuntimeError(
-        f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
-        last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
+        f"No valid UIAutomator hierarchy after {attempts} bounded attempts " +
+        f"within {operation_budget:.1f}s: {last_error}"
     )
+
+
+def ui_tree(attempts=5, command_timeout=6.0, collect_failure=True):
+    # Heavy YouTube/WebView frames can briefly drop the UiAutomation owner. Retry
+    # with fresh shell clients and unique XML files; the bounded 28s window is
+    # still subject to the active phase/suite deadline and never bypasses UI checks.
+    try:
+        return uiautomator_snapshot(
+            "nqv-window", attempts=attempts, command_timeout=command_timeout, total_timeout=28.0
+        )
+    except Exception as error:
+        last_error = repr(error)
+        if not collect_failure:
+            raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error) from error
+        diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
+        raise RuntimeError(
+            f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
+            last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
+        ) from error
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
