@@ -999,8 +999,9 @@ open class MainActivity : android.app.Activity() {
             web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
         }
 
-        // Only translate the overlay toolbar; WebView measured bounds and scroll range
-        // never change while scrolling, preventing the boundary jump.
+        // The WebView keeps its measured scroll range during each gesture. The top
+        // reservation changes only when chrome state changes; scrollY compensation
+        // preserves the same document line, avoiding a per-frame layout animation.
         web.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
             if (fullscreenCustomView != null || miniPlayer != null ||
                 suppressChromeScrollCallbacks
@@ -5871,8 +5872,8 @@ open class MainActivity : android.app.Activity() {
         }
         if (shouldShowChrome) {
             // A hidden toolbar is INVISIBLE, so restore it before its entrance
-            // animation. INVISIBLE preserves the measured height/layout slot and
-            // therefore does not resize or reflow the WebView during scrolling.
+            // animation. Its 48dp hit area remains measured; the WebView viewport
+            // reservation is managed separately and expands only at this transition.
             toolbarRoot.visibility = View.VISIBLE
             toolbarRoot.animate()
                 .translationY(0f)
@@ -5887,9 +5888,9 @@ open class MainActivity : android.app.Activity() {
                 .setDuration(170L)
                 .withEndAction {
                     // Translation/alpha alone can leave off-screen children in
-                    // UIAutomator/accessibility snapshots. Hide the whole native
-                    // toolbar only after the slide-out finishes; keeping INVISIBLE
-                    // rather than GONE preserves its measured layout dimensions.
+                    // UIAutomator/accessibility snapshots. Hide the native row only
+                    // after the slide-out finishes; keeping INVISIBLE rather than GONE
+                    // preserves its measured touch geometry while the page fills the slot.
                     if (!browserChromeVisible) {
                         toolbarRoot.visibility = View.INVISIBLE
                     }
