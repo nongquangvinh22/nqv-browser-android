@@ -15,7 +15,6 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
 import android.widget.AbsSeekBar
 import android.widget.CompoundButton
@@ -192,8 +191,9 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         enableEdgeHighlight = true
         edgeHighlightOpacity = 72f
         edgeHighlightBorderWidth = 1.25f
-        enableSensorHighlight = false
+        enableSensorHighlight = true
         enableAdaptiveTint = false
+        cornerRadius = dp(16f)
         enablePressEffect = true
         pressScale = 1.025f
         elasticity = 0.18f
