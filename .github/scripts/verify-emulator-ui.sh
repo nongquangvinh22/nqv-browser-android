@@ -266,30 +266,29 @@ sys.excepthook = acceptance_excepthook
 section("startup-and-home-launcher", timeout=360.0)
 
 def parse_wm_size(output):
-    """Return the effective Android display size, preferring Override over Physical."""
+    """Return the largest reported display coordinate space used by UIAutomator."""
     pattern = re.compile(
         r"(?im)^\s*(?:(Physical|Override)\s+)?size:\s*(\d+)\s*x\s*(\d+)\s*$"
     )
     matches = list(pattern.finditer(output))
     if not matches:
         return None
-    selected = next(
-        (match for match in matches if (match.group(1) or "").casefold() == "override"),
-        None
-    )
-    if selected is None:
-        selected = next(
-            (match for match in matches if (match.group(1) or "").casefold() == "physical"),
-            None
-        )
-    if selected is None:
-        selected = matches[-1]
-    return int(selected.group(2)), int(selected.group(3))
+    # UIAutomator bounds are reported in the physical coordinate space on some
+    # emulator images, even when wm size also reports a smaller logical override.
+    # Select the largest area instead of blindly preferring Override; otherwise
+    # visible controls near the right/bottom edges are falsely classified off-screen.
+    dimensions = [
+        (int(match.group(2)), int(match.group(3)))
+        for match in matches
+    ]
+    return max(dimensions, key=lambda size: size[0] * size[1])
 
 
-# Keep this parser covered against real wm size output variants before touching UI.
+# Keep this parser covered against both override directions and legacy output.
 _wm_size_cases = (
     ("Physical size: 1080x1920\nOverride size: 1080x2400", (1080, 2400)),
+    ("Physical size: 1080x2400\nOverride size: 864x1920", (1080, 2400)),
+    ("Physical size: 720x1600\nOverride size: 540x1200", (720, 1600)),
     ("Physical size: 720x1600", (720, 1600)),
     ("size: 800x1280", (800, 1280)),
 )
@@ -300,8 +299,8 @@ for _wm_output, _wm_expected in _wm_size_cases:
             f"wm size parser regression: input={_wm_output!r} expected={_wm_expected} actual={_wm_actual}"
         )
 (out / "wm-size-parser-tests.txt").write_text(
-    "PASS: Override is preferred when Physical and Override are both reported; "
-    "Physical-only and legacy unlabeled size output are also supported.\n",
+    "PASS: largest coordinate space selected for larger/smaller Override, "
+    "Physical-only, and legacy unlabeled wm size output.\n",
     encoding="utf-8"
 )
 
