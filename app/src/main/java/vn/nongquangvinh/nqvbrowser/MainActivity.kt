@@ -565,6 +565,7 @@ open class MainActivity : android.app.Activity() {
         val webContainerRect = rectSnapshot(webContainer)
         val toolbarHeightPx = toolbarRoot.height
         val webViewportHeightPx = webContainer.height
+        val appContentHeightPx = root.height
         val viewportParams = webContainer.layoutParams as? FrameLayout.LayoutParams
         val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
         val snapshot = JSONObject()
@@ -587,6 +588,11 @@ open class MainActivity : android.app.Activity() {
             .put("toolbarHeightDp", (toolbarHeightPx / density).toInt())
             .put("webViewportHeightPx", webViewportHeightPx)
             .put("webViewportHeightDp", (webViewportHeightPx / density).toInt())
+            .put("appContentHeightPx", appContentHeightPx)
+            .put("appContentHeightDp", (appContentHeightPx / density).toInt())
+            .put("webViewportPercent", if (appContentHeightPx > 0) {
+                (webViewportHeightPx * 100.0 / appContentHeightPx)
+            } else 0.0)
             .put("webViewportTopMarginPx", viewportParams?.topMargin ?: 0)
             .put("webViewportTopMarginDp", ((viewportParams?.topMargin ?: 0) / density).toInt())
             .put("chromeVisible", chromeVisible)
