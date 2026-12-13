@@ -498,12 +498,12 @@ def parse_native_adblock_counter(root, screen_height):
         if node.attrib.get("class") not in ("android.widget.LinearLayout", "android.widget.FrameLayout"):
             continue
         description = node.attrib.get("content-desc", "").strip()
-        match = re.search(r"Đã chặn\\s+(\\d+)\\s+yêu cầu(?:[;.]|$)", description)
+        match = re.search(r"Đã chặn\s+(\d+)\s+yêu cầu(?:[;.]|$)", description)
         if not match or node.attrib.get("clickable", "").lower() != "true":
             continue
         if node.attrib.get("visible-to-user", "true").lower() == "false":
             continue
-        bounds = [int(value) for value in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))]
+        bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
         if len(bounds) != 4:
             continue
         left, top, right, bottom = bounds
@@ -521,7 +521,7 @@ def parse_native_adblock_counter(root, screen_height):
                 continue
             if child.attrib.get("text", "").strip() != str(count):
                 continue
-            child_bounds = [int(value) for value in re.findall(r"-?\\d+", child.attrib.get("bounds", ""))]
+            child_bounds = [int(value) for value in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
             if len(child_bounds) != 4:
                 continue
             cx1, cy1, cx2, cy2 = child_bounds
@@ -577,7 +577,7 @@ _page_only_counter_fixture = ET.fromstring(
 if parse_native_adblock_counter(_page_only_counter_fixture, 2400) != (None, None):
     raise AssertionError("Page-only counter incorrectly satisfied native shield detection.")
 (out / "10-native-shield-parser-tests.txt").write_text(
-    "PASS: clickable native pill + child count TextView; page-only fake counter rejected.\\n",
+    "PASS: clickable native pill + child count TextView; page-only fake counter rejected.\n",
     encoding="utf-8"
 )
 
