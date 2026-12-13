@@ -5839,6 +5839,11 @@ if not collapsed:
     capture("72-video-tools-collapse-handler-not-fired.png")
     raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
 video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+native_write_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
+native_write_marker = re.compile(r"NATIVE_PREF_WRITE\\|tab=[^|]+\\|origin=https://nqv-fixture\\.test\\|hidden=true\\|commit=true\\|readback=true")
+if not native_write_marker.search(native_write_log):
+    raise AssertionError("Native per-tab/origin SharedPreferences did not synchronously commit the collapsed state: " + native_write_log[-3000:])
+(out / "72-video-tools-native-write.txt").write_text(native_write_log, encoding="utf-8")
 if "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" not in video_touch_events or "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" not in video_touch_events:
     raise AssertionError("Video toolbar did not report pointer-down and release for the real collapse control: " + video_touch_events[-2200:])
 native_reveal_suppressed = "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region"
@@ -5874,10 +5879,17 @@ time.sleep(1.0)
 capture("72-video-tools-persisted-hidden.png")
 persisted_root = ui_tree()
 persisted_ui = ui_text(persisted_root)
-persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", "NQV-VideoTools:I", check=False)
 persisted_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_restore_nonce}|persisted_hidden=true|video_found=true"
+native_read_marker = re.compile(r"NATIVE_PREF_READ\\|tab=[^|]+\\|origin=https://nqv-fixture\\.test\\|hidden=true\\|freshReset=false")
+hidden_dom_marker = f"NQV_VIDEO_TOOLS_PERSISTED_HIDDEN_DOM|nonce={video_restore_nonce}|userHidden=true|connected=false|buttons=0"
 if persisted_marker not in persisted_log:
-    raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-1800:])
+    raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-3000:])
+if not native_read_marker.search(persisted_log):
+    raise AssertionError("Native SharedPreferences did not restore hidden=true for the same tab and fixture origin before toolbar initialization: " + persisted_log[-4000:])
+if hidden_dom_marker not in persisted_log:
+    raise AssertionError("Reloaded page did not prove the toolbar DOM is detached with zero buttons while hidden: " + persisted_log[-4000:])
+(out / "72-video-tools-native-restore-and-hidden-dom.txt").write_text(persisted_log, encoding="utf-8")
 # Save the snapshot for diagnosis, but do not fail on stale virtual descendants
 # carried across a WebView navigation. The nonce-scoped INIT marker verifies
 # the new document read the persisted hidden preference before toolbar attach.
