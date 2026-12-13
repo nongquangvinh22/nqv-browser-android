@@ -5670,7 +5670,7 @@ if not collapsed:
 video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" not in video_touch_events or "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" not in video_touch_events:
     raise AssertionError("Video toolbar did not report pointer-down and release for the real collapse control: " + video_touch_events[-2200:])
-native_reveal_suppressed = "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-control-touch"
+native_reveal_suppressed = "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region"
 if native_reveal_suppressed not in video_touch_events:
     raise AssertionError("Native player-surface fallback was not suppressed for the actual toolbar-control touch: " + video_touch_events[-2200:])
 if "NQV_VIDEO_TOOLS_SHOW|nonce=collapse-203|source=native-video-surface-touch|userHidden=false" in video_touch_events:
