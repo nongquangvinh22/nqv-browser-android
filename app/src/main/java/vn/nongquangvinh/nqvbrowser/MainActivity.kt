@@ -162,11 +162,10 @@ open class MainActivity : android.app.Activity() {
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab: BrowserTab? = null
     private val videoSurfaceBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
+    private val videoToolbarBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
     private var videoSurfaceTapDownTab: BrowserTab? = null
-    // Tracks a WebView toolbar-control pointer-down so the native player-surface
-    // fallback cannot reinterpret the same tap as a request to reveal the toolbar.
-    private var videoToolbarTouchDownTab: BrowserTab? = null
     private var videoSurfaceTapDownInside = false
+    private var videoToolbarTapDownInside = false
     private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -264,12 +263,25 @@ open class MainActivity : android.app.Activity() {
             y >= bounds.top && y <= bounds.bottom
     }
 
+    private fun isPointInsideVideoToolbar(tab: BrowserTab, rawX: Float, rawY: Float): Boolean {
+        val bounds = videoToolbarBoundsByTab[tab] ?: return false
+        val web = tab.webView
+        if (web.visibility != View.VISIBLE || !web.isShown || web.width <= 0 || web.height <= 0) {
+            return false
+        }
+        val location = IntArray(2)
+        web.getLocationOnScreen(location)
+        val x = (rawX - location[0]) / web.width.toFloat()
+        val y = (rawY - location[1]) / web.height.toFloat()
+        return x >= bounds.left && x <= bounds.right &&
+            y >= bounds.top && y <= bounds.bottom
+    }
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         var nativeVideoRevealTab: BrowserTab? = null
         if (::webContainer.isInitialized) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    videoToolbarTouchDownTab = null
                     pageTapDownX = event.rawX
                     pageTapDownY = event.rawY
                     pageTapDownInsideWeb = if (::webContainer.isInitialized) {
@@ -284,6 +296,9 @@ open class MainActivity : android.app.Activity() {
                     videoSurfaceTapDownInside = activeTab?.let {
                         isPointInsideVideoSurface(it, event.rawX, event.rawY)
                     } == true
+                    videoToolbarTapDownInside = activeTab?.let {
+                        isPointInsideVideoToolbar(it, event.rawX, event.rawY)
+                    } == true
                 }
                 MotionEvent.ACTION_UP -> {
                     val dx = if (pageTapDownX.isNaN()) Float.MAX_VALUE
@@ -291,15 +306,16 @@ open class MainActivity : android.app.Activity() {
                     val dy = if (pageTapDownY.isNaN()) Float.MAX_VALUE
                         else kotlin.math.abs(event.rawY - pageTapDownY)
                     val candidate = videoSurfaceTapDownTab
-                    val toolbarControlTouch = candidate != null &&
-                        videoToolbarTouchDownTab === candidate
-                    if (toolbarControlTouch) {
+                    val toolbarHitRegion = candidate != null && candidate === activeTab &&
+                        videoToolbarTapDownInside && dx <= dp(12) && dy <= dp(12) &&
+                        isPointInsideVideoToolbar(candidate, event.rawX, event.rawY)
+                    if (toolbarHitRegion) {
                         android.util.Log.i(
                             "NQV-WebConsole",
-                            "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-control-touch|tabId=${candidate!!.id.take(8)}"
+                            "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region|tabId=${candidate!!.id.take(8)}"
                         )
                     }
-                    if (!toolbarControlTouch && videoSurfaceTapDownInside && candidate != null &&
+                    if (!toolbarHitRegion && videoSurfaceTapDownInside && candidate != null &&
                         candidate === activeTab && dx <= dp(12) && dy <= dp(12) &&
                         isPointInsideVideoSurface(candidate, event.rawX, event.rawY)
                     ) {
@@ -339,7 +355,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
-                    videoToolbarTouchDownTab = null
+                    videoToolbarTapDownInside = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     pageTapDownX = Float.NaN
@@ -347,7 +363,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
-                    videoToolbarTouchDownTab = null
+                    videoToolbarTapDownInside = false
                 }
             }
         }
@@ -2248,9 +2264,6 @@ open class MainActivity : android.app.Activity() {
         when {
             message.startsWith("NQV_HOME_LIQUID_TOUCH_DOWN|") ||
                 message.startsWith("NQV_VIDEO_TOUCH_DOWN|") -> {
-                if (message.startsWith("NQV_VIDEO_TOUCH_DOWN|") && tab === activeTab) {
-                    videoToolbarTouchDownTab = tab
-                }
                 if (::root.isInitialized && root.isAttachedToWindow) {
                     root.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                 }
@@ -2347,11 +2360,12 @@ open class MainActivity : android.app.Activity() {
                 val payload = message.substringAfter('|').trim()
                 if (payload == "clear") {
                     videoSurfaceBoundsByTab.remove(tab)
+                    videoToolbarBoundsByTab.remove(tab)
                     if (videoSurfaceTapDownTab === tab) {
                         videoSurfaceTapDownTab = null
                         videoSurfaceTapDownInside = false
+                        videoToolbarTapDownInside = false
                     }
-                    if (videoToolbarTouchDownTab === tab) videoToolbarTouchDownTab = null
                 } else if (tab in tabs) {
                     val values = payload.split(',').map { it.trim().toFloatOrNull() }
                     val bounds = values.mapNotNull { it }
@@ -2363,6 +2377,25 @@ open class MainActivity : android.app.Activity() {
                         )
                     } else {
                         videoSurfaceBoundsByTab.remove(tab)
+                    }
+                }
+            }
+            message.startsWith("NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|") -> {
+                val payload = message.substringAfter('|').trim()
+                if (payload == "clear") {
+                    videoToolbarBoundsByTab.remove(tab)
+                    if (videoSurfaceTapDownTab === tab) videoToolbarTapDownInside = false
+                } else if (tab in tabs) {
+                    val values = payload.split(',').map { it.trim().toFloatOrNull() }
+                    val bounds = values.mapNotNull { it }
+                    if (bounds.size == 4 && bounds.all { it.isFinite() && it in -4f..4f } &&
+                        bounds[2] > bounds[0] && bounds[3] > bounds[1]
+                    ) {
+                        videoToolbarBoundsByTab[tab] = VideoSurfaceBounds(
+                            bounds[0], bounds[1], bounds[2], bounds[3]
+                        )
+                    } else {
+                        videoToolbarBoundsByTab.remove(tab)
                     }
                 }
             }
@@ -2989,6 +3022,28 @@ open class MainActivity : android.app.Activity() {
                 var videoToolsAutoHideDelayMs=${videoToolsAutoHideDelayMs};
                 var positionRunning=false;
                 var nativeBoundsKey='';
+                var nativeToolbarBoundsKey='';
+                function clearNativeVideoToolbarBounds(){
+                  if(nativeToolbarBoundsKey!=='clear'){
+                    nativeToolbarBoundsKey='clear';
+                    console.log('NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|clear');
+                  }
+                }
+                function reportNativeVideoToolbarBounds(){
+                  var visible=bar&&bar.parentNode&&!bar.hidden&&bar.style.display!=='none';
+                  if(!visible){clearNativeVideoToolbarBounds();return;}
+                  var rect=bar.getBoundingClientRect();
+                  var width=Math.max(1,window.innerWidth||1),height=Math.max(1,window.innerHeight||1);
+                  if(rect.width<1||rect.height<1||rect.right<=0||rect.bottom<=0||rect.left>=width||rect.top>=height){
+                    clearNativeVideoToolbarBounds();return;
+                  }
+                  var key=[rect.left/width,rect.top/height,rect.right/width,rect.bottom/height]
+                    .map(function(value){return Number(value).toFixed(5);}).join(',');
+                  if(key!==nativeToolbarBoundsKey){
+                    nativeToolbarBoundsKey=key;
+                    console.log('NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|'+key);
+                  }
+                }
                 function reportNativeVideoBounds(rect){
                   var width=Math.max(1,window.innerWidth||1);
                   var height=Math.max(1,window.innerHeight||1);
@@ -3000,6 +3055,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function clearNativeVideoBounds(){
+                  clearNativeVideoToolbarBounds();
                   if(nativeBoundsKey!=='clear'){
                     nativeBoundsKey='clear';
                     console.log('NQV_VIDEO_TOOLS_BOUNDS|clear');
@@ -3058,6 +3114,7 @@ open class MainActivity : android.app.Activity() {
                     b.textContent='';
                   });
                   if(bar.parentNode)bar.parentNode.removeChild(bar);
+                  clearNativeVideoToolbarBounds();
                   if(wasVisible){
                     console.log('NQV_VIDEO_TOOLS_COLLAPSED|nonce='+acceptanceNonce+'|reason='+String(reason||'unknown')+'|connected=false|actions=cleared');
                   }
@@ -3093,6 +3150,7 @@ open class MainActivity : android.app.Activity() {
                   var top=Math.max(6,Math.min(innerHeight-44,rect.top+7));
                   bar.style.left=left+'px';
                   bar.style.top=top+'px';
+                  reportNativeVideoToolbarBounds();
                 }
                 function scheduleAutoHide(){
                   if(hideTimer)clearTimeout(hideTimer);
