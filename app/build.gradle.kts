@@ -50,6 +50,10 @@ dependencies {
     // Brave adblock-rust 0.13.x via the MPL-2.0 Kotlin/JNI wrapper.
     implementation("io.github.mlm-games:adblock:0.1.3")
     implementation("androidx.work:work-runtime:2.12.0")
+    // QWEA0 View-native AGSL lens: enabled only on Android 13+; older APIs use NQV spring fallback.
+    implementation("com.github.QWEA0:liquidglass:v2.0.11")
+    // Lightweight spring physics for Android 10-12 and controls with native drag gestures.
+    implementation("androidx.dynamicanimation:dynamicanimation:1.0.0")
     // On-device page translation; language identification is bundled, translation models download on demand.
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.mlkit:language-id:17.0.6")
