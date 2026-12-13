@@ -5062,7 +5062,7 @@ open class MainActivity : android.app.Activity() {
         }
         quickAction(R.drawable.ic_menu_bookmark, "Dấu trang") { showBookmarks() }
         quickAction(R.drawable.ic_menu_download, "Tải xuống") { showDownloads() }
-        quickAction(R.drawable.ic_menu_refresh, "Tải lại trang") { activeTab?.webView?.reload() }
+        quickAction(R.drawable.ic_menu_refresh, "Làm mới") { activeTab?.webView?.reload() }
         sheet.addView(quick)
 
         val scroll = ScrollView(this).apply {
