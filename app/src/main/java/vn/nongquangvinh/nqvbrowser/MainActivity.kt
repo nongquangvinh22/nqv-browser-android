@@ -4700,7 +4700,7 @@ open class MainActivity : android.app.Activity() {
 
             Resource catalog adblock/resources.json
             Dữ liệu [] do NQV tự tạo; thay thế asset GPL-3.0 của AAR và được CI kiểm tra trong APK.
-            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / ${'
+            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; các quy tắc scriptlet/redirect cần tài nguyên không được đóng gói.
 
             NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
 
