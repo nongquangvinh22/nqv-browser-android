@@ -5921,9 +5921,18 @@ def pause_active_media_before_youtube_ui_transition():
     """
     tag_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
     state_pattern = re.compile(
-        r"MEDIA_SESSION_STATE_PUBLISHED state=(\\d+) playing=(true|false) active=(true|false)"
+        r"MEDIA_SESSION_STATE_PUBLISHED state=(\d+) playing=(true|false) active=(true|false)"
     )
+    parser_fixture = "I/NQV-MediaPlayback: MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true title=fixture"
+    if state_pattern.findall(parser_fixture) != [("3", "true", "true")]:
+        raise AssertionError("MediaSession diagnostic parser failed its exact positive fixture.")
     observed_states = state_pattern.findall(tag_log)
+    has_media_session_publication = "MEDIA_SESSION_STATE_PUBLISHED" in tag_log
+    if has_media_session_publication and not observed_states:
+        raise AssertionError(
+            "MediaSession diagnostics were present but the state parser returned no state rows. " +
+            tag_log[-5000:]
+        )
     if not observed_states or observed_states[-1] != ("3", "true", "true"):
         (out / "23-youtube-preflight-media-quiesce.txt").write_text(
             "No active app-owned STATE_PLAYING MediaSession immediately before the YouTube UI phase; "
