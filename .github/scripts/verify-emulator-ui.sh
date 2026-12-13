@@ -5944,31 +5944,60 @@ def pause_active_media_before_youtube_ui_transition():
     paused_publications_before = tag_log.count(
         "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
     )
-    adb("shell", "input", "keyevent", "127")  # Android KEYCODE_MEDIA_PAUSE.
+    pause_action = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
+    pause_command_output = adb(
+        "shell", "am", "startservice", "-n",
+        "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService",
+        "-a", pause_action
+    )
     deadline = time.monotonic() + 12.0
     latest_log = tag_log
+    pause_command_seen = False
+    paused_publication_seen = False
     while time.monotonic() < deadline:
         latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+        pause_command_seen = pause_command_seen or (
+            "onStartCommand action=" + pause_action in latest_log
+        )
         states = state_pattern.findall(latest_log)
         paused_publications_after = latest_log.count(
             "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
         )
         if (
-            states and states[-1][0] == "2" and states[-1][1] == "false" and
+            pause_command_seen and states and
+            states[-1] == ("2", "false", "true") and
             paused_publications_after > paused_publications_before
         ):
-            (out / "23-youtube-preflight-media-quiesce.txt").write_text(
-                "PASS: Android KEYCODE_MEDIA_PAUSE reached NQV MediaSession; "
-                "a new STATE_PAUSED publication was observed before the YouTube UI phase.\\n" +
-                "States before=" + repr(observed_states[-3:]) +
-                "\\nStates after=" + repr(states[-3:]) +
-                "\\n" + latest_log[-5000:],
-                encoding="utf-8"
-            )
-            # Let the WebView compositor settle after the media surface stops.
-            time.sleep(1.0)
-            return
+            paused_publication_seen = True
+            break
         time.sleep(0.4)
+
+    # Require the paused state to remain the final state beyond the fixture's
+    # short looping-media interval. A pause immediately overwritten by another
+    # HTMLMediaElement "playing" event is not accepted as a successful quiesce.
+    stable_pause_deadline = time.monotonic() + 2.5
+    while paused_publication_seen and time.monotonic() < stable_pause_deadline:
+        latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+        states = state_pattern.findall(latest_log)
+        if not states or states[-1] != ("2", "false", "true"):
+            paused_publication_seen = False
+            break
+        time.sleep(0.35)
+
+    if pause_command_seen and paused_publication_seen:
+        (out / "23-youtube-preflight-media-quiesce.txt").write_text(
+            "PASS: the exact ACTION_PAUSE intent used by the Android media notification "
+            "was delivered to MediaPlaybackService; a new STATE_PAUSED publication remained "
+            "the final MediaSession state throughout the stability window.\\n" +
+            "Command output=" + pause_command_output + "\\n" +
+            "States before=" + repr(observed_states[-3:]) +
+            "\\nStates after=" + repr(state_pattern.findall(latest_log)[-3:]) +
+            "\\n" + latest_log[-5000:],
+            encoding="utf-8"
+        )
+        # Let the WebView compositor settle after the media surface stops.
+        time.sleep(1.0)
+        return
 
     (out / "23-youtube-preflight-media-quiesce-failed.txt").write_text(
         "Android KEYCODE_MEDIA_PAUSE did not publish a new STATE_PAUSED state.\\n" +
