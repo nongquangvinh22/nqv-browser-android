@@ -3575,115 +3575,207 @@ open class MainActivity : android.app.Activity() {
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
             <meta name="color-scheme" content="light"><title>NQV Browser</title>
             <style>
+            :root{--ink:#20334a;--muted:#6d7c91;--glass:rgba(255,255,255,.55);--line:rgba(255,255,255,.86);
+              --shadow:0 18px 42px rgba(40,63,111,.12);--accent:#16875d;--accent-soft:#dff5e9}
             *{box-sizing:border-box}
-            html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:#202b25}
-            body{background:#eef3ef;padding:22px 14px 30px}
-            .page{width:min(620px,100%);margin:0 auto}
-            .brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin:10px 0 25px}
-            .logo{width:86px;height:86px;object-fit:contain;display:block;filter:drop-shadow(0 5px 12px #112b4028)}
-            .brand-name{font-size:26px;font-weight:750;letter-spacing:-.55px;color:#27372e;margin-top:8px}
-            .tagline{font-size:12px;color:#7b8781;margin-top:4px}
-            .search{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid #e0e4eb;
-              border-radius:32px;padding:6px 8px 6px 18px;min-height:60px;
-              box-shadow:0 5px 18px #26374a12}
-            .search-field{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:44px;
-              text-decoration:none;cursor:text}
-            .search-icon{font-size:21px;color:#697a70;flex:0 0 auto}
-            input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#27352c;
-              font-size:15px;padding:9px 2px}
-            input::placeholder{color:#8a958f}
-            .search button{border:0;border-radius:25px;min-height:44px;padding:0 17px;background:#087f4b;
-              color:#fff;font-size:13px;font-weight:700}
-            .quick{display:flex;justify-content:center;gap:10px;margin:15px 0 23px}
-            .quick button{border:0;border-radius:28px;min-height:44px;padding:0 18px;
-              background:#e6eee8;color:#31453a;font-size:13px;font-weight:650}
-            .section-head{display:flex;justify-content:space-between;align-items:center;margin:24px 3px 12px}
-            .section-head strong{font-size:12px;letter-spacing:.55px;color:#5c695f}
-            .section-head span{font-size:11px;color:#8a948e}
-            .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px 8px;
-              background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:18px 10px}
-            .shortcut{display:flex;flex-direction:column;align-items:center;gap:7px;color:#454f59;
-              text-decoration:none;font-size:11.5px;font-weight:550;min-width:0}
-            .bubble{width:54px;height:54px;border-radius:50%;background:#edf3ee;border:1px solid #e0e9e2;
-              display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:800;
-              box-shadow:0 3px 10px #29334b12}
-            .bubble.blue{background:#e6f0e9;color:#26704a}
-            .bubble.red{background:#ffeded;color:#db3b3b}
-            .bubble.green{background:#e5f5eb;color:#11804c}
-            .bubble.dark{background:#e8eeea;color:#34483b}
-            .shortcut span:last-child{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-            .continue{margin-top:23px;background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:16px}
-            .recent{display:flex;gap:14px;align-items:center;border-radius:18px;background:#eff4f0;
-              padding:10px;min-height:112px}
-            .recent img{width:112px;height:82px;border-radius:13px;object-fit:cover;background:#dfe5e3;flex:0 0 auto}
-            .recent .details{display:flex;flex-direction:column;min-width:0;gap:7px;flex:1}
-            .recent .title{font-size:15px;font-weight:700;color:#2e3b34;line-height:1.3;
-              display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-            .recent .url{font-size:11px;color:#7d8982;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-            .recent button{align-self:flex-start;border:0;border-radius:18px;background:#e2eee5;
-              color:#40558d;font-size:12px;font-weight:700;padding:9px 14px}
-            .empty-recent{display:none;color:#7e8b83;font-size:12px;padding:13px 7px}
-            .news{margin-top:22px;background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:16px}
+            html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:var(--ink);background:#e8f2ff}
+            body{padding:12px 12px 24px;background:
+              radial-gradient(ellipse at 12% 7%,rgba(112,196,255,.50),transparent 42%),
+              radial-gradient(ellipse at 88% 22%,rgba(195,158,255,.43),transparent 38%),
+              radial-gradient(ellipse at 20% 76%,rgba(140,235,216,.42),transparent 43%),
+              radial-gradient(ellipse at 85% 85%,rgba(255,180,211,.35),transparent 38%),#eaf2ff}
+            .page{width:min(680px,100%);margin:0 auto;display:flex;flex-direction:column;gap:16px}
+            .glass{position:relative;isolation:isolate;overflow:hidden;background:var(--glass);
+              border:1px solid var(--line);border-radius:30px;box-shadow:var(--shadow);
+              backdrop-filter:blur(24px) saturate(1.55);-webkit-backdrop-filter:blur(24px) saturate(1.55)}
+            .hero{padding:17px 18px 20px;min-height:202px}
+            .hero:before,.glass:after{content:"";position:absolute;pointer-events:none;inset:0;border-radius:inherit}
+            .hero:before{background:linear-gradient(135deg,rgba(255,255,255,.54),transparent 54%,rgba(255,255,255,.15));z-index:-1}
+            .hero-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+            .hero-brand{display:flex;align-items:center;gap:9px;min-width:0;font-size:11px;font-weight:750;letter-spacing:.5px;color:#405d79}
+            .logo{width:38px;height:38px;object-fit:contain;filter:drop-shadow(0 4px 10px rgba(16,48,88,.20))}
+            .date{font-size:10.5px;color:var(--muted);white-space:nowrap;background:rgba(255,255,255,.38);
+              border:1px solid rgba(255,255,255,.65);border-radius:18px;padding:7px 10px}
+            .hero-copy{padding:19px 2px 0}
+            .hero-copy .kicker{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#537997;font-weight:800}
+            .hero-copy h1{font-size:30px;line-height:1.08;margin:7px 0 3px;font-weight:800;letter-spacing:-.8px;color:#253c5c}
+            .hero-copy h2{font-size:18px;line-height:1.2;margin:0;font-weight:700;color:#39658a}
+            .hero-copy p{font-size:12px;line-height:1.55;color:#627890;margin:8px 0 0;max-width:460px}
+            .search{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 12px;min-height:54px}
+            .search-field{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:40px;text-decoration:none;cursor:text}
+            .search-icon{display:flex;align-items:center;justify-content:center;width:28px;height:28px;flex:0 0 auto;
+              border-radius:50%;background:rgba(30,156,107,.13);color:#16875d;font-size:19px}
+            input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#263e58;font-size:14px;padding:8px 2px}
+            input::placeholder{color:#8a9aae}
+            .search button{border:1px solid rgba(255,255,255,.74);border-radius:22px;min-height:40px;padding:0 16px;
+              background:linear-gradient(135deg,#159a69,#08744e);color:#fff;font-size:12px;font-weight:750;
+              box-shadow:0 5px 14px rgba(8,116,78,.20)}
+            .quick{display:flex;gap:9px;justify-content:center}
+            .quick button{border:1px solid rgba(255,255,255,.78);border-radius:19px;min-height:40px;padding:0 14px;
+              background:rgba(255,255,255,.36);color:#47627e;font-size:11.5px;font-weight:700}
+            .section{padding:15px 14px 14px}
+            .section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:0 2px 12px}
+            .section-head strong{font-size:11px;letter-spacing:.9px;color:#5e7892;font-weight:800}
+            .section-head span{font-size:10.5px;color:#8595a9}
+            .edit{border:1px solid rgba(255,255,255,.75);border-radius:18px;background:rgba(255,255,255,.40);
+              color:#477399;font-size:10.5px;font-weight:750;padding:7px 12px;min-height:32px}
+            .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px}
+            .shortcut{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;text-decoration:none;
+              color:#425d78;font-size:10.5px;font-weight:700}
+            .bubble{width:52px;height:52px;display:flex;align-items:center;justify-content:center;border-radius:19px;
+              border:1px solid rgba(255,255,255,.82);background:rgba(255,255,255,.48);
+              box-shadow:0 7px 18px rgba(55,83,130,.09);font-size:21px;font-weight:850}
+            .bubble.blue{color:#2478bc;background:rgba(183,224,255,.45)}
+            .bubble.red{color:#e45f75;background:rgba(255,207,218,.48)}
+            .bubble.green{color:#13895b;background:rgba(183,241,216,.55)}
+            .bubble.purple{color:#8361c4;background:rgba(221,203,255,.54)}
+            .shortcut span:last-child{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+            .privacy{padding:16px 15px}
+            .privacy-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+            .shield-state{font-size:10px;color:#12845a;font-weight:750;background:rgba(194,245,216,.48);
+              border:1px solid rgba(255,255,255,.78);border-radius:18px;padding:6px 10px}
+            .privacy-stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+            .privacy-stat{border:1px solid rgba(255,255,255,.76);border-radius:22px;background:rgba(255,255,255,.31);padding:12px}
+            .privacy-stat strong{display:block;font-size:26px;line-height:1;color:#16875d;font-weight:800}
+            .privacy-stat span{display:block;margin-top:6px;font-size:10.5px;line-height:1.35;color:#647d96}
+            .privacy-foot{font-size:10px;line-height:1.45;color:#8192a6;margin:10px 2px 0}
+            .suggestions{padding:15px}
             .news-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
-            .news-item{display:flex;flex-direction:column;gap:7px;min-height:88px;text-decoration:none;
-              border:1px solid #e2e9e3;border-radius:16px;background:#f1f5f1;padding:12px;color:#38463d}
-            .news-item b{font-size:12px}
-            .news-item span{font-size:10.5px;color:#77837c;line-height:1.35}
+            .news-item{display:flex;flex-direction:column;justify-content:space-between;gap:8px;min-height:104px;
+              text-decoration:none;border:1px solid rgba(255,255,255,.80);border-radius:21px;
+              background:rgba(255,255,255,.37);padding:12px;color:#365776}
+            .news-item b{font-size:11.5px;line-height:1.3}
+            .news-item span{font-size:10px;color:#7589a0;line-height:1.4}
+            .news-icon{width:27px;height:27px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+              background:rgba(255,255,255,.55);font-size:14px;color:#3288b6}
+            .continue{padding:15px}
+            .recent{display:flex;gap:12px;align-items:center;border-radius:22px;background:rgba(255,255,255,.38);
+              border:1px solid rgba(255,255,255,.72);padding:10px;min-height:92px}
+            .recent img{width:84px;height:72px;border-radius:15px;object-fit:cover;background:#dfe8f1;flex:0 0 auto}
+            .recent .details{display:flex;flex-direction:column;min-width:0;gap:6px;flex:1}
+            .recent .title{font-size:13px;font-weight:750;color:#314b67;line-height:1.3;display:-webkit-box;
+              -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+            .recent .url{font-size:10px;color:#7d90a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+            .recent button{align-self:flex-start;border:1px solid rgba(255,255,255,.75);border-radius:18px;
+              background:rgba(255,255,255,.48);color:#257c64;font-size:10.5px;font-weight:750;padding:8px 12px}
+            .empty-recent{display:none;color:#7e8b83;font-size:11px;padding:12px 7px}
+            .note{text-align:center;color:#8194aa;font-size:10px;padding:2px 0 8px}
             .nqv-touchable{position:relative;isolation:isolate;overflow:hidden;touch-action:manipulation;
-              transform:translateZ(0);transition:transform .30s cubic-bezier(.18,.86,.24,1.18),
-              box-shadow .24s ease,border-color .20s ease;will-change:transform}
-            .nqv-touchable:before{content:"";position:absolute;z-index:0;inset:-14%;
-              pointer-events:none;opacity:0;border-radius:inherit;
+              transform:translateZ(0);transition:transform .28s cubic-bezier(.18,.86,.24,1.18),box-shadow .22s ease,border-color .20s ease;
+              will-change:transform}
+            .nqv-touchable:before{content:"";position:absolute;z-index:0;inset:-14%;pointer-events:none;opacity:0;border-radius:inherit;
               background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),
-              rgba(255,255,255,.72) 0,rgba(205,239,218,.34) 22%,rgba(255,255,255,0) 62%);
-              transition:opacity .18s ease}
-            .nqv-touchable.nqv-touching{transform:scale(1.035);border-color:rgba(255,255,255,.95);
-              box-shadow:0 8px 22px rgba(31,72,49,.15),inset 0 1px 0 rgba(255,255,255,.8)}
+              rgba(255,255,255,.78),rgba(158,223,255,.30) 25%,transparent 65%);transition:opacity .16s ease}
+            .nqv-touchable.nqv-touching{transform:scale(1.025);border-color:rgba(255,255,255,.97);
+              box-shadow:0 7px 18px rgba(38,78,132,.17),inset 0 1px 0 rgba(255,255,255,.85)}
             .nqv-touchable.nqv-touching:before{opacity:1}
             .nqv-touchable>*{position:relative;z-index:1}
-            @media(prefers-reduced-motion:reduce){.nqv-touchable{transition:none}}
-            .note{text-align:center;color:#89948d;font-size:10.5px;margin:26px 0 4px}
+            html[data-theme="dark"] body{background:
+              radial-gradient(ellipse at 10% 5%,rgba(43,77,135,.48),transparent 44%),
+              radial-gradient(ellipse at 90% 23%,rgba(77,55,127,.38),transparent 40%),
+              radial-gradient(ellipse at 20% 82%,rgba(24,102,97,.30),transparent 44%),#080e1c;color:#f3f6ff}
+            html[data-theme="dark"] .glass{background:rgba(44,53,75,.58);border-color:rgba(255,255,255,.20);
+              box-shadow:0 18px 42px rgba(0,0,0,.26);backdrop-filter:blur(25px) saturate(1.35)}
+            html[data-theme="dark"] .hero-copy h1,html[data-theme="dark"] .hero-copy h2,
+            html[data-theme="dark"] .hero-brand,html[data-theme="dark"] .section-head strong,
+            html[data-theme="dark"] .shortcut,html[data-theme="dark"] .recent .title,
+            html[data-theme="dark"] .news-item,html[data-theme="dark"] .privacy-stat span{color:#eef3ff}
+            html[data-theme="dark"] .hero-copy p,html[data-theme="dark"] .date,
+            html[data-theme="dark"] .section-head span,html[data-theme="dark"] .recent .url,
+            html[data-theme="dark"] .news-item span,html[data-theme="dark"] .privacy-foot{color:#aebbd3}
+            html[data-theme="dark"] input{color:#f7f9ff}
+            html[data-theme="dark"] input::placeholder{color:#a5b2ca}
+            html[data-theme="dark"] .search{background:rgba(39,50,72,.72);border-color:rgba(255,255,255,.24)}
+            html[data-theme="dark"] .bubble,html[data-theme="dark"] .privacy-stat,
+            html[data-theme="dark"] .news-item,html[data-theme="dark"] .recent{background:rgba(24,34,55,.48);border-color:rgba(255,255,255,.18)}
+            html[data-theme="dark"] .shield-state{background:rgba(24,110,78,.35);border-color:rgba(255,255,255,.18);color:#9eebc4}
             @media(max-width:380px){
-              body{padding:16px 10px 25px}.logo{width:78px;height:78px}
-              .brand-name{font-size:24px}.bubble{width:49px;height:49px}
-              .recent img{width:92px;height:76px}.recent{gap:10px}
-              .recent .title{font-size:13px}.news-list{gap:6px}.news-item{padding:9px}
+              body{padding:9px 9px 18px}.page{gap:12px}.hero{padding:14px;min-height:184px}
+              .hero-copy h1{font-size:27px}.bubble{width:47px;height:47px;border-radius:17px}
+              .shortcuts{gap:9px 5px}.news-list{gap:6px}.news-item{padding:9px;min-height:96px}
             }
+            @media(prefers-reduced-motion:reduce){.nqv-touchable{transition:none}}
             </style></head><body><main class="page">
-            <header class="brand">
-              <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
-              <div class="brand-name">NQV Browser</div>
-              <div class="tagline">Lướt web gọn gàng · Riêng tư · Nhanh hơn</div>
-            </header>
+            <section class="hero glass">
+              <div class="hero-top">
+                <div class="hero-brand">
+                  <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
+                  <span>KHÔNG GIAN KÍNH LỎNG</span>
+                </div>
+                <time class="date" id="today-date">Hôm nay</time>
+              </div>
+              <div class="hero-copy">
+                <div class="kicker">NQV BROWSER · RIÊNG TƯ LÀ ƯU TIÊN</div>
+                <h1>Xin chào</h1>
+                <h2>Khám phá ngay</h2>
+                <p>Một không gian duyệt web trong trẻo, gọn gàng và được bảo vệ bởi Khiên NQV.</p>
+              </div>
+            </section>
 
-            <form class="search" id="search" role="search" aria-label="NQV Browser home search" style="position:relative">
+            <form class="search glass" id="search" role="search" aria-label="NQV Browser home search" style="position:relative">
               <label class="search-field" id="search-field" for="q" aria-label="NQV Browser home search field">
                 <span class="search-icon" aria-hidden="true">⌕</span>
                 <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               </label>
               <button type="submit" aria-label="NQV Browser home search submit">Tìm</button>
-              <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:#fff;border:1px solid #dce5df;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
+              <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.8);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
             </form>
-
             <div class="quick">
               <button id="incognito" type="button">◉  Tab ẩn danh</button>
               <button id="bookmarks" type="button">☆  Dấu trang</button>
             </div>
 
-            <div class="section-head"><strong>TRUY CẬP NHANH</strong><span>Trang web yêu thích</span></div>
-            <nav class="shortcuts">
-              <a class="shortcut" href="https://www.google.com"><span class="bubble blue">G</span><span>Google</span></a>
-              <a class="shortcut" href="https://www.youtube.com"><span class="bubble red">▶</span><span>YouTube</span></a>
-              <a class="shortcut" href="https://www.facebook.com"><span class="bubble blue">f</span><span>Facebook</span></a>
-              <a class="shortcut" href="https://www.tiktok.com"><span class="bubble dark">♪</span><span>TikTok</span></a>
-              <a class="shortcut" href="https://mail.google.com"><span class="bubble red">✉</span><span>Gmail</span></a>
-              <a class="shortcut" href="https://www.wikipedia.org"><span class="bubble dark">W</span><span>Wikipedia</span></a>
-              <a class="shortcut" href="https://www.bing.com"><span class="bubble green">B</span><span>Bing</span></a>
-              <a class="shortcut" href="https://vnexpress.net"><span class="bubble green">N</span><span>Tin tức</span></a>
-            </nav>
+            <section class="section glass">
+              <div class="section-head">
+                <strong>YÊU THÍCH</strong>
+                <button class="edit" id="edit-favorites" type="button">Sửa</button>
+              </div>
+              <nav class="shortcuts">
+                <a class="shortcut" data-favorite-index="0" href="https://www.google.com"><span class="bubble blue">G</span><span>Google</span></a>
+                <a class="shortcut" data-favorite-index="1" href="https://www.youtube.com"><span class="bubble red">▶</span><span>YouTube</span></a>
+                <a class="shortcut" data-favorite-index="2" href="https://www.wikipedia.org"><span class="bubble purple">W</span><span>Wikipedia</span></a>
+                <a class="shortcut" data-favorite-index="3" href="https://vnexpress.net"><span class="bubble green">N</span><span>Tin tức</span></a>
+              </nav>
+            </section>
 
-            <section class="continue" id="continue-card">
-              <div class="section-head" style="margin:0 2px 12px">
+            <section class="privacy glass" id="privacy-report">
+              <div class="section-head">
+                <strong>BÁO CÁO QUYỀN RIÊNG TƯ</strong>
+                <span class="shield-state" id="privacy-status">__ADBLOCK_ACTIVE__</span>
+              </div>
+              <div class="privacy-stats">
+                <div class="privacy-stat">
+                  <strong id="nqv-ads-blocked">__BLOCKED_COUNT__</strong>
+                  <span>Yêu cầu bị chặn trên trang</span>
+                </div>
+                <div class="privacy-stat">
+                  <strong id="nqv-trackers-blocked">__TRACKER_COUNT__</strong>
+                  <span>Tracker nhận diện trong nhật ký</span>
+                </div>
+              </div>
+              <div class="privacy-foot">Số liệu cập nhật từ bộ lọc NQV. Dung lượng và tốc độ chỉ hiển thị khi có số đo thực.</div>
+            </section>
+
+            <section class="suggestions glass">
+              <div class="section-head">
+                <strong>ĐỀ XUẤT HÔM NAY</strong>
+                <span>Khám phá điều mới</span>
+              </div>
+              <div class="news-list">
+                <a class="news-item" href="https://vnexpress.net">
+                  <span class="news-icon">✦</span><b>Tin tức Việt Nam</b><span>Thời sự · Công nghệ · Đời sống</span>
+                </a>
+                <a class="news-item" href="https://www.wikipedia.org">
+                  <span class="news-icon">⌘</span><b>Tri thức mở</b><span>Khám phá kiến thức và chủ đề mới</span>
+                </a>
+                <a class="news-item" href="https://developer.android.com">
+                  <span class="news-icon">◇</span><b>Thế giới Android</b><span>Ứng dụng · Thiết kế · Phát triển</span>
+                </a>
+              </div>
+            </section>
+
+            <section class="continue glass" id="continue-card">
+              <div class="section-head">
                 <strong>TIẾP TỤC DUYỆT</strong><span>Trang vừa mở</span>
               </div>
               <div class="recent">
@@ -3695,23 +3787,6 @@ open class MainActivity : android.app.Activity() {
                 </div>
               </div>
               <div class="empty-recent" id="empty-recent">Khi tạo tab mới, trang vừa duyệt sẽ xuất hiện ở đây.</div>
-            </section>
-
-            <section class="news">
-              <div class="section-head" style="margin:0 2px 12px">
-                <strong>TIN TỨC</strong><span>Nguồn đọc nhanh</span>
-              </div>
-              <div class="news-list">
-                <a class="news-item" href="https://vnexpress.net">
-                  <b>VnExpress</b><span>Thời sự · Kinh doanh · Đời sống</span>
-                </a>
-                <a class="news-item" href="https://tuoitre.vn">
-                  <b>Tuổi Trẻ</b><span>Tin trong nước · Thế giới</span>
-                </a>
-                <a class="news-item" href="https://vietnamnet.vn">
-                  <b>VietnamNet</b><span>Công nghệ · Kinh tế · Xã hội</span>
-                </a>
-              </div>
             </section>
             <footer class="note">© Nông Quang Vinh · NQV Browser</footer>
             </main>
