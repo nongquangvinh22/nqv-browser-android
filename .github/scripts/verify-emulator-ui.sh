@@ -1894,6 +1894,21 @@ def tap_menu_action(label, attempts=8):
             encoding="utf-8"
         )
         raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
+    if label.casefold() == "cài đặt":
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            root = ui_tree()
+            if destination_is_active(label, root):
+                print("[acceptance][state] Settings dialog confirmed after menu dismissal", flush=True)
+                return
+            time.sleep(0.25)
+        capture("settings-destination-not-ready.png")
+        (out / "settings-destination-not-ready.txt").write_text(
+            "Settings action did not open the expected dialog after menu closure.\\n" +
+            ui_text(root) + "\\n\\n" + ET.tostring(root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError("Cài đặt action closed the menu but the Settings dialog did not become ready.")
     time.sleep(0.5)
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
@@ -3650,14 +3665,31 @@ if "TOUCH_DOWN" not in native_touch_runtime or "TOUCH_RELEASE" not in native_tou
     raise AssertionError("Native toolbar button press was not received by the liquid-glass/spring touch surface: " + native_touch_runtime[-2200:])
 (out / "47-native-toolbar-liquid-touch-events.txt").write_text(native_touch_runtime, encoding="utf-8")
 capture("47-native-toolbar-menu-open.png")
-# Press the actual Settings menu row and preserve a separate screenshot of its
-# high-contrast grouped settings panel after the delayed sheet transition.
+# Preserve the real pressed-state screenshot, then issue a distinct short tap.
+# A 1.4s held pointer is a long-press, not a click; it must never stand in for
+# activating a menu row. tap() verifies the menu closes AND Settings is visible.
 capture_pointer_press("Cài đặt", "48-menu-settings-liquid-touch-pressed.png")
-time.sleep(0.35)
+tap("Cài đặt")
+if not destination_is_active("Cài đặt"):
+    raise AssertionError("Settings dialog was not active after the verified short tap.")
 capture("49-settings-liquid-glass.png")
 (out / "49-settings-liquid-glass-ui.txt").write_text(ui_text(), encoding="utf-8")
 adb("shell", "input", "keyevent", "4")
-time.sleep(0.5)
+home_deadline = time.monotonic() + 15.0
+home_after_settings_root = None
+while time.monotonic() < home_deadline:
+    home_after_settings_root = ui_tree()
+    if start_page_is_active(home_after_settings_root):
+        break
+    time.sleep(0.25)
+if home_after_settings_root is None or not start_page_is_active(home_after_settings_root):
+    capture("49-settings-return-home-failed.png")
+    (out / "49-settings-return-home-failed.txt").write_text(
+        ui_text(home_after_settings_root) + "\\n\\n" +
+        ET.tostring(home_after_settings_root, encoding="unicode"),
+        encoding="utf-8"
+    )
+    raise AssertionError("Back from Settings did not restore the original active home tab.")
 # Return to the original home tab before normal navigation acceptance continues.
 capture("49-settings-dismissed.png")
 # Verify the exact visible search placeholder and accessibility semantics in the
