@@ -4922,32 +4922,35 @@ capture("13-download-manager.png")
 (out / "59-glass-downloads.png").write_bytes((out / "13-download-manager.png").read_bytes())
 dismiss_dialog()
 
-# (9) Compact Chrome-like row: measure the real one-line toolbar and web viewport
-# before and after a downward page scroll. The hidden state must reclaim the
-# reserved top inset, not merely translate the toolbar off-screen.
+# (9) Floating bottom glass dock: measure the one-row dock and WebView viewport
+# before/after a downward page scroll. Hiding the dock must reclaim its bottom
+# inset, not merely translate the dock outside the display.
 enter_url(FIXTURE_URL)
 time.sleep(0.45)
 visible_viewport = request_app_navigation_snapshot(timeout=4.0)
 visible_metrics = {
     key: visible_viewport.get(key) for key in (
         "chromeVisible", "toolbarHeightDp", "webViewportHeightDp",
-        "webViewportTopMarginDp", "appContentHeightDp", "webViewportPercent"
+        "webViewportTopMarginDp", "webViewportBottomMarginDp",
+        "appContentHeightDp", "webViewportPercent"
     )
 }
 required_metric_keys = (
     "toolbarHeightDp", "webViewportHeightDp", "webViewportTopMarginDp",
-    "appContentHeightDp", "webViewportPercent"
+    "webViewportBottomMarginDp", "appContentHeightDp", "webViewportPercent"
 )
 missing_metrics = [key for key in required_metric_keys if not isinstance(visible_metrics.get(key), (int, float))]
 if missing_metrics:
     raise AssertionError("Visible browser viewport snapshot is missing measurements: " + repr(missing_metrics) + "; " + repr(visible_metrics))
 if visible_viewport.get("chromeVisible") is not True:
     raise AssertionError("Compact toolbar must be visible before the scroll measurement: " + repr(visible_metrics))
-if not 45 <= int(visible_metrics["toolbarHeightDp"]) <= 50:
-    raise AssertionError("Top toolbar is not a compact single row (expected about 48dp): " + repr(visible_metrics))
-if not 48 <= int(visible_metrics["webViewportTopMarginDp"]) <= 56:
-    raise AssertionError("Visible WebView must begin directly below the 48dp toolbar and small gap: " + repr(visible_metrics))
-capture("14-compact-toolbar-visible-before-scroll.png")
+if not 54 <= int(visible_metrics["toolbarHeightDp"]) <= 58:
+    raise AssertionError("Bottom glass dock is not a compact one-row control surface (expected 56dp): " + repr(visible_metrics))
+if not 34 <= int(visible_metrics["webViewportTopMarginDp"]) <= 42:
+    raise AssertionError("WebView must remain below the small top protection island: " + repr(visible_metrics))
+if not 60 <= int(visible_metrics["webViewportBottomMarginDp"]) <= 68:
+    raise AssertionError("Visible WebView must reserve the 64dp bottom glass dock: " + repr(visible_metrics))
+capture("14-bottom-glass-dock-visible-before-scroll.png")
 adb("logcat", "-c")
 # Use a slow deliberate gesture over the actual web page, not the system navigation bar.
 adb("shell", "input", "swipe", "540", "1450", "540", "700", "1100")
@@ -4963,37 +4966,38 @@ hidden_viewport = request_app_navigation_snapshot(timeout=4.0)
 hidden_metrics = {
     key: hidden_viewport.get(key) for key in (
         "chromeVisible", "toolbarHeightDp", "webViewportHeightDp",
-        "webViewportTopMarginDp", "appContentHeightDp", "webViewportPercent"
+        "webViewportTopMarginDp", "webViewportBottomMarginDp",
+        "appContentHeightDp", "webViewportPercent"
     )
 }
 if hidden_viewport.get("chromeVisible") is not False:
     raise AssertionError("Toolbar state did not become hidden in the live Activity snapshot: " + repr(hidden_metrics))
-if int(hidden_metrics.get("webViewportTopMarginDp", -1)) != 0:
-    raise AssertionError("Hidden toolbar left a blank reservation above the webpage: " + repr(hidden_metrics))
+if int(hidden_metrics.get("webViewportBottomMarginDp", -1)) != 0:
+    raise AssertionError("Hidden bottom dock left a blank reservation below the webpage: " + repr(hidden_metrics))
 visible_height = int(visible_metrics["webViewportHeightDp"])
 hidden_height = int(hidden_metrics["webViewportHeightDp"])
-if hidden_height < visible_height + 40:
+if hidden_height < visible_height + 60:
     raise AssertionError(
-        "Hiding the toolbar did not reclaim its vertical space: before=" +
+        "Hiding the bottom dock did not reclaim its vertical space: before=" +
         repr(visible_metrics) + " after=" + repr(hidden_metrics)
     )
-if int(hidden_metrics["toolbarHeightDp"]) > 50:
-    raise AssertionError("Toolbar exceeded the compact one-row height: " + repr(hidden_metrics))
+if not 54 <= int(hidden_metrics["toolbarHeightDp"]) <= 58:
+    raise AssertionError("Bottom dock exceeded the compact one-row height: " + repr(hidden_metrics))
 viewport_report = (
-    "NQV Browser compact toolbar / full-page viewport acceptance\n"
+    "NQV Browser floating bottom dock / full-page viewport acceptance\n"
     "VISIBLE before scroll: " + json.dumps(visible_metrics, ensure_ascii=False, sort_keys=True) + "\n"
     "HIDDEN after scroll: " + json.dumps(hidden_metrics, ensure_ascii=False, sort_keys=True) + "\n"
-    f"PASS: toolbar={visible_metrics['toolbarHeightDp']}dp; " +
+    f"PASS: bottom dock={visible_metrics['toolbarHeightDp']}dp; " +
     f"web viewport grew {hidden_height - visible_height}dp; " +
     f"web viewport share {visible_metrics['webViewportPercent']:.1f}% -> " +
-    f"{hidden_metrics['webViewportPercent']:.1f}%; top reservation 0dp while hidden.\n"
+    f"{hidden_metrics['webViewportPercent']:.1f}%; bottom dock reservation 0dp while hidden.\n"
 )
-(out / "14-compact-toolbar-viewport-measurements.txt").write_text(viewport_report, encoding="utf-8")
-(out / "14-compact-toolbar-viewport-measurements.json").write_text(
+(out / "14-bottom-dock-viewport-measurements.txt").write_text(viewport_report, encoding="utf-8")
+(out / "14-bottom-dock-viewport-measurements.json").write_text(
     json.dumps({"visible": visible_metrics, "hidden": hidden_metrics}, ensure_ascii=False, indent=2) + "\n",
     encoding="utf-8"
 )
-capture("14-compact-toolbar-fullscreen-after-scroll.png")
+capture("14-bottom-glass-dock-hidden-after-scroll.png")
 fullscreen_text = ui_text()
 (out / "14-fullscreen-hidden-ui.txt").write_text(fullscreen_text, encoding="utf-8")
 capture("14-fullscreen-hidden.png")
