@@ -3501,7 +3501,7 @@ open class MainActivity : android.app.Activity() {
                 <span class="search-icon" aria-hidden="true">⌕</span>
                 <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               </label>
-              <button type="submit">Tìm</button>
+              <button type="submit" aria-label="NQV Browser home search submit">Tìm</button>
               <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:#fff;border:1px solid #dce5df;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
             </form>
 
