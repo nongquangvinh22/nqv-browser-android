@@ -4902,14 +4902,24 @@ open class MainActivity : android.app.Activity() {
         val quick = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(7))
         }
-        // Dismiss the sheet before presenting another dialog or navigating. Opening
-        // Settings synchronously from the same click could race WindowManager's
-        // removal of the menu window on slower Android/OriginOS builds.
+        // Run the selected action only after Android confirms the menu window has
+        // actually been dismissed. A fixed 180ms delay can race WindowManager on
+        // slower devices: Settings then appears over the still-visible translucent
+        // menu, causing text bleed and occasionally a null UiAutomation root.
+        var actionAfterMenuDismiss: (() -> Unit)? = null
+        dialog.setOnDismissListener {
+            val pending = actionAfterMenuDismiss
+            actionAfterMenuDismiss = null
+            if (pending != null) {
+                android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
+                uiHandler.post {
+                    if (!isFinishing && !isDestroyed) pending()
+                }
+            }
+        }
         fun dismissThenRun(action: () -> Unit) {
+            actionAfterMenuDismiss = action
             dialog.dismiss()
-            uiHandler.postDelayed({
-                if (!isFinishing && !isDestroyed) action()
-            }, 180L)
         }
         fun quickAction(icon: Int, label: String, action: () -> Unit) {
             val cell = LinearLayout(this).apply {
