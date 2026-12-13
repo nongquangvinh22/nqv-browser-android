@@ -606,9 +606,17 @@ def parse_media_recovery_evidence(log_text):
         destroyed_index + 1,
         lambda line: "probe tabUrl=" in line and "jsResult=true" in line
     ) if destroyed_index >= 0 else -1
+    # The current Activity monitor reports the recovery decision as
+    # RECOVERY_ATTEMPT (not the obsolete FGS_RECOVERY_REQUIRED token used by
+    # an earlier harness revision). Require the actual playing-media /
+    # non-foreground reason and a live local tab before accepting the event.
     monitor_index = find_after(
         probe_index + 1,
-        lambda line: "FGS_RECOVERY_REQUIRED" in line
+        lambda line: (
+            "RECOVERY_ATTEMPT|" in line
+            and "reason=monitor-found-playing-media-but-service-not-foreground" in line
+            and "localActive=true" in line
+        )
     ) if probe_index >= 0 else -1
     service_created_index = find_after(
         monitor_index + 1,
@@ -642,7 +650,7 @@ def parse_media_recovery_evidence(log_text):
 _media_recovery_fixture = "\n".join([
     "SERVICE_DESTROYED foregroundActiveBeforeReset=true foregroundReset=true retainedCleared=true",
     "probe tabUrl=https://fixture.test title=fixture jsResult=true enabled=true",
-    "FGS_RECOVERY_REQUIRED ownerChanged=false localActive=true",
+    "RECOVERY_ATTEMPT|owner=fixture|attempt=1/2|reason=monitor-found-playing-media-but-service-not-foreground|foregroundBefore=false|localActive=true|activityInBackground=false",
     "MediaPlaybackService onCreate",
     "FOREGROUND_ACTIVE type=mediaPlayback notification=4107",
     "MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true",
@@ -4478,7 +4486,7 @@ if not recovered:
     )
     raise AssertionError(
         "The Activity media monitor recovery chain was incomplete after real Service onDestroy. "
-        "Required in order: WebView probe jsResult=true, FGS_RECOVERY_REQUIRED, new MediaPlaybackService "
+        "Required in order: WebView probe jsResult=true, Activity RECOVERY_ATTEMPT for a playing local tab, new MediaPlaybackService "
         "onCreate, FOREGROUND_ACTIVE, MediaSession STATE_PLAYING, foreground owner verification, and "
         "dumpsys isForeground=true. "
         "Broadcast output=" + service_stop_request[-1600:] +
