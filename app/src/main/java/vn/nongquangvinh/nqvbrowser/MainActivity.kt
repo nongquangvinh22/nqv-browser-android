@@ -4798,32 +4798,51 @@ open class MainActivity : android.app.Activity() {
 
     private fun showThirdPartyLicenses() {
         val message = """
-            THƯ VIỆN / TÀI NGUYÊN ĐANG DÙNG
+            THƯ VIỆN / PHỤ THUỘC ĐANG DÙNG
+
+            QWEA0 Liquid-Glass-Android v2.0.11
+            MIT · View-native AGSL lens trên Android 13+; phản ứng điểm chạm và highlight theo cảm biến.
+            https://github.com/QWEA0/Liquid-Glass-Android
+            LICENSES/QWEA0-Liquid-Glass-Android-MIT.txt
+
+            AndroidX DynamicAnimation 1.0.0
+            Apache-2.0 · SpringAnimation cho fallback Android 10–12 và các nút không cần GPU lens.
+            https://developer.android.com/jetpack/androidx/releases/dynamicanimation
+            LICENSES/Apache-2.0.txt
 
             Brave adblock-rust Kotlin/JNI wrapper
-            MPL-2.0
-            https://github.com/mlm-games/adblock-rs-kt-wrapper
+            MPL-2.0 · https://github.com/mlm-games/adblock-rs-kt-wrapper
 
             Resource catalog adblock/resources.json
             Dữ liệu [] do NQV tự tạo; thay thế resource asset của AAR và được CI kiểm tra trong APK.
-            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / các quy tắc redirect cần tài nguyên không được đóng gói.
+            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / redirect cần tài nguyên không được đóng gói.
 
-            NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
+            NGUỒN THAM KHẢO ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
 
-            AndroidX Media3 · Apache-2.0
-            https://github.com/androidx/media
+            Prismal · MIT · tham khảo spring physics / radial glow, không đóng gói.
+            https://github.com/styropyr0/Prismal
 
-            SiLu Browser · Apache-2.0
-            https://github.com/siluyla/silu.browser
+            BlurView của Dimezis · Apache-2.0 · đánh giá, không đóng gói.
+            https://github.com/Dimezis/BlurView
 
-            SimpleMediaPlayer · Apache-2.0
-            https://github.com/RcuDev/SimpleMediaPlayer
+            Material Components for Android · Apache-2.0 · tham khảo View component, không đóng gói.
+            https://github.com/material-components/material-components-android
 
-            Solipsism Browser · MPL-2.0
-            https://github.com/Kenneth-Cho-InfoSec/Solipsism
+            Material Symbols · Apache-2.0 · tham khảo biểu tượng, không đóng gói.
+            https://github.com/google/material-design-icons
+
+            Lucide · ISC · tham khảo bộ biểu tượng, không đóng gói.
+            https://github.com/lucide-icons/lucide
+
+            Phosphor · MIT · tham khảo bộ biểu tượng, không đóng gói.
+            https://github.com/phosphor-icons/core
+
+            CSS Liquid Glass reference · MIT · chỉ tham khảo kỹ thuật; CSS trang chủ do NQV tự viết.
+            https://github.com/nikdelvin/liquid-glass
 
             Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
-            Các bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
+            Bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
+            Không đóng gói mã nguồn GPL; không đưa tài nguyên GPL scriptlet/redirect vào APK.
 
             © Nông Quang Vinh
         """.trimIndent()
