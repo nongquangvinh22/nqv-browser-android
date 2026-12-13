@@ -3064,6 +3064,17 @@ open class MainActivity : android.app.Activity() {
                 var acceptanceNonce='${videoToolsAcceptanceNonce}';
                 var deferInitialAutoHide=${videoToolsAutoHideTestMode};
                 var videoToolsAutoHideDelayMs=${videoToolsAutoHideDelayMs};
+                // Acceptance reset is one-shot per probe nonce for this WebView session.
+                // The URL survives reloads, so checking the query parameter alone would
+                // erase a just-saved hidden preference on every subsequent load.
+                var freshVideoToolsTest=${freshVideoToolsAcceptanceReset} && (function(){
+                  try{
+                    var resetKey='__nqv_video_tools_fresh_reset_${videoToolsAcceptanceNonce}';
+                    if(sessionStorage.getItem(resetKey)==='1')return false;
+                    sessionStorage.setItem(resetKey,'1');
+                    return true;
+                  }catch(e){return false;}
+                })();
                 var positionRunning=false;
                 var nativeBoundsKey='';
                 var nativeToolbarBoundsKey='';
@@ -3134,7 +3145,6 @@ open class MainActivity : android.app.Activity() {
                     '|localStorage='+localOk+'|cookie='+cookieOk);
                   return localOk||cookieOk;
                 }
-                var freshVideoToolsTest=${freshVideoToolsAcceptanceReset};
                 if(freshVideoToolsTest){
                   persistVideoToolsHiddenPreference(false);
                   console.log('NQV_VIDEO_TOOLS_FRESH_STATE');
