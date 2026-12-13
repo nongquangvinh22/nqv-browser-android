@@ -2657,18 +2657,16 @@ def safe_page_tap_point(root):
         raise RuntimeError("Cannot determine effective display size for WebView tap: " + wm_output)
     screen_width, screen_height = screen_size
 
-    toolbar_bottom = 0
-    for node in root.iter("node"):
-        label = (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-        if any(token in label for token in (
-            "logo nqv browser", "menu nqv browser", "mở trình quản lý tab"
-        )):
-            bounds = [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
-            if len(bounds) == 4:
-                toolbar_bottom = max(toolbar_bottom, bounds[3])
-
-    safe_top = max(top + 72, toolbar_bottom + 36, int(screen_height * 0.16))
-    safe_bottom = min(bottom - 36, int(screen_height * 0.94))
+    density_text = adb("shell", "wm", "density")
+    density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
+    if not density_match:
+        raise RuntimeError("Cannot determine display density for top-edge reveal: " + density_text)
+    density = float(density_match.group(1))
+    # The floating dock is at the bottom; the reveal gesture must intentionally
+    # touch the narrow top edge of the visible WebView under the protection island.
+    top_edge_bottom = min(bottom - 16, top + int(64.0 * density / 160.0))
+    safe_top = top + max(8, int(8.0 * density / 160.0))
+    safe_bottom = top_edge_bottom - max(4, int(4.0 * density / 160.0))
     clickables = []
     for node in root.iter("node"):
         if node.attrib.get("clickable", "").lower() != "true":
@@ -2680,7 +2678,7 @@ def safe_page_tap_point(root):
     # A tap on a random edge can fall outside the rounded WebView. Select from
     # actual WebView bounds and avoid every accessibility node marked clickable.
     x_fractions = (0.94, 0.06, 0.50, 0.86, 0.14)
-    y_fractions = (0.34, 0.50, 0.66, 0.80, 0.24)
+    y_fractions = (0.22, 0.50, 0.78)
     for y_fraction in y_fractions:
         y = int(safe_top + (safe_bottom - safe_top) * y_fraction)
         for x_fraction in x_fractions:
@@ -2695,7 +2693,7 @@ def safe_page_tap_point(root):
                 return x, y, (left, top, right, bottom), wm_output
     raise RuntimeError(
         "No safe non-clickable point found inside WebView; " +
-        f"webview={(left,top,right,bottom)} toolbarBottom={toolbar_bottom} " +
+        f"webview={(left,top,right,bottom)} topEdgeBottom={top_edge_bottom} " +
         f"safeY={(safe_top,safe_bottom)} clickables={clickables}; UI=" + ui_text(root)[-1800:]
     )
 
@@ -2706,7 +2704,7 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
     x, y, bounds, wm_output = safe_page_tap_point(root_before)
     log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
     observed_before = log_before.count("TOUCH_UP_OBSERVED source=activity-window")
-    reveal_before = log_before.count("TOUCH_REVEAL source=activity-window")
+    reveal_before = log_before.count("TOUCH_REVEAL source=top-edge")
     shown_before = log_before.count("CHROME_SHOWN")
     (out / (evidence_prefix + "-attempt.txt")).write_text(
         f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; wm={wm_output!r}\n",
@@ -2720,7 +2718,7 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
         final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
         if (
             final_log.count("TOUCH_UP_OBSERVED source=activity-window") > observed_before and
-            final_log.count("TOUCH_REVEAL source=activity-window") > reveal_before and
+            final_log.count("TOUCH_REVEAL source=top-edge") > reveal_before and
             final_log.count("CHROME_SHOWN") > shown_before
         ):
             break
@@ -3508,41 +3506,61 @@ if "Logo NQV Browser trang chủ" not in start_page_text:
     raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
-# New-tab search owns the single search box. Native chrome is one row:
-# logo + tab counter + menu. The omnibox/shield appears only on web pages.
+# The sample keeps a small protection island at the top and puts every browser
+# navigation control in one floating glass row at the bottom. The address pill
+# stays available on the home page and on websites.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in tree.iter("node")
 )
-# The Android WebView accessibility snapshot exposes the submit control,
-# while the input's placeholder/aria-label remains visible in the captured page image.
-# Keep the accessible aria-label in app HTML and validate the visible search action here.
+# The tiny NQV logo is part of the top protection island; the navigation
+# controls themselves must form one compact floating row near the bottom edge.
 for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
-              "Mở trình quản lý tab", "Menu NQV Browser", "Tìm"):
+              "Mở trình quản lý tab", "Menu NQV Browser", "Thanh địa chỉ và tìm kiếm",
+              "Khiên NQV"):
     if label.casefold() not in visible.casefold():
-        raise AssertionError("Missing compact new-tab element: " + label)
+        raise AssertionError("Missing Liquid Glass browser element: " + label)
 size_text = adb("shell", "wm", "size")
 screen_size = parse_wm_size(size_text)
 if screen_size is None:
-    raise AssertionError("Could not read emulator dimensions for compact-toolbar layout check: " + size_text)
+    raise AssertionError("Could not read emulator dimensions for bottom dock layout check: " + size_text)
 screen_height = screen_size[1]
-toolbar_nodes = [
+dock_labels = (
+    "Quay lại", "Tiến tới", "Thanh địa chỉ và tìm kiếm",
+    "Tải lại trang", "Mở trình quản lý tab", "Menu NQV Browser"
+)
+dock_nodes = [
     node for node in tree.iter("node")
     if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-           for label in ("Logo NQV Browser", "Mở trình quản lý tab", "Menu NQV Browser"))
+           for label in dock_labels)
 ]
-if len(toolbar_nodes) < 3:
-    raise AssertionError("Compact top toolbar must expose logo, tab counter and menu")
-toolbar_centers = []
-for node in toolbar_nodes:
+matched_dock_labels = [
+    label for label in dock_labels
+    if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
+           for node in dock_nodes)
+]
+if len(matched_dock_labels) < 5:
+    raise AssertionError("Bottom glass dock is missing controls: " + repr(matched_dock_labels) + "; UI=" + visible[-1800:])
+dock_centers = []
+for node in dock_nodes:
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
     if len(bounds) == 4:
-        toolbar_centers.append((bounds[1] + bounds[3]) / 2)
-if not toolbar_centers or max(toolbar_centers) > screen_height * 0.18:
-    raise AssertionError("Compact toolbar controls are not confined to one top row: " + repr(toolbar_centers))
-capture("45-top-toolbar.png")
-(out / "45-top-toolbar-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
+        dock_centers.append((bounds[1] + bounds[3]) / 2)
+if not dock_centers or min(dock_centers) < screen_height * 0.80:
+    raise AssertionError("Browser controls are not confined to the bottom dock row: " + repr(dock_centers))
+if max(dock_centers) - min(dock_centers) > screen_height * 0.035:
+    raise AssertionError("Bottom dock controls do not share one horizontal row: " + repr(dock_centers))
+island_node = next((node for node in tree.iter("node")
+    if "Khiên NQV" in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", ""))), None)
+if island_node is None:
+    raise AssertionError("Top NQV protection island is missing from the accessibility tree")
+island_bounds = [int(v) for v in re.findall(r"-?\d+", island_node.attrib.get("bounds", ""))]
+if len(island_bounds) != 4 or (island_bounds[1] + island_bounds[3]) / 2 > screen_height * 0.15:
+    raise AssertionError("NQV protection island is not positioned at the top: " + repr(island_bounds))
+capture("45-bottom-glass-dock.png")
+capture("45-top-protection-island.png")
+(out / "45-bottom-dock-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
 density_text = adb("shell", "wm", "density")
 density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
@@ -3550,7 +3568,7 @@ if not density_match:
     raise AssertionError("Could not read display density: " + density_text)
 density = float(density_match.group(1))
 touch_rows = ["control\twidth_dp\theight_dp"]
-for label in ("Mở trình quản lý tab", "Menu NQV Browser"):
+for label in ("Quay lại", "Tiến tới", "Mở trình quản lý tab", "Menu NQV Browser"):
     node = None
     for item in tree.iter("node"):
         value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
@@ -6943,8 +6961,7 @@ hidden_chrome_text = ui_text()
 required_hidden_labels = (
     "Thanh địa chỉ và tìm kiếm",
     "Mở trình quản lý tab",
-    "Menu",
-    "Logo NQV Browser",
+    "Menu NQV Browser",
 )
 still_visible = [label for label in required_hidden_labels if label.casefold() in hidden_chrome_text.casefold()]
 if still_visible:
@@ -7152,7 +7169,7 @@ checkpoint("translation-and-restore-passed")
 section_done("translation-and-restore")
 section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeout=360.0)
 
-# 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
+# 2.0.3: test Google Suggest from both the home-page search field and bottom-dock omnibox.
 tap("Logo NQV Browser")
 time.sleep(1.5)
 # Match the stable semantic label exposed by the actual home-page input.
