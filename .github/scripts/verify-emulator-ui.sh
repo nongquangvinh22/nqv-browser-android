@@ -2840,7 +2840,13 @@ def safe_page_tap_point(root):
     # A tap on a random edge can fall outside the rounded WebView. Select from
     # actual WebView bounds and avoid every accessibility node marked clickable.
     x_fractions = (0.94, 0.06, 0.50, 0.86, 0.14)
-    y_fractions = (0.22, 0.50, 0.78)
+    # Dense fixture pages can place a full row of clickable cards immediately
+    # below the native top chrome. Sampling only 22%/50%/78% of this narrow
+    # 64dp strip lands inside that row on every x candidate, even though a
+    # genuine non-clickable strip still exists between the native chrome and
+    # the first page row. Probe from the WebView's top inset outward first;
+    # retain lower samples as fallbacks for pages with top-edge controls.
+    y_fractions = (0.02, 0.06, 0.12, 0.22, 0.50, 0.78)
     for y_fraction in y_fractions:
         y = int(safe_top + (safe_bottom - safe_top) * y_fraction)
         for x_fraction in x_fractions:
