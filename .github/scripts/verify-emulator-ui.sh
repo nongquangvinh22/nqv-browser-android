@@ -3424,11 +3424,30 @@ def enter_url(url):
 # A cold API 35 Pixel Launcher can briefly show a system ANR modal while the
 # first app launch is finishing. Choose Wait and keep the app foregrounded.
 dismiss_system_anr(max_attempts=8)
-time.sleep(2)
+# Do not mistake a launcher snapshot for a successfully launched browser. Wait
+# for the app-owned logo and the unique labelled search control, then preserve
+# process/window/crash evidence if the Activity leaves the foreground.
+startup_deadline = time.monotonic() + 25.0
+startup_root = ui_tree()
+while not start_page_is_active(startup_root) and time.monotonic() < startup_deadline:
+    time.sleep(0.5)
+    dismiss_system_anr(max_attempts=2)
+    startup_root = ui_tree()
+if not start_page_is_active(startup_root):
+    startup_diagnostics = (
+        "visible_text=" + ui_text(startup_root) + "\\n\\n" +
+        "pidof=" + adb("shell", "pidof", "vn.nongquangvinh.nqvbrowser", check=False) + "\\n\\n" +
+        "activity_dump=" + adb("shell", "dumpsys", "activity", "activities", check=False)[-12000:] + "\\n\\n" +
+        "crash_buffer=" + adb("logcat", "-d", "-b", "crash", check=False)[-12000:] + "\\n\\n" +
+        "runtime_and_browser_logs=" + adb("logcat", "-d", "-s", "AndroidRuntime:E", "NQV-LiquidTouch:I", "NQV-MediaPlayback:I", check=False)[-12000:]
+    )
+    (out / "startup-foreground-diagnostics.txt").write_text(startup_diagnostics, encoding="utf-8")
+    capture("00-startup-foreground-failed.png")
+    raise AssertionError("NQV Browser did not remain on its own start page after cold launch. See startup-foreground-diagnostics.txt")
+time.sleep(0.5)
 capture("01-start-page.png")
-# Capture a genuine pressed state for a WebView-home button. The empty search
-# submit is harmless, and locate() resolves the exact visible accessibility leaf.
-capture_pointer_press("Tìm", "46-home-liquid-touch-pressed.png")
+# Capture a genuine pressed state for the actual labelled home submit button.
+capture_pointer_press("NQV Browser home search submit", "46-home-liquid-touch-pressed.png")
 home_touch_press_log = wait_log("NQV_HOME_LIQUID_TOUCH_DOWN", timeout=6.0)
 home_touch_runtime = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_runtime or "NQV_HOME_LIQUID_TOUCH_DOWN" not in home_touch_runtime:
