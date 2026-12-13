@@ -163,6 +163,9 @@ open class MainActivity : android.app.Activity() {
     private var activeTab: BrowserTab? = null
     private val videoSurfaceBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
     private var videoSurfaceTapDownTab: BrowserTab? = null
+    // Tracks a WebView toolbar-control pointer-down so the native player-surface
+    // fallback cannot reinterpret the same tap as a request to reveal the toolbar.
+    private var videoToolbarTouchDownTab: BrowserTab? = null
     private var videoSurfaceTapDownInside = false
     private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
     private val counterUpdatePending = AtomicBoolean(false)
@@ -266,6 +269,7 @@ open class MainActivity : android.app.Activity() {
         if (::webContainer.isInitialized) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    videoToolbarTouchDownTab = null
                     pageTapDownX = event.rawX
                     pageTapDownY = event.rawY
                     pageTapDownInsideWeb = if (::webContainer.isInitialized) {
@@ -287,7 +291,15 @@ open class MainActivity : android.app.Activity() {
                     val dy = if (pageTapDownY.isNaN()) Float.MAX_VALUE
                         else kotlin.math.abs(event.rawY - pageTapDownY)
                     val candidate = videoSurfaceTapDownTab
-                    if (videoSurfaceTapDownInside && candidate != null &&
+                    val toolbarControlTouch = candidate != null &&
+                        videoToolbarTouchDownTab === candidate
+                    if (toolbarControlTouch) {
+                        android.util.Log.i(
+                            "NQV-WebConsole",
+                            "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-control-touch|tabId=${candidate!!.id.take(8)}"
+                        )
+                    }
+                    if (!toolbarControlTouch && videoSurfaceTapDownInside && candidate != null &&
                         candidate === activeTab && dx <= dp(12) && dy <= dp(12) &&
                         isPointInsideVideoSurface(candidate, event.rawX, event.rawY)
                     ) {
@@ -327,6 +339,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
+                    videoToolbarTouchDownTab = null
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     pageTapDownX = Float.NaN
@@ -334,6 +347,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
+                    videoToolbarTouchDownTab = null
                 }
             }
         }
@@ -2234,6 +2248,7 @@ open class MainActivity : android.app.Activity() {
         when {
             message.startsWith("NQV_HOME_LIQUID_TOUCH_DOWN|") ||
                 message.startsWith("NQV_VIDEO_TOUCH_DOWN|") -> {
+                if (tab === activeTab) videoToolbarTouchDownTab = tab
                 if (::root.isInitialized && root.isAttachedToWindow) {
                     root.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                 }
@@ -2334,6 +2349,7 @@ open class MainActivity : android.app.Activity() {
                         videoSurfaceTapDownTab = null
                         videoSurfaceTapDownInside = false
                     }
+                    if (videoToolbarTouchDownTab === tab) videoToolbarTouchDownTab = null
                 } else if (tab in tabs) {
                     val values = payload.split(',').map { it.trim().toFloatOrNull() }
                     val bounds = values.mapNotNull { it }
