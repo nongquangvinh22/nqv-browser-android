@@ -167,6 +167,12 @@ open class MainActivity : android.app.Activity() {
     private var videoSurfaceTapDownInside = false
     private var videoToolbarTapDownInside = false
     private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
+    private data class DialogAccessibilitySnapshot(
+        val webView: WebView,
+        val previousImportance: Int
+    )
+    private val dialogAccessibilitySnapshots =
+        java.util.WeakHashMap<android.app.Dialog, DialogAccessibilitySnapshot>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val mediaHandler = Handler(Looper.getMainLooper())
@@ -449,6 +455,39 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    /**
+     * A modal dialog owns interaction while it is visible. Keep the covered WebView
+     * out of the active accessibility traversal so UiAutomation does not attempt to
+     * serialize a live, media-heavy page behind the dialog. Restore its exact prior
+     * accessibility mode when the dialog closes.
+     */
+    private fun suspendUnderlyingWebViewAccessibility(dialog: android.app.Dialog) {
+        val web = activeTab?.webView ?: return
+        if (!web.isAttachedToWindow) return
+        val previous = web.importantForAccessibility
+        if (previous == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return
+        dialogAccessibilitySnapshots[dialog] = DialogAccessibilitySnapshot(web, previous)
+        web.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        android.util.Log.i(
+            "NQV-Dialog",
+            "UNDERLYING_WEBVIEW_ACCESSIBILITY_SUSPENDED|kind=${dialog.javaClass.simpleName}|tab=${activeTab?.id?.take(8)}"
+        )
+    }
+
+    private fun restoreUnderlyingWebViewAccessibility(dialog: android.app.Dialog) {
+        val snapshot = dialogAccessibilitySnapshots.remove(dialog) ?: return
+        val web = snapshot.webView
+        if (web.isAttachedToWindow &&
+            web.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        ) {
+            web.importantForAccessibility = snapshot.previousImportance
+            android.util.Log.i(
+                "NQV-Dialog",
+                "UNDERLYING_WEBVIEW_ACCESSIBILITY_RESTORED|tab=${activeTab?.id?.take(8)}"
+            )
+        }
+    }
+
     private fun trackAcceptanceDialog(
         dialog: android.app.Dialog,
         kind: String,
@@ -456,6 +495,7 @@ open class MainActivity : android.app.Activity() {
     ) {
         val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (shouldTrack) acceptanceModalDialogs[dialog] = kind
+        suspendUnderlyingWebViewAccessibility(dialog)
         // Apply the same touch language to dialogs after their native controls exist.
         dialog.window?.decorView?.post {
             dialog.window?.decorView?.let {
@@ -466,13 +506,17 @@ open class MainActivity : android.app.Activity() {
         // the dialog owner's callback. A tracker must never silently replace an
         // app callback supplied by the caller.
         dialog.setOnDismissListener {
+            restoreUnderlyingWebViewAccessibility(dialog)
             if (shouldTrack) acceptanceModalDialogs.remove(dialog)
             runCatching { onDismiss?.invoke() }.onFailure { error ->
                 android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$kind", error)
             }
         }
         if (shouldTrack) {
-            dialog.setOnCancelListener { acceptanceModalDialogs.remove(dialog) }
+            dialog.setOnCancelListener {
+                restoreUnderlyingWebViewAccessibility(dialog)
+                acceptanceModalDialogs.remove(dialog)
+            }
         }
     }
 
