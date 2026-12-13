@@ -2248,7 +2248,9 @@ open class MainActivity : android.app.Activity() {
         when {
             message.startsWith("NQV_HOME_LIQUID_TOUCH_DOWN|") ||
                 message.startsWith("NQV_VIDEO_TOUCH_DOWN|") -> {
-                if (tab === activeTab) videoToolbarTouchDownTab = tab
+                if (message.startsWith("NQV_VIDEO_TOUCH_DOWN|") && tab === activeTab) {
+                    videoToolbarTouchDownTab = tab
+                }
                 if (::root.isInitialized && root.isAttachedToWindow) {
                     root.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
                 }
