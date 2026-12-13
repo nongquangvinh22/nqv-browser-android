@@ -4494,7 +4494,21 @@ open class MainActivity : android.app.Activity() {
             background = glassBackground(28f, true)
             setPadding(dp(14), dp(14), dp(14), dp(12))
         }
+        fun addSection(label: String) {
+            panel.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                letterSpacing = 0.055f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(Color.rgb(73, 93, 79))
+                includeFontPadding = false
+                setPadding(dp(3), dp(10), dp(3), dp(4))
+            }, LinearLayout.LayoutParams(-1, dp(30)).apply { topMargin = dp(5) })
+        }
         fun addSwitchCard(toggle: Switch, height: Int) {
+            toggle.maxLines = 2
+            toggle.includeFontPadding = false
+            toggle.setLineSpacing(dp(1).toFloat(), 1.0f)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
                 background = glassBackground(18f, false)
@@ -4503,6 +4517,7 @@ open class MainActivity : android.app.Activity() {
             }
             panel.addView(card, LinearLayout.LayoutParams(-1, dp(height)).apply { topMargin = dp(7) })
         }
+        addSection("TÌM KIẾM")
         val engineLabel = TextView(this).apply {
             text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
             textSize = 12f
@@ -4520,6 +4535,7 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
         ).apply { topMargin = dp(8); bottomMargin = dp(9) })
 
+        addSection("BẢO VỆ VÀ QUẢN LÝ QUẢNG CÁO")
         val adSwitch = Switch(this).apply {
             text = "Chặn quảng cáo và theo dõi"
             setTextColor(textPrimary)
@@ -4535,8 +4551,9 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(adSwitch, 60)
 
+        addSection("PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN")
         val backgroundSwitch = Switch(this).apply {
-            text = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+            text = "Phát nền khi chuyển ứng dụng hoặc khóa màn hình"
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
@@ -4559,8 +4576,9 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        addSwitchCard(backgroundSwitch, 68)
+        addSwitchCard(backgroundSwitch, 76)
 
+        addSection("TRẢI NGHIỆM TRANG")
         val desktopSwitch = Switch(this).apply {
             text = "Luôn yêu cầu trang web cho máy tính"
             setTextColor(textPrimary)
@@ -4618,6 +4636,7 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(youtubeSkipSwitch, 60)
 
+        addSection("TRẠNG THÁI BỘ LỌC")
         val adblockResourceDisclosure =
             "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
         val filterInfo = TextView(this).apply {
