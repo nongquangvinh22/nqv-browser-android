@@ -204,7 +204,6 @@ open class MainActivity : android.app.Activity() {
     private lateinit var themeToggle: TextView
     private lateinit var backButton: View
     private lateinit var forwardButton: View
-    private lateinit var reloadButton: View
     private lateinit var addressShield: View
 
     private val accent = Color.rgb(8, 135, 81)
@@ -781,7 +780,7 @@ open class MainActivity : android.app.Activity() {
                 Color.argb(215, 255, 255, 255),
                 24
             )
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            setPadding(dp(2), dp(2), dp(2), dp(2))
             minimumHeight = dp(44)
         }
 
@@ -820,10 +819,9 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showProtectionPanel() }
         }
-        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(28), dp(36)))
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(22), dp(30)).apply {
-            marginEnd = dp(3)
-        })
+        // The live blocked count is shown in the top protection island. Keeping
+        // a second counter inside the address capsule needlessly steals input width.
+        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(24), dp(36)))
 
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập"
@@ -838,6 +836,7 @@ open class MainActivity : android.app.Activity() {
             includeFontPadding = false
             setSelectAllOnFocus(true)
             contentDescription = "Thanh địa chỉ và tìm kiếm"
+            minimumWidth = dp(120)
             setOnEditorActionListener { _, actionId, event ->
                 val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -862,21 +861,6 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
 
-        reloadButton = FrameLayout(this).apply {
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Tải lại trang"
-            background = glassBackground(18f, false)
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_menu_refresh)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                imageTintList = android.content.res.ColorStateList.valueOf(
-                    if (darkGlassEnabled) Color.WHITE else Color.rgb(48, 67, 55)
-                )
-            }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-            setOnClickListener { activeTab?.webView?.reload() }
-        }
-        addressCard.addView(reloadButton, LinearLayout.LayoutParams(dp(40), dp(40)))
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
             marginEnd = dp(2)
         })
@@ -920,7 +904,7 @@ open class MainActivity : android.app.Activity() {
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
-            leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(4)
+            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16)
         })
 
         protectionPill = LinearLayout(this).apply {
