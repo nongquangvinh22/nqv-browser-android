@@ -4175,6 +4175,12 @@ open class MainActivity : android.app.Activity() {
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
+        val canBack = activeTab?.webView?.canGoBack() == true
+        val canForward = activeTab?.webView?.canGoForward() == true
+        backButton.isEnabled = canBack
+        backButton.alpha = if (canBack) 1f else 0.38f
+        forwardButton.isEnabled = canForward
+        forwardButton.alpha = if (canForward) 1f else 0.38f
         val trackerCount = trackerBlockedCount(activeTab)
         val enabledText = if (enabled) "Khiên Bật" else "Khiên Tắt"
         protectionText.text = "●  $enabledText"
@@ -4594,7 +4600,7 @@ open class MainActivity : android.app.Activity() {
         }
         quickAction(R.drawable.ic_menu_bookmark, "Dấu trang") { showBookmarks() }
         quickAction(R.drawable.ic_menu_download, "Tải xuống") { showDownloads() }
-        quickAction(R.drawable.ic_menu_refresh, "Làm mới") { activeTab?.webView?.reload() }
+        quickAction(R.drawable.ic_menu_refresh, "Tải lại trang") { activeTab?.webView?.reload() }
         sheet.addView(quick)
 
         val scroll = ScrollView(this).apply {
@@ -4659,8 +4665,11 @@ open class MainActivity : android.app.Activity() {
 
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.nqv_nav_home, "Trang chủ", "Trang chủ") { createTab() }
-        action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
+        action(R.drawable.ic_menu_find, "Chế độ đọc", "Bật hoặc tắt chế độ đọc") { toggleReaderMode() }
+        action(R.drawable.ic_menu_bookmark_add, "Thêm dấu trang", "Thêm hoặc bỏ dấu trang cho trang hiện tại") { toggleBookmark() }
+        action(R.drawable.ic_menu_share, "Chia sẻ liên kết", "Chia sẻ liên kết trang hiện tại") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
+        action(R.drawable.ic_menu_refresh, "Tải lại trang", "Tải lại trang hiện tại") { activeTab?.webView?.reload() }
         val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch trang" else "Dịch trang sang tiếng Việt"
         action(R.drawable.ic_menu_translate, translationLabel, translationLabel) { togglePageTranslation() }
         action(R.drawable.ic_menu_extension, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
@@ -4669,10 +4678,13 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
 
         divider("NQV BROWSER"); section("NQV BROWSER")
-        action(R.drawable.ic_menu_settings, "Cài đặt", "Cài đặt") { showSettings() }
-        action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
-        val adLabel = if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo"
+        val protectionEnabled = prefs.getBoolean("adblock_enabled", true)
+        val adLabel = if (protectionEnabled) "Chặn quảng cáo Đang bật" else "Chặn quảng cáo Đang tắt"
+        val trackerLabel = if (protectionEnabled) "Chặn theo dõi Đang bật" else "Chặn theo dõi Đang tắt"
         action(R.drawable.ic_menu_shield, adLabel, adLabel) { toggleAdBlock() }
+        action(R.drawable.ic_menu_shield, trackerLabel, trackerLabel) { toggleAdBlock() }
+        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt NQV Browser") { showSettings() }
+        action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -4684,7 +4696,10 @@ open class MainActivity : android.app.Activity() {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
             addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            attributes = attributes.apply { dimAmount = 0.28f }
+            attributes = attributes.apply {
+                dimAmount = 0.28f
+                y = dp(66)
+            }
         }
     }
 
