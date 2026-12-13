@@ -1,4 +1,4 @@
-# Third-party notices — NQV Browser 1.3.0
+# Third-party notices — NQV Browser 2.0.3
 
 ## Brave adblock-rust JNI wrapper
 
@@ -14,21 +14,23 @@
 
 MPL-2.0 wrapper source and notices: https://github.com/mlm-games/adblock-rs-kt-wrapper
 
-## Filter subscriptions
+## Configured filter subscription
 
-Filter lists are downloaded from their publishers over HTTPS and cached privately on-device. Their text contents are not copied into the repository or bundled into the APK.
+Only the following subscription is configured in NQV Browser 2.0.3. The app downloads it over HTTPS and caches it privately on the device; its list text is not bundled in the APK.
 
-| Subscription | URL | Publisher/source |
+| Subscription | URL | License / source |
 |---|---|---|
-| EasyList | https://easylist.to/easylist/easylist.txt | https://github.com/easylist/easylist |
-| EasyPrivacy | https://easylist.to/easylist/easyprivacy.txt | https://github.com/easylist/easylist |
-| uBlock Origin filters | https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt | https://github.com/uBlockOrigin/uAssets |
-| uBlock Origin privacy | https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt | https://github.com/uBlockOrigin/uAssets |
-| AdGuard Base | https://filters.adtidy.org/extension/chromium/filters/2.txt | https://github.com/AdguardTeam/AdguardFilters |
-| AdGuard Tracking Protection | https://filters.adtidy.org/extension/chromium/filters/3.txt | https://github.com/AdguardTeam/AdguardFilters |
-| AdGuard Mobile Ads | https://filters.adtidy.org/extension/chromium/filters/11.txt | https://github.com/AdguardTeam/AdguardFilters |
+| 1Hosts Lite | https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/adblock.txt | MPL-2.0 · https://github.com/badmojr/1Hosts |
 
-Each filter list remains subject to its upstream publisher's notices and licensing terms. Consult the linked publisher policies before redistributing filter contents or modified lists.
+At refresh time the app checks the publisher header (`! Title: 1Hosts (Lite)`), requires supported network rules, limits the download to 6 MiB and rejects unexpected content before cache replacement. Legacy EasyList, EasyPrivacy, uBlock Origin and AdGuard cache files are deleted during migration and are not refreshed.
+
+These previously evaluated subscriptions are deliberately **not configured** because their license terms are outside the project's allowed list:
+
+- EasyList / EasyPrivacy — GPL-3.0-or-later OR CC BY-SA-3.0: https://github.com/easylist/easylist
+- uBlock Origin `uAssets` — GPL-3.0: https://github.com/uBlockOrigin/uAssets
+- AdGuard filter lists — GPL-3.0: https://github.com/AdguardTeam/AdguardFilters
+
+The engine's built-in NQV network rules remain available before the first successful 1Hosts refresh. 1Hosts Lite provides host/network blocking; this does not imply support for every advanced scriptlet, redirect or cosmetic rule syntax.
 
 ## Repositories reviewed, not copied
 
