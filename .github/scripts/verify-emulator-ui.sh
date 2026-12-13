@@ -5944,27 +5944,35 @@ def pause_active_media_before_youtube_ui_transition():
     paused_publications_before = tag_log.count(
         "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
     )
+    receiver_action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_PAUSE"
     pause_action = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
-    pause_command_output = adb(
-        "shell", "am", "startservice", "-n",
-        "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService",
-        "-a", pause_action
+    receiver_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver"
+    receiver_output = adb(
+        "shell", "am", "broadcast", "-n", receiver_component, "-a", receiver_action
     )
+    receiver_queued_before = tag_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true")
+    service_pause_before = tag_log.count("onStartCommand action=" + pause_action)
     deadline = time.monotonic() + 12.0
     latest_log = tag_log
-    pause_command_seen = False
+    receiver_action_seen = False
+    service_pause_seen = False
     paused_publication_seen = False
     while time.monotonic() < deadline:
         latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
-        pause_command_seen = pause_command_seen or (
-            "onStartCommand action=" + pause_action in latest_log
+        receiver_action_seen = (
+            latest_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true") >
+            receiver_queued_before
+        )
+        service_pause_seen = (
+            latest_log.count("onStartCommand action=" + pause_action) >
+            service_pause_before
         )
         states = state_pattern.findall(latest_log)
         paused_publications_after = latest_log.count(
             "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
         )
         if (
-            pause_command_seen and states and
+            receiver_action_seen and service_pause_seen and states and
             states[-1] == ("2", "false", "true") and
             paused_publications_after > paused_publications_before
         ):
@@ -5984,15 +5992,15 @@ def pause_active_media_before_youtube_ui_transition():
             break
         time.sleep(0.35)
 
-    if pause_command_seen and paused_publication_seen:
+    if receiver_action_seen and service_pause_seen and paused_publication_seen:
         (out / "23-youtube-preflight-media-quiesce.txt").write_text(
-            "PASS: the exact ACTION_PAUSE intent used by the Android media notification "
-            "was delivered to MediaPlaybackService; a new STATE_PAUSED publication remained "
-            "the final MediaSession state throughout the stability window.\\n" +
-            "Command output=" + pause_command_output + "\\n" +
+            "PASS: the Debug-only receiver dispatched the exact ACTION_PAUSE intent used by " +
+            "the Android media notification; MediaPlaybackService accepted it and a new " +
+            "STATE_PAUSED publication remained final through the stability window.\n" +
+            "Receiver output=" + receiver_output + "\n" +
             "States before=" + repr(observed_states[-3:]) +
-            "\\nStates after=" + repr(state_pattern.findall(latest_log)[-3:]) +
-            "\\n" + latest_log[-5000:],
+            "\nStates after=" + repr(state_pattern.findall(latest_log)[-3:]) +
+            "\n" + latest_log[-5000:],
             encoding="utf-8"
         )
         # Let the WebView compositor settle after the media surface stops.
@@ -6000,13 +6008,24 @@ def pause_active_media_before_youtube_ui_transition():
         return
 
     (out / "23-youtube-preflight-media-quiesce-failed.txt").write_text(
-        "Android KEYCODE_MEDIA_PAUSE did not publish a new STATE_PAUSED state.\\n" +
+        "Notification-equivalent ACTION_PAUSE did not leave a stable STATE_PAUSED state.\n" +
+        "receiver_action_seen=" + str(receiver_action_seen) +
+        " service_pause_seen=" + str(service_pause_seen) +
+        " paused_publication_seen=" + str(paused_publication_seen) + "\n" +
+        "Receiver output:\n" + receiver_output + "\n" +
         "Before states=" + repr(observed_states[-5:]) +
-        "\\nAfter states=" + repr(state_pattern.findall(latest_log)[-8:]) +
-        "\\n" + latest_log[-8000:],
+        "\nAfter states=" + repr(state_pattern.findall(latest_log)[-8:]) +
+        "\n" + latest_log[-8000:],
         encoding="utf-8"
     )
-    capture("23-youtube-preflight-media-quiesce-failed.png")
+    raise AssertionError(
+        "The notification-equivalent ACTION_PAUSE did not produce a stable paused MediaSession. " +
+        "receiver_action_seen=" + str(receiver_action_seen) +
+        " service_pause_seen=" + str(service_pause_seen) +
+        " paused_publication_seen=" + str(paused_publication_seen) +
+        "; log=" + latest_log[-4000:]
+    )
+
     raise AssertionError(
         "The previously accepted fixture MediaSession remained PLAYING after Android MEDIA_PAUSE; "
         "refusing to start the heavy YouTube accessibility phase. " + latest_log[-2500:]

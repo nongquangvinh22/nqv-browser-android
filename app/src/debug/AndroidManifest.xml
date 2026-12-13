@@ -9,6 +9,7 @@
             <intent-filter>
                 <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP" />
                 <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE" />
+                <action android:name="vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_PAUSE" />
             </intent-filter>
         </receiver>
         <receiver
