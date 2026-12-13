@@ -965,6 +965,9 @@ open class MainActivity : android.app.Activity() {
         root.addView(themeToggle, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
             topMargin = 0; marginEnd = dp(10)
         })
+        // Apply the persisted palette before the first menu/sheet is created so
+        // Kính Tối never opens with the stale light-mode text palette.
+        applyNativeGlassTheme()
         // Wait for attachment so isHardwareAccelerated reflects the real window renderer.
         root.post {
             if (!isFinishing && !isDestroyed && root.isAttachedToWindow) {
@@ -4402,7 +4405,7 @@ open class MainActivity : android.app.Activity() {
                 setSingleLine(true)
                 textSize = 13f
                 setText(value)
-                contentDescription = "Địa chỉ yêu thích \${index + 1}"
+                contentDescription = "Địa chỉ yêu thích " + (index + 1)
                 hint = "https://"
                 setPadding(dp(10), 0, dp(10), 0)
                 background = roundedBackground(
@@ -5149,7 +5152,7 @@ open class MainActivity : android.app.Activity() {
                 textSize = 11f
                 letterSpacing = 0.055f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.rgb(73, 93, 79))
+                setTextColor(textSecondary)
                 includeFontPadding = false
                 setPadding(dp(3), dp(10), dp(3), dp(4))
             }, LinearLayout.LayoutParams(-1, dp(30)).apply { topMargin = dp(5) })
@@ -5298,7 +5301,7 @@ open class MainActivity : android.app.Activity() {
                 "Engine: Brave adblock-rust 0.13.x · MPL-2.0\\n" +
                     adblockResourceDisclosure + "\\n" +
                     "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
-                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\\n" +
+                    "Bộ lọc: 1Hosts Lite · MPL-2.0\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
                     "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
@@ -5396,6 +5399,10 @@ open class MainActivity : android.app.Activity() {
             Brave adblock-rust Kotlin/JNI wrapper
             MPL-2.0 · https://github.com/mlm-games/adblock-rs-kt-wrapper
 
+            1Hosts Lite
+            MPL-2.0 · danh sách mạng cân bằng cho ads/tracker, tải từ publisher.
+            https://github.com/badmojr/1Hosts
+
             Resource catalog adblock/resources.json
             Dữ liệu [] do NQV tự tạo; thay thế resource asset của AAR và được CI kiểm tra trong APK.
             Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / redirect cần tài nguyên không được đóng gói.
@@ -5424,8 +5431,8 @@ open class MainActivity : android.app.Activity() {
             https://github.com/nikdelvin/liquid-glass
 
             Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
-            Bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
-            Không đóng gói mã nguồn GPL; không đưa tài nguyên GPL scriptlet/redirect vào APK.
+            1Hosts Lite · MPL-2.0 · https://github.com/badmojr/1Hosts
+            Chỉ dùng subscription có giấy phép phù hợp chính sách dự án. Không đưa mã nguồn hoặc tài nguyên GPL vào APK.
 
             © Nông Quang Vinh
         """.trimIndent()
