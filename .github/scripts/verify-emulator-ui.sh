@@ -7030,16 +7030,46 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     capture("23-youtube-helper-fixture-restored.png")
     mini_digest = hashlib.sha256((out / "23-youtube-helper-fixture-mini.png").read_bytes()).hexdigest()
     restored_digest = hashlib.sha256((out / "23-youtube-helper-fixture-restored.png").read_bytes()).hexdigest()
-    if mini_digest == restored_digest:
+    # A video frame can legitimately be identical in both captures (the fixture
+    # loops a short clip, and Android may composite its Surface independently of
+    # the surrounding window). Do not use frame-pixel inequality as a proxy for
+    # fullscreen restoration. assert_expanded_video_host() above already requires
+    # a completed full-display host layout, full-size accessibility bounds, and
+    # disappearance of the compact mini-player node. Re-assert the measured
+    # transition here and retain both screenshots plus their digests as evidence.
+    mini_bounds_width = mini_root_bounds[2] - mini_root_bounds[0]
+    mini_bounds_height = mini_root_bounds[3] - mini_root_bounds[1]
+    expanded_layout_match = re.search(
+        r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\\d+),(-?\\d+),(-?\\d+),(-?\\d+) " +
+        r"host=(\\d+),(\\d+)",
+        helper_console_log
+    )
+    if not expanded_layout_match:
+        raise AssertionError("Restored fullscreen evidence is missing its native expanded-layout measurement")
+    _, _, _, _, expanded_host_width, expanded_host_height = map(
+        int, expanded_layout_match.groups()
+    )
+    if (
+        mini_bounds_width <= 0 or mini_bounds_height <= 0 or
+        mini_bounds_width > screen_width * 0.35 or
+        expanded_host_width < screen_width * 0.90 or
+        expanded_host_height < screen_height * 0.80
+    ):
         raise AssertionError(
-            "Native mini and restored fullscreen screenshots are pixel-identical after layout completion"
+            "Native mini-to-fullscreen geometry transition failed: " +
+            f"mini={(mini_bounds_width,mini_bounds_height)} " +
+            f"expanded={(expanded_host_width,expanded_host_height)} " +
+            f"display={(screen_width,screen_height)}"
         )
     restore_mode = "native WebChromeClient custom-view surface; trusted-click retry=" + str(retry_button_used)
+    pixel_frames_identical = mini_digest == restored_digest
     (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
-        "YouTube helper native mini-player path: PASS\n" +
-        "Path: " + restore_mode + "\n" +
-        "Native WebChromeClient HTML5 path: separately mandatory in section 22.\n" +
-        f"Mini screenshot SHA-256={mini_digest}\nRestored screenshot SHA-256={restored_digest}\n" +
+        "YouTube helper native mini-player path: PASS\\n" +
+        "Path: " + restore_mode + "\\n" +
+        "Native WebChromeClient HTML5 path: separately mandatory in section 22.\\n" +
+        f"Mini geometry: {mini_bounds_width}x{mini_bounds_height}; expanded host: {expanded_host_width}x{expanded_host_height}.\\n" +
+        f"Mini screenshot SHA-256={mini_digest}\\nRestored screenshot SHA-256={restored_digest}\\n" +
+        f"Pixel frames identical={pixel_frames_identical} (not used as a layout proxy).\\n" +
         helper_console_log, encoding="utf-8"
     )
     (out / "23-youtube-playback-status.txt").write_text(
