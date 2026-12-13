@@ -1625,7 +1625,6 @@ open class MainActivity : android.app.Activity() {
             }
         }
         web.webChromeClient = object : WebChromeClient() {
-        web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
                 val consoleText = message.message()
                 handleWebConsoleMessage(tab, consoleText)
