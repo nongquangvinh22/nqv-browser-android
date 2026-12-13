@@ -2576,11 +2576,20 @@ open class MainActivity : android.app.Activity() {
                     'border:1px solid rgba(255,255,255,.7);box-shadow:0 5px 20px rgba(0,0,0,.3);' +
                     'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
-                    '#__nqv_video_tools button{border:0;border-radius:18px;background:rgba(255,255,255,.13);' +
-                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:36px;min-width:36px;padding:0 7px;' +
-                    'white-space:nowrap;touch-action:manipulation;}' +
-                    '#__nqv_video_tools button:active{background:rgba(30,190,120,.85);}' +
-                    '#__nqv_video_tools .nqv-icon{font-size:13px;margin-right:2px;}';
+                    '#__nqv_video_tools button{position:relative;overflow:hidden;isolation:isolate;' +
+                    'border:1px solid rgba(255,255,255,.10);border-radius:18px;background:rgba(255,255,255,.13);' +
+                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:38px;min-width:38px;padding:0 8px;' +
+                    'white-space:nowrap;touch-action:manipulation;transform:translateZ(0);' +
+                    'transition:transform .28s cubic-bezier(.18,.86,.24,1.18),background .18s ease,box-shadow .22s ease;}' +
+                    '#__nqv_video_tools button:before{content:"";position:absolute;z-index:0;inset:-12%;' +
+                    'pointer-events:none;opacity:0;border-radius:inherit;' +
+                    'background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),' +
+                    'rgba(255,255,255,.64),rgba(166,235,199,.26) 28%,transparent 66%);transition:opacity .16s ease;}' +
+                    '#__nqv_video_tools button.nqv-touching{transform:scale(1.055);background:rgba(255,255,255,.25);' +
+                    'box-shadow:0 4px 12px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.55);}' +
+                    '#__nqv_video_tools button.nqv-touching:before{opacity:1;}' +
+                    '#__nqv_video_tools .nqv-icon{position:relative;z-index:1;font-size:13px;margin-right:2px;}' +
+                    '@media(prefers-reduced-motion:reduce){#__nqv_video_tools button{transition:none;}}';
                   (document.head||document.documentElement).appendChild(style);
                 }
                 var bar=document.getElementById('__nqv_video_tools');
@@ -2738,6 +2747,24 @@ open class MainActivity : android.app.Activity() {
                     b.setAttribute('data-nqv-icon',icon);
                     var mark=document.createElement('span');mark.className='nqv-icon';mark.textContent=icon;
                     b.appendChild(mark);b.appendChild(document.createTextNode(label));
+                    var pressed=false;
+                    function updateTouchPoint(e){
+                      var r=b.getBoundingClientRect();
+                      b.style.setProperty('--nqv-touch-x',(e.clientX-r.left)+'px');
+                      b.style.setProperty('--nqv-touch-y',(e.clientY-r.top)+'px');
+                    }
+                    b.addEventListener('pointerdown',function(e){
+                      pressed=true;updateTouchPoint(e);b.classList.add('nqv-touching');
+                      console.log('NQV_VIDEO_TOUCH_DOWN|'+id);
+                    },{passive:true});
+                    b.addEventListener('pointermove',function(e){if(pressed)updateTouchPoint(e);},{passive:true});
+                    function releaseTouch(){
+                      if(!pressed)return;pressed=false;b.classList.remove('nqv-touching');
+                      console.log('NQV_VIDEO_TOUCH_RELEASE|'+id);
+                    }
+                    b.addEventListener('pointerup',releaseTouch,{passive:true});
+                    b.addEventListener('pointercancel',releaseTouch,{passive:true});
+                    b.addEventListener('lostpointercapture',releaseTouch,{passive:true});
                     b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();handler();},true);
                     bar.appendChild(b);
                   }
@@ -3379,7 +3406,7 @@ open class MainActivity : android.app.Activity() {
             <style>
             *{box-sizing:border-box}
             html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:#202b25}
-            body{background:#eef0f7;padding:22px 14px 30px}
+            body{background:#eef3ef;padding:22px 14px 30px}
             .page{width:min(620px,100%);margin:0 auto}
             .brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin:10px 0 25px}
             .logo{width:86px;height:86px;object-fit:contain;display:block;filter:drop-shadow(0 5px 12px #112b4028)}
@@ -3398,39 +3425,52 @@ open class MainActivity : android.app.Activity() {
               color:#fff;font-size:13px;font-weight:700}
             .quick{display:flex;justify-content:center;gap:10px;margin:15px 0 23px}
             .quick button{border:0;border-radius:28px;min-height:44px;padding:0 18px;
-              background:#dfe3f0;color:#303b50;font-size:13px;font-weight:650}
+              background:#e6eee8;color:#31453a;font-size:13px;font-weight:650}
             .section-head{display:flex;justify-content:space-between;align-items:center;margin:24px 3px 12px}
             .section-head strong{font-size:12px;letter-spacing:.55px;color:#5c695f}
             .section-head span{font-size:11px;color:#8a948e}
             .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px 8px;
-              background:#fafaff;border:1px solid #fff;border-radius:26px;padding:18px 10px}
+              background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:18px 10px}
             .shortcut{display:flex;flex-direction:column;align-items:center;gap:7px;color:#454f59;
               text-decoration:none;font-size:11.5px;font-weight:550;min-width:0}
-            .bubble{width:54px;height:54px;border-radius:50%;background:#edf0f8;border:1px solid #e7eaf2;
+            .bubble{width:54px;height:54px;border-radius:50%;background:#edf3ee;border:1px solid #e0e9e2;
               display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:800;
               box-shadow:0 3px 10px #29334b12}
-            .bubble.blue{background:#e5efff;color:#2670db}
+            .bubble.blue{background:#e6f0e9;color:#26704a}
             .bubble.red{background:#ffeded;color:#db3b3b}
             .bubble.green{background:#e5f5eb;color:#11804c}
-            .bubble.dark{background:#e9ebef;color:#334052}
+            .bubble.dark{background:#e8eeea;color:#34483b}
             .shortcut span:last-child{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-            .continue{margin-top:23px;background:#fbfaff;border:1px solid #fff;border-radius:26px;padding:16px}
-            .recent{display:flex;gap:14px;align-items:center;border-radius:18px;background:#f0f1f9;
+            .continue{margin-top:23px;background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:16px}
+            .recent{display:flex;gap:14px;align-items:center;border-radius:18px;background:#eff4f0;
               padding:10px;min-height:112px}
             .recent img{width:112px;height:82px;border-radius:13px;object-fit:cover;background:#dfe5e3;flex:0 0 auto}
             .recent .details{display:flex;flex-direction:column;min-width:0;gap:7px;flex:1}
             .recent .title{font-size:15px;font-weight:700;color:#2e3b34;line-height:1.3;
               display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
             .recent .url{font-size:11px;color:#7d8982;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-            .recent button{align-self:flex-start;border:0;border-radius:18px;background:#dce3fa;
+            .recent button{align-self:flex-start;border:0;border-radius:18px;background:#e2eee5;
               color:#40558d;font-size:12px;font-weight:700;padding:9px 14px}
             .empty-recent{display:none;color:#7e8b83;font-size:12px;padding:13px 7px}
-            .news{margin-top:22px;background:#fbfaff;border:1px solid #fff;border-radius:26px;padding:16px}
+            .news{margin-top:22px;background:#fbfdfb;border:1px solid #fff;border-radius:26px;padding:16px}
             .news-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
             .news-item{display:flex;flex-direction:column;gap:7px;min-height:88px;text-decoration:none;
-              border:1px solid #e8eaf1;border-radius:16px;background:#f2f3f9;padding:12px;color:#38463d}
+              border:1px solid #e2e9e3;border-radius:16px;background:#f1f5f1;padding:12px;color:#38463d}
             .news-item b{font-size:12px}
             .news-item span{font-size:10.5px;color:#77837c;line-height:1.35}
+            .nqv-touchable{position:relative;isolation:isolate;overflow:hidden;touch-action:manipulation;
+              transform:translateZ(0);transition:transform .30s cubic-bezier(.18,.86,.24,1.18),
+              box-shadow .24s ease,border-color .20s ease;will-change:transform}
+            .nqv-touchable:before{content:"";position:absolute;z-index:0;inset:-14%;
+              pointer-events:none;opacity:0;border-radius:inherit;
+              background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),
+              rgba(255,255,255,.72) 0,rgba(205,239,218,.34) 22%,rgba(255,255,255,0) 62%);
+              transition:opacity .18s ease}
+            .nqv-touchable.nqv-touching{transform:scale(1.035);border-color:rgba(255,255,255,.95);
+              box-shadow:0 8px 22px rgba(31,72,49,.15),inset 0 1px 0 rgba(255,255,255,.8)}
+            .nqv-touchable.nqv-touching:before{opacity:1}
+            .nqv-touchable>*{position:relative;z-index:1}
+            @media(prefers-reduced-motion:reduce){.nqv-touchable{transition:none}}
             .note{text-align:center;color:#89948d;font-size:10.5px;margin:26px 0 4px}
             @media(max-width:380px){
               body{padding:16px 10px 25px}.logo{width:78px;height:78px}
@@ -3599,6 +3639,32 @@ open class MainActivity : android.app.Activity() {
               }
               document.getElementById('incognito').addEventListener('click',function(){console.log('NQV_HOME_INCOGNITO');});
               document.getElementById('bookmarks').addEventListener('click',function(){console.log('NQV_HOME_BOOKMARKS');});
+              // Delegate pointer optics to the home document. The glow follows the
+              // actual finger position; no frame loop, layout reads or WebView capture.
+              var touchSelector='.search button,.quick button,.shortcut,.recent button,.news-item';
+              var activeTouch=null;
+              function moveLiquidTouch(event,target){
+                var rect=target.getBoundingClientRect();
+                target.style.setProperty('--nqv-touch-x',(event.clientX-rect.left)+'px');
+                target.style.setProperty('--nqv-touch-y',(event.clientY-rect.top)+'px');
+              }
+              document.addEventListener('pointerdown',function(event){
+                var target=event.target&&event.target.closest?event.target.closest(touchSelector):null;
+                if(!target)return;
+                activeTouch=target;moveLiquidTouch(event,target);target.classList.add('nqv-touchable','nqv-touching');
+              },{passive:true});
+              document.addEventListener('pointermove',function(event){
+                if(activeTouch)moveLiquidTouch(event,activeTouch);
+              },{passive:true});
+              function releaseHomeTouch(){
+                if(activeTouch)activeTouch.classList.remove('nqv-touching');
+                activeTouch=null;
+              }
+              document.addEventListener('pointerup',releaseHomeTouch,{passive:true});
+              document.addEventListener('pointercancel',releaseHomeTouch,{passive:true});
+              document.addEventListener('lostpointercapture',releaseHomeTouch,{passive:true});
+              document.querySelectorAll(touchSelector).forEach(function(el){el.classList.add('nqv-touchable');});
+              console.log('NQV_HOME_LIQUID_TOUCH_READY');
             })();
             </script></body></html>
         """.trimIndent()
