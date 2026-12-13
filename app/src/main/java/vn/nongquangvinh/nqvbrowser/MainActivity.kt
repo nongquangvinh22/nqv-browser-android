@@ -171,6 +171,7 @@ open class MainActivity : android.app.Activity() {
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
+    private val mediaRecoveryGate = MediaRecoveryAttemptGate(maxAttempts = 2)
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
     private var activityInBackground = false
     private var isWebFullscreen = false
@@ -1590,6 +1591,7 @@ open class MainActivity : android.app.Activity() {
                     // A killed Chromium renderer also kills its decoder and HTMLMediaElement.
                     // Do not fake a Playing state or loop play() without a new user gesture.
                     mediaPlaybackTab = null
+                    mediaRecoveryGate.endSession(tab.id)
                     mediaServiceActive = false
                     MediaPlaybackService.stop(this@MainActivity)
                     android.util.Log.w(
@@ -2378,6 +2380,7 @@ open class MainActivity : android.app.Activity() {
             tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
         MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaRecoveryGate.beginSession(tab.id)
         mediaPlaybackTab = tab
         val safeTitle = title.takeIf { it.isNotBlank() } ?: tab.title
         val safeUrl = url.takeIf { it.startsWith("http", true) } ?: tab.url
@@ -2403,6 +2406,7 @@ open class MainActivity : android.app.Activity() {
         prefs.edit().putBoolean("background_playback_enabled", true).apply()
         tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = false }
         MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaRecoveryGate.beginSession(tab.id)
         mediaPlaybackTab = tab
         mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
             MediaPlaybackService.resumeFromPage(this, tab.title, tab.url)
@@ -5114,6 +5118,7 @@ open class MainActivity : android.app.Activity() {
         if (!tabs.remove(tab)) return
         if (mediaPlaybackTab === tab) {
             mediaPlaybackTab = null
+            mediaRecoveryGate.endSession(tab.id)
             mediaServiceActive = false
             MediaPlaybackService.stop(this)
         }
@@ -6795,10 +6800,37 @@ open class MainActivity : android.app.Activity() {
 
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
-        if (browserChromeVisible == shouldShowChrome || !::toolbarRoot.isInitialized) return
+        if (!::toolbarRoot.isInitialized) return
+
+        val stateChanged = browserChromeVisible != shouldShowChrome
+        val hideDistance = (toolbarRoot.height.coerceAtLeast(dp(56)) + dp(8)).toFloat()
+        // An obsolete animation end-action must never strand an INVISIBLE dock
+        // while the logical state already says CHROME_SHOWN.
+        val viewNeedsRepair = if (shouldShowChrome) {
+            toolbarRoot.visibility != View.VISIBLE ||
+                kotlin.math.abs(toolbarRoot.translationY) > 1f ||
+                toolbarRoot.alpha < 0.98f
+        } else {
+            toolbarRoot.visibility == View.VISIBLE &&
+                kotlin.math.abs(toolbarRoot.translationY - hideDistance) > 1f
+        }
+        if (!stateChanged && !viewNeedsRepair) return
+
         browserChromeVisible = shouldShowChrome
         updateWebViewportForChrome(shouldShowChrome)
-        android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
+        if (stateChanged) {
+            android.util.Log.d(
+                "NQV-BrowserChrome",
+                if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN"
+            )
+        } else {
+            android.util.Log.w(
+                "NQV-BrowserChrome",
+                "CHROME_VIEW_STATE_REPAIRED|shown=$shouldShowChrome|" +
+                    "visibility=${toolbarRoot.visibility}|translationY=${toolbarRoot.translationY}|" +
+                    "alpha=${toolbarRoot.alpha}"
+            )
+        }
         toolbarRoot.animate().cancel()
         toolbarRoot.isClickable = shouldShowChrome
         toolbarRoot.importantForAccessibility = if (shouldShowChrome) {
@@ -6807,9 +6839,6 @@ open class MainActivity : android.app.Activity() {
             View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         if (shouldShowChrome) {
-            // A hidden toolbar is INVISIBLE, so restore it before its entrance
-            // animation. Its 48dp hit area remains measured; the WebView viewport
-            // reservation is managed separately and expands only at this transition.
             toolbarRoot.visibility = View.VISIBLE
             toolbarRoot.animate()
                 .translationY(0f)
@@ -6817,24 +6846,15 @@ open class MainActivity : android.app.Activity() {
                 .setDuration(170L)
                 .start()
         } else {
-            val distance = (toolbarRoot.height.coerceAtLeast(dp(56)) + dp(8)).toFloat()
             toolbarRoot.animate()
-                .translationY(distance)
+                .translationY(hideDistance)
                 .alpha(0.06f)
                 .setDuration(170L)
                 .withEndAction {
-                    // Translation/alpha alone can leave off-screen children in
-                    // UIAutomator/accessibility snapshots. Hide the native row only
-                    // after the slide-out finishes; keeping INVISIBLE rather than GONE
-                    // preserves its measured touch geometry while the page fills the slot.
-                    if (!browserChromeVisible) {
-                        toolbarRoot.visibility = View.INVISIBLE
-                    }
+                    if (!browserChromeVisible) toolbarRoot.visibility = View.INVISIBLE
                 }
                 .start()
         }
-        // The viewport inset changes only once per hide/show transition; normal
-        // scroll frames never relayout the WebView.
     }
 
     private fun showBlockedRequests() {
@@ -6936,6 +6956,46 @@ open class MainActivity : android.app.Activity() {
 
     private val mediaMonitorGate = MediaMonitorGenerationGate()
 
+    /** At most two unexpected FGS restarts for one continuous media-owner session. */
+    private fun attemptMediaServiceRecovery(tab: BrowserTab, reason: String): Boolean {
+        val decision = mediaRecoveryGate.acquire(tab.id)
+        if (!decision.allowed) {
+            if (decision.firstLimitRejection) {
+                android.util.Log.e(
+                    "NQV-MediaPlayback",
+                    "RECOVERY_LIMIT_REACHED|owner=${tab.id}|attempts=${decision.attemptsUsed}|" +
+                        "max=${decision.maxAttempts}|reason=$reason"
+                )
+            }
+            return false
+        }
+        android.util.Log.w(
+            "NQV-MediaPlayback",
+            "RECOVERY_ATTEMPT|owner=${tab.id}|attempt=${decision.attemptNumber}/${decision.maxAttempts}|" +
+                "reason=$reason|foregroundBefore=${MediaPlaybackService.isForegroundActive()}|" +
+                "localActive=$mediaServiceActive|activityInBackground=$activityInBackground"
+        )
+        MediaPlaybackService.setActiveWebView(tab.webView)
+        val accepted = runCatching {
+            MediaPlaybackService.start(this, tab.title, tab.url)
+        }.onFailure {
+            android.util.Log.e(
+                "NQV-MediaPlayback",
+                "RECOVERY_START_EXCEPTION|owner=${tab.id}|attempt=${decision.attemptNumber}|" +
+                    "reason=$reason|exception=${it.javaClass.simpleName}|message=${it.message}",
+                it
+            )
+        }.getOrDefault(false)
+        val foreground = MediaPlaybackService.isForegroundActive()
+        android.util.Log.i(
+            "NQV-MediaPlayback",
+            "RECOVERY_RESULT|owner=${tab.id}|attempt=${decision.attemptNumber}/${decision.maxAttempts}|" +
+                "accepted=$accepted|foreground=$foreground|reason=$reason|" +
+                "result=${if (accepted && foreground) "foreground-confirmed" else "not-foreground"}"
+        )
+        return accepted && foreground
+    }
+
     private fun scheduleMediaMonitor(monitor: Runnable, generation: Long, delayMs: Long) {
         if (mediaMonitorGate.isCurrent(generation) && !isFinishing && !isDestroyed) {
             mediaHandler.postDelayed(monitor, delayMs)
@@ -6969,7 +7029,10 @@ open class MainActivity : android.app.Activity() {
                     }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
-                    mediaPlaybackTab?.let { updateBackgroundPlaybackVisibilityRetention(it, false) }
+                    mediaPlaybackTab?.let {
+                        updateBackgroundPlaybackVisibilityRetention(it, false)
+                        mediaRecoveryGate.endSession(it.id)
+                    }
                     mediaPlaybackTab = null
                     // No background polling is needed while the feature is disabled.
                     mediaMonitor = null
@@ -7022,6 +7085,7 @@ open class MainActivity : android.app.Activity() {
                         }
                         if (result == "true") {
                             val ownerChanged = mediaPlaybackTab !== candidate
+                            if (ownerChanged) mediaRecoveryGate.beginSession(candidate.id)
                             val foregroundAlive = MediaPlaybackService.isForegroundActive()
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
@@ -7030,13 +7094,19 @@ open class MainActivity : android.app.Activity() {
                             }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             when {
-                                !foregroundAlive -> {
-                                    android.util.Log.w(
+                                !foregroundAlive && ownerChanged -> {
+                                    android.util.Log.i(
                                         "NQV-MediaPlayback",
-                                        "FGS_RECOVERY_REQUIRED ownerChanged=$ownerChanged localActive=$mediaServiceActive"
+                                        "FGS_START_NEW_MEDIA_SESSION owner=${candidate.id} reason=owner-changed"
                                     )
                                     mediaServiceActive = MediaPlaybackService.start(
                                         this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                !foregroundAlive -> {
+                                    mediaServiceActive = attemptMediaServiceRecovery(
+                                        candidate,
+                                        reason = "monitor-found-playing-media-but-service-not-foreground"
                                     )
                                 }
                                 ownerChanged || !mediaServiceActive -> {
@@ -7063,8 +7133,9 @@ open class MainActivity : android.app.Activity() {
                                 }
                                 MediaPlaybackService.setActiveWebView(candidate.webView)
                                 if (!MediaPlaybackService.isForegroundActive()) {
-                                    mediaServiceActive = MediaPlaybackService.start(
-                                        this@MainActivity, candidate.title, candidate.url
+                                    mediaServiceActive = attemptMediaServiceRecovery(
+                                        candidate,
+                                        reason = "background-owner-retained-but-service-not-foreground"
                                     )
                                 } else {
                                     mediaServiceActive = true
@@ -7083,6 +7154,7 @@ open class MainActivity : android.app.Activity() {
                                     }
                                     updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
                                     mediaPlaybackTab = null
+                                    mediaRecoveryGate.endSession(candidate.id)
                                     mediaNoPlaybackChecks = 0
                                 }
                             }
@@ -7138,7 +7210,10 @@ open class MainActivity : android.app.Activity() {
                             "NQV-MediaPlayback",
                             "FGS_RECOVERY_ON_ACTIVITY_PAUSE localActive=$mediaServiceActive"
                         )
-                        MediaPlaybackService.start(this, owner.title, owner.url)
+                        attemptMediaServiceRecovery(
+                            owner,
+                            reason = "activity-onPause-found-owner-but-service-not-foreground"
+                        )
                     }
                 }
                 updateBackgroundPlaybackVisibilityRetention(
