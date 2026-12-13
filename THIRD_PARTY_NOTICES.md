@@ -36,6 +36,29 @@ Each filter list remains subject to its upstream publisher's notices and licensi
 - https://github.com/Vinrawa/VIn-Android — inspected for the general concept of YouTube page assistance; no application source was copied.
 - https://github.com/brave/adblock-rust — upstream engine reference.
 
+
+## Liquid Glass touch UI dependencies and references · NQV Browser 2.0.3
+
+### Dependencies integrated in the application
+
+- **QWEA0 Liquid-Glass-Android v2.0.11** — MIT. View-native LiquidGlassView is used only for a bounded number of Android 13+ primary controls. NQV configures the AGSL lens for touch-driven refraction/press depth and edge reflection, while disabling continuous backdrop blur, chromatic-aberration processing and idle sensor sampling for this control layer. License copy: [LICENSES/QWEA0-Liquid-Glass-Android-MIT.txt](LICENSES/QWEA0-Liquid-Glass-Android-MIT.txt). Upstream: https://github.com/QWEA0/Liquid-Glass-Android
+- **AndroidX DynamicAnimation 1.0.0** — Apache-2.0. Used by NQV's lightweight Android 10–12 press-scale spring fallback. License copy: [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt). Upstream: https://developer.android.com/jetpack/androidx/releases/dynamicanimation
+
+### Projects reviewed, not packaged and no source copied
+
+| Project | License | Decision |
+|---|---|---|
+| https://github.com/styropyr0/Prismal | MIT | Studied its spring, press-scale and radial-glow interaction patterns; NQV touch fallback is project-authored. |
+| https://github.com/Dimezis/BlurView | Apache-2.0 | Reviewed; not included because a second continuous backdrop-capture/blur pipeline would duplicate work and risk WebView scrolling performance. |
+| https://github.com/material-components/material-components-android | Apache-2.0 | View layout/component patterns reviewed; not included as a dependency. |
+| https://github.com/google/material-design-icons | Apache-2.0 | Symbol source reviewed; no icon font or asset pack copied into the APK. |
+| https://github.com/lucide-icons/lucide | ISC | Icon set reviewed; not included as a dependency or copied asset pack. |
+| https://github.com/phosphor-icons/core | MIT | Icon set reviewed; not included as a dependency or copied asset pack. |
+| https://github.com/nikdelvin/liquid-glass | MIT | CSS/SVG liquid-glass technique reviewed; the NQV home-page pointer glow is independently authored, with no source copied. |
+
+The WebView home and floating video controls use NQV-authored CSS pointer-position highlights and short transform transitions. The native helper uses Android system haptic feedback, which respects system touch-feedback settings. The existing WebView player, service, MediaSession, adblock engine, downloads and private-profile logic remain separate from the visual effect.
+
+
 ## App attribution
 
 NQV Browser application and branding: **© Nông Quang Vinh**.
