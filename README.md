@@ -1,6 +1,6 @@
 # NQV Browser 2.0.3
 
-**Trình duyệt Android tiếng Việt, giao diện sáng tự nhiên, đa tab, riêng tư, phát nền và chặn quảng cáo bằng Brave adblock-rust.**
+**Trình duyệt Android tiếng Việt với giao diện Liquid Glass hai chế độ, dock nổi đáy màn hình, đa tab, riêng tư, phát nền và chặn yêu cầu mạng bằng Brave adblock-rust.**
 
 | Thông tin | Giá trị |
 |---|---|
@@ -11,19 +11,28 @@
 | Build toolchain | JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · Build Tools 36.0.0 |
 | Bản quyền | **© Nông Quang Vinh** |
 
-## Nâng cấp 2.0.3 · sửa 4 lỗi nghiệm thu Vivo
+## Nâng cấp 2.0.3 · nền tảng Liquid Glass và hardening
 
-- Chrome compact chrome: toolbar một hàng cao 46dp, logo/ô địa chỉ/khiên/tab/menu được thu gọn; WebView được chừa vùng an toàn phía dưới toolbar để logo trang chủ không bị lớp công cụ che. URL hiển thị được giải mã phần percent-encoding để dễ đọc; URL điều hướng thực vẫn giữ nguyên.
-- Google Search suggestions: ô địa chỉ native và ô tìm kiếm trang chủ gửi truy vấn sau debounce tới Google Suggest (client=firefox), hiển thị tối đa 7 gợi ý và cho phép chạm để tìm ngay. Cần mạng; nếu Google Suggest không truy cập được thì vẫn nhập/tìm bình thường.
-- Video tools: thanh công cụ được thu nhỏ, có nút Thu gọn, tự ẩn sau 4,2 giây, chạm video để hiện lại; trạng thái ẩn/hiện lưu trong localStorage của website.
-- Chẩn đoán phát nền: Cài đặt có trang trạng thái service foreground, MediaSession, wake lock, quyền/thông báo media thực tế, tiết kiệm pin, miễn tối ưu pin, WebView renderer, sự kiện/lý do dừng và Android process-exit reason gần nhất. Mục Giới thiệu có trang Nguồn & giấy phép, phân biệt dependency đang dùng với dự án chỉ được đánh giá tham khảo. Audio focus do Chromium/WebView quản lý; ứng dụng không tranh chấp bằng AudioFocusRequest thứ hai. Các mục tự khởi động/chạy nền của OriginOS phải được kiểm tra thủ công trên Vivo.
-- Giới hạn nghiệm thu: emulator chỉ chứng minh service/notification/session/lifecycle và đường phục hồi mô phỏng; không chứng minh âm thanh thực sự còn phát sau khi khóa màn hình trên Vivo X200 Pro. Không ghi PASS phần này nếu chưa có xác nhận từ máy thật.
+- **Thanh công cụ nổi ở đáy:** một hàng viên thuốc kính mờ, tách mép dưới; Quay lại, Tiến tới, ô địa chỉ/tìm kiếm có khiên xanh, Tải lại, số tab và Menu. Vùng điều hướng chính giữ vùng chạm xấp xỉ 48dp; thanh ẩn khi cuộn xuống và hiện khi cuộn lên hoặc chạm mép trên WebView.
+- **Dynamic Island bảo vệ:** viên trạng thái nhỏ ở đỉnh luôn cho biết Khiên NQV bật/tắt và số yêu cầu thực tế bị chặn trên tab hiện tại. Logo NQV thu nhỏ là lối tắt tạo tab mới; trang chủ và Giới thiệu vẫn có logo đầy đủ và © Nông Quang Vinh.
+- **Trang chủ Kính Lỏng:** nền pastel xanh/tím/hồng/xanh ngọc; hero “Không gian Kính Lỏng”, ngày, lời chào, mô tả quyền riêng tư; bốn mục Yêu thích có nút Sửa; báo cáo quyền riêng tư và đề xuất. Kính Tối dùng navy/xám trong mờ/chữ sáng; lựa chọn được lưu qua lần mở ứng dụng.
+- **Bảng Khiên NQV:** số request bị chặn và tracker nhận diện lấy từ `BlockedRequest` của engine. Byte tiết kiệm và phần trăm tăng tốc không được ước lượng khi WebView không cung cấp Content-Length hoặc chưa có phép đo đối chứng.
+- **Menu và tab:** bottom sheet kính nổi có nhóm công cụ; lưới tab hai cột với thumbnail, favicon, tiêu đề, URL, tìm, mở, đóng, “Thẻ mới” và “Xong”. Bảng và card hỗ trợ cả Kính Sáng/Kính Tối.
+- **Liquid Glass tương tác:** QWEA0 AGSL lens chỉ bật trên số lượng control giới hạn khi phần cứng hỗ trợ; máy yếu/emulator và Android cũ dùng spring/radial fallback. Home/video CSS dùng highlight theo tọa độ pointer; native button dùng system haptic feedback nhẹ.
+- **Bộ lọc và giấy phép:** engine adblock-rust MPL-2.0 dùng subscription 1Hosts Lite MPL-2.0; các nguồn EasyList/EasyPrivacy/uBlock/AdGuard không được nạp. Cache cũ của các nguồn này bị xóa khi nâng cấp. Tài nguyên GPL scriptlet/redirect trong AAR bị override bằng resource catalog `[]` do NQV tạo và CI kiểm tra trong APK.
+- **Google Suggest:** ô địa chỉ và tìm kiếm trang chủ debounce truy vấn tới Google Suggest, tối đa bảy gợi ý; mất mạng thì nhập URL/tìm kiếm vẫn hoạt động bình thường.
+- **Video và phát nền:** thanh video có bốn hành động, ẩn/hiện và nhớ trạng thái; service mediaPlayback, MediaSession, notification và wake lock giữ WebView/Chromium làm bộ phát. Chromium tiếp tục sở hữu AudioFocus; không tạo AudioFocusRequest thứ hai. Emulator chỉ xác minh service/session/lifecycle, không xác nhận âm thanh tiếp tục sau khi khóa màn hình trên Vivo/OriginOS.
+- **Phát hiện giới hạn:** adblock-rust network rules và CSS selectors có thể chặn request/ẩn phần tử tương thích; không có scriptlet/redirect resources nên không tuyên bố hỗ trợ toàn bộ filter syntax, và không bảo đảm chặn mọi quảng cáo in-stream cùng origin của YouTube.
 
-## Trải nghiệm trình duyệt
+## Thiết kế giao diện
 
-NQV Browser dùng một hàng chrome gọn: logo NQV, thanh địa chỉ + khiên chặn, bộ đếm tab và Menu; Quay lại, Tiến tới và Trang chủ được đưa vào menu để giải phóng diện tích trang. Ở tab mới, thanh địa chỉ native ẩn để chỉ còn một ô tìm kiếm trong trang chủ. WebView chiếm phần diện tích còn lại, khung ngoài bo tròn và clip nội dung theo cùng bán kính với bề mặt Liquid Glass.
+Trang chủ, dock, Dynamic Island, khiên, menu và lưới tab dùng các lớp kính bán trong suốt, hairline trắng, bóng mềm và bán kính lớn. Nền pastel ở Kính Sáng; navy/xám kính và chữ trắng ở Kính Tối. Dock dưới đáy là lớp nổi riêng; khi ẩn, khoảng chừa 64dp ở đáy WebView được thu hồi về 0dp để nội dung mở rộng thật, không chỉ trượt thanh ra ngoài màn hình.
 
-Thanh chrome trượt lên/xuống bằng animation mà không thay đổi kích thước đo của WebView trong lúc cuộn; trang không bị giật do đổi chiều cao viewport. Trang chủ mới có logo NQV ở giữa, một ô tìm kiếm duy nhất, lối tắt hình tròn, thẻ Tiếp tục duyệt và nhóm tin tức. Lưới tab hỗ trợ thumbnail, favicon, tiêu đề, URL, tìm, mở, chuyển và đóng tab. Lịch sử có tiêu đề, URL rút gọn và thời gian truy cập.
+Link Gemini Canvas do chủ dự án cung cấp không mở được trực tiếp trong phiên rà soát; phần triển khai được đối chiếu với mô tả chi tiết đã cung cấp và phải được xác nhận bằng ảnh emulator. Điều này không thay thế bước nghiệm thu trực quan.
+
+## Nghiệm thu
+
+CI phải chạy unit tests, lint, assembleDebug và kiểm tra APK không chứa resource GPL. Emulator phải cài/mở app, chạy toàn bộ acceptance, lưu ảnh và số đo dp/viewport. Các luồng dịch, Google Suggest, website công khai và video thực phụ thuộc mạng/thiết bị; emulator fixture chỉ xác nhận phần hành vi được mô phỏng. Phát nền sau khi khóa màn hình trên Vivo X200 Pro/OriginOS vẫn cần kiểm tra thủ công.
 
 ## Tính năng
 
@@ -36,7 +45,7 @@ Thanh chrome trượt lên/xuống bằng animation mà không thay đổi kích
 - **Desktop site:** công tắc trong menu và Cài đặt; thay User-Agent + viewport trước khi điều hướng, có thể chuyển lại mobile.
 - **Cửa hàng tiện ích:** kho userscript Android tích hợp; cài JavaScript qua HTTPS với metadata @name và @match, bật/tắt/gỡ và chỉ inject trên website được khai báo. Android WebView **không hỗ trợ** gói extension Chrome Web Store hoặc API chrome.*; các API GM_*, extension service worker và quyền Chrome không được mô phỏng.
 - **Nhật ký chặn:** chạm khiên để xem host, URL, loại request, thời gian và quy tắc ghi nhận.
-- **Giới thiệu:** hiển thị phiên bản **2.0.2** và **© Nông Quang Vinh**.
+- **Giới thiệu:** hiển thị phiên bản **2.0.3**, logo NQV và **© Nông Quang Vinh**.
 
 ## Nâng cấp 2.0.2 · giao diện gọn, dịch trang và media nền
 
@@ -99,19 +108,24 @@ NQV có helper riêng trong trang để nhận diện một số giao diện qu�
 
 ## Nguồn và giấy phép
 
-| Thành phần | Giấy phép / thông tin |
+| Thành phần / nguồn đang dùng | Giấy phép / vai trò |
 |---|---|
-| Wrapper Kotlin/JNI `mlm-games/adblock-rs-kt-wrapper` | MPL-2.0 · [mã nguồn](https://github.com/mlm-games/adblock-rs-kt-wrapper) · [LICENSE](LICENSES/MPL-2.0.txt) |
-| Brave `adblock-rust` | Engine native upstream · [mã nguồn](https://github.com/brave/adblock-rust) |
-| Asset `adblock/resources.json` đi kèm wrapper | GPL-3.0 · [LICENSE](LICENSES/GPL-3.0.txt) |
-| EasyList / EasyPrivacy | [publisher](https://github.com/easylist/easylist) · tuân thủ thông báo/điều khoản upstream |
-| uBlock Origin filter assets | [publisher](https://github.com/uBlockOrigin/uAssets) · tuân thủ LICENSE upstream |
-| AdGuard filter lists | [publisher](https://github.com/AdguardTeam/AdguardFilters) · tuân thủ LICENSE/điều khoản upstream |
-| NQV Browser | **© Nông Quang Vinh** |
+| `io.github.mlm-games:adblock:0.1.3` / Brave adblock-rust Kotlin-JNI wrapper | MPL-2.0 · [wrapper](https://github.com/mlm-games/adblock-rs-kt-wrapper) · engine upstream [Brave adblock-rust](https://github.com/brave/adblock-rust) |
+| QWEA0 Liquid-Glass-Android v2.0.11 | MIT · [repository](https://github.com/QWEA0/Liquid-Glass-Android) |
+| AndroidX DynamicAnimation 1.0.0 | Apache-2.0 · [AndroidX](https://developer.android.com/jetpack/androidx/releases/dynamicanimation) |
+| 1Hosts Lite subscription | MPL-2.0 · [publisher](https://github.com/badmojr/1Hosts) · [file](https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/adblock.txt) |
+| WorkManager / AndroidX / Android system APIs | Apache-2.0 or Android platform terms; see dependency metadata |
+| NQV Browser application and branding | **© Nông Quang Vinh** |
 
-Danh sách lọc được tải từ publisher, không đóng gói nội dung danh sách vào APK. Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để xem URL từng subscription, attribution và thông tin phân phối. Các danh sách lọc vẫn thuộc điều khoản của nhà phát hành tương ứng.
+The final APK overlays the AAR's transitive `assets/adblock/resources.json` with the project-owned empty resource catalog `[]`; CI inspects the packaged asset. Resource-dependent `+js(...)` scriptlets and `$redirect` replacements are therefore not available. The native network engine and compatible CSS cosmetic selectors continue to work.
 
-NQV Browser không cam kết chặn 100% quảng cáo. Bộ đếm biểu thị request engine đã chặn, không phải số quảng cáo người dùng nhìn thấy.
+Only the 1Hosts Lite MPL-2.0 subscription is configured. EasyList/EasyPrivacy are dual-licensed GPL-3.0-or-later / CC BY-SA-3.0; uBlock Origin `uAssets` and AdGuard filters are GPL-3.0, so they are excluded from this project’s configured subscriptions. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the linked upstream license notices.
+
+NQV Browser does not copy GPL application source. Do not treat the transitive AAR's original resource bundle as shipped: the APK is expected to contain only the NQV-owned `[]` override, enforced by CI.
+
+NQV Browser does not promise to block 100% of ads. The counter represents requests actually blocked by the engine, not an estimate of ads the user would have seen. YouTube same-origin in-stream ad segments, DRM media and unsupported scriptlet/redirect filters are not guaranteed to be blocked.
+
+Other reviewed UI references (not packaged/copied): Prismal MIT, BlurView Apache-2.0, Material Components/Symbols Apache-2.0, Lucide ISC, Phosphor MIT and CSS Liquid Glass reference MIT. Their roles and exact sources are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Nâng cấp 1.3.3
 
