@@ -4077,6 +4077,48 @@ if full_card_count < 2:
     raise AssertionError("Clearing the tab search did not restore both cards: " + full_grid_text[-1500:])
 capture("02-tab-grid.png")
 (out / "60-glass-tabs.png").write_bytes((out / "02-tab-grid.png").read_bytes())
+# The tab-search field retains input focus after its text is cleared. On API 35,
+# leaving Gboard expanded while closing/switching WebView tabs can starve
+# UiTestAutomationBridge (null root, no app ANR). Detect the actual IME visibility
+# from dumpsys, dismiss only when it is shown, then re-snapshot and prove the
+# two-tab grid is still present before proceeding with the same tab assertions.
+ime_state_before = adb("shell", "dumpsys", "input_method", check=False)
+ime_visible_pattern = re.compile(
+    r"(?im)^\\s*(?:mInputShown|mIsInputViewShown)\\s*=\\s*true\\b"
+)
+if ime_visible_pattern.search(ime_state_before):
+    adb("shell", "input", "keyevent", "4")  # Hide the visible IME, not the tab grid.
+    ime_hide_deadline = time.monotonic() + 6.0
+    ime_state_after = ime_state_before
+    while time.monotonic() < ime_hide_deadline:
+        time.sleep(0.25)
+        ime_state_after = adb("shell", "dumpsys", "input_method", check=False)
+        if not ime_visible_pattern.search(ime_state_after):
+            break
+    if ime_visible_pattern.search(ime_state_after):
+        (out / "02-tab-search-ime-dismiss-failed.txt").write_text(
+            "Gboard remained visible after KEYCODE_BACK.\\n\\nBefore:\\n" +
+            ime_state_before[-6000:] + "\\n\\nAfter:\\n" + ime_state_after[-6000:],
+            encoding="utf-8"
+        )
+        raise AssertionError("Tab search IME did not hide after KEYCODE_BACK.")
+    ime_dismissed_grid = ui_tree()
+    ime_dismissed_text = ui_text(ime_dismissed_grid)
+    ime_dismissed_count = sum(
+        1 for node in ime_dismissed_grid.iter("node")
+        if node.attrib.get("content-desc", "").startswith("Chuyển đến tab ")
+    )
+    if ime_dismissed_count != 2:
+        raise AssertionError(
+            "Hiding the search keyboard must preserve the two-tab grid; " +
+            f"found {ime_dismissed_count}: {ime_dismissed_text[-1800:]}"
+        )
+    (out / "02-tab-search-ime-dismissed.txt").write_text(
+        "PASS: detected visible IME, dismissed it with KEYCODE_BACK, and revalidated " +
+        "both tab cards from a fresh UIAutomator snapshot.\\n\\nBefore:\\n" +
+        ime_state_before[-2500:] + "\\n\\nAfter:\\n" + ime_state_after[-2500:],
+        encoding="utf-8"
+    )
 # Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
 # close-button accessibility description rather than a stale hard-coded title.
 close_targets = [
