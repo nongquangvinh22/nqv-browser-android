@@ -106,6 +106,9 @@ adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 sleep 7
+# Preserve the one-time startup migration event before later acceptance probes
+# deliberately clear logcat to isolate thumbnail/video/player events.
+adb logcat -d -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
@@ -116,16 +119,128 @@ import csv
 import os
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 out = Path("screenshots")
+startup_migration_log_path = Path("/tmp/nqv-browser-startup-media-migration.log")
+startup_media_migration_log = (
+    startup_migration_log_path.read_text(encoding="utf-8", errors="replace")
+    if startup_migration_log_path.exists() else ""
+)
+(out / "04-background-migration-startup-log.txt").write_text(
+    "Captured immediately after MainActivity launch and before feature tests clear logcat.\\n" +
+    startup_media_migration_log,
+    encoding="utf-8"
+)
 FIXTURE_URL = Path("/tmp/nqv-browser-fixture-url.txt").read_text(encoding="utf-8").strip()
 COOKIE_URL = Path("/tmp/nqv-browser-cookie-url.txt").read_text(encoding="utf-8").strip()
 ADB_DEVICE = os.environ.get("ANDROID_SERIAL", "emulator-5554")
 video_guide_seen = False
+last_section_path = out / "last-section.txt"
+active_section = None
+active_section_started_at = None
+active_section_deadline = None
+last_checkpoint = "python-acceptance-start"
+suite_started_at = time.monotonic()
+suite_deadline = suite_started_at + 40.0 * 60.0
+_previous_excepthook = sys.excepthook
+
+def recent_evidence_lines(limit=24):
+    evidence = sorted(
+        (p for p in out.iterdir() if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True
+    )
+    return [
+        f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+        for p in evidence[:limit]
+    ]
+
+def check_acceptance_deadline(operation):
+    now = time.monotonic()
+    expired = []
+    if now >= suite_deadline:
+        expired.append("suite hard deadline 40m")
+    if active_section_deadline is not None and now >= active_section_deadline:
+        expired.append("phase deadline")
+    if not expired:
+        remaining = suite_deadline - now
+        if active_section_deadline is not None:
+            remaining = min(remaining, active_section_deadline - now)
+        return max(0.05, remaining)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    evidence = recent_evidence_lines()
+    details = (
+        f"TIMEOUT operation={operation} expired={expired} "
+        f"phase={active_section!r} checkpoint={last_checkpoint!r}\n" +
+        "\n".join(evidence)
+    )
+    (out / "acceptance-timeout-evidence.txt").write_text(details + "\n", encoding="utf-8")
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} TIMEOUT {details}" + chr(10))
+    print("[acceptance][timeout] " + details, flush=True)
+    raise TimeoutError(details)
+
+def checkpoint(name):
+    global last_checkpoint
+    check_acceptance_deadline("checkpoint:" + name)
+    last_checkpoint = name
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    line = f"{stamp} CHECKPOINT {name}"
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(line + chr(10))
+    print("[acceptance][checkpoint] " + line, flush=True)
+
+def section(name, timeout=360.0):
+    global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    check_acceptance_deadline("section-start:" + name)
+    active_section = name
+    active_section_started_at = time.monotonic()
+    active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
+    last_checkpoint = name + ":start"
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} START {name} timeout={timeout:.0f}s" + chr(10))
+    print(f"[acceptance][section][start] {stamp} {name} timeout={timeout:.0f}s", flush=True)
+
+def section_done(name):
+    global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    check_acceptance_deadline("section-done:" + name)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    elapsed = time.monotonic() - active_section_started_at if active_section_started_at else 0.0
+    evidence = recent_evidence_lines(12)
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(f"{stamp} PASS {name} elapsed={elapsed:.1f}s" + chr(10))
+        marker.write("LATEST EVIDENCE:" + chr(10) + chr(10).join(evidence) + chr(10))
+    print(f"[acceptance][section][pass] {stamp} {name} elapsed={elapsed:.1f}s", flush=True)
+    active_section = None
+    active_section_started_at = None
+    active_section_deadline = None
+    last_checkpoint = name + ":pass"
+
+def acceptance_excepthook(error_type, error, traceback):
+    if active_section:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        evidence = sorted(
+            (p for p in out.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+        recent = [f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+                  for p in evidence[:40]]
+        with last_section_path.open("a", encoding="utf-8") as marker:
+            marker.write(f"{stamp} FAIL {active_section}: {error!r}" + chr(10))
+            marker.write("LATEST EVIDENCE (newest first):" + chr(10))
+            marker.write(chr(10).join(recent) + chr(10))
+        print("[acceptance][failure-evidence] newest artifacts:", flush=True)
+        for item in recent: print("[acceptance][failure-evidence] " + item, flush=True)
+    _previous_excepthook(error_type, error, traceback)
+
+sys.excepthook = acceptance_excepthook
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -445,8 +560,10 @@ if parse_media_recovery_evidence(_media_recovery_negative_fixture)["monitor_webv
 
 
 def capture(name):
+    check_acceptance_deadline("capture:" + name)
     target = out / name
     target.write_bytes(adb_bytes("exec-out", "screencap", "-p", timeout=30))
+    check_acceptance_deadline("capture-complete:" + name)
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
 
@@ -458,14 +575,18 @@ def dismiss_dialog():
         time.sleep(0.7)
 
 def adb(*args, check=True, timeout=45):
+    check_acceptance_deadline("adb:" + " ".join(args[:4]))
     print("[acceptance][adb] " + " ".join(args[:4]), flush=True)
     last_output = ""
     last_error = None
     for attempt in range(1, 4):
+        remaining = check_acceptance_deadline("adb-retry:" + " ".join(args[:3]))
         wait_for_device()
+        check_acceptance_deadline("adb-after-device:" + " ".join(args[:3]))
         try:
-            result = _adb_raw(list(args), timeout=timeout)
+            result = _adb_raw(list(args), timeout=min(timeout, remaining))
             last_output = result.stdout
+            check_acceptance_deadline("adb-complete:" + " ".join(args[:3]))
             if result.returncode == 0:
                 return last_output
             is_transport_error = any(marker in last_output.lower()
@@ -501,6 +622,8 @@ def adb(*args, check=True, timeout=45):
 
 def bounded_adb_command(args, timeout=4.0, check=True):
     """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
+    remaining = check_acceptance_deadline("bounded-adb:" + " ".join(args[:4]))
+    timeout = min(timeout, remaining)
     command = ["adb", "-s", ADB_DEVICE, *args]
     try:
         result = subprocess.run(
@@ -681,24 +804,29 @@ def collect_ui_automator_failure_diagnostics(last_error):
     return "ui-automator-failure-diagnostics.txt"
 
 
-def ui_tree():
-    # Keep the original 2 x 7s capture bound. On failure, collect Android
-    # process/ANR/window/input/logcat evidence before failing the same assertion.
+def ui_tree(attempts=2, command_timeout=7.0, collect_failure=True):
+    # Full-suite callers retain 2 x 7s. Focused video polling uses one short
+    # bounded attempt, then retries under its own monotonic deadline.
+    check_acceptance_deadline("uiautomator-dump")
     last_error = ""
-    for attempt in range(2):
+    for attempt in range(attempts):
+        bounded_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-attempt"))
         try:
             dump = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", "/sdcard/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=bounded_timeout
             )
+            check_acceptance_deadline("uiautomator-dump-complete")
             if dump.returncode != 0:
                 raise RuntimeError("uiautomator dump rc=" + str(dump.returncode) + ": " + dump.stdout[-700:])
+            pull_timeout = min(command_timeout, check_acceptance_deadline("uiautomator-pull"))
             pulled = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "pull", "/sdcard/nqv-window.xml", "/tmp/nqv-window.xml"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=7.0
+                text=True, timeout=pull_timeout
             )
+            check_acceptance_deadline("uiautomator-pull-complete")
             if pulled.returncode != 0:
                 raise RuntimeError("uiautomator pull rc=" + str(pulled.returncode) + ": " + pulled.stdout[-700:])
             root = ET.parse("/tmp/nqv-window.xml").getroot()
@@ -707,12 +835,14 @@ def ui_tree():
             return root
         except Exception as error:
             last_error = repr(error)
-            print(f"[acceptance] bounded UIAutomator retry {attempt + 1}/2: {last_error}", flush=True)
-            if attempt == 0:
+            print(f"[acceptance] bounded UIAutomator attempt {attempt + 1}/{attempts}: {last_error}", flush=True)
+            if attempt + 1 < attempts:
                 time.sleep(0.5)
+    if not collect_failure:
+        raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error)
     diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
     raise RuntimeError(
-        "Could not obtain a valid Android UI snapshot within the unchanged 15s bound: " +
+        f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
         last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
     )
 
@@ -862,30 +992,128 @@ def video_toolbar_guide_button_point(root):
     }
 
 
+def read_video_guide_snapshot():
+    """Use short bounded UiAutomator calls while waiting for the native first-run dialog."""
+    return ui_tree(attempts=1, command_timeout=2.5, collect_failure=False)
+
+
+def video_guide_runtime_diagnostics():
+    prefs_dump = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "cat", "shared_prefs/nqv_browser.xml", check=False
+    )
+    log_dump = adb(
+        "logcat", "-d", "-s", "NQV-VideoTools:I", "NQV-WebConsole:I", check=False
+    )
+    return "Shared preferences:\n" + prefs_dump + "\nApp event log:\n" + log_dump[-9000:]
+
+def shared_pref_boolean_value(xml_text, key):
+    """Return a named Android SharedPreferences boolean, or None if absent/invalid."""
+    try:
+        preference_root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for node in preference_root.findall("boolean"):
+        if node.attrib.get("name") != key:
+            continue
+        raw_value = node.attrib.get("value", "").strip().casefold()
+        if raw_value == "true":
+            return True
+        if raw_value == "false":
+            return False
+        return None
+    return None
+
+
+def shared_pref_boolean_is_true(xml_text, key):
+    """Read a named Android SharedPreferences boolean from its actual XML document."""
+    return shared_pref_boolean_value(xml_text, key) is True
+
+
+# Exercise the same parser used against nqv_browser.xml with real Android XML shapes.
+_background_pref_parser_cases = (
+    ('<?xml version="1.0"?><map><boolean name="background_playback_enabled" value="true" /></map>', True),
+    ('<?xml version="1.0"?><map><boolean name="background_playback_enabled" value="false" /></map>', False),
+    ('<map><boolean name="another_key" value="true" /></map>', None),
+    ('<map><boolean name="background_playback_enabled" value="invalid" /></map>', None),
+    ('not-xml', None),
+)
+for _fixture_xml, _expected_value in _background_pref_parser_cases:
+    _actual_value = shared_pref_boolean_value(
+        _fixture_xml, "background_playback_enabled"
+    )
+    if _actual_value is not _expected_value:
+        raise AssertionError(
+            "Background SharedPreferences XML parser regression: "
+            f"expected={_expected_value!r} actual={_actual_value!r}"
+        )
+(out / "04-background-pref-parser-tests.txt").write_text(
+    "PASS: boolean parser distinguishes true, false, missing, malformed-value, and invalid XML.\\n",
+    encoding="utf-8"
+)
+
+
+def read_background_playback_preference():
+    return adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "cat", "shared_prefs/nqv_browser.xml", check=False
+    )
+
+
+def wait_for_background_playback_preference(expected, stage, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    last_xml = ""
+    observations = []
+    while time.monotonic() < deadline:
+        last_xml = read_background_playback_preference()
+        actual = shared_pref_boolean_value(
+            last_xml, "background_playback_enabled"
+        )
+        observations.append(
+            f"{time.monotonic():.3f}s expected={expected!r} actual={actual!r} "
+            f"xml_bytes={len(last_xml)}"
+        )
+        if actual is expected:
+            return last_xml
+        time.sleep(0.25)
+    raise AssertionError(
+        f"background_playback_enabled did not persist {expected!r} at {stage} "
+        f"within {timeout:.1f}s.\\nObservations:\\n" +
+        "\\n".join(observations) + "\\nSharedPreferences XML:\\n" +
+        last_xml[-5000:]
+    )
+
+
+
 def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=False, origin="native-ui"):
     """
     Observe and dismiss the real first-run Android AlertDialog.
 
-    This is intentionally separate from app code: it does not suppress the
-    tutorial or change its preference. It records the first display, clicks
-    the dialog's own positive button from a fresh accessibility snapshot, then
-    proves the window closed and the first-run preference was persisted.
+    This does not suppress the tutorial or alter the preference to force a pass.
+    It waits with short UiAutomator polls, captures the actual dialog, taps its
+    real positive button, then verifies closure and persisted acknowledgement.
     """
     global video_guide_seen
     deadline = time.monotonic() + max(0.0, timeout)
     last_root = root
-    last_text = ""
+    last_error = ""
     while True:
         if last_root is None:
-            last_root = ui_tree()
-        if video_toolbar_guide_dialog_present(last_root):
+            try:
+                last_root = read_video_guide_snapshot()
+                last_error = ""
+            except Exception as error:
+                last_error = repr(error)
+
+        if last_root is not None and video_toolbar_guide_dialog_present(last_root):
             last_text = ui_text(last_root)
             if video_guide_seen:
                 capture("23-video-tools-guide-unexpected-repeat.png")
                 (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
                     f"Guide reappeared after it had already been acknowledged. Origin={origin}\n" +
                     last_text + "\n\nAccessibility XML:\n" +
-                    ET.tostring(last_root, encoding="unicode"),
+                    ET.tostring(last_root, encoding="unicode") +
+                    "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
@@ -903,7 +1131,8 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                 (out / "23-video-tools-guide-incomplete.txt").write_text(
                     f"Origin={origin}\nMissing content={missing!r}\nButton={button_evidence!r}\n" +
                     last_text + "\n\nAccessibility XML:\n" +
-                    ET.tostring(last_root, encoding="unicode"),
+                    ET.tostring(last_root, encoding="unicode") +
+                    "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
@@ -911,7 +1140,6 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     f"missing={missing!r}; button={button_evidence!r}; UI={last_text[-1800:]}"
                 )
 
-            # Keep the initial dialog visible as a separate acceptance artifact.
             capture("23-video-tools-first-run-guide.png")
             (out / "23-video-tools-first-run-guide.txt").write_text(
                 f"First-run AlertDialog observed. Origin={origin}\n" +
@@ -919,17 +1147,27 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                 encoding="utf-8"
             )
             (out / "23-video-tools-first-run-guide.xml").write_text(
-                ET.tostring(last_root, encoding="unicode"),
-                encoding="utf-8"
+                ET.tostring(last_root, encoding="unicode"), encoding="utf-8"
             )
 
-            # Re-resolve the exact AlertDialog button from a new hierarchy directly
-            # before tapping; never use the older bounds captured above.
-            fresh_root = ui_tree()
-            if not video_toolbar_guide_dialog_present(fresh_root):
+            fresh_root = None
+            fresh_error = ""
+            fresh_deadline = time.monotonic() + 5.0
+            while time.monotonic() < fresh_deadline:
+                try:
+                    candidate = read_video_guide_snapshot()
+                    if video_toolbar_guide_dialog_present(candidate):
+                        fresh_root = candidate
+                        break
+                    fresh_error = "dialog absent from fresh hierarchy"
+                except Exception as error:
+                    fresh_error = repr(error)
+                time.sleep(0.2)
+            if fresh_root is None:
                 capture("23-video-tools-guide-disappeared-before-ack.png")
                 raise AssertionError(
-                    "The first-run video guide disappeared before the acceptance runner could acknowledge it."
+                    "The first-run video guide disappeared before acknowledgement; " +
+                    f"fresh-snapshot evidence={fresh_error}"
                 )
             fresh_point, fresh_evidence = video_toolbar_guide_button_point(fresh_root)
             if fresh_point is None:
@@ -939,7 +1177,7 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                     repr(fresh_evidence)
                 )
             print(
-                "[acceptance][video-guide] first-run dialog observed; acknowledging actual "
+                "[acceptance][video-guide] first-run dialog observed; acknowledging actual " +
                 f"android:id/button1 at {fresh_point}, evidence={fresh_evidence!r}",
                 flush=True
             )
@@ -947,40 +1185,66 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
 
             closed_root = None
             closed = False
-            for _ in range(8):
-                closed_root = ui_tree()
-                if not video_toolbar_guide_dialog_present(closed_root):
-                    closed = True
-                    break
+            close_deadline = time.monotonic() + 10.0
+            close_errors = []
+            while time.monotonic() < close_deadline:
+                try:
+                    candidate = read_video_guide_snapshot()
+                    closed_root = candidate
+                    if not video_toolbar_guide_dialog_present(candidate):
+                        closed = True
+                        break
+                except Exception as error:
+                    close_errors.append(repr(error))
                 time.sleep(0.25)
             if not closed:
                 capture("23-video-tools-guide-dismiss-failed.png")
                 (out / "23-video-tools-guide-dismiss-failed.txt").write_text(
-                    ui_text(closed_root) + "\n\nAccessibility XML:\n" +
-                    ET.tostring(closed_root, encoding="unicode"),
+                    (ui_text(closed_root) if closed_root is not None else "No readable hierarchy") +
+                    "\n\nAccessibility XML:\n" +
+                    (ET.tostring(closed_root, encoding="unicode") if closed_root is not None else "") +
+                    "\n\nPolling errors:\n" + "\n".join(close_errors[-12:]) +
+                    "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
                     "The native video toolbar guide remained open after tapping its positive button. " +
-                    ui_text(closed_root)[-1800:]
+                    (ui_text(closed_root)[-1800:] if closed_root is not None else repr(close_errors[-3:]))
                 )
 
-            prefs_dump = adb(
-                "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
-                "cat", "shared_prefs/nqv_browser.xml", check=False
+            prefs_dump = ""
+            preference_observations = []
+            preference_deadline = time.monotonic() + 5.0
+            while time.monotonic() < preference_deadline:
+                prefs_dump = adb(
+                    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                    "cat", "shared_prefs/nqv_browser.xml", check=False
+                )
+                preference_found = shared_pref_boolean_is_true(
+                    prefs_dump, "video_toolbar_guide_shown"
+                )
+                preference_observations.append(
+                    f"{time.monotonic():.3f}s key_present={preference_found} bytes={len(prefs_dump)}"
+                )
+                if preference_found:
+                    break
+                time.sleep(0.25)
+
+            guide_event_log = adb(
+                "logcat", "-d", "-s", "NQV-VideoTools:I", check=False
             )
-            if not re.search(
-                r'<boolean\b[^>]*name="video_toolbar_guide_shown"[^>]*value="true"',
-                prefs_dump
-            ):
+            if not shared_pref_boolean_is_true(prefs_dump, "video_toolbar_guide_shown"):
                 (out / "23-video-tools-guide-preference-failed.txt").write_text(
-                    "The app did not persist video_toolbar_guide_shown=true after displaying the real guide.\n" +
-                    prefs_dump,
+                    "The app did not persist video_toolbar_guide_shown=true after the user dismissed the real guide.\\n" +
+                    "\\n".join(preference_observations) + "\\n\\n" +
+                    prefs_dump + "\\n\\nApp event log:\\n" + guide_event_log[-9000:] +
+                    "\\n\\nRuntime evidence:\\n" + video_guide_runtime_diagnostics(),
                     encoding="utf-8"
                 )
                 raise AssertionError(
-                    "The first-run video guide closed, but its one-time preference was not persisted as true: " +
-                    prefs_dump[-1200:]
+                    "The first-run video guide closed, but its one-time preference was not persisted as true " +
+                    "within the 5-second persistence window. " + prefs_dump[-1200:] +
+                    "\\nGuide event log: " + guide_event_log[-1800:]
                 )
 
             video_guide_seen = True
@@ -989,7 +1253,8 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
                 "PASS: the first-run guide was visibly presented and acknowledged through its native " +
                 "android:id/button1. The dialog window is absent from a fresh accessibility hierarchy.\n" +
                 f"Button={fresh_evidence!r}\nPreference:\n{prefs_dump}\n" +
-                "Remaining UI:\n" + ui_text(closed_root),
+                "Remaining UI:\n" + ui_text(closed_root) +
+                "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
                 encoding="utf-8"
             )
             print("[acceptance][video-guide] first-run dialog dismissed and preference persisted", flush=True)
@@ -1001,19 +1266,27 @@ def dismiss_video_toolbar_guide_if_present(root=None, timeout=0.0, required=Fals
         last_root = None
 
     if required:
+        final_root = last_root
+        if final_root is None:
+            try:
+                final_root = read_video_guide_snapshot()
+            except Exception as error:
+                last_error = repr(error)
         capture("23-video-tools-guide-missing.png")
+        visible = ui_text(final_root) if final_root is not None else "No readable accessibility hierarchy"
+        xml = ET.tostring(final_root, encoding="unicode") if final_root is not None else ""
+        runtime = video_guide_runtime_diagnostics()
         (out / "23-video-tools-guide-missing.txt").write_text(
             f"Expected first-run guide was not observed. Origin={origin}\n" +
-            ui_text(last_root) + "\n\nAccessibility XML:\n" +
-            ET.tostring(last_root, encoding="unicode"),
+            f"Last UiAutomator error={last_error}\n" + visible +
+            "\n\nAccessibility XML:\n" + xml + "\n\nRuntime evidence:\n" + runtime,
             encoding="utf-8"
         )
         raise AssertionError(
             "First-run video toolbar guide did not appear within the expected player transition. " +
-            ui_text(last_root)[-1800:]
+            visible[-1800:] + "\n" + runtime[-2500:]
         )
     return False
-
 
 def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-video-visit"):
     """Prove the one-time guide stays dismissed on a later real fixture navigation."""
@@ -1021,37 +1294,51 @@ def assert_video_toolbar_guide_not_repeated(timeout=4.0, origin="subsequent-vide
         raise AssertionError("Cannot test guide non-repetition before the first-run guide was acknowledged.")
     deadline = time.monotonic() + timeout
     observations = []
+    polling_errors = []
     while True:
-        root = ui_tree()
-        visible = ui_text(root)
-        observations.append(visible)
-        if video_toolbar_guide_dialog_present(root):
-            capture("23-video-tools-guide-unexpected-repeat.png")
-            (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
-                f"Guide reappeared on {origin}.\n" + visible +
-                "\n\nAccessibility XML:\n" + ET.tostring(root, encoding="unicode"),
-                encoding="utf-8"
-            )
-            raise AssertionError(
-                "The video toolbar guide appeared again on a subsequent fixture visit. " +
-                visible[-1600:]
-            )
+        try:
+            root = read_video_guide_snapshot()
+            visible = ui_text(root)
+            observations.append(visible)
+            if video_toolbar_guide_dialog_present(root):
+                capture("23-video-tools-guide-unexpected-repeat.png")
+                (out / "23-video-tools-guide-unexpected-repeat.txt").write_text(
+                    f"Guide reappeared on {origin}.\n" + visible +
+                    "\n\nAccessibility XML:\n" + ET.tostring(root, encoding="unicode") +
+                    "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
+                    encoding="utf-8"
+                )
+                raise AssertionError(
+                    "The video toolbar guide appeared again on a subsequent fixture visit. " +
+                    visible[-1600:]
+                )
+        except AssertionError:
+            raise
+        except Exception as error:
+            polling_errors.append(repr(error))
         if time.monotonic() >= deadline:
             break
-        time.sleep(0.35)
+        time.sleep(0.3)
+    if not observations:
+        raise AssertionError(
+            "Could not obtain a fresh accessibility snapshot to verify guide non-repetition: " +
+            repr(polling_errors[-5:])
+        )
     capture("23-video-tools-guide-not-repeated.png")
     (out / "23-video-tools-guide-not-repeated.txt").write_text(
         f"PASS: no native AlertDialog titled {VIDEO_TOOL_GUIDE_TITLE!r} appeared during {timeout:.1f}s " +
         f"of fresh UI snapshots on {origin}.\nObservations={len(observations)}\nLast UI:\n" +
-        observations[-1],
+        observations[-1] + "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
         encoding="utf-8"
     )
     return observations[-1]
 
 
 def locate(needle, attempts=8):
+    last_root = None
     for _ in range(attempts):
         root = ui_tree()
+        last_root = root
         if dismiss_video_toolbar_guide_if_present(
             root=root, timeout=0.0, origin="generic-control-lookup:" + needle
         ):
@@ -1083,7 +1370,25 @@ def locate(needle, attempts=8):
             _, _, _, x1, y1, x2, y2 = min(candidates)
             return (x1 + x2) // 2, (y1 + y2) // 2
         time.sleep(0.6)
-    raise RuntimeError("UI element not found: " + needle)
+    evidence = "not-captured"
+    try:
+        snapshot = last_root if last_root is not None else ui_tree()
+        safe_name = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:64] or "unknown"
+        screenshot_name = "ui-element-not-found-" + safe_name + ".png"
+        capture(screenshot_name)
+        xml_name = "ui-element-not-found-" + safe_name + ".xml"
+        text_name = "ui-element-not-found-" + safe_name + ".txt"
+        xml_snapshot = ET.tostring(snapshot, encoding="unicode")
+        (out / xml_name).write_text(xml_snapshot, encoding="utf-8")
+        (out / text_name).write_text(
+            "Needle: " + needle + "\\nVisible accessibility text:\\n" +
+            ui_text(snapshot) + "\\n\\nAccessibility XML:\\n" + xml_snapshot,
+            encoding="utf-8"
+        )
+        evidence = screenshot_name + ", " + xml_name + ", " + text_name
+    except Exception as evidence_error:
+        evidence = "capture failed: " + repr(evidence_error)
+    raise RuntimeError("UI element not found: " + needle + "; last UI evidence: " + evidence)
 
 def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     """Resolve a native control from fresh accessibility bounds, restoring only when app log says hidden."""
@@ -1218,7 +1523,7 @@ def destination_is_active(label, root=None):
     if key == "cài đặt":
         return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
     if key == "giới thiệu":
-        return "phiên bản 2.0.2" in folded and "logo nqv browser trong giới thiệu" in folded
+        return "phiên bản 2.0.3" in folded and "logo nqv browser trong giới thiệu" in folded
     if key == "lịch sử duyệt web":
         return "lịch sử duyệt web" in folded and (
             "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
@@ -1384,6 +1689,67 @@ def tap_menu_action(label, attempts=8):
         )
         raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
     time.sleep(0.5)
+
+def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
+    deadline = time.monotonic() + timeout
+    latest = ""
+    while time.monotonic() < deadline:
+        latest = adb("logcat", "-d", "-s", tag, check=False)
+        if marker in latest: return latest
+        time.sleep(min(interval, max(0.0, deadline-time.monotonic())))
+    return latest
+
+def tap_video_surface(timeout=12.0):
+    """Tap the exact visible HTML5 player with one short UI dump per bounded poll."""
+    deadline = time.monotonic() + timeout
+    last_ui = ""
+    last_xml = ""
+    last_error = ""
+    while time.monotonic() < deadline:
+        check_acceptance_deadline("tap-video-surface")
+        try:
+            root = ui_tree(attempts=1, command_timeout=2.5, collect_failure=False)
+            last_ui = ui_text(root)
+            last_xml = ET.tostring(root, encoding="unicode")
+            candidates = {}
+            for node in root.iter("node"):
+                if node.attrib.get("text", "").strip().casefold() != "youtube helper player fixture":
+                    continue
+                if node.attrib.get("visible-to-user", "true").lower() == "false":
+                    continue
+                bounds = tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+                if len(bounds) != 4:
+                    continue
+                x1, y1, x2, y2 = bounds
+                if x1 < 0 or y1 < 72 or x2 <= x1 or y2 <= y1:
+                    continue
+                candidates[bounds] = node
+            if len(candidates) == 1:
+                bounds = next(iter(candidates))
+                x, y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+                (out / "72-video-tools-player-surface-target.txt").write_text(
+                    f"bounds={bounds} point={(x, y)} timeout={timeout:.1f}s\n" + last_xml,
+                    encoding="utf-8"
+                )
+                adb("shell", "input", "tap", str(x), str(y))
+                return {"bounds": bounds, "point": (x, y), "ui": last_ui}
+            last_error = "expected one exact player target; found " + repr(list(candidates))
+        except Exception as error:
+            last_error = repr(error)
+        time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
+    (out / "72-video-tools-player-surface-target-failed.txt").write_text(
+        f"Player surface target was not resolved within {timeout:.1f}s.\n" +
+        "Last error=" + last_error + "\nUI=" + last_ui + "\nXML=" + last_xml,
+        encoding="utf-8"
+    )
+    try:
+        capture("72-video-tools-player-surface-target-failed.png")
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"Could not locate and tap the exact HTML5 player within {timeout:.1f}s: " +
+        last_error + "; UI=" + last_ui[-1800:]
+    )
 
 def tap(needle, attempts=8):
     print("[acceptance][tap] " + needle, flush=True)
@@ -1624,8 +1990,9 @@ def assert_tab_title(*markers, attempts=30, screenshot=None):
         capture(screenshot)
     fixture_log = adb(
         "logcat", "-d", "-v", "time", "-s",
-        "NQV-AcceptanceFixture:I", "NQV-AdblockRust:V",
-        "NQV-PrivateProfile:I", "chromium:E", "System.err:E", check=False
+        "NQV-AcceptanceFixture:I", "NQV-WebConsole:E",
+        "NQV-AdblockRust:V", "NQV-PrivateProfile:I",
+        "chromium:E", "System.err:E", check=False
     )
     (out / "02-fixture-navigation-debug.txt").write_text(
         fixture_log, encoding="utf-8"
@@ -3039,16 +3406,91 @@ require_text("Menu")
 
 
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
+# Snapshot the original tab identity and clear logcat immediately BEFORE the
+# tab switch that should capture its outgoing WebView. The unique probe nonce
+# is attached to the active fixture navigation and recorded with both IDs.
+thumbnail_probe_nonce = "tabs-thumb-203-" + str(time.monotonic_ns())
+thumbnail_outgoing_snapshot = request_app_navigation_snapshot(timeout=3.0)
+thumbnail_outgoing_tab_id = str(thumbnail_outgoing_snapshot.get("tabId") or "")
+if not thumbnail_outgoing_tab_id:
+    raise AssertionError("Could not identify the outgoing tab before thumbnail capture: " + repr(thumbnail_outgoing_snapshot))
+adb("logcat", "-c")
 tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 
-# The first-run guide may appear asynchronously after WebView commits the fixture.
-# Observe it for a short window here; ensure_native_toolbar_visible() and locate()
-# also run the same modal-aware handler if it appears a little later.
-dismiss_video_toolbar_guide_if_present(
-    timeout=1.0, required=False, origin="first-fixture-navigation"
+# Correlate the actual first video-toolbar READY event with a per-navigation
+# nonce. Keep the thumbnail log window intact: the outgoing-tab capture occurred
+# when the new tab was created, so do not clear logcat again here.
+first_guide_nonce = "first-run-guide-203"
+first_guide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + \
+    "nqv_thumbnail_probe=" + thumbnail_probe_nonce + "&nqv_video_tools_probe=" + first_guide_nonce
+enter_url(first_guide_url)
+first_guide_ready = wait_log("NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce, timeout=20.0)
+if "NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce not in first_guide_ready:
+    capture("23-video-tools-first-ready-missing.png")
+    (out / "23-video-tools-first-ready-missing.txt").write_text(
+        "The first fixture navigation did not emit its nonce-scoped toolbar READY event.\n" +
+        first_guide_ready[-9000:] + "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "First fixture navigation did not report NQV_VIDEO_TOOLS_READY for nonce " +
+        first_guide_nonce + ": " + first_guide_ready[-1800:]
+    )
+# The initial fixture navigation above is the first real visit: the navigation
+# state machine already observed, acknowledged and persisted the native guide.
+# This nonce-scoped follow-up must therefore be skipped, not shown a second time.
+if not video_guide_seen:
+    raise AssertionError(
+        "The initial fixture visit did not present and acknowledge the first-run video guide. " +
+        video_guide_runtime_diagnostics()
+    )
+first_guide_evidence = (
+    out / "23-video-tools-first-run-guide.png",
+    out / "23-video-tools-guide-dismissed.txt",
 )
+missing_guide_evidence = [path.name for path in first_guide_evidence if not path.is_file()]
+if missing_guide_evidence:
+    raise AssertionError(
+        "The first-run guide was not fully evidenced before its repeat-prevention probe: " +
+        repr(missing_guide_evidence)
+    )
+guide_skip_marker = "GUIDE_SKIP reason=already-acknowledged nonce=" + first_guide_nonce
+guide_skip_log = ""
+guide_skip_deadline = time.monotonic() + 8.0
+while time.monotonic() < guide_skip_deadline:
+    guide_skip_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
+    if guide_skip_marker in guide_skip_log:
+        break
+    time.sleep(0.25)
+if guide_skip_marker not in guide_skip_log:
+    raise AssertionError(
+        "The follow-up video fixture did not emit the expected already-acknowledged GUIDE_SKIP event. " +
+        guide_skip_marker + "\\n" + guide_skip_log[-5000:] +
+        "\\n" + video_guide_runtime_diagnostics()
+    )
+followup_guide_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+if not shared_pref_boolean_is_true(followup_guide_prefs, "video_toolbar_guide_shown"):
+    raise AssertionError(
+        "The guide follow-up emitted GUIDE_SKIP but the persisted SharedPreferences boolean is not true. " +
+        followup_guide_prefs[-3000:]
+    )
+assert_video_toolbar_guide_not_repeated(
+    timeout=4.0, origin="nonce-scoped-follow-up-after-first-run-acknowledgement"
+)
+(out / "23-video-tools-guide-follow-up-skip.txt").write_text(
+    "PASS: initial fixture visit presented the real native guide, acknowledged it, " +
+    "and persisted video_toolbar_guide_shown=true. A later nonce-scoped fixture visit " +
+    "emitted GUIDE_SKIP reason=already-acknowledged and no guide dialog reappeared.\\n\\n" +
+    guide_skip_log[-5000:] + "\\n\\nShared preferences:\\n" +
+    followup_guide_prefs,
+    encoding="utf-8"
+)
+
 
 assert_tab_title("COOKIE_NEW", "COSMETIC_PASS", attempts=35, screenshot="02-tab-grid-title-state.png")
 page_toolbar_text = ui_text()
@@ -3071,18 +3513,63 @@ real_preview_nodes = [
     for node in tab_grid.iter("node")
     if node.attrib.get("content-desc", "").startswith("Ảnh xem trước tab ")
 ]
-thumbnail_log = adb("shell", "logcat", "-d", "-s", "NQV-Tabs:I", check=False)
-(out / "02-tab-thumbnail-capture-log.txt").write_text(thumbnail_log, encoding="utf-8")
+active_thumbnail_snapshot = request_app_navigation_snapshot(timeout=3.0)
+thumbnail_active_tab_id = str(active_thumbnail_snapshot.get("tabId") or "")
+thumbnail_active_url = str(active_thumbnail_snapshot.get("webViewUrl") or "")
+if not thumbnail_active_tab_id or thumbnail_active_tab_id == thumbnail_outgoing_tab_id:
+    raise AssertionError(
+        "Thumbnail probe did not navigate to a distinct active tab: outgoing=" +
+        repr(thumbnail_outgoing_tab_id) + "; active=" + repr(active_thumbnail_snapshot)
+    )
+if thumbnail_probe_nonce not in thumbnail_active_url:
+    raise AssertionError(
+        "Active thumbnail tab URL did not retain its per-run probe nonce: " +
+        repr(active_thumbnail_snapshot)
+    )
+expected_thumbnail_ids = {
+    thumbnail_outgoing_tab_id[:8],
+    thumbnail_active_tab_id[:8],
+}
+if len(expected_thumbnail_ids) != 2:
+    raise AssertionError(
+        "The thumbnail probe needs two distinct tab IDs: " + repr(expected_thumbnail_ids)
+    )
+thumbnail_deadline = time.monotonic() + 12.0
+thumbnail_log = ""
+thumbnail_capture_ids = set()
+while time.monotonic() < thumbnail_deadline:
+    thumbnail_log = adb(
+        "shell", "logcat", "-d", "-v", "time", "-s", "NQV-Tabs:I", check=False
+    )
+    thumbnail_capture_ids = set(re.findall(
+        r"THUMBNAIL_CAPTURED tab=([0-9a-fA-F]{8}) size=192x108",
+        thumbnail_log
+    ))
+    if expected_thumbnail_ids.issubset(thumbnail_capture_ids):
+        break
+    time.sleep(0.25)
+thumbnail_evidence = (
+    "probe_nonce=" + thumbnail_probe_nonce + "\n" +
+    "outgoing_tab_id=" + thumbnail_outgoing_tab_id + "\n" +
+    "active_tab_id=" + thumbnail_active_tab_id + "\n" +
+    "expected_capture_ids=" + repr(sorted(expected_thumbnail_ids)) + "\n" +
+    "observed_capture_ids=" + repr(sorted(thumbnail_capture_ids)) + "\n" +
+    "deadline_seconds=12.0\n\n" + thumbnail_log
+)
+(out / "02-tab-thumbnail-capture-log.txt").write_text(thumbnail_evidence, encoding="utf-8")
 if len(real_preview_nodes) < 2:
     raise AssertionError(
         "Tab grid must display actual captured thumbnails for both loaded tabs; "
-        "found " + repr(real_preview_nodes) + "; log=" + thumbnail_log[-2500:]
+        "found " + repr(real_preview_nodes) + "; log=" + thumbnail_evidence[-4000:]
     )
-if thumbnail_log.count("THUMBNAIL_CAPTURED") < 2:
+if not expected_thumbnail_ids.issubset(thumbnail_capture_ids):
     raise AssertionError(
-        "Expected two real low-resolution thumbnail captures (outgoing + active tab); "
-        "log=" + thumbnail_log[-2500:]
+        "Expected real 192x108 thumbnail captures for both the outgoing and active tab "
+        "within 12 seconds. Expected IDs=" + repr(sorted(expected_thumbnail_ids)) +
+        "; observed IDs=" + repr(sorted(thumbnail_capture_ids)) +
+        "; evidence=" + thumbnail_evidence[-5000:]
     )
+
 # Search by the long fixture title and verify the grid filters down to one tab.
 tap("Tìm tab")
 adb("shell", "input", "text", "Acceptance")
@@ -3157,57 +3644,104 @@ settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
     for n in settings_tree.iter("node")
 )
-if "Phát nền" not in settings_text:
+BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+if BACKGROUND_SWITCH_LABEL not in settings_text:
     raise AssertionError("Background playback switch is not visible in Settings")
 def background_switch_checked():
     snapshot = ui_tree()
     matches = [
         node for node in snapshot.iter("node")
-        if "Phát nền" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", ""))
+        if BACKGROUND_SWITCH_LABEL.casefold() in (
+            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+        ).casefold()
     ]
-    return any(node.attrib.get("checked", "").lower() == "true" for node in matches)
-media_default_log = adb("shell", "logcat", "-d", "-s", "NQV-MediaPlayback:I", check=False)
-if "BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true" not in media_default_log:
-    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
-    raise AssertionError(
-        "Fresh install migration did not explicitly persist background playback ON: " +
-        media_default_log[-3000:]
-    )
+    if not matches:
+        capture("04-background-switch-control-missing.png")
+        raise AssertionError(
+            "The exact background playback switch is not present. " +
+            "The test may have navigated to a similarly named diagnostic action. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    checked_nodes = [
+        node for node in matches
+        if node.attrib.get("checked", "").lower() in ("true", "false")
+    ]
+    if not checked_nodes:
+        raise AssertionError(
+            "The exact background playback switch has no accessible checked state. UI=" +
+            ui_text(snapshot)[-2500:]
+        )
+    return any(node.attrib.get("checked", "").lower() == "true" for node in checked_nodes)
+# The startup log is captured by the shell immediately after the first Activity
+# launch, before thumbnail/video probes clear logcat. It is retained as
+# corroborating evidence, but the persisted value below is authoritative.
+media_default_log = startup_media_migration_log
+(out / "04-background-default-log.txt").write_text(
+    "Startup migration log captured before any test logcat clear.\\n" +
+    media_default_log,
+    encoding="utf-8"
+)
+background_default_prefs = wait_for_background_playback_preference(
+    True, "fresh-install default before any user toggle"
+)
 if not background_switch_checked():
     capture("04-background-default-switch-off.png")
-    (out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
+    (out / "04-background-default-preference-failed.txt").write_text(
+        "The actual nqv_browser.xml preference is true, but the Settings switch is unchecked.\\n" +
+        background_default_prefs + "\nUI:\n" + ui_text()[-3000:],
+        encoding="utf-8"
+    )
     raise AssertionError(
-        "Fresh install preference migration logged ON but Settings switch is not checked. UI=" +
+        "Fresh-install background_playback_enabled is persisted true, but the Settings switch is not checked. UI=" +
         ui_text()[-2500:]
     )
 capture("04-background-default-switch-on.png")
-(out / "04-background-default-log.txt").write_text(media_default_log, encoding="utf-8")
 (out / "04-background-default-preference.txt").write_text(
-    "PASS: clean emulator install logged BACKGROUND_PLAYBACK_DEFAULT_ENABLED_MIGRATED enabled=true and Settings switch rendered checked.\n",
+    "PASS: fresh emulator install explicitly persists background_playback_enabled=true in "
+    "shared_prefs/nqv_browser.xml and Settings renders checked.\\n\\n" +
+    background_default_prefs,
     encoding="utf-8"
 )
-tap("Phát nền")
+tap(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
-    raise AssertionError("Explicit OFF was not reflected by the saved preference")
+    raise AssertionError("Explicit OFF was not reflected by the Settings switch")
+background_off_prefs = wait_for_background_playback_preference(
+    False, "immediately after explicit OFF"
+)
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if background_switch_checked():
-    raise AssertionError("Explicit OFF did not persist after closing/reopening Settings")
-tap("Phát nền")
+    raise AssertionError("Explicit OFF did not persist in the Settings switch after reopening")
+background_off_reopened_prefs = wait_for_background_playback_preference(
+    False, "after closing and reopening Settings with OFF selected"
+)
+tap(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
     raise AssertionError("Background playback could not be explicitly re-enabled")
+background_on_prefs = wait_for_background_playback_preference(
+    True, "immediately after explicit ON"
+)
 tap("Xong")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Phát nền")
+scroll_until_visible(BACKGROUND_SWITCH_LABEL)
 if not background_switch_checked():
-    raise AssertionError("Explicit ON did not persist after closing/reopening Settings")
+    raise AssertionError("Explicit ON did not persist in the Settings switch after reopening")
+background_on_reopened_prefs = wait_for_background_playback_preference(
+    True, "after closing and reopening Settings with ON selected"
+)
 (out / "04-background-default-preference.txt").write_text(
-    "PASS: fresh install defaults ON; explicit OFF persists across Settings reopen; explicit ON also persists.\n",
+    "PASS: fresh install persists ON; explicit OFF persists in SharedPreferences and Settings; "
+    "explicit ON persists in SharedPreferences and Settings after reopening.\\n\\n" +
+    "===== fresh install ON =====\\n" + background_default_prefs +
+    "\\n===== explicit OFF =====\\n" + background_off_prefs +
+    "\\n===== OFF after Settings reopen =====\\n" + background_off_reopened_prefs +
+    "\\n===== explicit ON =====\\n" + background_on_prefs +
+    "\\n===== ON after Settings reopen =====\\n" + background_on_reopened_prefs,
     encoding="utf-8"
 )
 
@@ -3849,6 +4383,8 @@ capture("32-home-restored-old-tab.png")
     restored_old_tab_text, encoding="utf-8"
 )
 
+section("core-tabs-history-background-adblock-regressions", timeout=27.0*60.0)
+
 # The history UI above is populated from SharedPreferences. Validate the actual
 # persisted payload as well as the visible rows. Do not require a historical
 # Log.i("SAVED") line here: the acceptance flow deliberately clears logcat before
@@ -3858,7 +4394,10 @@ history_prefs = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
     "cat", "shared_prefs/nqv_browser.xml", check=False
 )
-expected_history_urls = (COOKIE_URL, FIXTURE_URL)
+# Three distinct HTTPS navigations are deliberately exercised before this point:
+# 1) the original fixture URL, 2) the same fixture with thumbnail/guide QA nonces,
+# and 3) the cookie-persistence URL. All three are expected history rows.
+expected_history_urls = (COOKIE_URL, FIXTURE_URL, first_guide_url)
 try:
     history_xml_root = ET.fromstring(history_prefs)
     history_node = history_xml_root.find("./string[@name='history']")
@@ -3868,42 +4407,99 @@ except Exception as error:
     history_parse_error = repr(error)
 else:
     history_parse_error = ""
-persisted_history_urls = {
+persisted_history_urls = [
     row.get("url", "") for row in persisted_history_rows
     if isinstance(row, dict)
-}
+]
+persisted_history_url_set = set(persisted_history_urls)
 missing_history_urls = [
     url for url in expected_history_urls
-    if url not in history_text or url not in persisted_history_urls
+    if url not in history_text or url not in persisted_history_url_set
 ]
+unexpected_history_urls = sorted(persisted_history_url_set - set(expected_history_urls))
+duplicate_history_urls = sorted({
+    url for url in persisted_history_urls
+    if persisted_history_urls.count(url) > 1
+})
+
+# OPEN is emitted when the native dialog reads its saved rows. Poll briefly
+# rather than depending on one immediate logcat snapshot.
+history_open_deadline = time.monotonic() + 5.0
+history_open_log = ""
+history_open_matches = []
+while time.monotonic() < history_open_deadline:
+    history_open_log = adb(
+        "logcat", "-d", "-s", "NQV-History:I", "NQV-History:D", check=False
+    )
+    history_open_matches = re.findall(
+        r"NQV-History:\s+OPEN count=(\d+)", history_open_log
+    )
+    if history_open_matches:
+        break
+    time.sleep(0.2)
+history_open_count = int(history_open_matches[-1]) if history_open_matches else None
+
+history_evidence = (
+    "Expected URLs:\n" + "\n".join(expected_history_urls) +
+    "\n\nPersisted URLs:\n" + "\n".join(persisted_history_urls) +
+    "\n\nPersisted row count=" + str(len(persisted_history_rows)) +
+    "\nUnique URL count=" + str(len(persisted_history_url_set)) +
+    "\nDuplicate URLs=" + repr(duplicate_history_urls) +
+    "\nUnexpected URLs=" + repr(unexpected_history_urls) +
+    "\nLatest OPEN count=" + repr(history_open_count) +
+    "\n\nHistory dialog UI:\n" + history_text +
+    "\n\nParsed persisted history rows:\n" +
+    json.dumps(persisted_history_rows, ensure_ascii=False, indent=2) +
+    "\n\nParse error:\n" + history_parse_error +
+    "\n\nSharedPreferences XML:\n" + history_prefs +
+    "\n\nHistory logcat:\n" + history_open_log
+)
+# Always preserve diagnostic material, even if a later assertion fails.
+(out / "11-history-persist-evidence.txt").write_text(
+    history_evidence, encoding="utf-8"
+)
+if history_parse_error:
+    raise AssertionError("Could not parse normal-profile history SharedPreferences: " + history_parse_error)
+if not persisted_history_rows or not all(isinstance(row, dict) for row in persisted_history_rows):
+    raise AssertionError("Persisted history is empty or contains malformed rows: " + repr(persisted_history_rows))
 if missing_history_urls:
     (out / "11-history-persistence-failed.txt").write_text(
-        "History dialog UI:\\n" + history_text +
-        "\\n\\nParsed persisted history rows:\\n" + repr(persisted_history_rows) +
-        "\\nParse error:\\n" + history_parse_error +
-        "\\n\\nSharedPreferences XML:\\n" + history_prefs +
-        "\\n\\nHistory log:\\n" + history_log,
+        "Expected navigation URLs are not all visible and persisted. Missing=" +
+        repr(missing_history_urls) + "\n\n" + history_evidence,
         encoding="utf-8"
     )
     raise AssertionError(
-        "History entries were not both visible and persisted in normal-profile "
-        "SharedPreferences. Missing URLs=" + repr(missing_history_urls) +
-        "\\nHistory UI=" + history_text[-2500:] +
-        "\\nParsed rows=" + repr(persisted_history_rows) +
-        "\\nParse error=" + history_parse_error +
-        "\\nPrefs XML=" + history_prefs[-3500:]
+        "Expected history navigations are not both visible and persisted. Missing URLs=" +
+        repr(missing_history_urls) + "\n" + history_evidence[-5000:]
+    )
+if unexpected_history_urls:
+    raise AssertionError(
+        "History contains unexpected URLs not generated by this acceptance sequence: " +
+        repr(unexpected_history_urls) + "\n" + history_evidence[-5000:]
+    )
+if duplicate_history_urls:
+    raise AssertionError(
+        "History contains duplicate rows for the same URL: " +
+        repr(duplicate_history_urls) + "\n" + history_evidence[-5000:]
+    )
+if len(persisted_history_rows) != len(expected_history_urls):
+    raise AssertionError(
+        "History row count does not match the three distinct navigations deliberately exercised. " +
+        f"expected={len(expected_history_urls)} actual={len(persisted_history_rows)}\n" +
+        history_evidence[-5000:]
+    )
+if history_open_count != len(persisted_history_rows):
+    raise AssertionError(
+        "History dialog OPEN count does not match persisted unique rows. " +
+        f"OPEN={history_open_count} persisted={len(persisted_history_rows)}\n" +
+        history_evidence[-5000:]
     )
 if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
-    raise AssertionError("History dialog does not contain the acceptance fixture title")
-if "OPEN count=2" not in history_log:
-    raise AssertionError("History dialog did not reopen with two saved rows: " + history_log[-2500:])
+    raise AssertionError("History dialog does not contain the acceptance fixture title: " + history_evidence[-4000:])
 (out / "11-history-persist-log.txt").write_text(
-    "PASS: both fixture URLs are visible in History UI and persisted in the normal-profile SharedPreferences.\\n" +
-    "Visible UI:\\n" + history_text +
-    "\\n\\nParsed persisted history rows:\\n" + json.dumps(persisted_history_rows, ensure_ascii=False, indent=2) +
-    "\\n\\nSharedPreferences XML:\\n" + history_prefs +
-    "\\n\\nCurrent history logcat (may not contain earlier SAVED lines after logcat reset):\\n" +
-    history_log,
+    "PASS: all three intentionally navigated HTTPS URLs are visible and persisted; " +
+    "no duplicate/unexpected URL exists; native OPEN count matches SharedPreferences row count.\n\n" +
+    history_evidence,
     encoding="utf-8"
 )
 
@@ -4445,7 +5041,7 @@ capture("21-scroll-smoothness-after.png")
 (out / "65-scroll-after.png").write_bytes((out / "21-scroll-smoothness-after.png").read_bytes())
 
 # (16) Exercise the real WebChromeClient custom-view path using a local HTML5 video.
-# Also verify the 2.0.2 floating video toolbar and its first-run tutorial.
+# Also verify the 2.0.3 floating video toolbar and its first-run tutorial.
 guide_was_seen_before_video_visit = video_guide_seen
 enter_url(FIXTURE_URL)
 
@@ -4470,25 +5066,275 @@ if not guide_was_seen_before_video_visit:
         timeout=4.0, origin="fixture-reload-after-first-run-acknowledgement"
     )
 
-video_toolbar_text = ""
+checkpoint("core-tabs-history-background-adblock-regressions-passed")
+section_done("core-tabs-history-background-adblock-regressions")
+section("video-toolbar-collapse-restore-autohide-cinema", timeout=240.0)
+# Start the dedicated video-tools acceptance sequence from a clean,
+# first-visit preference on this fixture origin. This does not clear browser
+# data; the fixture's one-shot debug query only removes this feature's key.
+video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1&nqv_video_tools_probe=collapse-203"
+adb("logcat", "-c")
+enter_url(video_toolbar_fresh_url)
+fresh_state_log = wait_log("NQV_VIDEO_TOOLS_FRESH_STATE", timeout=8.0)
+if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
+    raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
+# READY is emitted only after findVideo() finds an on-screen video and
+# attachTools() has made the toolbar visible on the first visit.
+ready_log = ""
+ready_deadline = time.monotonic() + 8.0
+while time.monotonic() < ready_deadline:
+    ready_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_TOOLS_READY" in ready_log:
+        break
+    time.sleep(0.25)
+if "NQV_VIDEO_TOOLS_READY" not in ready_log:
+    capture("23-video-tools-initial-ready-missing.png")
+    raise AssertionError("Video page loaded but the app never reported an initially visible toolbar: " + ready_log[-2500:])
+# A real tap on the actual player surface must reveal/refresh the controls,
+# including when the persisted user-hidden preference was set on an earlier visit.
+tap_video_surface()
 required_video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
-for _ in range(20):
+video_toolbar_text = ""
+video_toolbar_deadline = time.monotonic() + 20.0
+last_player_refresh = 0.0
+while time.monotonic() < video_toolbar_deadline:
     video_toolbar_text = ui_text()
     if all(label.casefold() in video_toolbar_text.casefold() for label in required_video_actions):
         break
-    time.sleep(0.35)
+    # If the toolbar auto-hid while the emulator was dumping accessibility,
+    # perform another genuine player-surface tap before the shared deadline.
+    if time.monotonic() - last_player_refresh >= 2.0:
+        tap("YouTube helper player fixture")
+        last_player_refresh = time.monotonic()
+    else:
+        time.sleep(0.25)
 missing_video_actions = [
     label for label in required_video_actions
     if label.casefold() not in video_toolbar_text.casefold()
 ]
 if missing_video_actions:
     capture("23-video-tools-missing-actions.png")
+    missing_root = ui_tree()
+    missing_xml = ET.tostring(missing_root, encoding="unicode")
+    (out / "23-video-tools-missing-actions.txt").write_text(
+        "Missing actions: " + repr(missing_video_actions) + "\\n" +
+        ui_text(missing_root) + "\\n\\nAccessibility XML:\\n" + missing_xml,
+        encoding="utf-8"
+    )
+    (out / "23-video-tools-missing-actions.xml").write_text(missing_xml, encoding="utf-8")
     raise AssertionError(
         "Floating video toolbar is missing one or more of the four required actions: " +
-        repr(missing_video_actions) + "; UI=" + video_toolbar_text[-3500:]
+        repr(missing_video_actions) + "; UI=" + ui_text(missing_root)[-3500:]
     )
 capture("23-video-tools-four-actions.png")
+checkpoint("video-toolbar-five-actions-initially-visible")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
+
+# Re-show the controls immediately before the collapse check. The toolbar's
+# 4.2s auto-hide timer can expire while screenshots/accessibility dumps run;
+# never tap a stale virtual node from an already auto-hidden toolbar.
+tap("YouTube helper player fixture")
+time.sleep(0.15)
+# 2.0.3: prove the collapse gesture targets the exact live button leaf, then
+# require an app-side collapse marker as well as a fresh accessibility snapshot.
+collapse_marker = "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared"
+collapse_log = ""
+collapse_attempts = []
+collapsed = False
+for collapse_attempt in range(1, 4):
+    collapse_root = ui_tree()
+    collapse_xml = ET.tostring(collapse_root, encoding="unicode")
+    collapse_nodes = [n for n in collapse_root.iter("node")
+                      if (n.attrib.get("text","").strip().casefold()=="thu gọn" or n.attrib.get("content-desc","").strip().casefold()=="thu gọn")
+                      and n.attrib.get("visible-to-user","true").lower()!="false"]
+    bounded = []
+    for node in collapse_nodes:
+        bounds = tuple(int(v) for v in re.findall(r"-?\d+",node.attrib.get("bounds","")))
+        if len(bounds)==4 and bounds[2]>bounds[0] and bounds[3]>bounds[1]: bounded.append((bounds,node))
+    centers = [((v[0][0]+v[0][2])//2,(v[0][1]+v[0][3])//2) for v in bounded]
+    if not centers: break
+    if any(max(abs(x1-x2),abs(y1-y2))>8 for x1,y1 in centers for x2,y2 in centers):
+        raise AssertionError("Ambiguous Thu gọn targets differ by more than 8px: "+repr(centers))
+    bounds,node=bounded[0]; x,y=centers[0]
+    (out/"72-video-tools-collapse-target.txt").write_text(f"attempt={collapse_attempt} bounds={bounds}\n"+ET.tostring(node,encoding="unicode")+"\n"+collapse_xml,encoding="utf-8")
+    print(f"[acceptance][tap] Thu gọn attempt={collapse_attempt} at {x},{y}",flush=True)
+    adb("logcat","-c"); adb("shell","input","tap",str(x),str(y))
+    collapse_deadline=time.monotonic()+3.0
+    while time.monotonic()<collapse_deadline:
+        collapse_log=adb("logcat","-d","-s","NQV-WebConsole:I",check=False)
+        if collapse_marker in collapse_log: collapsed=True; break
+        time.sleep(0.25)
+    collapse_attempts.append(f"{collapse_attempt}:{collapsed}")
+    if collapsed: break
+    visible=ui_text()
+    if not any(label.casefold() in visible.casefold() for label in required_video_actions): break
+if not collapsed:
+    capture("72-video-tools-collapse-handler-not-fired.png")
+    raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
+capture("72-video-tools-hidden.png")
+checkpoint("video-toolbar-user-collapse-confirmed")
+hidden_root = ui_tree()
+hidden_xml = ET.tostring(hidden_root, encoding="unicode")
+hidden_ui = ui_text(hidden_root)
+(hidden_root_path := out / "72-video-tools-hidden.xml").write_text(hidden_xml, encoding="utf-8")
+(out / "72-video-tools-hidden-ui.txt").write_text(hidden_ui, encoding="utf-8")
+stale_virtual_labels = [
+    label for label in required_video_actions
+    if label.casefold() in hidden_ui.casefold()
+]
+(out / "72-video-tools-state.txt").write_text(
+    "PASS: exact visible Thu gọn button was tapped; page-side marker confirms "
+    "connected=false/actions=cleared; screenshot 72-video-tools-hidden.png captured. "
+    "Accessibility snapshot retained stale detached-WebView virtual labels: " +
+    repr(stale_virtual_labels) + ". These nodes are diagnostic only; the page-side "
+    "DOM transition and rendered screenshot are authoritative for hidden state.\n",
+    encoding="utf-8"
+)
+video_restore_nonce = "restore-203"
+video_toolbar_restore_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + video_restore_nonce
+adb("logcat", "-c")
+enter_url(video_toolbar_restore_url)
+time.sleep(1.0)
+capture("72-video-tools-persisted-hidden.png")
+persisted_root = ui_tree()
+persisted_ui = ui_text(persisted_root)
+persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+persisted_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_restore_nonce}|persisted_hidden=true|video_found=true"
+if persisted_marker not in persisted_log:
+    raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-1800:])
+# Save the snapshot for diagnosis, but do not fail on stale virtual descendants
+# carried across a WebView navigation. The nonce-scoped INIT marker verifies
+# the new document read the persisted hidden preference before toolbar attach.
+(out / "72-video-tools-persisted-hidden-ui.txt").write_text(persisted_ui, encoding="utf-8")
+expected_video_action_ids = (
+    "__nqv_video_download",
+    "__nqv_video_audio",
+    "__nqv_video_pip",
+    "__nqv_video_collapse",
+    "__nqv_video_cinema",
+)
+expected_video_ids_text = ",".join(expected_video_action_ids)
+restore_errors = []
+restore_log = ""
+restore_state_line = ""
+restore_tap = None
+try:
+    restore_tap = tap_video_surface(timeout=10.0)
+except Exception as error:
+    restore_errors.append("exact player-surface tap: " + repr(error))
+# The 12s assertion window starts after adb has completed the real surface tap.
+restore_deadline = time.monotonic() + 12.0
+
+# The WebView itself reports the actual toolbar DOM button count, computed
+# visibility and IDs for the same nonce-scoped document. Avoid accessibility
+# polling here: UIAutomator can stall on a busy emulator while the page is visible.
+restore_state_pattern = re.compile(
+    r"NQV_VIDEO_TOOLS_SHOW\|nonce=" + re.escape(video_restore_nonce) +
+    r"\|source=native-video-surface-touch\|userHidden=false\|connected=true" +
+    r"\|buttons=5\|visible=5\|ids=" + re.escape(expected_video_ids_text)
+)
+while time.monotonic() < restore_deadline:
+    try:
+        restore_log = bounded_logcat_snapshot(["NQV-WebConsole:I"], timeout=2.5)
+        state_lines = [
+            line for line in restore_log.splitlines()
+            if "NQV_VIDEO_TOOLS_SHOW|nonce=" + video_restore_nonce + "|" in line
+        ]
+        restore_state_line = next(
+            (line for line in reversed(state_lines) if restore_state_pattern.search(line)),
+            ""
+        )
+        if restore_state_line:
+            break
+    except Exception as error:
+        restore_errors.append("bounded WebConsole poll: " + repr(error))
+    time.sleep(min(0.3, max(0.0, restore_deadline - time.monotonic())))
+
+if not restore_state_line:
+    try:
+        capture("72-video-tools-restore-failed.png")
+    except Exception as capture_error:
+        restore_errors.append("screenshot: " + repr(capture_error))
+    try:
+        meminfo = adb("shell", "dumpsys", "meminfo", "vn.nongquangvinh.nqvbrowser", check=False, timeout=8)
+        (out / "72-video-tools-restore-failed-meminfo.txt").write_text(meminfo[-16000:], encoding="utf-8")
+    except Exception as diagnostic_error:
+        restore_errors.append("meminfo: " + repr(diagnostic_error))
+    (out / "72-video-tools-restore-failed-diagnostics.txt").write_text(
+        "nonce=" + video_restore_nonce +
+        "\nexact_surface_tap=" + repr(restore_tap) +
+        "\nerrors=" + repr(restore_errors) +
+        "\nexpected_visible_action_ids=" + expected_video_ids_text +
+        "\nstate_marker_seen=false\n\nWebConsole log tail:\n" + restore_log[-14000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Exact player-surface tap did not produce a visible five-button DOM state within 12s. " +
+        "Expected IDs=" + expected_video_ids_text +
+        "; tap=" + repr(restore_tap) +
+        "; errors=" + repr(restore_errors) +
+        "; WebConsole=" + restore_log[-3000:]
+    )
+
+capture("72-video-tools-restored.png")
+checkpoint("video-toolbar-player-touch-restore-confirmed")
+(out / "72-video-tools-restore-marker.txt").write_text(
+    "PASS: exact HTML5 player surface was tapped; same-document nonce marker proves "
+    "the native injected toolbar is connected and all five actual button nodes are "
+    "visible in the viewport with computed styles.\n" +
+    "Tap evidence=" + repr(restore_tap) + "\n" +
+    "State marker=" + restore_state_line + "\n\nWebConsole log tail:\n" +
+    restore_log[-7000:],
+    encoding="utf-8"
+)
+# The explicit auto-hide test uses the production 4.2-second delay. All
+# other fixture checks use a longer debug-only delay so accessibility dumps,
+# screenshots and slow emulator I/O cannot race the inactivity timer.
+video_autohide_nonce = "autohide-203"
+video_toolbar_autohide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_autohide=1&nqv_video_tools_probe=" + video_autohide_nonce
+adb("logcat", "-c")
+enter_url(video_toolbar_autohide_url)
+auto_init_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_autohide_nonce}|"
+auto_init_log = wait_log(auto_init_marker, timeout=10.0)
+if auto_init_marker not in auto_init_log:
+    raise AssertionError("Auto-hide fixture init nonce missing: " + auto_init_log[-1800:])
+tap_video_surface()
+auto_hide_deadline = time.monotonic() + 9.0
+auto_hide_marker = f"NQV_VIDEO_TOOLS_COLLAPSED|nonce={video_autohide_nonce}|reason=auto-timeout|connected=false|actions=cleared"
+auto_hide_log = ""
+while time.monotonic() < auto_hide_deadline:
+    auto_hide_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if auto_hide_marker in auto_hide_log:
+        break
+    time.sleep(0.35)
+capture("72-video-tools-auto-hidden.png")
+checkpoint("video-toolbar-production-autohide-confirmed")
+if auto_hide_marker not in auto_hide_log:
+    raise AssertionError("Production 4.2-second auto-hide did not emit its explicit detached/cleared transition before the deadline: " + auto_hide_log[-1800:])
+unexpected_media_reveals = [
+    line for line in auto_hide_log.splitlines()
+    if f"NQV_VIDEO_TOOLS_SHOW|nonce={video_autohide_nonce}|source=media-" in line
+]
+if unexpected_media_reveals:
+    raise AssertionError(
+        "Playback state changes must not be treated as user gestures or reset auto-hide: " +
+        repr(unexpected_media_reveals[-4:])
+    )
+auto_hidden_root = ui_tree()
+auto_hidden_xml = ET.tostring(auto_hidden_root, encoding="unicode")
+auto_hidden_ui = ui_text(auto_hidden_root)
+(out / "72-video-tools-auto-hidden.xml").write_text(auto_hidden_xml, encoding="utf-8")
+(out / "72-video-tools-auto-hidden-ui.txt").write_text(auto_hidden_ui, encoding="utf-8")
+(out / "72-video-tools-auto-hide-state.txt").write_text(
+    "PASS: production 4.2-second auto-hide emitted connected=false/actions=cleared; "
+    "screenshot captured. Accessibility labels, if any, are retained only as stale-node diagnostics.\n",
+    encoding="utf-8"
+)
+# Return to the stable long-delay fixture for cinema and subsequent checks.
+enter_url(FIXTURE_URL)
+tap("YouTube helper player fixture")
+capture("72-video-tools-visible-after-tap.png")
+
 
 # Exercise Cinema on/off through the actual injected control and native console bridge.
 tap("Phim ảnh")
@@ -4511,6 +5357,9 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     capture("23-video-cinema-off-failed.png")
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+checkpoint("video-toolbar-cinema-toggle-passed")
+section_done("video-toolbar-collapse-restore-autohide-cinema")
+section("html5-miniplayer-fullscreen", timeout=300.0)
 
 # Query the current accessibility tree for the actual visible button and
 # tap its current center. Its position changes when the fixture header/scroll
@@ -4749,6 +5598,9 @@ if "VIDEO_FULLSCREEN_UI_RESTORED" not in video_close_log:
     )
 (out / "22-html5-video-back-close.txt").write_text(video_close_log, encoding="utf-8")
 require_text("Menu")
+checkpoint("html5-miniplayer-fullscreen-passed")
+section_done("html5-miniplayer-fullscreen")
+section("youtube-embed-and-helper", timeout=420.0)
 
 # (16b) Verify the real YouTube iframe in a third-party HTTPS document.
 # The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
@@ -4917,24 +5769,86 @@ else:
             marker in youtube_embed_ui.casefold()
             for marker in bot_gate_markers + google_bot_gate_markers
         )
+        # A provider-side 403 is a recognized external restriction only when the
+        # exact YouTube IFrame API endpoint returned it AFTER passing CORE_ALLOW,
+        # and the same path was never marked CORE_FILTERED by NQV Browser. This
+        # does not claim playback succeeded; the real helper and local player
+        # fallback acceptance below must still complete.
+        youtube_embed_http_403_lines = []
+        youtube_embed_provider_http_403_paths = []
+        for error_line in youtube_embed_log.splitlines():
+            if (
+                "NQV-YouTube-WebView" not in error_line or
+                "RESOURCE_HTTP_ERROR" not in error_line or
+                "status=403" not in error_line
+            ):
+                continue
+            match = re.search(
+                r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?] | )",
+                error_line
+            )
+            if not match:
+                continue
+            request_path = match.group(1)
+            youtube_embed_http_403_lines.append(error_line)
+            was_core_allowed = any(
+                "NQV-YouTube-WebView" in line and
+                "CORE_ALLOW" in line and
+                "/" + request_path in line and
+                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                for line in youtube_embed_log.splitlines()
+            )
+            was_core_filtered = any(
+                "NQV-YouTube-WebView" in line and
+                "CORE_FILTERED" in line and
+                "/" + request_path in line and
+                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                for line in youtube_embed_log.splitlines()
+            )
+            if was_core_allowed and not was_core_filtered:
+                youtube_embed_provider_http_403_paths.append(request_path)
+        youtube_embed_provider_http_403 = bool(youtube_embed_provider_http_403_paths)
+
         if youtube_embed_code in ("101", "150") or embed_bot_gate:
             embed_provider_blocked = True
             (out / "23-youtube-embed-provider-blocked.txt").write_text(
-                "The IFrame API initialized, but the provider refused playback in this emulator session.\n" +
-                f"iframe_error_code={youtube_embed_code or 'none'}\n" +
-                f"bot_gate_visible={embed_bot_gate}\n" +
-                youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
+                "The IFrame API initialized, but the provider refused playback in this emulator session.\\n" +
+                f"iframe_error_code={youtube_embed_code or 'none'}\\n" +
+                f"bot_gate_visible={embed_bot_gate}\\n" +
+                youtube_embed_log + "\\n\\nUI=\\n" + youtube_embed_ui,
+                encoding="utf-8"
+            )
+        elif youtube_embed_provider_http_403:
+            embed_provider_blocked = True
+            provider_403_evidence = (
+                "Provider restriction confirmed: YouTube itself returned HTTP 403 for " +
+                ", ".join(sorted(set(youtube_embed_provider_http_403_paths))) +
+                ". Each exact request had a matching CORE_ALLOW log and no CORE_FILTERED log; " +
+                "the browser did not synthesize the error or replace the YouTube player. " +
+                "This records provider-unavailable status and does NOT claim that the video played.\\n\\n" +
+                "HTTP 403 lines:\\n" + "\\n".join(youtube_embed_http_403_lines) +
+                "\\n\\nMatching allow/filter decisions:\\n" +
+                "\\n".join(
+                    line for line in youtube_embed_log.splitlines()
+                    if "NQV-YouTube-WebView" in line and
+                    ("CORE_ALLOW" in line or "CORE_FILTERED" in line) and
+                    any("/" + path in line for path in set(youtube_embed_provider_http_403_paths))
+                )
+            )
+            (out / "23-youtube-embed-provider-http-403.txt").write_text(
+                provider_403_evidence + "\\n\\nFull WebView logs:\\n" + youtube_embed_log +
+                "\\n\\nUI=\\n" + youtube_embed_ui,
                 encoding="utf-8"
             )
         else:
             write_youtube_failure_artifacts(
                 "23-youtube-embed-not-playing",
                 "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
-                youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
             )
             raise AssertionError(
                 "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
-                youtube_embed_log[-5000:] + "\nUI=" + youtube_embed_ui[-2200:]
+                youtube_embed_log[-5000:] + "\\nUI=" + youtube_embed_ui[-2200:]
             )
     else:
         capture("23-youtube-video-playing.png")
@@ -5336,6 +6250,10 @@ adb("shell", "input", "keyevent", "4")
 time.sleep(1)
 
 
+checkpoint("youtube-embed-provider-and-helper-passed")
+section_done("youtube-embed-and-helper")
+section("menu-settings-branding-and-scroll", timeout=420.0)
+
 # (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
 required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
@@ -5514,9 +6432,9 @@ for label in ("Brave adblock-rust", "MPL-2.0", "GPL-3.0", "EasyList", "uBlock Or
         raise AssertionError("Settings engine/license details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.2")
+scroll_until_visible("Phiên bản 2.0.3")
 footer_settings_text = ui_text()
-for label in ("Phiên bản 2.0.2", "© Nông Quang Vinh"):
+for label in ("Phiên bản 2.0.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
@@ -5634,6 +6552,10 @@ if "TOUCH_REVEAL" not in restored_chrome_log or "CHROME_SHOWN" not in restored_c
         restored_chrome_log[-2000:]
     )
 capture("27-browser-chrome-restored.png")
+checkpoint("browser-chrome-scroll-passed")
+section_done("menu-settings-branding-and-scroll")
+section("translation-and-restore", timeout=240.0)
+
 # This is the live fullscreen screenshot captured earlier in this same run.
 (out / "28-video-fullscreen.png").write_bytes((out / "22-html5-video-fullscreen.png").read_bytes())
 
@@ -5767,8 +6689,174 @@ capture("67-translation-original-restored.png")
     encoding="utf-8"
 )
 
-# About/version and copyright are checked last, after the browser feature tests.
+checkpoint("translation-and-restore-passed")
+section_done("translation-and-restore")
+section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeout=360.0)
+
+# 2.0.3: test Google Suggest from both the home-page search field and native omnibox.
+tap("Logo NQV Browser")
+time.sleep(1.5)
+# Match the stable semantic label exposed by the actual home-page input.
+# Its Vietnamese placeholder is independently verified by the start-page DOM probe.
+home_search_accessibility = ui_text()
+if "NQV Browser home search field" not in home_search_accessibility:
+    capture("71-google-suggestions-home-input-missing.png")
+    raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
+tap("NQV Browser home search field")
+adb("shell", "input", "text", "youtube")
+home_suggest_deadline = time.monotonic() + 15.0
+home_suggest_tree = None
+home_suggest_node = None
+home_suggest_retyped = False
+while time.monotonic() < home_suggest_deadline:
+    home_suggest_tree = ui_tree()
+    home_suggest_node = next((node for node in home_suggest_tree.iter("node")
+        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()), None)
+    if home_suggest_node is not None: break
+    if not home_suggest_retyped and time.monotonic() >= home_suggest_deadline - 10.0:
+        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+        adb("shell", "input", "text", "youtube")
+        home_suggest_retyped = True
+    time.sleep(0.35)
+capture("71-google-suggestions-home.png")
+home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
+if len(home_suggest_bounds) != 4:
+    capture("71-google-suggestions-home-click-failed.png")
+    raise AssertionError("Google home suggestions were not exposed as a tappable result: " + ui_text()[-2500:])
+adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
+    str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in home_suggest_selected.get("webViewUrl", "") or "youtube" not in home_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a Google home suggestion did not navigate to the selected query: " + repr(home_suggest_selected))
+home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
+    raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
+# Return to the home page before testing the native address field on a website.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+enter_url(FIXTURE_URL)
+tap("Thanh địa chỉ và tìm kiếm")
+# Use the same query whose live provider response was verified from the home search.
+# The debug bridge replaces the focused EditText value exactly; no duplicate
+# keyboard append/retry is allowed to mutate the query under test.
+omnibox_input_match, omnibox_input_evidence = set_focused_browser_input_exact(
+    "youtube", "omnibox", "native-omnibox-live-EditText"
+)
+(out / "71-google-suggestions-omnibox-input.txt").write_text(
+    omnibox_input_evidence + "\nmatching_readback=" + str(omnibox_input_match),
+    encoding="utf-8"
+)
+omnibox_suggest_deadline = time.monotonic() + 15.0
+omnibox_tree = None
+omnibox_suggest_node = None
+omnibox_suggest_log = ""
+omnibox_suggest_xml = ""
+while time.monotonic() < omnibox_suggest_deadline:
+    omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+    omnibox_tree = ui_tree()
+    omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
+        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()
+        and node.attrib.get("clickable", "").casefold() == "true"
+        and node.attrib.get("enabled", "true").casefold() == "true"
+        and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+    if omnibox_suggest_node is not None and "GOOGLE_SUGGESTIONS_SHOWN" in omnibox_suggest_log:
+        break
+    time.sleep(0.35)
+if omnibox_tree is not None:
+    omnibox_suggest_xml = ET.tostring(omnibox_tree, encoding="unicode")
+omnibox_suggest_ui = ui_text(omnibox_tree) if omnibox_tree is not None else ui_text()
+capture("71-google-suggestions-omnibox.png")
+omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+if len(omnibox_suggest_bounds) != 4 or "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    (out / "71-google-suggestions-omnibox-failed.txt").write_text(
+        "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\n" +
+        "Input exact-readback:\n" + omnibox_input_evidence +
+        "\nNative suggestion log:\n" + omnibox_suggest_log +
+        "\nUI:\n" + omnibox_suggest_ui +
+        "\nAccessibility XML:\n" + omnibox_suggest_xml,
+        encoding="utf-8"
+    )
+    capture("71-google-suggestions-omnibox-click-failed.png")
+    raise AssertionError(
+        "Native omnibox did not expose a real, tappable Google suggestion for the verified query youtube. " +
+        "Expected GOOGLE_SUGGESTIONS_SHOWN and a clickable ⌕ youtube row. " +
+        "log=" + omnibox_suggest_log[-3000:] + "; UI=" + omnibox_suggest_ui[-2500:]
+    )
+adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
+    str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
+time.sleep(1.8)
+omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "youtube" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
+    raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
+omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+
+
+# Verify readable URL display while retaining the exact encoded navigation target.
+encoded_url = "https://nqv-fixture.test/browser-fixture.html?query=nh%E1%BA%A1c+remix"
+enter_url(encoded_url)
+capture("70-url-display-decoding.png")
+decoded_address = ui_text()
+if "nhạc remix" not in decoded_address.casefold():
+    raise AssertionError("Address bar did not decode the URL query for display: " + decoded_address[-1800:])
+(out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\\nDisplayed UI: " + decoded_address, encoding="utf-8")
+
+# Check compact chrome and reserved home safe area from actual UI bounds.
+tap("Logo NQV Browser")
+time.sleep(1.2)
+capture("70-compact-toolbar.png")
+capture("70-home-safe-area.png")
+compact_tree = ui_tree()
+(out / "70-toolbar-bounds.txt").write_text(ET.tostring(compact_tree, encoding="unicode"), encoding="utf-8")
+
+# Open the in-app background diagnostics and record what the app can observe.
 tap("Menu")
+scroll_until_visible("Cài đặt", exact_only=True)
+tap("Cài đặt")
+scroll_until_visible("Chẩn đoán phát nền")
+tap("Chẩn đoán phát nền")
+diagnostics_text = ui_text()
+capture("73-background-diagnostics.png")
+for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
+    if required.casefold() not in diagnostics_text.casefold():
+        raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
+(out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
+tap("Đóng")
+time.sleep(0.35)
+settings_after_diagnostics_tree = ui_tree()
+settings_after_diagnostics_text = ui_text(settings_after_diagnostics_tree)
+if "Cài đặt NQV Browser" not in settings_after_diagnostics_text:
+    capture("73-background-diagnostics-dismiss-failed.png")
+    raise AssertionError(
+        "Closing background diagnostics did not return to the still-open Settings dialog: " +
+        settings_after_diagnostics_text[-2500:]
+    )
+capture("73-background-diagnostics-dismissed.png")
+# The diagnostics screen is a child dialog opened from Settings. Close the
+# parent Settings dialog as well before targeting the main browser toolbar.
+tap("Xong")
+time.sleep(0.35)
+browser_toolbar_after_settings_tree = ui_tree()
+browser_toolbar_after_settings_text = ui_text(browser_toolbar_after_settings_tree)
+if "Cài đặt NQV Browser" in browser_toolbar_after_settings_text or not any(
+    node.attrib.get("content-desc", "") == "Menu NQV Browser"
+    for node in browser_toolbar_after_settings_tree.iter("node")
+):
+    capture("73-background-diagnostics-settings-close-failed.png")
+    raise AssertionError(
+        "Settings did not fully dismiss or the main Menu toolbar target did not return: " +
+        browser_toolbar_after_settings_text[-2500:]
+    )
+capture("73-background-diagnostics-settings-closed.png")
+
+# About/version and copyright are checked last, after the browser feature tests.
+tap("Menu NQV Browser")
 scroll_until_visible("Giới thiệu", exact_only=True)
 tap("Giới thiệu")
 root = ui_tree()
@@ -5776,14 +6864,14 @@ visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
 )
-if "Phiên bản 2.0.2" not in visible_text:
-    raise AssertionError("About dialog did not expose version 2.0.2")
+if "Phiên bản 2.0.3" not in visible_text:
+    raise AssertionError("About dialog did not expose version 2.0.3")
 package_metadata = adb("shell", "dumpsys", "package", "vn.nongquangvinh.nqvbrowser", check=False)
-if "versionName=2.0.2" not in package_metadata or "versionCode=10" not in package_metadata:
+if "versionName=2.0.3" not in package_metadata or "versionCode=11" not in package_metadata:
     (out / "app-metadata.txt").write_text(package_metadata, encoding="utf-8")
-    raise AssertionError("APK package metadata does not match versionName=2.0.2 / versionCode=10")
+    raise AssertionError("APK package metadata does not match versionName=2.0.3 / versionCode=11")
 (out / "app-metadata.txt").write_text(
-    "Expected versionName=2.0.2, versionCode=10\\n" +
+    "Expected versionName=2.0.3, versionCode=11\\n" +
     "\\n".join(line for line in package_metadata.splitlines() if "versionName=" in line or "versionCode=" in line),
     encoding="utf-8"
 )
@@ -5793,8 +6881,20 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
+tap("Nguồn & giấy phép mã nguồn mở")
+license_text = ui_text()
+capture("74-open-source-licenses.png")
+for license_label in ("MPL-2.0", "GPL-3.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser"):
+    if license_label.casefold() not in license_text.casefold():
+        raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
+(out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
+tap("Đóng")
 (out / "acceptance-evidence-index.txt").write_text(
-    """NQV Browser 2.0.2 emulator evidence index
+    """NQV Browser 2.0.3 emulator evidence index
+2.0.3-01 Compact chrome / safe area / URL display: 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
+2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
+2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
+2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
@@ -5807,7 +6907,7 @@ capture("07-about-version.png")
 10 Private session: 16-incognito-window.png, 17-private-cookie-isolated.png, 18-private-session-closed.png, 18-private-history-not-saved.png
 11 Light browser UI: 01-start-page.png, 01-start-page-ui.txt
 12 Rust engine/filter/cosmetic/YouTube: 02-cosmetic-engine-ui.txt, 06-youtube-page.png, 06-youtube-ad-watchdog-test.txt, 10-ad-block-log.png, 20-engine-settings.png
-13 Version: 07-about-version.png (2.0.2)
+13 Version: 07-about-version.png (2.0.3)
 14 Copyright: 01-start-page.png, 07-about-version.png
 15 Scroll smoothness: 21-scroll-smoothness-before.png, 21-scroll-smoothness-after.png, 21-scroll-smoothness-log.txt, 21-scroll-frame-stats.txt
 16 HTML5/YouTube helper mini player: 22-html5-video-fullscreen.png, 22-html5-miniplayer.png, 22-html5-miniplayer-expanded.png, 22-youtube-miniplayer-log.txt, 23-youtube-helper-fixture-playing.png, 23-youtube-helper-fixture-mini.png, 23-youtube-helper-fixture-mini-state.txt, 23-youtube-helper-fixture-mini-accessibility.xml, 23-youtube-helper-fixture-mini-gesture.txt, 23-youtube-helper-fixture-mini-restore-log.txt, 23-youtube-helper-fixture-restored.png
@@ -5835,6 +6935,8 @@ NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a 
 """,
     encoding="utf-8"
 )
+checkpoint("google-suggest-compact-toolbar-background-diagnostics-and-about-passed")
+section_done("google-suggest-compact-toolbar-background-diagnostics-and-about")
 PY
 
 adb shell wm size

@@ -1,7 +1,7 @@
-# Tiêu chí nghiệm thu NQV Browser 2.0.2
+# Tiêu chí nghiệm thu NQV Browser 2.0.3
 
 **Package:** `vn.nongquangvinh.nqvbrowser`  
-**Version:** 2.0.2 · versionCode 10 · Android 10+  
+**Version:** 2.0.3 · versionCode 11 · Android 10+  
 **Toolchain:** JDK 21 · AGP 9.3.1 · Kotlin tích hợp AGP (KGP 2.4.10) · Gradle 9.5.0 · compileSdk 37  
 **Bản quyền:** © Nông Quang Vinh
 
@@ -237,3 +237,29 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 | 8. Version / About / copyright / UI | PASS; versionName 2.0.2, versionCode 10, package đúng; About hiển thị Phiên bản 2.0.2 và © Nông Quang Vinh. | `07-about-version.png`, `31-settings-version-copyright.png`, `45-top-toolbar.png`, `36-liquid-glass-controls.png`, `app-metadata.txt` |
 
 **Giới hạn thiết bị:** Emulator không thể chứng minh âm thanh media thật tiếp tục phát trên Vivo X200 Pro khi khóa màn hình hoặc khi OriginOS áp dụng chính sách pin. Cần kiểm tra trực tiếp trên Vivo và ghi riêng kết quả. YouTube embed/desktop có thể bị Google chặn bởi xác minh bot; video YouTube thật không được coi là đã phát nếu trang hiển thị error 150.
+
+
+## Nghiệm thu bổ sung 2.0.3 — bốn lỗi Vivo
+
+| ID | Tiêu chí bắt buộc | Bằng chứng emulator bắt buộc | Điều kiện máy thật |
+|---|---|---|---|
+| 2.0.3-01 | Toolbar compact một hàng; logo, địa chỉ, khiên, tab và menu không chồng/cắt; WebView/home logo không nằm dưới toolbar; URL percent-encoded hiển thị dễ đọc nhưng URL điều hướng gốc không đổi. | 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.txt | Kiểm tra trên Vivo ở nhiều cỡ chữ/mật độ hiển thị. |
+| 2.0.3-02 | Google Suggest cập nhật sau debounce cho ô địa chỉ và ô tìm kiếm trang chủ; tối đa 7 gợi ý; chạm gợi ý điều hướng đúng; Enter và điều hướng URL vẫn hoạt động. | 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt | Cần mạng thật; xác minh endpoint không bị DNS/nhà mạng chặn. |
+| 2.0.3-03 | Thanh video có nút Thu gọn, tự ẩn sau 4,2 giây, chạm video hiện lại, lưu trạng thái ẩn/hiện; đủ bốn chức năng cũ. | 72-video-tools-visible.png, 72-video-tools-hidden.png, 72-video-tools-restored.png, 72-video-tools-state.txt | Thử YouTube thật và ít nhất một trang HTML5 video khác. |
+| 2.0.3-04 | Chẩn đoán hiển thị service/foreground, notification permission/notification đang hiện, MediaSession, wake lock, WebView renderer, power saver/battery optimization, Android process-exit reason và lý do dừng gần nhất; không tạo AudioFocusRequest cạnh tranh Chromium. | 73-background-diagnostics.png, 73-background-service-recovery.txt, 73-background-screen-off-emulator.txt | Bắt buộc Vivo X200 Pro/OriginOS: phát audio thật → chuyển app → khóa màn hình; xác nhận âm thanh còn phát, notification còn hiện, service sống; thử lại sau khi hệ thống thu hồi service. Emulator không được kết luận PASS máy thật. |
+| 2.0.3-05 | Mục Giới thiệu có trang Nguồn & giấy phép; phân biệt thư viện/tài nguyên được đóng gói với dự án chỉ tham khảo; công khai MPL-2.0, GPL-3.0 asset upstream và Apache-2.0. | 74-open-source-licenses.png, 74-open-source-licenses.txt | Nguồn tham khảo không đồng nghĩa đã tích hợp mã; không chép source GPL-3.0. |
+
+### Quy tắc báo cáo phát nền
+
+- Tách bốn trạng thái: lệnh start được chấp nhận, service thực sự foreground, MediaSession/notification đang hoạt động, và HTML media thực sự còn phát âm thanh. Không suy diễn trạng thái cuối từ ba trạng thái đầu.
+- Audio focus của HTMLMediaElement thuộc Chromium WebView; NQV Browser chỉ ghi nhận/hiển thị giới hạn quan sát được, không tự request focus thứ hai.
+- Emulator mô phỏng Activity background, screen-off, service self-stop và phục hồi. Đây không mô phỏng đầy đủ bộ quản lý pin/auto-start của Vivo OriginOS.
+- Nếu Vivo vẫn không phát tiếng, chẩn đoán phải ghi lại thời điểm mất tiếng, service state, notification, session, wake lock, renderer và stop reason; không được ghi PASS.
+
+### Nguồn mã nguồn mở đã đánh giá cho 2.0.3
+
+- AndroidX Media3 — Apache-2.0: tham khảo chuẩn MediaSessionService/notification/FGS. Không thay WebView HTML media bằng ExoPlayer vì đây là pipeline khác, không tự giải quyết việc Chromium giữ audio focus.
+- SiLu Browser — Apache-2.0: tham khảo bố cục browser WebView native; không sao chép mã.
+- SimpleMediaPlayer — Apache-2.0: tham khảo Media3 background playback; không sao chép mã.
+- Solipsism Browser — MPL-2.0: tham khảo browser Kotlin/WebView còn có phát hành gần đây; không sao chép mã.
+- Không chép mã nguồn GPL-3.0 từ dự án trình duyệt khác. Thành phần/tài nguyên GPL-3.0 đang được kéo theo từ dependency hiện hữu phải khai báo minh bạch trong THIRD_PARTY_NOTICES và rà soát riêng; không được gắn nhãn MIT/Apache.

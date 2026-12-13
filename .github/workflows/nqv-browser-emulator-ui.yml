@@ -1,4 +1,4 @@
-name: NQV Browser 2.0.2 Emulator UI Verification
+name: NQV Browser 2.0.3 Emulator UI Verification
 
 on:
   push:
@@ -32,6 +32,37 @@ jobs:
         run: |
           node --check app/src/main/assets/nqv-translation-extract.js
           node .github/scripts/test-translation-extractor.cjs
+          bash -n .github/scripts/verify-emulator-ui.sh
+          python3 - <<'PY'
+          import ast
+          from pathlib import Path
+
+          path = Path(".github/scripts/verify-emulator-ui.sh")
+          source = path.read_text(encoding="utf-8")
+          lines = source.splitlines()
+          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          if len(starts) != 1:
+              raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
+          start = starts[0]
+          ends = [i for i in range(start + 1, len(lines)) if lines[i].strip() == "PY"]
+          if not ends:
+              raise SystemExit("Embedded Python acceptance payload has no closing PY marker")
+          payload = "\n".join(lines[start + 1:ends[0]])
+          tree = ast.parse(payload, filename=str(path) + "::embedded-python")
+          imported = {
+              alias.name.split(".")[0]
+              for node in ast.walk(tree) if isinstance(node, ast.Import)
+              for alias in node.names
+          }
+          imported.update(
+              alias.name.split(".")[0]
+              for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+              for alias in node.names
+          )
+          if "sys" not in imported:
+              raise SystemExit("Embedded acceptance harness uses sys but does not import it")
+          print("PASS: emulator shell syntax, embedded Python AST, and required sys import")
+          PY
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
@@ -119,16 +150,16 @@ jobs:
         run: |
           mkdir -p release
           if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.2-debug.apk
+            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.3-debug.apk
           fi
 
       - name: Upload APK and emulator screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NQV-Browser-2.0.2-APK-and-Emulator-Screenshots
+          name: NQV-Browser-2.0.3-APK-and-Emulator-Screenshots
           path: |
-            release/NQV-Browser-2.0.2-debug.apk
+            release/NQV-Browser-2.0.3-debug.apk
             screenshots/
           if-no-files-found: warn
           retention-days: 14
