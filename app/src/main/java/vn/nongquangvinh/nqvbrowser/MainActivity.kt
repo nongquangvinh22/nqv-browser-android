@@ -4603,16 +4603,22 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(youtubeSkipSwitch, 60)
 
+        val adblockResourceDisclosure =
+            "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\nResource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
+                "Engine adblock-rust · MPL-2.0\\n" +
+                    adblockResourceDisclosure + "\\n" +
+                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
+                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
-                    "Resource catalog dự án rỗng; cosmetic selectors từ filter lists, resource scriptlet/redirect upstream không đóng gói\n" +
-                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
-                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
-                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
-                    "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\n" +
+                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\\n" +
+                    adblockResourceDisclosure + "\\n" +
+                    "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
+                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\\n" +
+                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
+                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
+                    "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
                     "Tự cập nhật hằng ngày khi có mạng; cache dùng được ngoại tuyến."
             }
             textSize = 12.5f

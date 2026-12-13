@@ -145,6 +145,23 @@ jobs:
             test -c /dev/kvm
             "$ANDROID_HOME/emulator/emulator" -accel-check
           script: bash .github/scripts/verify-emulator-ui.sh
+      - name: Export emulator acceptance failure state
+        if: always()
+        shell: bash
+        run: |
+          echo "===== last-section.txt ====="
+          if [ -f screenshots/last-section.txt ]; then
+            cat screenshots/last-section.txt
+          else
+            echo "last-section.txt was not created by the Python acceptance harness."
+          fi
+          echo "===== acceptance failure summary ====="
+          if [ -f screenshots/acceptance-failure-summary.txt ]; then
+            cat screenshots/acceptance-failure-summary.txt
+          fi
+          echo "===== newest screenshots and evidence ====="
+          ls -lt screenshots/ 2>&1 | head -100 || true
+
       - name: Prepare APK artifact
         if: always()
         run: |

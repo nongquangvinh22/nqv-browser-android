@@ -121,6 +121,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback as traceback_module
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -147,6 +148,11 @@ active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
 suite_started_at = time.monotonic()
 suite_deadline = suite_started_at + 40.0 * 60.0
+last_section_path.write_text(
+    time.strftime("%Y-%m-%dT%H:%M:%S%z") +
+    " HARNESS_START phase=pre-section checkpoint=python-acceptance-start\\n",
+    encoding="utf-8"
+)
 _previous_excepthook = sys.excepthook
 
 def recent_evidence_lines(limit=24):
@@ -223,24 +229,41 @@ def section_done(name):
     last_checkpoint = name + ":pass"
 
 def acceptance_excepthook(error_type, error, traceback):
-    if active_section:
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        evidence = sorted(
-            (p for p in out.iterdir() if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    phase = active_section or "pre-section-unassigned"
+    evidence = sorted(
+        (p for p in out.iterdir() if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True
+    )
+    recent = [
+        f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
+        for p in evidence[:40]
+    ]
+    formatted = "".join(traceback_module.format_exception(error_type, error, traceback))
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(
+            f"{stamp} FAIL phase={phase!r} checkpoint={last_checkpoint!r} error={error!r}" + chr(10)
         )
-        recent = [f"{p.name} mtime={time.strftime('%H:%M:%S', time.localtime(p.stat().st_mtime))} bytes={p.stat().st_size}"
-                  for p in evidence[:40]]
-        with last_section_path.open("a", encoding="utf-8") as marker:
-            marker.write(f"{stamp} FAIL {active_section}: {error!r}" + chr(10))
-            marker.write("LATEST EVIDENCE (newest first):" + chr(10))
-            marker.write(chr(10).join(recent) + chr(10))
-        print("[acceptance][failure-evidence] newest artifacts:", flush=True)
-        for item in recent: print("[acceptance][failure-evidence] " + item, flush=True)
+        marker.write("TRACEBACK:" + chr(10) + formatted + chr(10))
+        marker.write("LATEST EVIDENCE (newest first):" + chr(10))
+        marker.write(chr(10).join(recent) + chr(10))
+    (out / "acceptance-failure-summary.txt").write_text(
+        f"time={stamp}\\nphase={phase}\\ncheckpoint={last_checkpoint}\\nerror={error!r}\\n\\n" +
+        formatted + "\\n\\nLATEST EVIDENCE\\n" + "\\n".join(recent),
+        encoding="utf-8"
+    )
+    print(
+        f"[acceptance][failure-evidence] phase={phase} checkpoint={last_checkpoint} error={error!r}",
+        flush=True
+    )
+    for item in recent:
+        print("[acceptance][failure-evidence] " + item, flush=True)
     _previous_excepthook(error_type, error, traceback)
 
 sys.excepthook = acceptance_excepthook
+
+section("startup-and-home-launcher", timeout=360.0)
 
 def parse_wm_size(output):
     """Return the effective Android display size, preferring Override over Physical."""
@@ -438,6 +461,35 @@ def ui_text(root=None):
     return " ".join(
         node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
         for node in root.iter("node")
+    )
+
+ADBLOCK_RESOURCE_DISCLOSURE = (
+    "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
+)
+
+def require_adblock_resource_disclosure(settings_text, context):
+    normalized = " ".join(settings_text.split()).casefold()
+    required = ("adblock-rust", "mpl-2.0", ADBLOCK_RESOURCE_DISCLOSURE.casefold())
+    missing = [label for label in required if label not in normalized]
+    if not missing:
+        return settings_text
+    filename = re.sub(r"[^a-z0-9-]+", "-", context.casefold()).strip("-")
+    evidence = (
+        f"context={context}\\nmissing={missing!r}\\n"
+        f"expected_disclosure={ADBLOCK_RESOURCE_DISCLOSURE}\\n\\n"
+        f"actual_settings_text={settings_text}"
+    )
+    (out / f"settings-resource-disclosure-{filename}-failed.txt").write_text(
+        evidence, encoding="utf-8"
+    )
+    try:
+        capture(f"settings-resource-disclosure-{filename}-failed.png")
+    except Exception as capture_error:
+        with (out / f"settings-resource-disclosure-{filename}-failed.txt").open("a", encoding="utf-8") as fh:
+            fh.write("\\nScreenshot capture failed: " + repr(capture_error))
+    raise AssertionError(
+        f"Settings resource/license disclosure is inconsistent in {context}; "
+        f"missing={missing!r}; actual={settings_text[-4000:]}"
     )
 
 def native_adblock_counter(root=None):
@@ -3459,7 +3511,9 @@ adb("shell", "am", "start", "-W", "-n",
 time.sleep(5)
 dismiss_system_anr(max_attempts=5)
 require_text("Menu")
+section_done("startup-and-home-launcher")
 
+section("tabs-and-thumbnails", timeout=420.0)
 
 # Add a second tab with a real HTTPS title and favicon, then verify open/close/switch.
 # Snapshot the original tab identity and clear logcat immediately BEFORE the
@@ -3683,16 +3737,48 @@ capture("03-tab-closed.png")
 tap("Chuyển đến tab NQV Browser, tab 1")
 require_text("Menu")
 capture("03-tab-switched.png")
+section_done("tabs-and-thumbnails")
+
+section("settings-background-preferences", timeout=420.0)
 
 # Enable the app's background media feature from Settings.
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-settings_text = ui_text()
-if "adblock-rust" not in settings_text.lower():
-    raise AssertionError("Settings do not identify Brave adblock-rust")
-if "MPL-2.0" not in settings_text or "Resource catalog dự án rỗng" not in settings_text:
-    raise AssertionError("Settings do not show the MPL-2.0 engine and project-owned resource catalog")
+settings_text = ""
+settings_tree = None
+settings_scroll_error = ""
+settings_disclosure_deadline = time.monotonic() + 35.0
+while time.monotonic() < settings_disclosure_deadline:
+    try:
+        # Scroll to the exact shared phrase, then poll a fresh tree. A single
+        # immediate UIAutomator dump after Dialog launch can return the previous view.
+        scroll_until_visible(ADBLOCK_RESOURCE_DISCLOSURE, max_swipes=8)
+    except Exception as error:
+        settings_scroll_error = repr(error)
+    try:
+        settings_tree = ui_tree()
+        settings_text = ui_text(settings_tree)
+        if ADBLOCK_RESOURCE_DISCLOSURE.casefold() in settings_text.casefold():
+            break
+    except Exception as error:
+        settings_scroll_error = repr(error)
+    time.sleep(0.5)
+if ADBLOCK_RESOURCE_DISCLOSURE.casefold() not in settings_text.casefold():
+    (out / "settings-resource-disclosure-initial-failed.txt").write_text(
+        f"scroll_error={settings_scroll_error}\\n" +
+        f"deadline_seconds=35\\nactual_settings_text={settings_text}\\n",
+        encoding="utf-8"
+    )
+    try:
+        capture("settings-resource-disclosure-initial-failed.png")
+    except Exception:
+        pass
+    raise AssertionError(
+        "Settings did not expose the shared resource disclosure within 35s; " +
+        f"scroll_error={settings_scroll_error}; actual={settings_text[-4000:]}"
+    )
+require_adblock_resource_disclosure(settings_text, "background-preference-settings")
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
@@ -3819,6 +3905,9 @@ capture("47-desktop-site-off.png")
     "DESKTOP ON LOG\\n" + desktop_on_log + "\\n\\nDESKTOP OFF LOG\\n" + desktop_off_log,
     encoding="utf-8"
 )
+section_done("settings-background-preferences")
+
+section("userscript-store-and-injection", timeout=300.0)
 
 # Exercise the integrated userscript store and its shipped Reader tool.
 scroll_until_visible("Cửa hàng tiện ích")
@@ -3886,6 +3975,10 @@ if "Bật hoặc tắt chế độ đọc NQV" in userscript_off_text:
     raise AssertionError("Reader userscript remained on the page after it was disabled and the page reloaded")
 capture("53-userscript-disabled.png")
 capture("08-cookie-first-load.png")
+section_done("userscript-store-and-injection")
+
+section("background-media-and-service-recovery", timeout=600.0)
+
 # The fixture video and audio cards can consume native swipe gestures, and
 # WebView accessibility bounds after touch-scroll may be offset from screen
 # coordinates. Use the same deterministic in-page scrollIntoView route as the
@@ -4229,6 +4322,9 @@ enter_url(COOKIE_URL)
 normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
 capture("09-cookie-persisted.png")
 (out / "09-cookie-persisted-ui.txt").write_text(normal_cookie, encoding="utf-8")
+section_done("background-media-and-service-recovery")
+
+section("adblock-probe-history-and-tab-retention", timeout=420.0)
 
 # (4) Explicitly trigger a fresh third-party image request after the page is ready.
 # This makes the test independent of parser-time request ordering and proves
@@ -4438,6 +4534,7 @@ capture("32-home-restored-old-tab.png")
 (out / "32-home-restored-old-tab-ui.txt").write_text(
     restored_old_tab_text, encoding="utf-8"
 )
+section_done("adblock-probe-history-and-tab-retention")
 
 section("core-tabs-history-background-adblock-regressions", timeout=27.0*60.0)
 
@@ -4872,9 +4969,11 @@ tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
 settings_text = ui_text()
-for label in ("adblock-rust", "MPL-2.0", "Resource catalog dự án rỗng", "EasyList", "uBlock Origin", "AdGuard"):
+require_adblock_resource_disclosure(settings_text, "native-filter-cache-settings")
+for label in ("EasyList", "uBlock Origin", "AdGuard"):
     if label.casefold() not in settings_text.casefold():
-        raise AssertionError("Rust engine/settings attribution missing: " + label)
+        (out / "settings-filter-provider-attribution-failed.txt").write_text(settings_text, encoding="utf-8")
+        raise AssertionError("Rust filter provider attribution missing: " + label + "; text=" + settings_text[-3000:])
 tap("Xong")
 
 def cached_filter_files():
@@ -6607,9 +6706,11 @@ capture("29-settings-high-contrast.png")
 # footer. These checks use the visible TextView, not an off-screen aggregate.
 scroll_until_visible("Brave adblock-rust")
 engine_settings_text = ui_text()
-for label in ("Brave adblock-rust", "MPL-2.0", "Resource catalog dự án rỗng", "EasyList", "uBlock Origin", "AdGuard"):
+require_adblock_resource_disclosure(engine_settings_text, "settings-engine-license-details")
+for label in ("Brave adblock-rust", "EasyList", "uBlock Origin", "AdGuard"):
     if label.casefold() not in engine_settings_text.casefold():
-        raise AssertionError("Settings engine/license details are not visible: " + label)
+        (out / "settings-engine-provider-attribution-failed.txt").write_text(engine_settings_text, encoding="utf-8")
+        raise AssertionError("Settings engine/provider details are not visible: " + label)
 capture("30-settings-engine-details.png")
 
 scroll_until_visible("Phiên bản 2.0.3")
