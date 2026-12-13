@@ -1119,6 +1119,32 @@ open class MainActivity : android.app.Activity() {
             prefs.getBoolean("background_playback_enabled", false)
         )
 
+    /**
+     * Public WebView bridge: WebView's reflection-based JS bridge must expose
+     * methods on a public class. Keep this class public (not an anonymous object).
+     */
+    inner class VideoToolbarPreferenceBridge(private val tab: BrowserTab) {
+        @android.webkit.JavascriptInterface
+        fun persistHidden(hidden: Boolean, pageOrigin: String): Boolean {
+            val uri = Uri.parse(pageOrigin)
+            val normalizedOrigin = buildString {
+                append(uri.scheme.orEmpty().lowercase(Locale.ROOT))
+                append("://")
+                append(uri.host.orEmpty().lowercase(Locale.ROOT))
+                if (uri.port != -1) append(":").append(uri.port)
+            }
+            if (normalizedOrigin == "://" || uri.path.orEmpty().isNotEmpty()) return false
+            val (_, key) = videoToolbarPreferenceIdentity(tab, normalizedOrigin)
+            val committed = prefs.edit().putBoolean(key, hidden).commit()
+            val readBack = prefs.getBoolean(key, !hidden)
+            android.util.Log.i(
+                "NQV-VideoTools",
+                "NATIVE_PREF_WRITE|tab=${tab.id.take(8)}|origin=$normalizedOrigin|hidden=$hidden|commit=$committed|readback=$readBack"
+            )
+            return committed && readBack == hidden
+        }
+    }
+
     private fun videoToolbarPreferenceIdentity(tab: BrowserTab, pageUrl: String): Pair<String, String> {
         val uri = Uri.parse(pageUrl)
         val origin = buildString {
@@ -1139,20 +1165,7 @@ open class MainActivity : android.app.Activity() {
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
         // Register before the first navigation: Android injects JavaScript interfaces
         // into a document at page creation, not retroactively into an already-loaded page.
-        webView.addJavascriptInterface(object {
-            @android.webkit.JavascriptInterface
-            fun persistHidden(hidden: Boolean): Boolean {
-                val (origin, key) = videoToolbarPreferenceIdentity(tab, webView.url.orEmpty())
-                if (origin == "://") return false
-                val committed = prefs.edit().putBoolean(key, hidden).commit()
-                val readBack = prefs.getBoolean(key, !hidden)
-                android.util.Log.i(
-                    "NQV-VideoTools",
-                    "NATIVE_PREF_WRITE|tab=${tab.id.take(8)}|origin=$origin|hidden=$hidden|commit=$committed|readback=$readBack"
-                )
-                return committed && readBack == hidden
-            }
-        }, "__nqvVideoToolbarNative")
+        webView.addJavascriptInterface(VideoToolbarPreferenceBridge(tab), "__nqvVideoToolbarNative")
         tabs.add(tab)
         webContainer.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -3208,7 +3221,7 @@ open class MainActivity : android.app.Activity() {
                   var nativeOk=false;
                   try{
                     if(window.__nqvVideoToolbarNative&&typeof window.__nqvVideoToolbarNative.persistHidden==='function'){
-                      nativeOk=window.__nqvVideoToolbarNative.persistHidden(!!hidden)===true;
+                      nativeOk=window.__nqvVideoToolbarNative.persistHidden(!!hidden,location.protocol+'//'+location.host)===true;
                       nativeHiddenAtInjection=!!hidden;
                     }
                   }catch(e){console.warn('NQV_VIDEO_TOOLS_NATIVE_PREFERENCE_ERROR '+String(e));}
