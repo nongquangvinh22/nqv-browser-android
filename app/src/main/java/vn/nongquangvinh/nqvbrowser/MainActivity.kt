@@ -763,11 +763,11 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
-            marginEnd = dp(3)
+        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginEnd = dp(2)
         })
-        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
-            marginEnd = dp(3)
+        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginEnd = dp(2)
         })
 
         addressCard = LinearLayout(this).apply {
@@ -873,9 +873,9 @@ open class MainActivity : android.app.Activity() {
             }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
             setOnClickListener { activeTab?.webView?.reload() }
         }
-        addressCard.addView(reloadButton, LinearLayout.LayoutParams(dp(32), dp(36)))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
-            marginEnd = dp(3)
+        addressCard.addView(reloadButton, LinearLayout.LayoutParams(dp(40), dp(40)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            marginEnd = dp(2)
         })
 
         tabsButton = FrameLayout(this).apply {
@@ -909,12 +909,12 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
-            marginStart = dp(2); marginEnd = dp(2)
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginStart = dp(1); marginEnd = dp(1)
         })
         toolbarRoot.addView(makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
-        }, LinearLayout.LayoutParams(dp(44), dp(48)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
             leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(4)
