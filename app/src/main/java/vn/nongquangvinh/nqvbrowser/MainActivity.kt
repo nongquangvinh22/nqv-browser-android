@@ -4053,7 +4053,21 @@ open class MainActivity : android.app.Activity() {
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-        addressCard.visibility = if (activeTab?.let { isInternalStart(it.url) } == true) View.GONE else View.VISIBLE
+        val trackerCount = trackerBlockedCount(activeTab)
+        val enabledText = if (enabled) "Khiên Bật" else "Khiên Tắt"
+        protectionText.text = "●  $enabledText"
+        protectionText.setTextColor(if (enabled) Color.WHITE else Color.rgb(255, 205, 170))
+        protectionCount.text = count.toString()
+        protectionPill.contentDescription =
+            "Khiên NQV $enabledText. Đã chặn $count yêu cầu; nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem chi tiết."
+        addressShield.contentDescription = "Khiên bảo vệ NQV: $enabledText"
+        blockStatus.contentDescription =
+            "Đã chặn $count yêu cầu trên trang này. Nhận diện $trackerCount yêu cầu theo dõi."
+        activeTab?.takeIf { isInternalStart(it.url) }?.webView?.evaluateJavascript(
+            "window.__nqvUpdatePrivacyStats && window.__nqvUpdatePrivacyStats($count,$trackerCount," +
+                (if (enabled) "true" else "false") + ")",
+            null
+        )
     }
 
     private fun toggleAdBlock() {
@@ -5968,27 +5982,21 @@ open class MainActivity : android.app.Activity() {
     private fun updateWebViewportForChrome(shouldShowChrome: Boolean) {
         if (!::webContainer.isInitialized || fullscreenCustomView != null || miniPlayer != null) return
         val params = webContainer.layoutParams as? FrameLayout.LayoutParams ?: return
-        val targetTop = if (shouldShowChrome) compactToolbarTopReservation else 0
-        val previousTop = params.topMargin
-        if (previousTop == targetTop) return
+        val targetBottom = if (shouldShowChrome) compactToolbarBottomReservation else 0
+        val previousBottom = params.bottomMargin
+        if (previousBottom == targetBottom) return
 
-        val delta = targetTop - previousTop
-        params.topMargin = targetTop
+        params.bottomMargin = targetBottom
         webContainer.layoutParams = params
         suppressChromeScrollCallbacks = true
-        val web = activeTab?.webView
         android.util.Log.d(
             "NQV-BrowserChrome",
-            "VIEWPORT_RESIZE chromeVisible=$shouldShowChrome topMarginPx=$targetTop deltaPx=$delta"
+            "VIEWPORT_RESIZE chromeVisible=$shouldShowChrome bottomMarginPx=" + targetBottom +
+                " deltaPx=" + (targetBottom - previousBottom)
         )
-        webContainer.post {
-            if (web != null && activeTab?.webView === web && web.isAttachedToWindow) {
-                // Preserve the same document line at the lower edge of the toolbar.
-                // Hiding subtracts the removed top inset; showing adds it back.
-                web.scrollTo(web.scrollX, (web.scrollY + delta).coerceAtLeast(0))
-            }
-            webContainer.postDelayed({ suppressChromeScrollCallbacks = false }, 220L)
-        }
+        // The dock is at the bottom of the page viewport. Expanding/collapsing this
+        // inset does not move the document's top line, so scrollY remains untouched.
+        webContainer.postDelayed({ suppressChromeScrollCallbacks = false }, 220L)
     }
 
     private fun setBrowserFullscreen(fullscreen: Boolean) {
@@ -6031,7 +6039,8 @@ open class MainActivity : android.app.Activity() {
                 }
                 .start()
         }
-        // No root remeasure, no WebView LayoutParams mutation during a scroll.
+        // The viewport inset changes only once per hide/show transition; normal
+        // scroll frames never relayout the WebView.
     }
 
     private fun showBlockedRequests() {
