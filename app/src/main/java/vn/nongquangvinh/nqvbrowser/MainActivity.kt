@@ -6413,20 +6413,58 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    private fun supportsNativeBackdropBlur(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
+        val model = Build.MODEL.lowercase(Locale.ROOT)
+        val product = Build.PRODUCT.lowercase(Locale.ROOT)
+        val hardware = Build.HARDWARE.lowercase(Locale.ROOT)
+        val emulator = fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator") ||
+            model.contains("emulator") ||
+            model.contains("sdk_gphone") ||
+            product.contains("sdk_gphone") ||
+            hardware == "goldfish" || hardware == "ranchu"
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        return !emulator &&
+            !activityManager.isLowRamDevice &&
+            !powerManager.isPowerSaveMode &&
+            window.decorView.isHardwareAccelerated
+    }
+
     private fun applyGlassWindow(dialog: android.app.Dialog) {
         dialog.window?.let { window ->
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             window.setDimAmount(0.30f)
+            val useNativeBlur = supportsNativeBackdropBlur()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
-                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                    window.setBackgroundBlurRadius(dp(28))
-                    val attributes = window.attributes
-                    attributes.blurBehindRadius = dp(28)
-                    window.attributes = attributes
+                    if (useNativeBlur) {
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                        window.setBackgroundBlurRadius(dp(28))
+                        val attributes = window.attributes
+                        attributes.blurBehindRadius = dp(28)
+                        window.attributes = attributes
+                    } else {
+                        // The emulator's software/virtual compositor can spend >1s per
+                        // frame resolving a full-window blur. Preserve the glass tint and
+                        // border there; capable physical devices retain the 28dp blur.
+                        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                        window.setBackgroundBlurRadius(0)
+                        val attributes = window.attributes
+                        attributes.blurBehindRadius = 0
+                        window.attributes = attributes
+                    }
+                }.onFailure {
+                    android.util.Log.w("NQV-Glass", "BACKDROP_BLUR_CONFIGURATION_FAILED", it)
                 }
             }
+            android.util.Log.i(
+                "NQV-Glass",
+                "BACKDROP_BLUR|enabled=$useNativeBlur|radiusDp=" + if (useNativeBlur) 28 else 0
+            )
         }
     }
 
