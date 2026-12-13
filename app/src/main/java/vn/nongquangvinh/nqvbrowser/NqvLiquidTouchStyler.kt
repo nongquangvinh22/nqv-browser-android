@@ -14,6 +14,7 @@ import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.util.Log
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.AbsSeekBar
@@ -45,9 +46,14 @@ internal object NqvLiquidTouchStyler {
         if (root == null) return
         val activityManager = root.context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         val powerManager = root.context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-        val allowNativeLens = root.isHardwareAccelerated &&
+        val emulator = isEmulatorBuild()
+        val allowNativeLens = !emulator &&
+            root.isHardwareAccelerated &&
             !activityManager.isLowRamDevice &&
             !powerManager.isPowerSaveMode
+        if (emulator) {
+            Log.i("NQV-LiquidTouch", "RENDERER_FALLBACK|reason=emulator|renderer=spring_radial")
+        }
         val state = InstallState(
             if (allowNativeLens) nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT) else 0
         )
@@ -56,6 +62,16 @@ internal object NqvLiquidTouchStyler {
         } else {
             attachPassive(root, springScale = false)
         }
+    }
+
+    private fun isEmulatorBuild(): Boolean {
+        val fingerprint = Build.FINGERPRINT.lowercase()
+        val model = Build.MODEL.lowercase()
+        val product = Build.PRODUCT.lowercase()
+        val hardware = Build.HARDWARE.lowercase()
+        return fingerprint.startsWith("generic") || fingerprint.contains("emulator") ||
+            model.contains("emulator") || model.contains("sdk_gphone") ||
+            product.contains("sdk_gphone") || hardware == "goldfish" || hardware == "ranchu"
     }
 
     private data class InstallState(
