@@ -208,6 +208,8 @@ open class MainActivity : android.app.Activity() {
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
+    private var suppressChromeScrollCallbacks = false
+    private val compactToolbarTopReservation get() = dp(52)
     private var pageTapDownX = Float.NaN
     private var pageTapDownY = Float.NaN
     private var pageTapDownInsideWeb = false
@@ -560,6 +562,11 @@ open class MainActivity : android.app.Activity() {
             addressRect.optInt("width", 0) >= dp(120) &&
             addressRect.optInt("height", 0) >= dp(36)
 
+        val webContainerRect = rectSnapshot(webContainer)
+        val toolbarHeightPx = toolbarRoot.height
+        val webViewportHeightPx = webContainer.height
+        val viewportParams = webContainer.layoutParams as? FrameLayout.LayoutParams
+        val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
         val snapshot = JSONObject()
             .put("requestId", requestId)
             .put("ready", true)
@@ -575,6 +582,13 @@ open class MainActivity : android.app.Activity() {
             .put("webViewProgress", web.progress)
             .put("webViewVisible", web.isShown && web.visibility == View.VISIBLE)
             .put("webViewBounds", rectSnapshot(web))
+            .put("webViewportBounds", webContainerRect)
+            .put("toolbarHeightPx", toolbarHeightPx)
+            .put("toolbarHeightDp", (toolbarHeightPx / density).toInt())
+            .put("webViewportHeightPx", webViewportHeightPx)
+            .put("webViewportHeightDp", (webViewportHeightPx / density).toInt())
+            .put("webViewportTopMarginPx", viewportParams?.topMargin ?: 0)
+            .put("webViewportTopMarginDp", ((viewportParams?.topMargin ?: 0) / density).toInt())
             .put("chromeVisible", chromeVisible)
             .put("toolbarAlpha", toolbarRoot.alpha.toDouble())
             .put("toolbarTranslationY", toolbarRoot.translationY.toDouble())
@@ -643,21 +657,22 @@ open class MainActivity : android.app.Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                view.setPadding(dp(8), bars.top + dp(5), dp(8), bars.bottom + dp(5))
+                // Let the page reach both horizontal edges; only reserve system bars.
+                view.setPadding(0, bars.top + dp(2), 0, bars.bottom + dp(1))
                 insets
             }
         } else {
             @Suppress("DEPRECATION")
-            root.setPadding(dp(8), dp(10), dp(8), dp(7))
+            root.setPadding(0, dp(10), 0, dp(4))
         }
         setContentView(root)
         root.requestApplyInsets()
 
         webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(225, 231, 227), 24)
+            background = roundedBackground(Color.WHITE, Color.rgb(231, 236, 232), 12)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(24).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
                 }
             }
             clipToOutline = true
@@ -667,8 +682,9 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(1).toFloat()
         }
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
-            // Reserve a real toolbar row: the WebView/home logo must never render underneath it.
-            setMargins(dp(2), dp(56), dp(2), dp(2))
+            // The compact browser row has 48dp touch targets plus a 4dp visual gap.
+            // While the row is hidden this top reservation collapses to zero.
+            setMargins(0, compactToolbarTopReservation, 0, 0)
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -681,9 +697,9 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(24f, true)
-            elevation = dp(10).toFloat()
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = glassBackground(18f, true)
+            elevation = dp(8).toFloat()
+            setPadding(dp(4), 0, dp(4), 0)
             clipChildren = false
             clipToPadding = false
         }
@@ -691,17 +707,18 @@ open class MainActivity : android.app.Activity() {
             setImageResource(R.drawable.nqv_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser"
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             isClickable = true
             isFocusable = true
             setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(2) })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 22)
-            setPadding(dp(4), dp(2), dp(7), dp(2))
-            minimumHeight = dp(38)
+            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 18)
+            setPadding(dp(4), 0, dp(6), 0)
+            minimumHeight = dp(40)
         }
         blockStatus = TextView(this).apply {
             text = "0"
@@ -714,18 +731,18 @@ open class MainActivity : android.app.Activity() {
             compoundDrawablePadding = dp(2)
             background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
             setPadding(dp(3), 0, dp(3), 0)
-            minimumHeight = dp(38)
+            minimumHeight = dp(32)
             isClickable = true
             isFocusable = true
             contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
             setOnClickListener { showBlockedRequests() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(4) })
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginEnd = dp(4) })
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập địa chỉ"
             setHintTextColor(textSecondary)
             setTextColor(Color.rgb(32, 33, 36))
-            textSize = 14f
+            textSize = 13f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
@@ -759,8 +776,8 @@ open class MainActivity : android.app.Activity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(3) })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
@@ -772,10 +789,10 @@ open class MainActivity : android.app.Activity() {
                 setImageResource(R.drawable.nqv_nav_tabs)
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(22), dp(24), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(19), dp(21), Gravity.CENTER))
             tabsStatus = TextView(this@MainActivity).apply {
                 text = "1"
-                textSize = 9f
+                textSize = 8f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
                 setTextColor(Color.rgb(41, 60, 48))
@@ -798,11 +815,11 @@ open class MainActivity : android.app.Activity() {
                 setImageResource(R.drawable.nqv_nav_menu)
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
             setOnClickListener { showMoreMenu(toolbarRoot) }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP).apply {
-            leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(48), Gravity.TOP).apply {
+            leftMargin = 0; rightMargin = 0; topMargin = 0
         })
         // Wait for attachment so isHardwareAccelerated reflects the real window renderer.
         root.post {
@@ -979,14 +996,16 @@ open class MainActivity : android.app.Activity() {
         // Only translate the overlay toolbar; WebView measured bounds and scroll range
         // never change while scrolling, preventing the boundary jump.
         web.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-            if (fullscreenCustomView != null || miniPlayer != null) return@setOnScrollChangeListener
+            if (fullscreenCustomView != null || miniPlayer != null ||
+                suppressChromeScrollCallbacks
+            ) return@setOnScrollChangeListener
             val delta = scrollY - oldScrollY
             when {
                 scrollY <= dp(18) -> {
                     if (delta < -dp(7)) android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP scrollY=$scrollY")
                     setBrowserFullscreen(false)
                 }
-                delta > dp(7) -> {
+                delta > dp(7) && scrollY >= compactToolbarTopReservation -> {
                     android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN scrollY=$scrollY delta=$delta")
                     setBrowserFullscreen(true)
                 }
@@ -5805,10 +5824,37 @@ open class MainActivity : android.app.Activity() {
     }
 
 
+    private fun updateWebViewportForChrome(shouldShowChrome: Boolean) {
+        if (!::webContainer.isInitialized || fullscreenCustomView != null || miniPlayer != null) return
+        val params = webContainer.layoutParams as? FrameLayout.LayoutParams ?: return
+        val targetTop = if (shouldShowChrome) compactToolbarTopReservation else 0
+        val previousTop = params.topMargin
+        if (previousTop == targetTop) return
+
+        val delta = targetTop - previousTop
+        params.topMargin = targetTop
+        webContainer.layoutParams = params
+        suppressChromeScrollCallbacks = true
+        val web = activeTab?.webView
+        android.util.Log.d(
+            "NQV-BrowserChrome",
+            "VIEWPORT_RESIZE chromeVisible=$shouldShowChrome topMarginPx=$targetTop deltaPx=$delta"
+        )
+        webContainer.post {
+            if (web != null && activeTab?.webView === web && web.isAttachedToWindow) {
+                // Preserve the same document line at the lower edge of the toolbar.
+                // Hiding subtracts the removed top inset; showing adds it back.
+                web.scrollTo(web.scrollX, (web.scrollY + delta).coerceAtLeast(0))
+            }
+            webContainer.postDelayed({ suppressChromeScrollCallbacks = false }, 220L)
+        }
+    }
+
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
         if (browserChromeVisible == shouldShowChrome || !::toolbarRoot.isInitialized) return
         browserChromeVisible = shouldShowChrome
+        updateWebViewportForChrome(shouldShowChrome)
         android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
         toolbarRoot.animate().cancel()
         toolbarRoot.isClickable = shouldShowChrome
@@ -5828,7 +5874,7 @@ open class MainActivity : android.app.Activity() {
                 .setDuration(170L)
                 .start()
         } else {
-            val distance = -(toolbarRoot.height.coerceAtLeast(dp(58)) + dp(8)).toFloat()
+            val distance = -(toolbarRoot.height.coerceAtLeast(dp(48)) + dp(4)).toFloat()
             toolbarRoot.animate()
                 .translationY(distance)
                 .alpha(0.06f)
