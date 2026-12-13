@@ -4907,16 +4907,6 @@ open class MainActivity : android.app.Activity() {
         // slower devices: Settings then appears over the still-visible translucent
         // menu, causing text bleed and occasionally a null UiAutomation root.
         var actionAfterMenuDismiss: (() -> Unit)? = null
-        dialog.setOnDismissListener {
-            val pending = actionAfterMenuDismiss
-            actionAfterMenuDismiss = null
-            if (pending != null) {
-                android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
-                uiHandler.post {
-                    if (!isFinishing && !isDestroyed) pending()
-                }
-            }
-        }
         fun dismissThenRun(action: () -> Unit) {
             actionAfterMenuDismiss = action
             dialog.dismiss()
@@ -5062,7 +5052,18 @@ open class MainActivity : android.app.Activity() {
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
-        trackAcceptanceDialog(dialog, "menu")
+        trackAcceptanceDialog(dialog, "menu") {
+            // Compose with the single listener owned by trackAcceptanceDialog.
+            // A second setOnDismissListener is overwritten and silently drops actions.
+            val pending = actionAfterMenuDismiss
+            actionAfterMenuDismiss = null
+            if (pending != null) {
+                android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
+                uiHandler.post {
+                    if (!isFinishing && !isDestroyed) pending()
+                }
+            }
+        }
         applyGlassWindow(dialog)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
