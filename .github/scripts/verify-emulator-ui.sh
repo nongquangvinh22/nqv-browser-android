@@ -942,8 +942,13 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     check_acceptance_deadline("uiautomator-recovery-start:" + remote_prefix)
     operation_budget = min(total_timeout, check_acceptance_deadline("uiautomator-recovery-budget:" + remote_prefix))
     recovery_deadline = time.monotonic() + operation_budget
-    backoffs = (0.55, 1.0, 1.7, 2.5, 3.0)
+    # API 35 emulator occasionally loses the UiTestAutomationBridge owner while
+    # WebView is still rendering. Use a longer bounded backoff and, only after
+    # repeated null-root failures, re-surface the existing singleTop Activity so
+    # the bridge can attach to a stable foreground window. No UI assertion is skipped.
+    backoffs = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
     last_error = "no snapshot attempt completed"
+    bridge_recovery_attempted = False
     for attempt in range(attempts):
         remaining = recovery_deadline - time.monotonic()
         if remaining <= 0.05:
@@ -1006,6 +1011,35 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
                 f"error={last_error[-1200:]}",
                 flush=True
             )
+            if (
+                not bridge_recovery_attempted and attempt >= 2 and
+                "null root node returned by UiTestAutomationBridge" in last_error
+            ):
+                bridge_recovery_attempted = True
+                try:
+                    recovered = subprocess.run(
+                        [
+                            "adb", "-s", ADB_DEVICE, "shell", "am", "start", "-W",
+                            "-a", "android.intent.action.MAIN",
+                            "-c", "android.intent.category.LAUNCHER",
+                            "-f", "0x20000000",
+                            "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity"
+                        ],
+                        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, timeout=12.0
+                    )
+                    print(
+                        "[acceptance][uiautomator-bridge-recovery] existing Activity "
+                        f"re-surfaced rc={recovered.returncode}: {recovered.stdout[-1200:]}",
+                        flush=True
+                    )
+                    time.sleep(2.0)
+                except Exception as recovery_error:
+                    print(
+                        "[acceptance][uiautomator-bridge-recovery] bounded recovery failed: " +
+                        repr(recovery_error),
+                        flush=True
+                    )
         finally:
             try:
                 if local_path.exists():
