@@ -5527,8 +5527,8 @@ open class MainActivity : android.app.Activity() {
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = solidGlassSurface(28f)
-            setPadding(dp(14), dp(14), dp(14), dp(12))
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             contentDescription = "NQV Browser · Nội dung cài đặt"
         }
@@ -5790,13 +5790,46 @@ open class MainActivity : android.app.Activity() {
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             addView(panel)
         }
-        val settingsDialog = showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Cài đặt NQV Browser")
-            .setView(scroll)
-            .setPositiveButton("Xong", null))
-        settingsDialog.window?.decorView?.apply {
+        // Keep title, scrollable preferences, and the dismiss action inside one
+        // opaque glass surface. AlertDialog's native title/footer are separate windows
+        // regions and allowed the page title and toolbar to bleed through around them.
+        val settingsSurface = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = solidGlassSurface(28f)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
-            sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+            contentDescription = "NQV Browser · Hộp thoại cài đặt"
+        }
+        settingsSurface.addView(TextView(this).apply {
+            text = "Cài đặt NQV Browser"
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = "Cài đặt NQV Browser"
+        }, LinearLayout.LayoutParams(-1, dp(48)))
+        scroll.isFillViewport = true
+        settingsSurface.addView(scroll, LinearLayout.LayoutParams(
+            -1, 0, 1f
+        ))
+        val doneAction = actionText("XONG", true).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            minHeight = dp(48)
+            contentDescription = "Xong"
+        }
+        settingsSurface.addView(doneAction, LinearLayout.LayoutParams(-1, dp(52)))
+        val settingsDialog = showGlassDialog(AlertDialog.Builder(this)
+            .setView(settingsSurface))
+        doneAction.setOnClickListener { settingsDialog.dismiss() }
+        settingsDialog.window?.apply {
+            setDimAmount(0.62f)
+            setLayout(
+                minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt()),
+                minOf((resources.displayMetrics.heightPixels * 0.88f).toInt(), dp(760))
+            )
+            decorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            decorView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
         }
     }
 
