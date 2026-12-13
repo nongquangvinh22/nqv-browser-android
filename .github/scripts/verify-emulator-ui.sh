@@ -7179,7 +7179,7 @@ menu_xml_parts = []
 menu_icon_descriptions = set()
 menu_divider_descriptions = set()
 for menu_item in menu_items_in_order:
-    scroll_until_visible(menu_item, exact_only=True)
+    scroll_menu_until_visible(menu_item)
     viewport_root = ui_tree()
     viewport_text = ui_text(viewport_root)
     if menu_item.casefold() not in viewport_text.casefold():
