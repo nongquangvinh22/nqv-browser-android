@@ -206,3 +206,29 @@ Emulator UI Verification tạo artifact `NQV-Browser-2.0.2-APK-and-Emulator-Scre
 | 8. Giao diện và thương hiệu | Toolbar một hàng, Liquid Glass, trạng thái version và dòng bản quyền trong Giới thiệu. | `45-top-toolbar.png`, `36-liquid-glass-controls.png`, `07-about-version.png`, `31-settings-version-copyright.png`, `app-metadata.txt` |
 
 **Giới hạn kiểm chứng:** CI/emulator không xác nhận âm thanh thật còn phát trên Vivo X200 Pro khi OriginOS khóa màn hình hoặc áp dụng chính sách pin; việc đó cần thử trên máy thật. YouTube embed được nạp trong WebView nhưng Google trả trang yêu cầu đăng nhập/xác minh bot (mã player 150 trong lần chạy này), nên không tuyên bố đã phát video YouTube thật. Watchdog quảng cáo dùng fixture DOM tổng hợp. Mini-player native được xác minh trên fixture HTML5; khả năng PiP và hành vi player YouTube còn phụ thuộc ROM/website.
+
+
+## Liquid Glass touch UI · 2.0.3
+
+The browser chrome, menu, tab cards, Settings and primary native actions now share one touch-feedback system:
+
+- **Android 13+** uses the View-native QWEA0 LiquidGlass v2.0.11 AGSL lens for a bounded number of visible primary controls. The live pointer position drives the lens highlight/refraction and a subtle press bulge; the control springs back on release.
+- **Android 10–12** uses AndroidX DynamicAnimation spring physics and a local radial highlight/rim. It does not require a GPU lens renderer or a continuously captured blurred background.
+- **WebView home and floating video controls** use a small CSS radial highlight that follows the pointer, with a short press/release spring transition. No permanent animation loop is used.
+- **Native Switch, SeekBar, EditText and WebView touch/scroll/media handlers remain native**; the effect is attached as a passive overlay to controls whose native gesture handling must not be intercepted.
+- A small number of controls use the AGSL lens per visible screen; the rest use the lighter fallback. QWEA0 backdrop blur, chromatic-aberration passes and always-on sensor sampling are disabled for this UI so the touch effect does not add continuous work while idle.
+- Haptic feedback uses the Android system touch-feedback setting. Reduced-motion CSS disables the web control transition.
+
+### UI source and license inventory
+
+| Source | License | Use in NQV Browser |
+|---|---|---|
+| [QWEA0/Liquid-Glass-Android v2.0.11](https://github.com/QWEA0/Liquid-Glass-Android) | MIT | Integrated View-native AGSL touch lens on Android 13+; license in LICENSES/QWEA0-Liquid-Glass-Android-MIT.txt. |
+| [AndroidX DynamicAnimation](https://developer.android.com/jetpack/androidx/releases/dynamicanimation) | Apache-2.0 | Integrated lightweight spring fallback; license in LICENSES/Apache-2.0.txt. |
+| [Prismal](https://github.com/styropyr0/Prismal) | MIT | Interaction / radial-glow reference only; no code copied or dependency packaged. |
+| [BlurView](https://github.com/Dimezis/BlurView) | Apache-2.0 | Reviewed only; not packaged to avoid adding a second backdrop-capture/blur path. |
+| [Material Components for Android](https://github.com/material-components/material-components-android) | Apache-2.0 | View component reference only; not packaged. |
+| [Material Symbols](https://github.com/google/material-design-icons) | Apache-2.0 | Icon reference only; not packaged. |
+| [Lucide](https://github.com/lucide-icons/lucide) | ISC | Icon reference only; not packaged. |
+| [Phosphor](https://github.com/phosphor-icons/core) | MIT | Icon reference only; not packaged. |
+| [Liquid Glass CSS reference](https://github.com/nikdelvin/liquid-glass) | MIT | Technique reference only; home-page CSS is NQV-authored, with no source copied. |
