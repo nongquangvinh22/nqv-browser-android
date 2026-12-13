@@ -250,6 +250,19 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
 
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean = true
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            android.util.Log.d("NQV-LiquidTouch", "TOUCH_DOWN|renderer=QWEA_AGSL")
+        }
+        val handled = super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP ||
+            event.actionMasked == MotionEvent.ACTION_CANCEL
+        ) {
+            android.util.Log.d("NQV-LiquidTouch", "TOUCH_RELEASE|renderer=QWEA_AGSL")
+        }
+        return handled
+    }
+
     override fun performClick(): Boolean {
         val performed = super.performClick()
         performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
@@ -289,6 +302,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                android.util.Log.d("NQV-LiquidTouch", "TOUCH_DOWN|renderer=spring_fallback")
                 halo.onTouch(event)
                 animateScale(1.025f)
                 invalidate()
@@ -300,6 +314,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                android.util.Log.d("NQV-LiquidTouch", "TOUCH_RELEASE|renderer=spring_fallback")
                 halo.onTouch(event)
                 if (event.x >= 0f && event.x <= width && event.y >= 0f && event.y <= height) {
                     performClick()
