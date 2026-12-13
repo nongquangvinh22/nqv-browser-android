@@ -6711,7 +6711,7 @@ open class MainActivity : android.app.Activity() {
                     ) { result ->
                         // A callback from a removed monitor must never continue the scan
                         // or enqueue another delayed cycle.
-                        if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) {
+                        if (!mediaMonitorGate.isCurrent(generation) || this@MainActivity.isFinishing || this@MainActivity.isDestroyed()) {
                             return@evaluateJavascript
                         }
                         if (candidate !in tabs) {
