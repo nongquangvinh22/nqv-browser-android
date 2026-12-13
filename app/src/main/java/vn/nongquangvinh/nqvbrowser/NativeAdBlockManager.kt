@@ -400,13 +400,7 @@ object NativeAdBlockManager {
     }
 
     private fun validateFilterList(text: String, source: String) {
-        require(text.length > 100) { "Filter list unexpectedly short: $source" }
-        require(text.lineSequence().firstOrNull()?.trim()?.equals("! Title: 1Hosts (Lite)", ignoreCase = true) == true) {
-            "Unexpected subscription header; refusing to cache non-1Hosts content from $source"
-        }
-        require(text.lineSequence().any { it.startsWith("||") || it.startsWith("@@||") }) {
-            "Subscription contains no supported host rules: $source"
-        }
+        FilterSubscriptionValidator.validate1HostsLite(text, source)
     }
 
     private fun removeDisallowedLegacyCaches(context: Context) {
