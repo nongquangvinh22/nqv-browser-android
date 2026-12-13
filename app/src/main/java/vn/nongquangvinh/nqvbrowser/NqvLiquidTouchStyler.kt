@@ -108,7 +108,11 @@ internal object NqvLiquidTouchStyler {
                     val wrapper = createContainer(child.context, state)
                     wrapper.minimumWidth = child.minimumWidth
                     wrapper.minimumHeight = child.minimumHeight
-                    wrapper.contentDescription = child.contentDescription
+                    // The wrapped child already owns its accessible label and click action.
+                    // Exposing the same label on the visual wrapper creates duplicate nodes
+                    // in TalkBack/UIAutomator (for example two identical "Close tab" actions).
+                    wrapper.contentDescription = null
+                    wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     wrapper.isEnabled = child.isEnabled
                     wrapper.background = oldBackground ?: fallbackSurface(child.context)
                     child.background = null
