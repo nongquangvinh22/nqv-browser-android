@@ -43,7 +43,14 @@ internal object NqvLiquidTouchStyler {
 
     fun install(root: View?, nativeSurfaceLimit: Int = NATIVE_SURFACE_LIMIT) {
         if (root == null) return
-        val state = InstallState(nativeSurfaceLimit.coerceAtLeast(0))
+        val activityManager = root.context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val powerManager = root.context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val allowNativeLens = root.isHardwareAccelerated &&
+            !activityManager.isLowRamDevice &&
+            !powerManager.isPowerSaveMode
+        val state = InstallState(
+            if (allowNativeLens) nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT) else 0
+        )
         if (root is ViewGroup) {
             installInto(root, state)
         } else {
