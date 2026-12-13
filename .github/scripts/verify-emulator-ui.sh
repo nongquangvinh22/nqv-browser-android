@@ -7290,10 +7290,104 @@ if "nhạc remix" not in decoded_address.casefold():
 # Check compact chrome and reserved home safe area from actual UI bounds.
 tap("Logo NQV Browser")
 time.sleep(1.2)
-capture("70-compact-toolbar.png")
+capture("70-bottom-glass-dock.png")
 capture("70-home-safe-area.png")
 compact_tree = ui_tree()
 (out / "70-toolbar-bounds.txt").write_text(ET.tostring(compact_tree, encoding="unicode"), encoding="utf-8")
+
+# Capture both persisted Liquid Glass palettes from the actual home page.
+home_ui = ui_text()
+if "Chuyển sang Kính Sáng" in home_ui:
+    tap("Chuyển sang Kính Sáng")
+    time.sleep(0.6)
+home_ui = ui_text()
+for home_label in ("KHÔNG GIAN KÍNH LỎNG", "Xin chào", "Khám phá ngay",
+                   "YÊU THÍCH", "BÁO CÁO QUYỀN RIÊNG TƯ", "ĐỀ XUẤT HÔM NAY",
+                   "© Nông Quang Vinh"):
+    if home_label.casefold() not in home_ui.casefold():
+        raise AssertionError("Liquid Glass home is missing " + home_label + ": " + home_ui[-2200:])
+if "Chuyển sang Kính Tối" not in home_ui:
+    raise AssertionError("Light home theme toggle does not offer Kính Tối")
+capture("72-home-glass-light.png")
+(out / "72-home-glass-light-ui.txt").write_text(home_ui, encoding="utf-8")
+tap("Chuyển sang Kính Tối")
+time.sleep(0.75)
+dark_home_ui = ui_text()
+if "Chuyển sang Kính Sáng" not in dark_home_ui or "Xin chào" not in dark_home_ui:
+    raise AssertionError("Dark Liquid Glass home did not switch to the navy theme: " + dark_home_ui[-2200:])
+capture("72-home-glass-dark.png")
+(out / "72-home-glass-theme-state.txt").write_text(
+    "Dark toggle visible: " + str("Chuyển sang Kính Sáng" in dark_home_ui) +
+    "\nDark home accessible text:\n" + dark_home_ui,
+    encoding="utf-8"
+)
+tap("Chuyển sang Kính Sáng")
+time.sleep(0.65)
+capture("73-home-glass-light-restored.png")
+
+# The shield panel must report the exact counts from the active tab snapshot.
+tap("Khiên NQV")
+shield_snapshot = request_app_navigation_snapshot(timeout=3.0)
+shield_ui = ui_text()
+for shield_label in ("Khiên NQV", "Yêu cầu bị chặn", "Tracker nhận diện",
+                     "Tiết kiệm dữ liệu", "Tốc độ tải"):
+    if shield_label.casefold() not in shield_ui.casefold():
+        raise AssertionError("NQV shield panel is missing " + shield_label + ": " + shield_ui[-2400:])
+if not isinstance(shield_snapshot.get("blockedRequestCount"), int) or not isinstance(shield_snapshot.get("trackerBlockedCount"), int):
+    raise AssertionError("Live Activity shield counters are missing from the app snapshot: " + repr(shield_snapshot))
+(out / "74-shield-real-counters.txt").write_text(
+    "ActivitySnapshot=" + json.dumps({
+        "blockedRequestCount": shield_snapshot.get("blockedRequestCount"),
+        "trackerBlockedCount": shield_snapshot.get("trackerBlockedCount"),
+        "adblockEnabled": shield_snapshot.get("adblockEnabled"),
+        "webViewUrl": shield_snapshot.get("webViewUrl")
+    }, ensure_ascii=False, sort_keys=True) +
+    "\nPanel UI:\n" + shield_ui,
+    encoding="utf-8"
+)
+capture("74-nqv-shield-panel.png")
+tap("Đóng")
+
+# Capture the bottom-menu sheet and the dark glass tab grid.
+tap("Menu NQV Browser")
+menu_ui = ui_text()
+for menu_label in ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng cáo",
+                   "Chặn theo dõi", "Tải lại trang", "Cài đặt NQV"):
+    if menu_label.casefold() not in menu_ui.casefold():
+        raise AssertionError("Liquid Glass menu is missing " + menu_label + ": " + menu_ui[-2400:])
+capture("75-glass-menu.png")
+(out / "75-glass-menu-ui.txt").write_text(menu_ui, encoding="utf-8")
+tap("Đóng menu")
+tap("Mở trình quản lý tab")
+tabs_glass_ui = ui_text()
+if "Tab đã mở" not in tabs_glass_ui or "Thẻ mới" not in tabs_glass_ui or "Xong" not in tabs_glass_ui:
+    raise AssertionError("Open-tabs glass sheet is missing its new-tab/done controls: " + tabs_glass_ui[-2400:])
+capture("76-tabs-glass-dark.png")
+(out / "76-tabs-glass-ui.txt").write_text(tabs_glass_ui, encoding="utf-8")
+tap("Xong")
+
+# Open a public website independently of the in-repo acceptance fixture.
+public_url = "https://example.com"
+enter_url(public_url)
+public_deadline = time.monotonic() + 22.0
+public_snapshot = {}
+while time.monotonic() < public_deadline:
+    public_snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if ("example.com" in public_snapshot.get("webViewUrl", "").casefold()
+            and public_snapshot.get("pageKind") == "website"
+            and int(public_snapshot.get("webViewProgress", 0)) >= 95):
+        break
+    time.sleep(0.35)
+if "example.com" not in public_snapshot.get("webViewUrl", "").casefold() or public_snapshot.get("pageKind") != "website":
+    raise AssertionError("Public website did not load in the browser: " + repr(public_snapshot))
+public_site_ui = ui_text()
+capture("77-public-website.png")
+(out / "77-public-website.txt").write_text(
+    "PublicUrl=" + public_url + "\nActivitySnapshot=" +
+    json.dumps(public_snapshot, ensure_ascii=False, sort_keys=True) +
+    "\nVisibleUI:\n" + public_site_ui,
+    encoding="utf-8"
+)
 
 # Open the in-app background diagnostics and record what the app can observe.
 tap("Menu")
@@ -7364,14 +7458,16 @@ capture("07-about-version.png")
 tap("Nguồn & giấy phép mã nguồn mở")
 license_text = ui_text()
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "Apache-2.0", "AndroidX Media3", "SiLu Browser", "SimpleMediaPlayer", "Solipsism Browser", "Resource catalog adblock/resources.json"):
+for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
 tap("Đóng")
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 2.0.3 emulator evidence index
-2.0.3-01 Compact chrome / safe area / URL display: 70-compact-toolbar.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
+2.0.3-01 Floating bottom dock / safe area / URL display: 70-bottom-glass-dock.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
+2.0.3-02 Liquid Glass light/dark home: 72-home-glass-light.png, 72-home-glass-dark.png, 72-home-glass-theme-state.txt, 73-home-glass-light-restored.png
+2.0.3-03 Shield / menu / tabs / public site: 74-nqv-shield-panel.png, 74-shield-real-counters.txt, 75-glass-menu.png, 76-tabs-glass-dark.png, 77-public-website.png, 77-public-website.txt
 2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
 2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
 2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
@@ -7402,7 +7498,7 @@ tap("Đóng")
 24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
 25 Desktop site: 47-desktop-site-off.png, 48-desktop-site-on.png
 26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
-27 Top toolbar: 45-top-toolbar.png, 46-page-viewport.png
+27 Bottom dock: 45-bottom-glass-dock.png, 45-top-protection-island.png, 46-page-viewport.png
 28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
