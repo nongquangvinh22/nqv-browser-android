@@ -1119,10 +1119,40 @@ open class MainActivity : android.app.Activity() {
             prefs.getBoolean("background_playback_enabled", false)
         )
 
+    private fun videoToolbarPreferenceIdentity(tab: BrowserTab, pageUrl: String): Pair<String, String> {
+        val uri = Uri.parse(pageUrl)
+        val origin = buildString {
+            append(uri.scheme.orEmpty().lowercase(Locale.ROOT))
+            append("://")
+            append(uri.host.orEmpty().lowercase(Locale.ROOT))
+            if (uri.port != -1) append(":").append(uri.port)
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(origin.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return origin to "video_toolbar_hidden_${tab.id}_$digest"
+    }
+
     private fun createTab(initialUrl: String? = null) {
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
         val webView = NqvMediaWebView(this)
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
+        // Register before the first navigation: Android injects JavaScript interfaces
+        // into a document at page creation, not retroactively into an already-loaded page.
+        webView.addJavascriptInterface(object {
+            @android.webkit.JavascriptInterface
+            fun persistHidden(hidden: Boolean): Boolean {
+                val (origin, key) = videoToolbarPreferenceIdentity(tab, webView.url.orEmpty())
+                if (origin == "://") return false
+                val committed = prefs.edit().putBoolean(key, hidden).commit()
+                val readBack = prefs.getBoolean(key, !hidden)
+                android.util.Log.i(
+                    "NQV-VideoTools",
+                    "NATIVE_PREF_WRITE|tab=${tab.id.take(8)}|origin=$origin|hidden=$hidden|commit=$committed|readback=$readBack"
+                )
+                return committed && readBack == hidden
+            }
+        }, "__nqvVideoToolbarNative")
         tabs.add(tab)
         webContainer.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -3005,16 +3035,9 @@ open class MainActivity : android.app.Activity() {
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
         val ownerTab = tabs.firstOrNull { it.webView === web }
-        val origin = buildString {
-            append(currentUri.scheme.orEmpty().lowercase(Locale.ROOT))
-            append("://")
-            append(currentUri.host.orEmpty().lowercase(Locale.ROOT))
-            if (currentUri.port != -1) append(":").append(currentUri.port)
-        }
-        val originDigest = java.security.MessageDigest.getInstance("SHA-256")
-            .digest(origin.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-        val nativePreferenceKey = ownerTab?.let { "video_toolbar_hidden_${it.id}_$originDigest" }
+        val (origin, nativePreferenceKey) = ownerTab?.let {
+            videoToolbarPreferenceIdentity(it, web.url.orEmpty())
+        } ?: ("" to null)
         val videoToolsAcceptanceMode =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                 currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
@@ -3036,18 +3059,6 @@ open class MainActivity : android.app.Activity() {
                 prefs.edit().putBoolean(nativePreferenceKey, false).commit()
             }
             val nativeHidden = prefs.getBoolean(nativePreferenceKey, false)
-            web.addJavascriptInterface(object {
-                @android.webkit.JavascriptInterface
-                fun persistHidden(hidden: Boolean): Boolean {
-                    val committed = prefs.edit().putBoolean(nativePreferenceKey, hidden).commit()
-                    val readBack = prefs.getBoolean(nativePreferenceKey, !hidden)
-                    android.util.Log.i(
-                        "NQV-VideoTools",
-                        "NATIVE_PREF_WRITE|tab=${ownerTab.id.take(8)}|origin=${origin}|hidden=$hidden|commit=$committed|readback=$readBack"
-                    )
-                    return committed && readBack == hidden
-                }
-            }, "__nqvVideoToolbarNative")
             android.util.Log.i(
                 "NQV-VideoTools",
                 "NATIVE_PREF_READ|tab=${ownerTab.id.take(8)}|origin=${origin}|hidden=$nativeHidden|freshReset=$freshResetRequested|key=$nativePreferenceKey"
