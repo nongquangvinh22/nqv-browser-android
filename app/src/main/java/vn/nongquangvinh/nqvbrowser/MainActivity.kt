@@ -666,12 +666,12 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun buildInterface() {
+        darkGlassEnabled = prefs.getBoolean("dark_glass_enabled", false)
         root = FrameLayout(this).apply {
-            setBackgroundColor(Color.rgb(238, 242, 239))
+            setBackgroundColor(if (darkGlassEnabled) Color.rgb(10, 16, 31) else Color.rgb(228, 238, 247))
             clipChildren = false
             clipToPadding = false
         }
-        darkGlassEnabled = prefs.getBoolean("dark_glass_enabled", false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
@@ -687,7 +687,11 @@ open class MainActivity : android.app.Activity() {
         root.requestApplyInsets()
 
         webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(231, 236, 232), 12)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.rgb(12, 19, 35) else Color.WHITE,
+                if (darkGlassEnabled) Color.rgb(54, 65, 89) else Color.rgb(231, 236, 232),
+                12
+            )
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
                     outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
@@ -1146,7 +1150,7 @@ open class MainActivity : android.app.Activity() {
                     if (delta < -dp(7)) android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP scrollY=$scrollY")
                     setBrowserFullscreen(false)
                 }
-                delta > dp(7) && scrollY >= compactToolbarTopReservation -> {
+                delta > dp(7) && scrollY > dp(18) -> {
                     android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN scrollY=$scrollY delta=$delta")
                     setBrowserFullscreen(true)
                 }
@@ -6396,7 +6400,7 @@ open class MainActivity : android.app.Activity() {
                 .setDuration(170L)
                 .start()
         } else {
-            val distance = -(toolbarRoot.height.coerceAtLeast(dp(48)) + dp(4)).toFloat()
+            val distance = (toolbarRoot.height.coerceAtLeast(dp(56)) + dp(8)).toFloat()
             toolbarRoot.animate()
                 .translationY(distance)
                 .alpha(0.06f)
