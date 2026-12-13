@@ -321,7 +321,8 @@ open class MainActivity : android.app.Activity() {
                             "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region|tabId=${candidate!!.id.take(8)}"
                         )
                     }
-                    if (!toolbarHitRegion && videoSurfaceTapDownInside && candidate != null &&
+                    if (pageTapDownInsideWeb && !toolbarHitRegion &&
+                        videoSurfaceTapDownInside && candidate != null &&
                         candidate === activeTab && dx <= dp(12) && dy <= dp(12) &&
                         isPointInsideVideoSurface(candidate, event.rawX, event.rawY)
                     ) {
