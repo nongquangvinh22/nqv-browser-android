@@ -1123,7 +1123,7 @@ open class MainActivity : android.app.Activity() {
      * Public WebView bridge: WebView's reflection-based JS bridge must expose
      * methods on a public class. Keep this class public (not an anonymous object).
      */
-    inner class VideoToolbarPreferenceBridge(private val tab: BrowserTab) {
+    inner class VideoToolbarPreferenceBridge(private val tabId: String) {
         @android.webkit.JavascriptInterface
         fun persistHidden(hidden: Boolean, pageOrigin: String): Boolean {
             val uri = Uri.parse(pageOrigin)
@@ -1134,12 +1134,15 @@ open class MainActivity : android.app.Activity() {
                 if (uri.port != -1) append(":").append(uri.port)
             }
             if (normalizedOrigin == "://" || uri.path.orEmpty().isNotEmpty()) return false
-            val (_, key) = videoToolbarPreferenceIdentity(tab, normalizedOrigin)
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(normalizedOrigin.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val key = "video_toolbar_hidden_${tabId}_$digest"
             val committed = prefs.edit().putBoolean(key, hidden).commit()
             val readBack = prefs.getBoolean(key, !hidden)
             android.util.Log.i(
                 "NQV-VideoTools",
-                "NATIVE_PREF_WRITE|tab=${tab.id.take(8)}|origin=$normalizedOrigin|hidden=$hidden|commit=$committed|readback=$readBack"
+                "NATIVE_PREF_WRITE|tab=${tabId.take(8)}|origin=$normalizedOrigin|hidden=$hidden|commit=$committed|readback=$readBack"
             )
             return committed && readBack == hidden
         }
@@ -1165,7 +1168,7 @@ open class MainActivity : android.app.Activity() {
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
         // Register before the first navigation: Android injects JavaScript interfaces
         // into a document at page creation, not retroactively into an already-loaded page.
-        webView.addJavascriptInterface(VideoToolbarPreferenceBridge(tab), "__nqvVideoToolbarNative")
+        webView.addJavascriptInterface(VideoToolbarPreferenceBridge(tab.id), "__nqvVideoToolbarNative")
         tabs.add(tab)
         webContainer.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
