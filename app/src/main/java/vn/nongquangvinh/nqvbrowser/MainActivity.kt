@@ -3120,20 +3120,28 @@ open class MainActivity : android.app.Activity() {
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
                 function readVideoToolsHiddenPreference(){
-                  var stored=false,cookieStored=false;
+                  var stored=false,cookieStored=false,sessionStored=false;
                   try{stored=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  try{sessionStored=sessionStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
                   try{
                     cookieStored=document.cookie.split(';').some(function(part){
                       return part.trim()==='nqv_video_tools_hidden=1';
                     });
                   }catch(e){}
-                  return stored||cookieStored;
+                  return stored||sessionStored||cookieStored;
                 }
                 function persistVideoToolsHiddenPreference(hidden){
-                  var value=hidden?'1':'0',localOk=false,cookieOk=false;
+                  var value=hidden?'1':'0',localOk=false,sessionOk=false,cookieOk=false;
                   try{
                     localStorage.setItem('nqv_video_tools_hidden',value);
                     localOk=localStorage.getItem('nqv_video_tools_hidden')===value;
+                  }catch(e){}
+                  // sessionStorage is a same-tab reload fallback. The acceptance
+                  // reset already proves this storage area is available in WebView;
+                  // unlike cookies it is not subject to cookie-policy rejection.
+                  try{
+                    sessionStorage.setItem('nqv_video_tools_hidden',value);
+                    sessionOk=sessionStorage.getItem('nqv_video_tools_hidden')===value;
                   }catch(e){}
                   try{
                     document.cookie='nqv_video_tools_hidden='+value+'; path=/; max-age=31536000; SameSite=Lax';
@@ -3142,8 +3150,8 @@ open class MainActivity : android.app.Activity() {
                     });
                   }catch(e){}
                   console.log('NQV_VIDEO_TOOLS_PREFERENCE_WRITE|hidden='+value+
-                    '|localStorage='+localOk+'|cookie='+cookieOk);
-                  return localOk||cookieOk;
+                    '|localStorage='+localOk+'|sessionStorage='+sessionOk+'|cookie='+cookieOk);
+                  return localOk||sessionOk||cookieOk;
                 }
                 if(freshVideoToolsTest){
                   persistVideoToolsHiddenPreference(false);
