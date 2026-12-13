@@ -3657,6 +3657,7 @@ open class MainActivity : android.app.Activity() {
                 var target=event.target&&event.target.closest?event.target.closest(touchSelector):null;
                 if(!target)return;
                 activeTouch=target;moveLiquidTouch(event,target);target.classList.add('nqv-touchable','nqv-touching');
+                console.log('NQV_HOME_LIQUID_TOUCH_DOWN|'+(target.id||target.className||target.tagName));
               },{passive:true});
               document.addEventListener('pointermove',function(event){
                 if(activeTouch)moveLiquidTouch(event,activeTouch);
