@@ -208,10 +208,10 @@ open class MainActivity : android.app.Activity() {
     private lateinit var addressShield: View
 
     private val accent = Color.rgb(8, 135, 81)
-    private val textPrimary = Color.rgb(32, 33, 36)
-    private val textSecondary = Color.rgb(95, 99, 104)
+    private var textPrimary = Color.rgb(32, 33, 36)
+    private var textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
-    private val dividerColor = Color.rgb(218, 220, 224)
+    private var dividerColor = Color.rgb(218, 220, 224)
     private val browserVersion = "2.0.3"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
@@ -4101,6 +4101,9 @@ open class MainActivity : android.app.Activity() {
         if (!::root.isInitialized) return
         val navy = Color.rgb(10, 16, 31)
         val light = Color.rgb(228, 238, 247)
+        textPrimary = if (darkGlassEnabled) Color.rgb(245, 247, 255) else Color.rgb(32, 33, 36)
+        textSecondary = if (darkGlassEnabled) Color.rgb(190, 199, 217) else Color.rgb(95, 99, 104)
+        dividerColor = if (darkGlassEnabled) Color.argb(90, 220, 230, 255) else Color.rgb(218, 220, 224)
         root.setBackgroundColor(if (darkGlassEnabled) navy else light)
         webContainer.setBackgroundColor(if (darkGlassEnabled) navy else Color.WHITE)
         toolbarRoot.background = glassBackground(28f, true)
@@ -5982,11 +5985,16 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
-        // Frosted-glass surface: translucent fill, bright hairline and soft elevation
-        // are applied by the owning control while preserving readable dark text.
-        setColor(if (brighter) Color.argb(210, 255, 255, 255) else Color.argb(190, 235, 244, 238))
+        // Layered translucent glass: lighter haze in day mode and deep navy haze at night.
+        val fill = when {
+            darkGlassEnabled && brighter -> Color.argb(198, 52, 61, 83)
+            darkGlassEnabled -> Color.argb(170, 34, 43, 65)
+            brighter -> Color.argb(205, 255, 255, 255)
+            else -> Color.argb(150, 231, 241, 250)
+        }
+        setColor(fill)
         cornerRadius = dp((radius + 2f).toInt()).toFloat()
-        setStroke(dp(1), Color.argb(235, 255, 255, 255))
+        setStroke(dp(1), Color.argb(220, 255, 255, 255))
     }
 
     private fun applyGlassWindow(dialog: android.app.Dialog) {
