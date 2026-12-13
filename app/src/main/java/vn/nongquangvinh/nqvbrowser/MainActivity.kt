@@ -6640,39 +6640,68 @@ open class MainActivity : android.app.Activity() {
             .setPositiveButton("Đóng", null))
     }
 
-    private fun startMediaMonitor(tab: BrowserTab) {
-        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
-        val monitor = object : Runnable {
-            override fun run() {
-                if (isFinishing || isDestroyed || activeTab == null) return
+    private val mediaMonitorGate = MediaMonitorGenerationGate()
 
-                val backgroundEnabled = backgroundPlaybackEnabled()
-                if (privateMode || !backgroundEnabled) {
+    private fun scheduleMediaMonitor(monitor: Runnable, generation: Long, delayMs: Long) {
+        if (mediaMonitorGate.isCurrent(generation) && !isFinishing && !isDestroyed) {
+            mediaHandler.postDelayed(monitor, delayMs)
+        }
+    }
+
+    private fun stopMediaMonitor() {
+        mediaMonitorGate.invalidate()
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        mediaMonitor = null
+    }
+
+    private fun startMediaMonitor(tab: BrowserTab) {
+        // removeCallbacks() cannot cancel an evaluateJavascript callback already in flight.
+        // A generation token must guard both the Runnable and every async WebView callback,
+        // otherwise an old cycle can schedule itself again after this monitor is replaced.
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        val generation = mediaMonitorGate.begin()
+        lateinit var monitor: Runnable
+        monitor = object : Runnable {
+            override fun run() {
+                if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) return
+                if (activeTab == null) {
+                    stopMediaMonitor()
+                    return
+                }
+
+                if (privateMode || !backgroundPlaybackEnabled()) {
                     if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                     }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
                     mediaPlaybackTab = null
-                    mediaHandler.postDelayed(this, 1500L)
+                    // No background polling is needed while the feature is disabled.
+                    mediaMonitor = null
+                    mediaMonitorGate.invalidate()
                     return
                 }
 
-                // Inspect both the previously playing tab and the current tab. The service
-                // continues to control whichever WebView currently owns audible media.
                 val candidates = listOfNotNull(mediaPlaybackTab, activeTab)
                     .distinct()
                     .filter { it.url.startsWith("http") && it in tabs }
                     .take(2)
 
                 fun inspect(index: Int) {
-                    if (isFinishing || isDestroyed) return
+                    if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) return
                     if (index >= candidates.size) {
                         if (mediaPlaybackTab == null && mediaServiceActive) {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 2000L)
+                        // Poll more frequently when an owner exists; otherwise the HTML
+                        // "playing" bridge promotes the service immediately, with polling
+                        // retained as a slower recovery fallback.
+                        scheduleMediaMonitor(
+                            monitor,
+                            generation,
+                            if (mediaPlaybackTab != null) 1_500L else 2_500L
+                        )
                         return
                     }
 
@@ -6680,11 +6709,22 @@ open class MainActivity : android.app.Activity() {
                     candidate.webView.evaluateJavascript(
                         "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
                     ) { result ->
-                        if (isFinishing || isDestroyed) return@evaluateJavascript
-                        android.util.Log.d(
-                            "NQV-MediaPlayback",
-                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
-                        )
+                        // A callback from a removed monitor must never continue the scan
+                        // or enqueue another delayed cycle.
+                        if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) {
+                            return@evaluateJavascript
+                        }
+                        if (candidate !in tabs || candidate.webView.isDestroyed) {
+                            inspect(index + 1)
+                            return@evaluateJavascript
+                        }
+
+                        if (result == "true" || mediaPlaybackTab === candidate) {
+                            android.util.Log.d(
+                                "NQV-MediaPlayback",
+                                "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
+                            )
+                        }
                         if (result == "true") {
                             val ownerChanged = mediaPlaybackTab !== candidate
                             val foregroundAlive = MediaPlaybackService.isForegroundActive()
@@ -6695,9 +6735,6 @@ open class MainActivity : android.app.Activity() {
                             }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             when {
-                                // The local Activity flag can outlive the Service process. Always
-                                // consult the Service's actual foreground state before declaring
-                                // playback protected; restart if Android/OriginOS reclaimed it.
                                 !foregroundAlive -> {
                                     android.util.Log.w(
                                         "NQV-MediaPlayback",
@@ -6721,13 +6758,8 @@ open class MainActivity : android.app.Activity() {
                             )
                         } else if (mediaPlaybackTab === candidate) {
                             if (MediaPlaybackService.isPausedByUser) {
-                                // A notification Pause is an explicit user choice. Keep the
-                                // service, WebView and notification alive until Play or Stop.
                                 android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
                             } else if (activityInBackground) {
-                                // Some WebView builds briefly expose paused=true during screen-off
-                                // transitions. Do not tear down the active FGS/renderer because of
-                                // that transient sample; re-evaluate after the Activity resumes.
                                 mediaNoPlaybackChecks = 0
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                     candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -6873,7 +6905,7 @@ open class MainActivity : android.app.Activity() {
         acceptanceModalDialogs.clear()
         pageTranslationEngine?.close()
         pageTranslationEngine = null
-        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        stopMediaMonitor()
         val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
             backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
         if (retainedPlaybackWebView == null) {
