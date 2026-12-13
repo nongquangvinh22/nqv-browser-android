@@ -3456,7 +3456,17 @@ open class MainActivity : android.app.Activity() {
                     initSent=true;
                     if(videoToolsAcceptanceMode)console.log('NQV_VIDEO_TOOLS_INIT|nonce='+acceptanceNonce+'|persisted_hidden='+userHidden+'|video_found=true');
                   }
-                  if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
+                  if(userHidden||autoHidden){
+                    detachTools('persisted-hidden');
+                    if(videoToolsAcceptanceMode&&userHidden){
+                      var hiddenNode=document.getElementById('__nqv_video_tools');
+                      var hiddenButtons=hiddenNode?hiddenNode.querySelectorAll('button').length:0;
+                      console.log('NQV_VIDEO_TOOLS_PERSISTED_HIDDEN_DOM|nonce='+acceptanceNonce+
+                        '|userHidden=true|connected='+(!!hiddenNode&&!!hiddenNode.isConnected)+
+                        '|buttons='+hiddenButtons);
+                    }
+                    return;
+                  }
                   attachTools();
                   if(!hideTimer&&!deferInitialAutoHide)scheduleAutoHide();
                   positionToolsOnVideo();
