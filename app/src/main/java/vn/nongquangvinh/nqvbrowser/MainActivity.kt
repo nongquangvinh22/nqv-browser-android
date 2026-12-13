@@ -2391,10 +2391,69 @@ open class MainActivity : android.app.Activity() {
 
     private fun restorePageTranslation(tab: BrowserTab) {
         if (tab !in tabs) return
-        tab.webView.evaluateJavascript(
-            "(function(){var n=window.__nqvTranslationNodes||[],o=window.__nqvTranslationOriginals||[];for(var i=0;i<Math.min(n.length,o.length);i++){try{n[i].nodeValue=o[i];}catch(e){}}window.__nqvPageTranslated=false;return n.length;})()",
-            null
-        )
+        val restoreScript = """
+            (function(){
+              try {
+                var nodes=window.__nqvTranslationNodes||[];
+                var originals=window.__nqvTranslationOriginals||[];
+                var expected=Math.min(nodes.length,originals.length);
+                var restored=0;
+                var failures=[];
+                for(var i=0;i<expected;i++){
+                  var node=nodes[i];
+                  if(!node||!node.isConnected){
+                    failures.push('node_disconnected_'+i);
+                    continue;
+                  }
+                  try {
+                    node.nodeValue=originals[i];
+                    if(node.nodeValue===originals[i]) restored++;
+                    else failures.push('node_mismatch_'+i);
+                  } catch(e) {
+                    failures.push('node_'+i+':'+String(e&&e.message||e));
+                  }
+                }
+                window.__nqvPageTranslated=false;
+                return JSON.stringify({
+                  expected:expected,
+                  totalNodes:nodes.length,
+                  totalOriginals:originals.length,
+                  restored:restored,
+                  failureCount:failures.length,
+                  failures:failures,
+                  translatedFlag:window.__nqvPageTranslated===true,
+                  allOriginalsRestored:nodes.length===originals.length &&
+                    restored===nodes.length && failures.length===0
+                });
+              } catch(e) {
+                return JSON.stringify({error:String(e),allOriginalsRestored:false});
+              }
+            })()
+        """.trimIndent()
+        tab.webView.evaluateJavascript(restoreScript) { rawResult ->
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return@evaluateJavascript
+            }
+            val result = runCatching {
+                val parsed = org.json.JSONTokener(rawResult ?: "null").nextValue()
+                when (parsed) {
+                    is String -> JSONObject(parsed)
+                    is JSONObject -> parsed
+                    else -> JSONObject()
+                }
+            }.getOrDefault(JSONObject())
+            android.util.Log.i(
+                "NQV-Translate",
+                "TRANSLATION_RESTORED expected=" + result.optInt("expected", -1) +
+                    " restored=" + result.optInt("restored", -1) +
+                    " allOriginalsRestored=" + result.optBoolean("allOriginalsRestored", false) +
+                    " translatedFlag=" + result.optBoolean("translatedFlag", true) +
+                    " failureCount=" + result.optInt("failureCount", -1) +
+                    " totalNodes=" + result.optInt("totalNodes", -1) +
+                    " totalOriginals=" + result.optInt("totalOriginals", -1) +
+                    " error=" + result.optString("error", "none")
+            )
+        }
     }
 
     private fun togglePageTranslation() {
