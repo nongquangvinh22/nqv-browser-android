@@ -4895,16 +4895,36 @@ capture("13-download-manager.png")
 (out / "59-glass-downloads.png").write_bytes((out / "13-download-manager.png").read_bytes())
 dismiss_dialog()
 
-# (9) Scroll down hides the browser chrome; touching the page brings it back.
-# The WebView occupies the central content region (roughly y=300..1600 on this
-# 1080x2400 emulator). Starting at y=2050 hits the bottom navigation bar, not
-# the page, so the old gesture never generated a WebView scroll callback.
+# (9) Compact Chrome-like row: measure the real one-line toolbar and web viewport
+# before and after a downward page scroll. The hidden state must reclaim the
+# reserved top inset, not merely translate the toolbar off-screen.
 enter_url(FIXTURE_URL)
+time.sleep(0.45)
+visible_viewport = request_app_navigation_snapshot(timeout=4.0)
+visible_metrics = {
+    key: visible_viewport.get(key) for key in (
+        "chromeVisible", "toolbarHeightDp", "webViewportHeightDp",
+        "webViewportTopMarginDp", "appContentHeightDp", "webViewportPercent"
+    )
+}
+required_metric_keys = (
+    "toolbarHeightDp", "webViewportHeightDp", "webViewportTopMarginDp",
+    "appContentHeightDp", "webViewportPercent"
+)
+missing_metrics = [key for key in required_metric_keys if not isinstance(visible_metrics.get(key), (int, float))]
+if missing_metrics:
+    raise AssertionError("Visible browser viewport snapshot is missing measurements: " + repr(missing_metrics) + "; " + repr(visible_metrics))
+if visible_viewport.get("chromeVisible") is not True:
+    raise AssertionError("Compact toolbar must be visible before the scroll measurement: " + repr(visible_metrics))
+if not 45 <= int(visible_metrics["toolbarHeightDp"]) <= 50:
+    raise AssertionError("Top toolbar is not a compact single row (expected about 48dp): " + repr(visible_metrics))
+if not 48 <= int(visible_metrics["webViewportTopMarginDp"]) <= 56:
+    raise AssertionError("Visible WebView must begin directly below the 48dp toolbar and small gap: " + repr(visible_metrics))
+capture("14-compact-toolbar-visible-before-scroll.png")
 adb("logcat", "-c")
-# Use a slow deliberate gesture and avoid waiting through inertial scroll;
-# the immediate tap below must occur while the toolbar is still hidden.
+# Use a slow deliberate gesture over the actual web page, not the system navigation bar.
 adb("shell", "input", "swipe", "540", "1450", "540", "700", "1100")
-time.sleep(0.15)
+time.sleep(0.45)
 fullscreen_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "14-fullscreen-scroll-log.txt").write_text(fullscreen_log, encoding="utf-8")
 if "SCROLL_DOWN" not in fullscreen_log or "CHROME_HIDDEN" not in fullscreen_log:
@@ -4912,6 +4932,41 @@ if "SCROLL_DOWN" not in fullscreen_log or "CHROME_HIDDEN" not in fullscreen_log:
         "WebView did not emit a downward scroll + chrome-hide transition. Log: " +
         fullscreen_log[-2500:]
     )
+hidden_viewport = request_app_navigation_snapshot(timeout=4.0)
+hidden_metrics = {
+    key: hidden_viewport.get(key) for key in (
+        "chromeVisible", "toolbarHeightDp", "webViewportHeightDp",
+        "webViewportTopMarginDp", "appContentHeightDp", "webViewportPercent"
+    )
+}
+if hidden_viewport.get("chromeVisible") is not False:
+    raise AssertionError("Toolbar state did not become hidden in the live Activity snapshot: " + repr(hidden_metrics))
+if int(hidden_metrics.get("webViewportTopMarginDp", -1)) != 0:
+    raise AssertionError("Hidden toolbar left a blank reservation above the webpage: " + repr(hidden_metrics))
+visible_height = int(visible_metrics["webViewportHeightDp"])
+hidden_height = int(hidden_metrics["webViewportHeightDp"])
+if hidden_height < visible_height + 40:
+    raise AssertionError(
+        "Hiding the toolbar did not reclaim its vertical space: before=" +
+        repr(visible_metrics) + " after=" + repr(hidden_metrics)
+    )
+if int(hidden_metrics["toolbarHeightDp"]) > 50:
+    raise AssertionError("Toolbar exceeded the compact one-row height: " + repr(hidden_metrics))
+viewport_report = (
+    "NQV Browser compact toolbar / full-page viewport acceptance\n"
+    "VISIBLE before scroll: " + json.dumps(visible_metrics, ensure_ascii=False, sort_keys=True) + "\n"
+    "HIDDEN after scroll: " + json.dumps(hidden_metrics, ensure_ascii=False, sort_keys=True) + "\n"
+    f"PASS: toolbar={visible_metrics['toolbarHeightDp']}dp; " +
+    f"web viewport grew {hidden_height - visible_height}dp; " +
+    f"web viewport share {visible_metrics['webViewportPercent']:.1f}% -> " +
+    f"{hidden_metrics['webViewportPercent']:.1f}%; top reservation 0dp while hidden.\n"
+)
+(out / "14-compact-toolbar-viewport-measurements.txt").write_text(viewport_report, encoding="utf-8")
+(out / "14-compact-toolbar-viewport-measurements.json").write_text(
+    json.dumps({"visible": visible_metrics, "hidden": hidden_metrics}, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8"
+)
+capture("14-compact-toolbar-fullscreen-after-scroll.png")
 fullscreen_text = ui_text()
 (out / "14-fullscreen-hidden-ui.txt").write_text(fullscreen_text, encoding="utf-8")
 capture("14-fullscreen-hidden.png")
