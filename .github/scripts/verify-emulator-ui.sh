@@ -2055,25 +2055,48 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
 
 
 def scroll_until_visible(needle, max_swipes=10, exact_only=False):
-    # Do not confuse an off-screen WebView DOM node with a visible tap target.
-    # Swipe down the document one measured step at a time and re-check the
-    # node's visible-to-user flag and physical bounds after every gesture.
-    for attempt in range(max_swipes + 1):
-        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
-        if point is not None:
-            (out / "scroll-target-visible.txt").write_text(
-                f"{needle} visible at {point} after {attempt} swipe(s)\n" + visible_text,
-                encoding="utf-8"
-            )
-            return point
-        if attempt == max_swipes:
-            (out / "scroll-target-not-visible.txt").write_text(
-                visible_text + "\n" + xml_text, encoding="utf-8"
-            )
-            break
-        adb("shell", "input", "swipe", "540", "1600", "540", "950", "500")
-        time.sleep(0.7)
-    raise RuntimeError("Could not scroll control into visible viewport: " + needle)
+    # Controls may lie before OR after the current viewport. First scan toward
+    # the bottom, then reverse toward the top. This is essential for Settings:
+    # the resource/license disclosure is near the bottom, while Phát nền is
+    # above it. Every candidate is still re-resolved from a fresh UI tree and
+    # must be visible-to-user with valid physical display bounds before tapping.
+    directions = (
+        ("down", 1600, 950),  # finger moves up; content advances toward the bottom
+        ("up", 950, 1600),    # finger moves down; content returns toward the top
+    )
+    total_swipes = 0
+    last_visible_text = ""
+    last_xml_text = ""
+    for direction, start_y, end_y in directions:
+        for attempt in range(max_swipes + 1):
+            point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
+            last_visible_text, last_xml_text = visible_text, xml_text
+            if point is not None:
+                (out / "scroll-target-visible.txt").write_text(
+                    f"{needle} visible at {point} after {total_swipes} swipe(s); "
+                    f"direction={direction}, direction_attempt={attempt}\n" + visible_text,
+                    encoding="utf-8"
+                )
+                (out / "scroll-target-scroll-trace.txt").write_text(
+                    f"PASS target={needle!r} point={point} total_swipes={total_swipes} "
+                    f"direction={direction} direction_attempt={attempt}\n",
+                    encoding="utf-8"
+                )
+                return point
+            if attempt == max_swipes:
+                break
+            adb("shell", "input", "swipe", "540", str(start_y), "540", str(end_y), "500")
+            total_swipes += 1
+            time.sleep(0.7)
+    (out / "scroll-target-not-visible.txt").write_text(
+        last_visible_text + "\n" + last_xml_text, encoding="utf-8"
+    )
+    (out / "scroll-target-scroll-trace.txt").write_text(
+        f"FAIL target={needle!r} total_swipes={total_swipes} "
+        f"directions={directions!r}\n",
+        encoding="utf-8"
+    )
+    raise RuntimeError("Could not scroll control into visible viewport in either direction: " + needle)
 
 def scroll_menu_until_visible(needle, max_swipes=16):
     """Scroll the actual menu ScrollView with measured bounds until its exact row is visible."""
@@ -4013,10 +4036,36 @@ section_done("tabs-and-thumbnails")
 
 section("settings-background-preferences", timeout=420.0)
 
-# Enable the app's background media feature from Settings.
+# Open Settings and capture both opaque glass palettes from the real UI. The
+# same accessibility and text hierarchy assertions apply in both modes.
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=16)
 tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
+capture("49-settings-light.png")
+(out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
+tap("Xong")
+tap("Chuyển sang Kính Tối")
+require_text("Chuyển sang Kính Sáng", attempts=12)
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=4)
+tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
+capture("49-settings-dark.png")
+(out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
+tap("Xong")
+tap("Chuyển sang Kính Sáng")
+require_text("Chuyển sang Kính Tối", attempts=12)
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=4)
+tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
+capture("49-settings-light-restored.png")
+(out / "49-settings-light-restored-ui.txt").write_text(ui_text(), encoding="utf-8")
+
+# Verify shared license disclosure at the bottom, then reverse-scroll back to
+# the actual background playback switch near the top. The helper proves the
+# switch itself is in the live viewport; it never substitutes a guessed tap.
 settings_text = ""
 settings_tree = None
 settings_scroll_error = ""
