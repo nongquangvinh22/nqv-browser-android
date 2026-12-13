@@ -69,6 +69,10 @@ CI phải chạy unit tests, lint, assembleDebug và kiểm tra APK không chứ
 - **Liquid Glass:** menu, Cài đặt, Lịch sử, Dấu trang, Tải xuống, lưới tab, nhật ký chặn, Giới thiệu và hộp thoại dùng nền kính mờ bán trong suốt, blur-behind trên Android 12+, viền sáng và bóng mềm; thiết bị Android 10 dùng nền translucent fallback, chữ vẫn có tương phản cao.
 - Giữ nguyên mọi tính năng, engine, thư viện, bộ lọc, tài nguyên và **© Nông Quang Vinh**. Không cắt thư viện để giảm dung lượng APK.
 
+## Lịch sử các bản trước 2.0.3
+
+Các mục dưới đây ghi lại tính năng/thiết kế của những bản cũ; nếu mô tả giao diện khác phần “Nâng cấp 2.0.3 · nền tảng Liquid Glass và hardening” phía trên thì bản 2.0.3 hiện tại được ưu tiên.
+
 ## Nâng cấp 2.0.1 · sửa lỗi theo kiểm thử Vivo
 
 - Chuyển toàn bộ hàng điều hướng lên trên WebView, bỏ thanh công cụ cố định phía dưới; WebView dùng vùng chiều cao còn lại.
@@ -86,8 +90,8 @@ NQV Browser tích hợp **Brave adblock-rust 0.13.x** qua wrapper Kotlin/JNI `io
 Các khả năng engine wrapper sử dụng:
 - Kiểm tra request mạng theo URL nguồn và loại tài nguyên, hỗ trợ quy tắc chặn, ngoại lệ và important.
 - Quyết định redirect/rewrite được chuyển thành response cho WebView; redirect tài nguyên `data:` được phục vụ trực tiếp.
-- Cosmetic selectors và scriptlet được lấy theo URL trang và inject vào WebView.
-- Tài nguyên scriptlet/redirect `adblock/resources.json` được đóng gói đầy đủ và nạp cùng engine; không loại bỏ chỉ để giảm APK.
+- Cosmetic selectors tương thích được lấy theo URL trang và áp dụng cho WebView.
+- Resource catalog `adblock/resources.json` được overlay bằng mảng rỗng `[]` do NQV tạo; resource-dependent scriptlet `+js(...)` và redirect cần payload upstream không được đóng gói. CI kiểm tra chính xác asset trong APK.
 
 ### Danh sách bộ lọc
 
@@ -95,10 +99,7 @@ WorkManager thực hiện đồng bộ lần đầu khi có mạng nếu chưa c
 
 | Nguồn | Danh sách |
 |---|---|
-| EasyList | EasyList |
-| EasyPrivacy | EasyPrivacy |
-| uBlock Origin | Filters và Privacy |
-| AdGuard | Base, Tracking Protection, Mobile Ads |
+| 1Hosts Lite | MPL-2.0 · host/network filtering |
 
 Bộ quy tắc tích hợp tối thiểu vẫn hoạt động trước lần tải bộ lọc đầu tiên. Một lần tải lỗi không làm xóa cache tốt đã có. Mục Cài đặt hiển thị số danh sách và quy tắc đã nạp cùng thời điểm cập nhật.
 
