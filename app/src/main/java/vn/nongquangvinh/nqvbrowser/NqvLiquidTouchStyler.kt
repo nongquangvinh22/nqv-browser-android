@@ -115,6 +115,9 @@ internal object NqvLiquidTouchStyler {
                     wrapper.setOnClickListener {
                         if (child.isEnabled) child.performClick()
                     }
+                    // A View cannot be attached to two parents. Detach first, then
+                    // place it inside the glass surface and reinsert at its old index.
+                    parent.removeViewAt(index)
                     wrapper.addView(
                         child,
                         FrameLayout.LayoutParams(
@@ -122,7 +125,6 @@ internal object NqvLiquidTouchStyler {
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                     )
-                    parent.removeViewAt(index)
                     parent.addView(wrapper, index, parentParams)
                     index++
                 }
