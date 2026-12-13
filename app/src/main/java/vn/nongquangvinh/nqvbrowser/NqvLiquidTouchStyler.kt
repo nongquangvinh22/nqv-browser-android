@@ -286,7 +286,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
         clipToPadding = false
         background = GradientDrawable().apply {
             setColor(Color.argb(196, 250, 252, 250))
-            setStroke(dp(1f), Color.argb(220, 255, 255, 255))
+            setStroke(dp(1f).toInt(), Color.argb(220, 255, 255, 255))
             cornerRadius = dp(18f)
         }
         scaleXSpring.spring = SpringForce(1f)
