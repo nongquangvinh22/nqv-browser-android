@@ -739,7 +739,7 @@ open class MainActivity : android.app.Activity() {
                     )
                     scaleType = ImageView.ScaleType.FIT_CENTER
                 }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-                setOnClickListener(onClick)
+                setOnClickListener { onClick() }
             }
 
         backButton = makeDockButton(R.drawable.ic_menu_back, "Quay lại") {
