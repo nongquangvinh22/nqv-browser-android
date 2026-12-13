@@ -191,7 +191,7 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         enableEdgeHighlight = true
         edgeHighlightOpacity = 72f
         edgeHighlightBorderWidth = 1.25f
-        enableSensorHighlight = true
+        enableSensorHighlight = false
         enableAdaptiveTint = false
         cornerRadius = dp(16f)
         enablePressEffect = true
