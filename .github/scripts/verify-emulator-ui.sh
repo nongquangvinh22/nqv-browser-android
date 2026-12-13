@@ -3429,11 +3429,18 @@ capture("01-start-page.png")
 # Capture a genuine pressed state for a WebView-home button. The empty search
 # submit is harmless, and locate() resolves the exact visible accessibility leaf.
 capture_pointer_press("Tìm", "46-home-liquid-touch-pressed.png")
-home_touch_press_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_press_log:
-    raise AssertionError("WebView home did not initialise the pointer-following liquid touch layer: " + home_touch_press_log[-1800:])
+home_touch_press_log = wait_log("NQV_HOME_LIQUID_TOUCH_DOWN", timeout=6.0)
+home_touch_runtime = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_runtime or "NQV_HOME_LIQUID_TOUCH_DOWN" not in home_touch_runtime:
+    raise AssertionError("WebView home pointer-following touch did not initialise and receive a real press: " + home_touch_runtime[-2200:])
+(out / "46-home-liquid-touch-events.txt").write_text(home_touch_runtime, encoding="utf-8")
 # Capture the native QWEA0 toolbar surface while held; releasing opens the menu.
+adb("logcat", "-c")
 capture_pointer_press("Menu NQV Browser", "47-native-toolbar-liquid-touch-pressed.png")
+native_touch_runtime = adb("logcat", "-d", "-s", "NQV-LiquidTouch:D", check=False)
+if "TOUCH_DOWN" not in native_touch_runtime or "TOUCH_RELEASE" not in native_touch_runtime:
+    raise AssertionError("Native toolbar button press was not received by the liquid-glass/spring touch surface: " + native_touch_runtime[-2200:])
+(out / "47-native-toolbar-liquid-touch-events.txt").write_text(native_touch_runtime, encoding="utf-8")
 capture("47-native-toolbar-menu-open.png")
 # Press the actual Settings menu row and preserve a separate screenshot of its
 # high-contrast grouped settings panel after the delayed sheet transition.
