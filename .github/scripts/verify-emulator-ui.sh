@@ -619,6 +619,38 @@ def capture(name):
     if target.stat().st_size < 10000:
         raise AssertionError("Screenshot unexpectedly small: " + name)
 
+
+def capture_held_coordinates(x, y, name, duration_ms=1400):
+    """Hold a real pointer briefly so the pressed-state glass is visible in a screenshot."""
+    wait_for_device()
+    command = [
+        "adb", "-s", ADB_DEVICE, "shell", "input", "swipe",
+        str(x), str(y), str(x + 1), str(y + 1), str(duration_ms)
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        # Let MotionEvent ACTION_DOWN reach the actual target before capturing.
+        time.sleep(0.18)
+        capture(name)
+    finally:
+        stdout, stderr = process.communicate(timeout=(duration_ms / 1000.0) + 12.0)
+    if process.returncode != 0:
+        raise RuntimeError(
+            "Held-touch injection failed for " + name + ": " + (stderr or stdout)[-1500:]
+        )
+    (out / (Path(name).stem + "-touch-coordinates.txt")).write_text(
+        f"PASS real accessibility target held at ({x},{y}) for {duration_ms}ms; " +
+        "screenshot captured before ACTION_UP.\n",
+        encoding="utf-8"
+    )
+
+
+def capture_pointer_press(needle, name, duration_ms=1400):
+    point = locate(needle, attempts=12)
+    capture_held_coordinates(point[0], point[1], name, duration_ms)
+    return point
+
+
 def dismiss_dialog():
     try:
         tap("Đóng", attempts=4)
@@ -3394,6 +3426,25 @@ def enter_url(url):
 dismiss_system_anr(max_attempts=8)
 time.sleep(2)
 capture("01-start-page.png")
+# Capture a genuine pressed state for a WebView-home button. The empty search
+# submit is harmless, and locate() resolves the exact visible accessibility leaf.
+capture_pointer_press("Tìm", "46-home-liquid-touch-pressed.png")
+home_touch_press_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_HOME_LIQUID_TOUCH_READY" not in home_touch_press_log:
+    raise AssertionError("WebView home did not initialise the pointer-following liquid touch layer: " + home_touch_press_log[-1800:])
+# Capture the native QWEA0 toolbar surface while held; releasing opens the menu.
+capture_pointer_press("Menu NQV Browser", "47-native-toolbar-liquid-touch-pressed.png")
+capture("47-native-toolbar-menu-open.png")
+# Press the actual Settings menu row and preserve a separate screenshot of its
+# high-contrast grouped settings panel after the delayed sheet transition.
+capture_pointer_press("Cài đặt", "48-menu-settings-liquid-touch-pressed.png")
+time.sleep(0.35)
+capture("49-settings-liquid-glass.png")
+(out / "49-settings-liquid-glass-ui.txt").write_text(ui_text(), encoding="utf-8")
+adb("shell", "input", "keyevent", "4")
+time.sleep(0.5)
+# Return to the original home tab before normal navigation acceptance continues.
+capture("49-settings-dismissed.png")
 # Verify the exact visible search placeholder and its accessibility semantics in DOM.
 home_search_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 (out / "01-home-search-dom-check.txt").write_text(home_search_log, encoding="utf-8")
@@ -5313,8 +5364,12 @@ for collapse_attempt in range(1, 4):
     bounds,node=bounded[0]; x,y=centers[0]
     (out/"72-video-tools-collapse-target.txt").write_text(f"attempt={collapse_attempt} bounds={bounds}\n"+ET.tostring(node,encoding="unicode")+"\n"+collapse_xml,encoding="utf-8")
     print(f"[acceptance][tap] Thu gọn attempt={collapse_attempt} at {x},{y}",flush=True)
-    adb("logcat","-c"); adb("shell","input","tap",str(x),str(y))
-    collapse_deadline=time.monotonic()+3.0
+    adb("logcat","-c")
+    if collapse_attempt == 1:
+        capture_held_coordinates(x, y, "24-video-toolbar-liquid-touch-pressed.png", duration_ms=1400)
+    else:
+        adb("shell","input","tap",str(x),str(y))
+    collapse_deadline=time.monotonic()+4.0
     while time.monotonic()<collapse_deadline:
         collapse_log=adb("logcat","-d","-s","NQV-WebConsole:I",check=False)
         if collapse_marker in collapse_log: collapsed=True; break
@@ -5326,6 +5381,10 @@ for collapse_attempt in range(1, 4):
 if not collapsed:
     capture("72-video-tools-collapse-handler-not-fired.png")
     raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
+video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" not in video_touch_events or "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" not in video_touch_events:
+    raise AssertionError("Video toolbar did not report pointer-down and release for the real collapse control: " + video_touch_events[-2200:])
+(out / "24-video-toolbar-liquid-touch-events.txt").write_text(video_touch_events, encoding="utf-8")
 capture("72-video-tools-hidden.png")
 checkpoint("video-toolbar-user-collapse-confirmed")
 hidden_root = ui_tree()
