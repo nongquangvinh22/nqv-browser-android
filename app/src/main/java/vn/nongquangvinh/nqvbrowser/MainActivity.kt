@@ -4545,15 +4545,30 @@ open class MainActivity : android.app.Activity() {
                 setPadding(dp(2), dp(12), dp(2), dp(6))
             })
             recent.forEach { item ->
-                panel.addView(TextView(this).apply {
+                val recentCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(14f, false)
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
+                    contentDescription = "Yêu cầu bị chặn: ${item.host.ifBlank { item.url }}, loại ${item.resourceType}"
+                }
+                recentCard.addView(TextView(this).apply {
                     text = item.host.ifBlank { item.url } + "  ·  " + item.resourceType
                     textSize = 11f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     setTextColor(textSecondary)
-                    setPadding(dp(8), dp(7), dp(8), dp(7))
-                    background = glassBackground(14f, false)
-                }, LinearLayout.LayoutParams(-1, dp(34)).apply { bottomMargin = dp(4) })
+                })
+                recentCard.addView(TextView(this).apply {
+                    val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault())
+                        .format(Date(item.blockedAt))
+                    text = "Thời điểm: $stamp"
+                    textSize = 10f
+                    setTextColor(textSecondary)
+                    setPadding(0, dp(3), 0, 0)
+                })
+                panel.addView(recentCard, LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(4)
+                })
             }
         }
         val scroll = ScrollView(this).apply { isFillViewport = false; clipToPadding = false }
