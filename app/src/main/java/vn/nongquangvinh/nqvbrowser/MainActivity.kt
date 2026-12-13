@@ -2990,12 +2990,38 @@ open class MainActivity : android.app.Activity() {
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
+                function readVideoToolsHiddenPreference(){
+                  var stored=false,cookieStored=false;
+                  try{stored=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  try{
+                    cookieStored=document.cookie.split(';').some(function(part){
+                      return part.trim()==='nqv_video_tools_hidden=1';
+                    });
+                  }catch(e){}
+                  return stored||cookieStored;
+                }
+                function persistVideoToolsHiddenPreference(hidden){
+                  var value=hidden?'1':'0',localOk=false,cookieOk=false;
+                  try{
+                    localStorage.setItem('nqv_video_tools_hidden',value);
+                    localOk=localStorage.getItem('nqv_video_tools_hidden')===value;
+                  }catch(e){}
+                  try{
+                    document.cookie='nqv_video_tools_hidden='+value+'; path=/; max-age=31536000; SameSite=Lax';
+                    cookieOk=document.cookie.split(';').some(function(part){
+                      return part.trim()==='nqv_video_tools_hidden='+value;
+                    });
+                  }catch(e){}
+                  console.log('NQV_VIDEO_TOOLS_PREFERENCE_WRITE|hidden='+value+
+                    '|localStorage='+localOk+'|cookie='+cookieOk);
+                  return localOk||cookieOk;
+                }
                 var freshVideoToolsTest=${freshVideoToolsAcceptanceReset};
                 if(freshVideoToolsTest){
-                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  persistVideoToolsHiddenPreference(false);
                   console.log('NQV_VIDEO_TOOLS_FRESH_STATE');
                 }else{
-                  try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  userHidden=readVideoToolsHiddenPreference();
                 }
                 function detachTools(reason){
                   if(!bar)return;
@@ -3061,7 +3087,7 @@ open class MainActivity : android.app.Activity() {
                 function showTools(source,explicit){
                   if(userHidden && explicit!==true)return;
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
-                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  persistVideoToolsHiddenPreference(false);
                   attachTools();
                   positionToolsOnVideo();
                   if(hideTimer)clearTimeout(hideTimer);
@@ -3104,7 +3130,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 function hideTools(){
                   userHidden=true;autoHidden=false;
-                  try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                  persistVideoToolsHiddenPreference(true);
                   if(hideTimer)clearTimeout(hideTimer);
                   detachTools('user-collapse');
                 }
@@ -3255,7 +3281,7 @@ open class MainActivity : android.app.Activity() {
                     if(Object.prototype.hasOwnProperty.call(config,'deferInitialAutoHide'))deferInitialAutoHide=!!config.deferInitialAutoHide;
                     if(config.freshReset===true){
                       userHidden=false;autoHidden=false;
-                      try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                      persistVideoToolsHiddenPreference(false);
                     }
                     position();
                   },
