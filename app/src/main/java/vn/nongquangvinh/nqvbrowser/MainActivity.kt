@@ -804,7 +804,12 @@ open class MainActivity : android.app.Activity() {
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP).apply {
             leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
-        NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
+        // Wait for attachment so isHardwareAccelerated reflects the real window renderer.
+        root.post {
+            if (!isFinishing && !isDestroyed && root.isAttachedToWindow) {
+                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
+            }
+        }
     }
 
 
