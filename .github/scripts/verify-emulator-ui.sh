@@ -1591,23 +1591,31 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
             return point
         time.sleep(0.2)
 
-    chrome_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-    hidden_at = chrome_log.rfind("CHROME_HIDDEN")
-    shown_at = chrome_log.rfind("CHROME_SHOWN")
-    if hidden_at <= shown_at:
+    # Logcat is intentionally cleared by several acceptance sections. Never infer
+    # the current toolbar state from transition lines that may predate that clear;
+    # ask the live Activity for its authoritative View/accessibility snapshot.
+    runtime_state = request_app_navigation_snapshot(timeout=3.0)
+    if runtime_state.get("chromeVisible") is True:
         capture("native-toolbar-target-missing.png")
         (out / "native-toolbar-target-missing.txt").write_text(
             f"Requested native target={needle!r}\\n" +
-            "App log does not report a currently hidden toolbar.\\n\\n" +
-            ui_text(root) + "\\n\\nAccessibility XML:\\n" +
-            ET.tostring(root, encoding="unicode") + "\\n\\nChrome log:\\n" + chrome_log,
+            "The live Activity reports chromeVisible=true, but the control is absent " +
+            "from fresh accessibility snapshots. Refusing a coordinate fallback.\\n\\n" +
+            "Runtime snapshot:\\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
+            "\\n\\nVisible accessibility text:\\n" + ui_text(root) +
+            "\\n\\nAccessibility XML:\\n" + ET.tostring(root, encoding="unicode"),
             encoding="utf-8"
         )
         raise RuntimeError(
-            f"Native toolbar target {needle!r} is absent while app state is not CHROME_HIDDEN. " +
-            "Refusing a coordinate fallback. UI=" + ui_text(root)[-1800:] +
-            " Chrome log=" + chrome_log[-2500:]
+            f"Native toolbar target {needle!r} is absent while the live Activity reports " +
+            "chromeVisible=true. Refusing a coordinate fallback. UI=" + ui_text(root)[-1800:]
         )
+
+    print(
+        f"[acceptance] {needle!r} absent; live Activity reports chromeVisible=false. " +
+        "Restoring through a safe WebView touch.",
+        flush=True
+    )
 
     suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
     prefix = evidence_prefix or ("native-toolbar-restored-" + suffix)
