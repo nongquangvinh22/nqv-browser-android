@@ -2083,6 +2083,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
+            message == "NQV_HOME_EDIT_FAVORITES" -> showFavoriteEditor()
             message.startsWith("NQV_HOME_SEARCH|") -> {
                 if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
                     val query = Uri.decode(message.substringAfter('|'))
@@ -4717,7 +4718,10 @@ open class MainActivity : android.app.Activity() {
             textSize = 14f
             setTextColor(textPrimary)
             setHintTextColor(textSecondary)
-            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 14)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.rgb(36, 44, 64) else Color.WHITE,
+                Color.argb(200, 255, 255, 255), 14
+            )
             setPadding(dp(14), 0, dp(14), 0)
             contentDescription = "Tìm tab"
             minimumHeight = dp(50)
@@ -4755,8 +4759,14 @@ open class MainActivity : android.app.Activity() {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = roundedBackground(
-                        if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE,
-                        if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226),
+                        if (darkGlassEnabled) {
+                            if (tab === activeTab) Color.rgb(36, 76, 66) else Color.rgb(35, 44, 65)
+                        } else {
+                            if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE
+                        },
+                        if (darkGlassEnabled) Color.argb(170, 255, 255, 255) else {
+                            if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226)
+                        },
                         18
                     )
                     elevation = dp(2).toFloat()
@@ -4789,7 +4799,7 @@ open class MainActivity : android.app.Activity() {
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setTextColor(Color.rgb(38, 54, 44))
+                    setTextColor(if (darkGlassEnabled) Color.rgb(245, 248, 255) else Color.rgb(38, 54, 44))
                     includeFontPadding = false
                 }
                 titleRow.addView(title, LinearLayout.LayoutParams(0, dp(40), 1f))
@@ -4802,7 +4812,7 @@ open class MainActivity : android.app.Activity() {
                     }
                     textSize = 10f
                     letterSpacing = 0.035f
-                    setTextColor(if (tab.privateMode) accent else Color.rgb(91, 112, 98))
+                    setTextColor(if (tab.privateMode) Color.rgb(60, 205, 145) else textSecondary)
                     setPadding(0, dp(7), 0, dp(4))
                 }
                 val url = TextView(this).apply {
@@ -4848,7 +4858,7 @@ open class MainActivity : android.app.Activity() {
                     if (tab.thumbnail == null) {
                         setImageResource(R.drawable.ic_tab_favicon)
                         scaleType = ImageView.ScaleType.CENTER_INSIDE
-                        setBackgroundColor(Color.rgb(241, 245, 242))
+                        setBackgroundColor(if (darkGlassEnabled) Color.rgb(25, 35, 54) else Color.rgb(241, 245, 242))
                     }
                     contentDescription = if (tab.thumbnail != null) "Ảnh xem trước tab $displayTitle" else "Chưa có ảnh xem trước tab $displayTitle"
                 }
@@ -4891,7 +4901,7 @@ open class MainActivity : android.app.Activity() {
             .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
             .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
-            .setNegativeButton("Đóng", null)
+            .setNegativeButton("Xong", null)
             .create()
         dialog.show()
         trackAcceptanceDialog(dialog, "tabs")
