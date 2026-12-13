@@ -5840,7 +5840,7 @@ if not collapsed:
     raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
 video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 native_write_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
-native_write_marker = re.compile(r"NATIVE_PREF_WRITE\\|tab=[^|]+\\|origin=https://nqv-fixture\\.test\\|hidden=true\\|commit=true\\|readback=true")
+native_write_marker = re.compile(r"NATIVE_PREF_WRITE\|tab=[^|]+\|origin=https://nqv-fixture\.test\|hidden=true\|commit=true\|readback=true")
 if not native_write_marker.search(native_write_log):
     raise AssertionError("Native per-tab/origin SharedPreferences did not synchronously commit the collapsed state: " + native_write_log[-3000:])
 (out / "72-video-tools-native-write.txt").write_text(native_write_log, encoding="utf-8")
@@ -5881,7 +5881,7 @@ persisted_root = ui_tree()
 persisted_ui = ui_text(persisted_root)
 persisted_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", "NQV-VideoTools:I", check=False)
 persisted_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_restore_nonce}|persisted_hidden=true|video_found=true"
-native_read_marker = re.compile(r"NATIVE_PREF_READ\\|tab=[^|]+\\|origin=https://nqv-fixture\\.test\\|hidden=true\\|freshReset=false")
+native_read_marker = re.compile(r"NATIVE_PREF_READ\|tab=[^|]+\|origin=https://nqv-fixture\.test\|hidden=true\|freshReset=false")
 hidden_dom_marker = f"NQV_VIDEO_TOOLS_PERSISTED_HIDDEN_DOM|nonce={video_restore_nonce}|userHidden=true|connected=false|buttons=0"
 if persisted_marker not in persisted_log:
     raise AssertionError("Reloaded document did not report the expected persisted hidden state and detected video: " + persisted_log[-3000:])
