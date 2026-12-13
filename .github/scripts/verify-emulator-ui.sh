@@ -4084,7 +4084,7 @@ capture("02-tab-grid.png")
 # two-tab grid is still present before proceeding with the same tab assertions.
 ime_state_before = adb("shell", "dumpsys", "input_method", check=False)
 ime_visible_pattern = re.compile(
-    r"(?im)^\\s*(?:mInputShown|mIsInputViewShown)\\s*=\\s*true\\b"
+    r"(?im)^\s*(?:mInputShown|mIsInputViewShown)\s*=\s*true\b"
 )
 if ime_visible_pattern.search(ime_state_before):
     adb("shell", "input", "keyevent", "4")  # Hide the visible IME, not the tab grid.
@@ -4097,8 +4097,8 @@ if ime_visible_pattern.search(ime_state_before):
             break
     if ime_visible_pattern.search(ime_state_after):
         (out / "02-tab-search-ime-dismiss-failed.txt").write_text(
-            "Gboard remained visible after KEYCODE_BACK.\\n\\nBefore:\\n" +
-            ime_state_before[-6000:] + "\\n\\nAfter:\\n" + ime_state_after[-6000:],
+            "Gboard remained visible after KEYCODE_BACK.\n\nBefore:\n" +
+            ime_state_before[-6000:] + "\n\nAfter:\n" + ime_state_after[-6000:],
             encoding="utf-8"
         )
         raise AssertionError("Tab search IME did not hide after KEYCODE_BACK.")
@@ -4115,8 +4115,8 @@ if ime_visible_pattern.search(ime_state_before):
         )
     (out / "02-tab-search-ime-dismissed.txt").write_text(
         "PASS: detected visible IME, dismissed it with KEYCODE_BACK, and revalidated " +
-        "both tab cards from a fresh UIAutomator snapshot.\\n\\nBefore:\\n" +
-        ime_state_before[-2500:] + "\\n\\nAfter:\\n" + ime_state_after[-2500:],
+        "both tab cards from a fresh UIAutomator snapshot.\n\nBefore:\n" +
+        ime_state_before[-2500:] + "\n\nAfter:\n" + ime_state_after[-2500:],
         encoding="utf-8"
     )
 # Dynamic WebView.title includes COSMETIC_PASS and cookie state; use the current
