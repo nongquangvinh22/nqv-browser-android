@@ -4219,21 +4219,8 @@ open class MainActivity : android.app.Activity() {
 
     private fun trackerBlockedCount(tab: BrowserTab?): Int {
         if (tab == null) return 0
-        val knownTrackerHosts = listOf(
-            "scorecardresearch.com", "quantserve.com", "doubleclick.net",
-            "googlesyndication.com", "google-analytics.com", "googletagmanager.com",
-            "hotjar.com", "mixpanel.com", "segment.io", "segment.com",
-            "clarity.ms", "amplitude.com", "appsflyer.com", "adjust.com"
-        )
-        return synchronized(tab) {
-            tab.blockedRequests.count { request ->
-                val host = request.host.lowercase(Locale.ROOT)
-                val url = request.url.lowercase(Locale.ROOT)
-                knownTrackerHosts.any { host == it || host.endsWith(".$it") } ||
-                    listOf("/collect", "/analytics", "/pixel", "/beacon", "/telemetry", "/tracker", "/metrics")
-                        .any { it in url }
-            }
-        }
+        val blockedSnapshot = synchronized(tab) { tab.blockedRequests.toList() }
+        return PrivacyStats.trackerCount(blockedSnapshot)
     }
 
     private fun toggleDarkGlassTheme() {
