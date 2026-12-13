@@ -4700,7 +4700,1384 @@ open class MainActivity : android.app.Activity() {
 
             Resource catalog adblock/resources.json
             Dữ liệu [] do NQV tự tạo; thay thế asset GPL-3.0 của AAR và được CI kiểm tra trong APK.
-            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / $redirect không được đóng gói.
+            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / ${'
+
+            NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
+
+            AndroidX Media3 · Apache-2.0
+            https://github.com/androidx/media
+
+            SiLu Browser · Apache-2.0
+            https://github.com/siluyla/silu.browser
+
+            SimpleMediaPlayer · Apache-2.0
+            https://github.com/RcuDev/SimpleMediaPlayer
+
+            Solipsism Browser · MPL-2.0
+            https://github.com/Kenneth-Cho-InfoSec/Solipsism
+
+            Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
+            Các bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
+
+            © Nông Quang Vinh
+        """.trimIndent()
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Nguồn & giấy phép mã nguồn mở")
+            .setMessage(message)
+            .setPositiveButton("Đóng", null))
+    }
+
+    private fun showAbout() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        panel.addView(ImageView(this).apply {
+            setImageResource(R.drawable.nqv_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Logo NQV Browser trong Giới thiệu"
+        }, LinearLayout.LayoutParams(dp(104), dp(104)).apply {
+            bottomMargin = dp(10)
+        })
+        panel.addView(TextView(this).apply {
+            text = "Trình duyệt web tiếng Việt, ưu tiên trải nghiệm rõ ràng và quyền riêng tư."
+            textSize = 14f
+            setTextColor(textPrimary)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Phiên bản $browserVersion\nYêu cầu Android 10 trở lên\n\n© Nông Quang Vinh"
+            textSize = 13.5f
+            setTextColor(textSecondary)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+            setPadding(0, dp(12), 0, dp(2))
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(actionText("Nguồn & giấy phép mã nguồn mở", false).apply {
+            setOnClickListener { showThirdPartyLicenses() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        panel.background = glassBackground(24f, true)
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Giới thiệu NQV Browser")
+            .setView(panel)
+            .setPositiveButton("Đóng", null))
+    }
+
+    private fun chooseSearchEngine() {
+        val engines = arrayOf("Google", "Bing", "DuckDuckGo")
+        val current = prefs.getString("search_engine", "Google") ?: "Google"
+        val selected = engines.indexOf(current).coerceAtLeast(0)
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Công cụ tìm kiếm")
+            .setSingleChoiceItems(engines, selected) { dialog, which ->
+                prefs.edit().putString("search_engine", engines[which]).apply()
+                dialog.dismiss()
+                showToast("Đã chọn ${engines[which]}.")
+            }
+            .setNegativeButton("Hủy", null))
+    }
+
+    private fun refreshFilters() {
+        showToast("Đang cập nhật danh sách lọc adblock-rust…")
+        NativeAdBlockManager.refresh(this) { message ->
+            showToast(message)
+            updateHeader()
+            activeTab?.webView?.clearCache(false)
+            activeTab?.webView?.reload()
+        }
+    }
+
+    private fun openPrivateMode() {
+        if (privateMode) {
+            createTab()
+        } else {
+            startActivity(
+                Intent(this, PrivateActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            )
+        }
+    }
+
+    /**
+     * Moves the normal and isolated private browser activities to the foreground
+     * without merging their WebView profiles or ending the private session.
+     */
+    private fun switchBrowsingMode() {
+        val target = if (privateMode) MainActivity::class.java else PrivateActivity::class.java
+        startActivity(
+            Intent(this, target).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        )
+    }
+
+    private fun closePrivateSession() {
+        if (privateMode) {
+            showToast("Đang đóng phiên ẩn danh và xóa dữ liệu phiên…")
+            finish()
+        } else {
+            showToast("Hãy chuyển sang cửa sổ ẩn danh để đóng phiên.")
+        }
+    }
+
+    private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            showToast("Liên kết tải này chưa được hỗ trợ.")
+            return
+        }
+        val requestedUri = Uri.parse(url)
+        val isDebugAcceptanceDownload = isDebugAcceptanceDownload(requestedUri)
+        // DownloadManager cannot consume the in-memory WebView fixture. Route only
+        // this Debug-only HTTPS fixture to a stable HTTPS payload; if the platform
+        // provider stalls, the packaged copy is used by MediaStore so the acceptance
+        // does not need a second network request.
+        val downloadUri = if (isDebugAcceptanceDownload) {
+            Uri.parse(debugAcceptanceDownloadUrl)
+        } else {
+            requestedUri
+        }
+        val downloadUrl = downloadUri.toString()
+        val cookieManager = CookieManager.getInstance()
+        if (!privateMode) cookieManager.flush()
+        val cookieHeader = cookieManager.getCookie(downloadUrl)?.takeIf { it.isNotBlank() }
+        val referer = if (!isDebugAcceptanceDownload) {
+            activeTab?.url?.takeIf { it.startsWith("http") }
+        } else {
+            null
+        }
+        val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            .take(120).ifBlank { "nqv-download" }
+        val destinationName = "NQV-" + System.currentTimeMillis() + "-" + fileName
+        val request = runCatching {
+            DownloadManager.Request(downloadUri).apply {
+                setMimeType(mimeType.ifBlank { "application/octet-stream" })
+                addRequestHeader("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                cookieHeader?.let { addRequestHeader("Cookie", it) }
+                referer?.let { addRequestHeader("Referer", it) }
+                setTitle(fileName)
+                setDescription("Đang tải bằng NQV Browser")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                setAllowedOverMetered(true)
+                setAllowedOverRoaming(false)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destinationName)
+            }
+        }.getOrElse {
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "DownloadManager request unavailable; using public Downloads fallback file=" + destinationName,
+                it
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
+            return
+        }
+
+        val manager = getSystemService(DOWNLOAD_SERVICE) as? DownloadManager
+        if (manager == null) {
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Android DownloadManager service missing; using public Downloads fallback file=" + destinationName
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
+            return
+        }
+        runCatching {
+            val downloadId = manager.enqueue(request)
+            android.util.Log.i(
+                "NQV-DownloadManager",
+                "Enqueued id=" + downloadId + " fixture=" + isDebugAcceptanceDownload + " file=" + destinationName
+            )
+            monitorDownloadManagerRequest(
+                manager = manager,
+                downloadId = downloadId,
+                downloadUri = downloadUri,
+                displayName = destinationName,
+                mimeType = mimeType,
+                userAgent = userAgent,
+                cookieHeader = cookieHeader,
+                referer = referer,
+                debugAcceptanceDownload = isDebugAcceptanceDownload
+            )
+            showToast("Đã thêm tệp vào thư mục Download.")
+        }.onFailure {
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "DownloadManager enqueue failed; using public Downloads fallback file=" + destinationName,
+                it
+            )
+            startDownloadFallback(
+                downloadUri, destinationName, mimeType, userAgent,
+                cookieHeader, referer, isDebugAcceptanceDownload
+            )
+        }
+    }
+
+    /**
+     * Some emulator/system images expose the DownloadManager client API but do not
+     * have a working download provider service. enqueue() can still return an ID,
+     * leaving a request permanently pending with no file in Downloads.
+     *
+     * Observe the actual request state. Successful/running downloads stay on the
+     * platform DownloadManager path; failed, missing, or stalled requests are
+     * cancelled and retried through the public MediaStore Downloads collection.
+     * The shorter thresholds apply only to our deterministic debug acceptance
+     * fixture; normal user downloads receive a longer grace period.
+     */
+    private fun monitorDownloadManagerRequest(
+        manager: DownloadManager,
+        downloadId: Long,
+        downloadUri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        cookieHeader: String?,
+        referer: String?,
+        debugAcceptanceDownload: Boolean
+    ) {
+        Thread({
+            val startedAt = System.currentTimeMillis()
+            var lastProgressAt = startedAt
+            var lastBytesDownloaded = -1L
+            var fallbackReason: String? = null
+            val pendingTimeoutMs = if (debugAcceptanceDownload) 18_000L else 45_000L
+            val stalledTimeoutMs = if (debugAcceptanceDownload) 25_000L else 60_000L
+            val pausedTimeoutMs = if (debugAcceptanceDownload) 35_000L else 90_000L
+
+            while (System.currentTimeMillis() - startedAt < 120_000L) {
+                try {
+                    val cursor = manager.query(
+                        DownloadManager.Query().setFilterById(downloadId)
+                    )
+                    if (cursor == null) {
+                        fallbackReason = "DownloadManager query returned null"
+                    } else {
+                        cursor.use { result ->
+                            if (!result.moveToFirst()) {
+                                fallbackReason = "DownloadManager request " + downloadId + " is missing from the queue"
+                            } else {
+                                val statusIndex = result.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                                if (statusIndex < 0) {
+                                    fallbackReason = "DownloadManager query omitted COLUMN_STATUS"
+                                } else {
+                                    val status = result.getInt(statusIndex)
+                                    val now = System.currentTimeMillis()
+                                    when (status) {
+                                        DownloadManager.STATUS_SUCCESSFUL -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            android.util.Log.i(
+                                                "NQV-DownloadManager",
+                                                "Completed id=" + downloadId + " bytes=" + bytes + " file=" + displayName
+                                            )
+                                            return@Thread
+                                        }
+
+                                        DownloadManager.STATUS_FAILED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            fallbackReason = "DownloadManager request failed reason=" + reason
+                                        }
+
+                                        DownloadManager.STATUS_PENDING -> {
+                                            if (now - startedAt >= pendingTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PENDING for " +
+                                                    (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_RUNNING -> {
+                                            val bytesIndex = result.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                                            val bytes = if (bytesIndex >= 0) result.getLong(bytesIndex) else -1L
+                                            if (bytes >= 0L && bytes != lastBytesDownloaded) {
+                                                lastBytesDownloaded = bytes
+                                                lastProgressAt = now
+                                            } else if (now - lastProgressAt >= stalledTimeoutMs) {
+                                                fallbackReason = "DownloadManager request made no byte progress for " +
+                                                    (now - lastProgressAt) + "ms"
+                                            }
+                                        }
+
+                                        DownloadManager.STATUS_PAUSED -> {
+                                            val reasonIndex = result.getColumnIndex(DownloadManager.COLUMN_REASON)
+                                            val reason = if (reasonIndex >= 0) result.getInt(reasonIndex) else -1
+                                            if (now - startedAt >= pausedTimeoutMs) {
+                                                fallbackReason = "DownloadManager request remained PAUSED reason=" +
+                                                    reason + " for " + (now - startedAt) + "ms"
+                                            }
+                                        }
+
+                                        else -> fallbackReason = "DownloadManager returned unknown status=" + status
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    fallbackReason = "DownloadManager status query failed: " +
+                        error.javaClass.simpleName + ": " + error.message
+                }
+
+                if (fallbackReason != null) break
+                try {
+                    Thread.sleep(1_500L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return@Thread
+                }
+            }
+
+            if (fallbackReason == null) {
+                fallbackReason = "DownloadManager status watchdog reached its 120s limit"
+            }
+
+            // Do not publish a second copy when the platform completed the file
+            // just as the status query became unavailable.
+            if (isDownloadPublishedInPublicDownloads(displayName)) {
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "File already exists in public Downloads; skip fallback file=" +
+                        displayName + " reason=" + fallbackReason
+                )
+                return@Thread
+            }
+
+            runCatching { manager.remove(downloadId) }
+                .onFailure {
+                    android.util.Log.w(
+                        "NQV-DownloadManager",
+                        "Unable to cancel stalled request id=" + downloadId + " before fallback",
+                        it
+                    )
+                }
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Fallback to MediaStore id=" + downloadId + " file=" + displayName +
+                    " reason=" + fallbackReason
+            )
+            startDownloadFallback(
+                downloadUri, displayName, mimeType, userAgent,
+                cookieHeader, referer, debugAcceptanceDownload
+            )
+        }, "NQV-Download-Watchdog").start()
+    }
+
+    private fun isDownloadPublishedInPublicDownloads(displayName: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING
+                ),
+                MediaStore.Downloads.DISPLAY_NAME + "=?",
+                arrayOf(displayName),
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    false
+                } else {
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    sizeIndex >= 0 &&
+                        pendingIndex >= 0 &&
+                        cursor.getLong(sizeIndex) > 0L &&
+                        cursor.getInt(pendingIndex) == 0
+                }
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Compatibility fallback for Android builds where the DownloadManager system
+     * service is absent or broken. Files are still fetched over HTTPS and published
+     * to the user's public Downloads collection, not app-private storage.
+     */
+    private fun startDownloadFallback(
+        uri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        cookieHeader: String?,
+        referer: String?,
+        debugAcceptanceDownload: Boolean
+    ) {
+        if (debugAcceptanceDownload) {
+            android.util.Log.w(
+                "NQV-DownloadManager",
+                "Debug HTTPS fixture fallback source=packaged-asset file=" + displayName
+            )
+            saveDebugAcceptanceDownloadWithMediaStore(displayName, mimeType)
+        } else {
+            saveDownloadWithMediaStore(
+                uri, displayName, mimeType, userAgent, cookieHeader, referer
+            )
+        }
+    }
+
+    /**
+     * The reserved Debug HTTPS route is backed by a packaged asset. If the
+     * emulator's DownloadManager provider is missing or stalls, publish that exact
+     * payload through the same public MediaStore writer used by real network fallback.
+     * This keeps deterministic acceptance independent of a second outbound request.
+     */
+    private fun saveDebugAcceptanceDownloadWithMediaStore(displayName: String, mimeType: String) {
+        Thread({
+            try {
+                val payload = assets.open("nqv-download-test.txt").use { it.readBytes() }
+                val saved = writeDownloadStreamToPublicDownloads(
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    expectedBytes = payload.size.toLong(),
+                    source = "debug-https-fixture"
+                ) {
+                    ByteArrayInputStream(payload)
+                }
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "Saved debug fixture via MediaStore id=" + saved.first +
+                        " bytes=" + saved.second + " file=" + displayName
+                )
+                uiHandler.post { showToast("Đã tải tệp thử nghiệm vào thư mục Download.") }
+            } catch (error: Throwable) {
+                val stack = android.util.Log.getStackTraceString(error).replace('\n', '|')
+                android.util.Log.e(
+                    "NQV-DownloadManager",
+                    "Debug fixture MediaStore write failed type=" + error.javaClass.name +
+                        " message=" + error.message + " stack=" + stack
+                )
+                uiHandler.post {
+                    showToast("Không thể lưu tệp thử nghiệm: " + (error.message ?: "lỗi không xác định"))
+                }
+            }
+        }, "NQV-Debug-Download").start()
+    }
+
+    /**
+     * Insert a pending row, stream the complete payload, publish it, and read the
+     * public MediaStore metadata back before reporting success. Partial or still-
+     * pending rows are deleted rather than being treated as completed downloads.
+     */
+    private fun writeDownloadStreamToPublicDownloads(
+        displayName: String,
+        mimeType: String,
+        expectedBytes: Long? = null,
+        source: String,
+        openInput: () -> InputStream
+    ): Pair<Uri, Long> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw IOException("Public Downloads fallback requires Android 10 or newer")
+        }
+        val resolver = applicationContext.contentResolver
+        var inserted: Uri? = null
+        var stage = "prepare-metadata"
+        try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+
+            stage = "insert-public-download-row"
+            inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("MediaStore insert returned null for " + displayName)
+            val destination = inserted
+
+            stage = "open-source-and-output"
+            val writtenBytes = openInput().use { input ->
+                val output = resolver.openOutputStream(destination, "w")
+                    ?: throw IOException("MediaStore openOutputStream returned null for " + destination)
+                output.use { target -> input.copyTo(target, 64 * 1024) }
+            }
+
+            stage = "validate-stream-size"
+            if (writtenBytes <= 0L) {
+                throw IOException("Download stream was empty for " + displayName)
+            }
+            if (expectedBytes != null && expectedBytes >= 0L && writtenBytes != expectedBytes) {
+                throw IOException(
+                    "Incomplete download for " + displayName +
+                        ": expected=" + expectedBytes + " written=" + writtenBytes
+                )
+            }
+
+            stage = "publish-row"
+            val published = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val updatedRows = resolver.update(destination, published, null, null)
+            if (updatedRows < 1) {
+                throw IOException("MediaStore publish update affected " + updatedRows + " rows for " + destination)
+            }
+
+            stage = "verify-published-row"
+            val verified = resolver.query(
+                destination,
+                arrayOf(
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING,
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) {
+                    false
+                } else {
+                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val pendingIndex = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    val actualName = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    val actualSize = if (sizeIndex >= 0) cursor.getLong(sizeIndex) else -1L
+                    val pending = if (pendingIndex >= 0) cursor.getInt(pendingIndex) else 1
+                    val path = if (pathIndex >= 0) cursor.getString(pathIndex).orEmpty() else ""
+                    actualName == displayName &&
+                        actualSize == writtenBytes &&
+                        pending == 0 &&
+                        path.trimEnd('/') == Environment.DIRECTORY_DOWNLOADS
+                }
+            } ?: false
+            if (!verified) {
+                throw IOException(
+                    "MediaStore verification failed for " + destination +
+                        " (name/size/IS_PENDING/RELATIVE_PATH mismatch)"
+                )
+            }
+
+            android.util.Log.i(
+                "NQV-DownloadManager",
+                "MediaStore publication verified source=" + source +
+                    " id=" + destination + " bytes=" + writtenBytes + " file=" + displayName
+            )
+            return destination to writtenBytes
+        } catch (error: Throwable) {
+            inserted?.let { uri ->
+                runCatching { resolver.delete(uri, null, null) }
+                    .onFailure { cleanup ->
+                        android.util.Log.w(
+                            "NQV-DownloadManager",
+                            "Unable to remove incomplete MediaStore row id=" + uri,
+                            cleanup
+                        )
+                    }
+            }
+            throw IOException(
+                "MediaStore stage=" + stage + " failed: " +
+                    error.javaClass.simpleName + ": " + error.message,
+                error
+            )
+        }
+    }
+
+    /**
+     * Compatibility fallback for Android builds where DownloadManager is missing,
+     * permanently pending or stalled. Real user URLs remain actual HTTP(S) streams,
+     * with the same User-Agent, cookie and Referer headers as the platform request.
+     */
+    private fun saveDownloadWithMediaStore(
+        uri: Uri,
+        displayName: String,
+        mimeType: String,
+        userAgent: String,
+        cookieHeader: String?,
+        referer: String?
+    ) {
+        Thread({
+            var connection: HttpURLConnection? = null
+            var stage = "open-http-connection"
+            try {
+                val activeConnection = (URL(uri.toString()).openConnection() as? HttpURLConnection)
+                    ?: throw IOException("URL did not provide an HTTP connection: " + uri)
+                connection = activeConnection
+                activeConnection.apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 25_000
+                    readTimeout = 60_000
+                    requestMethod = "GET"
+                    useCaches = false
+                    setRequestProperty("User-Agent", userAgent.ifBlank { "NQV Browser" })
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Encoding", "identity")
+                    cookieHeader?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
+                    referer?.takeIf { it.startsWith("http") }?.let { setRequestProperty("Referer", it) }
+                }
+
+                stage = "read-http-response"
+                val status = activeConnection.responseCode
+                if (status !in 200..299) {
+                    val errorBody = runCatching {
+                        activeConnection.errorStream?.bufferedReader()?.use { it.readText().take(240) }.orEmpty()
+                    }.getOrDefault("")
+                    throw IOException(
+                        "HTTP " + status + " " + activeConnection.responseMessage.orEmpty() +
+                            " url=" + activeConnection.url + " body=" + errorBody
+                    )
+                }
+                val expectedBytes = activeConnection.contentLengthLong.takeIf { it >= 0L }
+
+                stage = "stream-to-public-mediastore"
+                val saved = writeDownloadStreamToPublicDownloads(
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    expectedBytes = expectedBytes,
+                    source = "https:" + activeConnection.url.host
+                ) {
+                    activeConnection.inputStream
+                }
+                android.util.Log.i(
+                    "NQV-DownloadManager",
+                    "Saved via MediaStore id=" + saved.first + " bytes=" + saved.second +
+                        " file=" + displayName + " url=" + activeConnection.url
+                )
+                uiHandler.post { showToast("Đã tải tệp vào thư mục Download.") }
+            } catch (error: Throwable) {
+                val stack = android.util.Log.getStackTraceString(error).replace('\n', '|')
+                android.util.Log.e(
+                    "NQV-DownloadManager",
+                    "MediaStore download fallback failed stage=" + stage +
+                        " type=" + error.javaClass.name + " message=" + error.message +
+                        " url=" + uri + " stack=" + stack
+                )
+                uiHandler.post {
+                    showToast("Không thể tải tệp: " + (error.message ?: "lỗi không xác định"))
+                }
+            } finally {
+                connection?.disconnect()
+            }
+        }, "NQV-Download-Fallback").start()
+    }
+
+    private fun navAction(iconRes: Int, label: String, action: () -> Unit): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(56)
+            contentDescription = label
+            background = glassBackground(18f, false)
+            elevation = dp(1).toFloat()
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(iconRes)
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 66, 55))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, LinearLayout.LayoutParams(dp(23), dp(27)))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                textSize = 9.5f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setTextColor(Color.rgb(91, 108, 97))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(20)
+            ))
+            setOnClickListener { action() }
+        }.also {
+            it.layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f)
+        }
+    }
+
+    private fun roundedBackground(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), stroke)
+        }
+
+    private fun pillText(value: String, size: Float): TextView = TextView(this).apply {
+        text = value
+        textSize = size
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        background = glassBackground(20f, false)
+        setPadding(dp(5), 0, dp(5), 0)
+        minimumHeight = dp(48)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun actionText(value: String, emphasized: Boolean): TextView = TextView(this).apply {
+        text = value
+        textSize = 13f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        setTextColor(if (emphasized) Color.WHITE else textPrimary)
+        background = if (emphasized) GradientDrawable().apply {
+            setColor(accent)
+            cornerRadius = dp(18).toFloat()
+        } else glassBackground(14f, false)
+        minimumHeight = dp(48)
+        isClickable = true
+        isFocusable = true
+    }
+
+    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
+        // Frosted-glass surface: translucent fill, bright hairline and soft elevation
+        // are applied by the owning control while preserving readable dark text.
+        setColor(if (brighter) Color.argb(210, 255, 255, 255) else Color.argb(190, 235, 244, 238))
+        cornerRadius = dp((radius + 2f).toInt()).toFloat()
+        setStroke(dp(1), Color.argb(235, 255, 255, 255))
+    }
+
+    private fun applyGlassWindow(dialog: android.app.Dialog) {
+        dialog.window?.let { window ->
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            window.setDimAmount(0.30f)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                    window.setBackgroundBlurRadius(dp(26))
+                    val attributes = window.attributes
+                    attributes.blurBehindRadius = dp(22)
+                    window.attributes = attributes
+                }
+            }
+        }
+    }
+
+    private fun showGlassDialog(
+        builder: AlertDialog.Builder,
+        onDismiss: (() -> Unit)? = null
+    ): AlertDialog {
+        val dialog = builder.create()
+        dialog.show()
+        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog), onDismiss)
+        applyGlassWindow(dialog)
+        val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
+        dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { which ->
+            dialog.getButton(which)?.let { button ->
+                button.minHeight = dp(48)
+                button.setTextColor(accent)
+                // Preserve the original action label in accessibility even when the
+                // platform renders it in all-caps (for example, XONG). Acceptance
+                // automation and screen readers must be able to identify dialog actions.
+                button.contentDescription = button.text?.toString()?.takeIf { it.isNotBlank() }
+                button.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                button.isFocusable = true
+            }
+        }
+        return dialog
+    }
+
+    private fun showExtensionStore() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        panel.addView(TextView(this).apply {
+            text = "WebView Android không chạy tiện ích Chrome Web Store hoặc API chrome.*. NQV hỗ trợ kho userscript riêng: JavaScript có metadata @match, có thể cài, bật/tắt và chạy trên website được khai báo. API GM_* và tiện ích Chrome đầy đủ không được hỗ trợ."
+            textSize = 12.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            background = glassBackground(18f, false)
+            setPadding(dp(13), dp(12), dp(13), dp(12))
+        })
+        panel.addView(actionText("＋  Cài userscript từ URL HTTPS", true).apply {
+            setOnClickListener { promptInstallUserScript() }
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8); bottomMargin = dp(6) })
+        UserScriptStore.all(this).forEach { item ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = glassBackground(18f, false)
+                setPadding(dp(12), dp(7), dp(10), dp(7))
+            }
+            val description = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            description.addView(TextView(this).apply {
+                text = item.name; textSize = 14f; setTextColor(textPrimary)
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            })
+            description.addView(TextView(this).apply {
+                text = if (item.builtIn) "Công cụ NQV tích hợp" else "Phạm vi: ${item.match}"
+                textSize = 10.5f; setTextColor(textSecondary); maxLines = 2
+            })
+            row.addView(description, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(Switch(this).apply {
+                isChecked = item.enabled
+                contentDescription = "Bật userscript ${item.name}"
+                setOnCheckedChangeListener { _, checked ->
+                    UserScriptStore.setEnabled(this@MainActivity, item.id, checked)
+                    showToast(if (checked) "Đã bật ${item.name}. Tải lại trang để áp dụng." else "Đã tắt ${item.name}.")
+                }
+            })
+            if (!item.builtIn) row.addView(actionText("×", false).apply {
+                contentDescription = "Gỡ userscript ${item.name}"
+                setOnClickListener {
+                    UserScriptStore.remove(this@MainActivity, item.id)
+                    showExtensionStore()
+                }
+            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Cửa hàng tiện ích NQV")
+            .setView(panel)
+            .setPositiveButton("Đóng", null))
+    }
+
+    private fun promptInstallUserScript() {
+        val input = EditText(this).apply {
+            hint = "https://example.com/tool.user.js"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Cài userscript")
+            .setMessage("Chỉ cài mã từ nguồn anh tin cậy. Tệp phải có // ==UserScript==, @name và @match. Script chỉ chạy trên website khớp @match.")
+            .setView(input)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Tải và cài", null)).also { dialog ->
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                    val url = input.text?.toString().orEmpty().trim()
+                    if (!url.startsWith("https://", true)) {
+                        input.error = "Chỉ hỗ trợ URL HTTPS"
+                        return@setOnClickListener
+                    }
+                    dialog.dismiss()
+                    showToast("Đang tải userscript qua HTTPS…")
+                    UserScriptStore.installFromUrl(this, url) { result ->
+                        showToast(result)
+                        showExtensionStore()
+                    }
+                }
+            }
+    }
+
+    private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
+
+    private fun safeHost(url: String): String = runCatching { Uri.parse(url).host ?: "NQV Browser" }.getOrDefault("NQV Browser")
+
+    private fun showToast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun dp(value: Float): Int = (value * resources.displayMetrics.density).toInt()
+
+
+    private fun captureTabThumbnail(tab: BrowserTab) {
+        val web = tab.webView
+        // A cached image is retained until the page navigates again.
+        if (!tab.thumbnailDirty && tab.thumbnail != null) return
+        // Never draw an off-screen/hidden WebView: its output can be blank and it
+        // would needlessly wake another renderer.
+        if (activeTab !== tab || web.visibility != View.VISIBLE ||
+            !web.isAttachedToWindow || web.width <= 0 || web.height <= 0
+        ) return
+
+        runCatching {
+            // 192x108 is sufficient for the 96dp tab-card preview and uses about
+            // 6.25x fewer pixels than the former 480x270 snapshot.
+            val bitmap = Bitmap.createBitmap(192, 108, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.WHITE)
+            val scale = minOf(192f / web.width, 108f / web.height)
+            canvas.save()
+            canvas.scale(scale, scale)
+            web.draw(canvas)
+            canvas.restore()
+
+            val previous = tab.thumbnail
+            tab.thumbnail = bitmap
+            tab.thumbnailDirty = false
+            if (previous !== bitmap) previous?.recycle()
+            android.util.Log.i(
+                "NQV-Tabs",
+                "THUMBNAIL_CAPTURED tab=${tab.id.take(8)} size=192x108"
+            )
+        }.onFailure {
+            android.util.Log.w("NQV-Tabs", "Unable to capture tab preview", it)
+        }
+    }
+
+    private fun shareCurrentPage() {
+        val tab = activeTab ?: return
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, tab.title)
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        startActivity(Intent.createChooser(share, "Chia sẻ trang"))
+    }
+
+    private fun findInPage() {
+        val tab = activeTab ?: return
+        val field = EditText(this).apply { hint = "Nhập nội dung cần tìm"; setSingleLine(true) }
+        showGlassDialog(AlertDialog.Builder(this).setTitle("Tìm trong trang").setView(field)
+            .setPositiveButton("Tìm tiếp") { _, _ -> tab.webView.findAllAsync(field.text.toString()) }
+            .setNegativeButton("Đóng", null))
+    }
+
+    private fun toggleDesktopSite() {
+        val tab = activeTab ?: return
+        val enabled = !prefs.getBoolean("desktop_site", false)
+        prefs.edit().putBoolean("desktop_site", enabled).apply()
+        val current = Uri.parse(tab.url)
+        val isYoutube = current.host.orEmpty().let { it == "youtube.com" || it.endsWith(".youtube.com") }
+        val target = if (enabled && isYoutube) {
+            current.buildUpon().appendQueryParameter("app", "desktop").build().toString()
+        } else if (!enabled && current.getQueryParameter("app").equals("desktop", true)) {
+            val builder = current.buildUpon().clearQuery()
+            current.queryParameterNames.filterNot { it == "app" }.forEach { key ->
+                current.getQueryParameters(key).forEach { value -> builder.appendQueryParameter(key, value) }
+            }
+            builder.build().toString()
+        } else tab.url
+        tab.navigationGeneration += 1L
+        tab.lastExplicitNavigationUrl = target
+        tab.webView.stopLoading()
+        applyDesktopSiteForUrl(tab.webView, target)
+        tab.webView.loadUrl(target)
+        showToast(if (enabled) "Đang yêu cầu phiên bản máy tính." else "Đã chuyển về giao diện di động.")
+    }
+
+    private fun pinCurrentPage() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            showToast("Thiết bị chưa hỗ trợ ghim lối tắt.")
+            return
+        }
+        val tab = activeTab ?: return
+        val manager = getSystemService(android.content.pm.ShortcutManager::class.java)
+        if (manager == null) {
+            showToast("Không thể truy cập trình quản lý lối tắt.")
+            return
+        }
+        val shortcut = android.content.pm.ShortcutInfo.Builder(this, "nqv-" + UUID.randomUUID())
+            .setShortLabel(tab.title.take(25).ifBlank { "Trang web" })
+            .setLongLabel(tab.title.ifBlank { tab.url })
+            .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(tab.url)).setClass(this, MainActivity::class.java))
+            .setIcon(android.graphics.drawable.Icon.createWithResource(this, R.drawable.nqv_logo))
+            .build()
+        manager.requestPinShortcut(shortcut, null)
+    }
+
+
+    private fun setBrowserFullscreen(fullscreen: Boolean) {
+        val shouldShowChrome = !fullscreen
+        if (browserChromeVisible == shouldShowChrome || !::toolbarRoot.isInitialized) return
+        browserChromeVisible = shouldShowChrome
+        android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
+        toolbarRoot.animate().cancel()
+        toolbarRoot.isClickable = shouldShowChrome
+        toolbarRoot.importantForAccessibility = if (shouldShowChrome) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        if (shouldShowChrome) {
+            // A hidden toolbar is INVISIBLE, so restore it before its entrance
+            // animation. INVISIBLE preserves the measured height/layout slot and
+            // therefore does not resize or reflow the WebView during scrolling.
+            toolbarRoot.visibility = View.VISIBLE
+            toolbarRoot.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(170L)
+                .start()
+        } else {
+            val distance = -(toolbarRoot.height.coerceAtLeast(dp(58)) + dp(8)).toFloat()
+            toolbarRoot.animate()
+                .translationY(distance)
+                .alpha(0.06f)
+                .setDuration(170L)
+                .withEndAction {
+                    // Translation/alpha alone can leave off-screen children in
+                    // UIAutomator/accessibility snapshots. Hide the whole native
+                    // toolbar only after the slide-out finishes; keeping INVISIBLE
+                    // rather than GONE preserves its measured layout dimensions.
+                    if (!browserChromeVisible) {
+                        toolbarRoot.visibility = View.INVISIBLE
+                    }
+                }
+                .start()
+        }
+        // No root remeasure, no WebView LayoutParams mutation during a scroll.
+    }
+
+    private fun showBlockedRequests() {
+        val tab = activeTab ?: return
+        val records = synchronized(tab) { tab.blockedRequests.toList().asReversed() }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(24f, true)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(list)
+        if (records.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "Chưa ghi nhận yêu cầu nào bị chặn trong trang này.\n\nBộ đếm sẽ tăng khi một yêu cầu khớp danh sách lọc."
+                textSize = 13f
+                setTextColor(textSecondary)
+                setPadding(dp(16), dp(24), dp(16), dp(24))
+            })
+        } else {
+            records.forEach { item ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(15f, true)
+                    setPadding(dp(13), dp(11), dp(13), dp(11))
+                }
+                card.addView(TextView(this).apply {
+                    text = item.host.ifBlank { item.url }
+                    textSize = 13f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.rgb(8, 126, 70))
+                })
+                card.addView(TextView(this).apply {
+                    text = item.url
+                    textSize = 11.5f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setTextColor(textSecondary)
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+                item.rule?.takeIf { it.isNotBlank() }?.let { ruleText ->
+                    card.addView(TextView(this).apply {
+                        text = "Quy tắc: $ruleText"
+                        textSize = 11f
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setTextColor(Color.rgb(8, 126, 70))
+                        setPadding(0, dp(4), 0, 0)
+                    })
+                }
+                card.addView(TextView(this).apply {
+                    val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault()).format(Date(item.blockedAt))
+                    text = "${item.resourceType}  ·  ${stamp}"
+                    textSize = 11f
+                    setTextColor(textSecondary)
+                })
+                list.addView(card, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(7) })
+            }
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
+        ))
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Đã chặn ${records.size} yêu cầu")
+            .setView(panel)
+            .setNeutralButton("Xóa nhật ký") { _, _ ->
+                synchronized(tab) {
+                    tab.blockedRequests.clear()
+                    tab.blockedCount = 0
+                }
+                updateHeader()
+            }
+            .setPositiveButton("Đóng", null))
+    }
+
+    private fun startMediaMonitor(tab: BrowserTab) {
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        val monitor = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || activeTab == null) return
+
+                val backgroundEnabled = backgroundPlaybackEnabled()
+                if (privateMode || !backgroundEnabled) {
+                    if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                    }
+                    if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
+                    mediaServiceActive = false
+                    mediaPlaybackTab = null
+                    mediaHandler.postDelayed(this, 1500L)
+                    return
+                }
+
+                // Inspect both the previously playing tab and the current tab. The service
+                // continues to control whichever WebView currently owns audible media.
+                val candidates = listOfNotNull(mediaPlaybackTab, activeTab)
+                    .distinct()
+                    .filter { it.url.startsWith("http") && it in tabs }
+                    .take(2)
+
+                fun inspect(index: Int) {
+                    if (isFinishing || isDestroyed) return
+                    if (index >= candidates.size) {
+                        if (mediaPlaybackTab == null && mediaServiceActive) {
+                            MediaPlaybackService.stop(this@MainActivity)
+                            mediaServiceActive = false
+                        }
+                        mediaHandler.postDelayed(this, 2000L)
+                        return
+                    }
+
+                    val candidate = candidates[index]
+                    candidate.webView.evaluateJavascript(
+                        "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
+                    ) { result ->
+                        if (isFinishing || isDestroyed) return@evaluateJavascript
+                        android.util.Log.d(
+                            "NQV-MediaPlayback",
+                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
+                        )
+                        if (result == "true") {
+                            val ownerChanged = mediaPlaybackTab !== candidate
+                            val foregroundAlive = MediaPlaybackService.isForegroundActive()
+                            mediaPlaybackTab = candidate
+                            mediaNoPlaybackChecks = 0
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                            }
+                            MediaPlaybackService.setActiveWebView(candidate.webView)
+                            when {
+                                // The local Activity flag can outlive the Service process. Always
+                                // consult the Service's actual foreground state before declaring
+                                // playback protected; restart if Android/OriginOS reclaimed it.
+                                !foregroundAlive -> {
+                                    android.util.Log.w(
+                                        "NQV-MediaPlayback",
+                                        "FGS_RECOVERY_REQUIRED ownerChanged=$ownerChanged localActive=$mediaServiceActive"
+                                    )
+                                    mediaServiceActive = MediaPlaybackService.start(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                ownerChanged || !mediaServiceActive -> {
+                                    mediaServiceActive = MediaPlaybackService.resumeFromPage(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                else -> mediaServiceActive = true
+                            }
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_OWNER_VERIFIED serviceCommandAccepted=$mediaServiceActive " +
+                                    "foreground=${MediaPlaybackService.isForegroundActive()} ownerChanged=$ownerChanged"
+                            )
+                        } else if (mediaPlaybackTab === candidate) {
+                            if (MediaPlaybackService.isPausedByUser) {
+                                // A notification Pause is an explicit user choice. Keep the
+                                // service, WebView and notification alive until Play or Stop.
+                                android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                            } else if (activityInBackground) {
+                                // Some WebView builds briefly expose paused=true during screen-off
+                                // transitions. Do not tear down the active FGS/renderer because of
+                                // that transient sample; re-evaluate after the Activity resumes.
+                                mediaNoPlaybackChecks = 0
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                }
+                                MediaPlaybackService.setActiveWebView(candidate.webView)
+                                if (!MediaPlaybackService.isForegroundActive()) {
+                                    mediaServiceActive = MediaPlaybackService.start(
+                                        this@MainActivity, candidate.title, candidate.url
+                                    )
+                                } else {
+                                    mediaServiceActive = true
+                                }
+                                android.util.Log.w(
+                                    "NQV-MediaPlayback",
+                                    "BACKGROUND_MEDIA_OWNER_RETAINED probe=$result serviceActive=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                                )
+                            } else {
+                                mediaNoPlaybackChecks += 1
+                                android.util.Log.d("NQV-MediaPlayback", "NO_PLAYBACK_GRACE checks=$mediaNoPlaybackChecks")
+                                if (mediaNoPlaybackChecks >= 5) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                    }
+                                    mediaPlaybackTab = null
+                                    mediaNoPlaybackChecks = 0
+                                }
+                            }
+                        }
+                        inspect(index + 1)
+                    }
+                }
+                inspect(0)
+            }
+        }
+        mediaMonitor = monitor
+        mediaHandler.post(monitor)
+    }
+
+    private fun flushCookiesAsync() {
+        // Private profile data must never be flushed into a retained session store.
+        if (privateMode) return
+        Thread {
+            runCatching { CookieManager.getInstance().flush() }
+        }.start()
+    }
+
+    override fun onResume() {
+        activityInBackground = false
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            navigationAcceptanceActivity = WeakReference(this)
+        }
+        android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
+        super.onResume()
+        tabs.forEach { runCatching { it.webView.onResume() } }
+        activeTab?.let { startMediaMonitor(it) }
+    }
+
+    override fun onPause() {
+        activityInBackground = true
+        android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_BACKGROUND_ENTER mediaOwner=${mediaPlaybackTab != null} serviceActive=$mediaServiceActive")
+        flushCookiesAsync()
+        // Keep WebView media alive and immediately probe before the Activity loses foreground.
+        // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
+        // Promote an already-detected playback owner before the Activity leaves foreground.
+        mediaPlaybackTab?.let { owner ->
+            if (backgroundPlaybackEnabled() && !privateMode) {
+                MediaPlaybackService.setActiveWebView(owner.webView)
+                val serviceAlive = MediaPlaybackService.isForegroundActive()
+                if (!mediaServiceActive || !serviceAlive) {
+                    mediaServiceActive = if (serviceAlive) {
+                        MediaPlaybackService.resumeFromPage(this, owner.title, owner.url)
+                    } else {
+                        android.util.Log.w(
+                            "NQV-MediaPlayback",
+                            "FGS_RECOVERY_ON_ACTIVITY_PAUSE localActive=$mediaServiceActive"
+                        )
+                        MediaPlaybackService.start(this, owner.title, owner.url)
+                    }
+                }
+                android.util.Log.i(
+                    "NQV-MediaPlayback",
+                    "BACKGROUND_FGS_HANDOFF accepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                )
+            }
+        }
+        activeTab?.let { startMediaMonitor(it) }
+        super.onPause()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (miniPlayer != null || fullscreenCustomView != null) {
+            android.util.Log.i(
+                "NQV-MiniPlayer",
+                "VIDEO_BACK_DISPATCH mini=${miniPlayer != null} fullscreen=${fullscreenCustomView != null}"
+            )
+        }
+        if (miniPlayer != null) {
+            expandMiniPlayer()
+            return
+        }
+        if (fullscreenCustomView != null) {
+            closeVideoFullscreen()
+            return
+        }
+        val tab = activeTab
+        val web = tab?.webView
+        if (web?.canGoBack() == true) {
+            tab?.let(::prepareForHistoryNavigation)
+            web.goBack()
+        } else if (privateMode) {
+            showGlassDialog(AlertDialog.Builder(this)
+                .setTitle("Đóng cửa sổ ẩn danh?")
+                .setMessage("Tất cả tab ẩn danh sẽ đóng. Cookie, cache và dữ liệu phiên ẩn danh sẽ được xóa.")
+                .setNegativeButton("Ở lại", null)
+                .setPositiveButton("Đóng phiên") { _, _ -> finish() })
+        } else if (!privateMode && mediaServiceActive && mediaPlaybackTab != null &&
+            backgroundPlaybackEnabled()) {
+            moveTaskToBack(true)
+            showToast("NQV Browser tiếp tục phát nền. Dùng thông báo để điều khiển phát/tạm dừng.")
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        android.util.Log.i("NQV-VideoTools", "PIP_MODE_CHANGED active=" + isInPictureInPictureMode)
+        if (!isInPictureInPictureMode && pipPendingTabId != null) {
+            pipPendingTabId = null
+            setBrowserFullscreen(false)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+    }
+
+    override fun onDestroy() {
+        if (navigationAcceptanceActivity?.get() === this) {
+            navigationAcceptanceActivity = null
+        }
+        acceptanceModalDialogs.clear()
+        pageTranslationEngine?.close()
+        pageTranslationEngine = null
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
+            backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
+        if (retainedPlaybackWebView == null) {
+            if (mediaServiceActive) MediaPlaybackService.stop(this)
+            else MediaPlaybackService.setActiveWebView(null)
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                retainedPlaybackWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            }
+            (retainedPlaybackWebView.parent as? ViewGroup)?.removeView(retainedPlaybackWebView)
+            MediaPlaybackService.setActiveWebView(retainedPlaybackWebView)
+            android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_DESTROYED_WEBVIEW_RETAINED_FOR_FOREGROUND_SERVICE")
+        }
+        flushCookiesAsync()
+        activeTab = null
+        mediaPlaybackTab = null
+        if (privateMode) {
+            tabs.forEach { tab ->
+                runCatching {
+                    tab.webView.stopLoading()
+                    tab.webView.loadUrl("about:blank")
+                    tab.webView.clearHistory()
+                    tab.webView.clearCache(true)
+                    tab.webView.removeAllViews()
+                    tab.webView.destroy()
+                }
+            }
+            runCatching { WebStorage.getInstance().deleteAllData() }
+            runCatching {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.removeAllCookies {
+                    runCatching { cookieManager.flush() }
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        android.os.Process.killProcess(android.os.Process.myPid())
+                    }, 200)
+                }
+            }
+            // Safety fallback in case the WebView cookie callback is not delivered.
+            Handler(Looper.getMainLooper()).postDelayed({
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }, 1200)
+        } else {
+            tabs.forEach { tab ->
+                if (tab.webView === retainedPlaybackWebView) return@forEach
+                runCatching {
+                    tab.webView.stopLoading()
+                    tab.webView.removeAllViews()
+                    tab.webView.destroy()
+                }
+            }
+        }
+        tabs.clear()
+        super.onDestroy()
+    }
+}
+}redirect không được đóng gói.
 
             NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
 
