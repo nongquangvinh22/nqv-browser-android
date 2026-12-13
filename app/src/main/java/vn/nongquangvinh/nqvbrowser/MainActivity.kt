@@ -198,6 +198,14 @@ open class MainActivity : android.app.Activity() {
     private lateinit var tabsStatus: TextView
     private lateinit var tabsButton: View
     private lateinit var progressBar: ProgressBar
+    private lateinit var protectionPill: LinearLayout
+    private lateinit var protectionText: TextView
+    private lateinit var protectionCount: TextView
+    private lateinit var themeToggle: TextView
+    private lateinit var backButton: View
+    private lateinit var forwardButton: View
+    private lateinit var reloadButton: View
+    private lateinit var addressShield: View
 
     private val accent = Color.rgb(8, 135, 81)
     private val textPrimary = Color.rgb(32, 33, 36)
@@ -209,7 +217,10 @@ open class MainActivity : android.app.Activity() {
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
     private var suppressChromeScrollCallbacks = false
-    private val compactToolbarTopReservation get() = dp(52)
+    private val compactToolbarBottomReservation get() = dp(64)
+    private val protectionPillTopReservation get() = dp(38)
+    private var darkGlassEnabled = false
+    private var readerModeEnabled = false
     private var pageTapDownX = Float.NaN
     private var pageTapDownY = Float.NaN
     private var pageTapDownInsideWeb = false
@@ -660,16 +671,17 @@ open class MainActivity : android.app.Activity() {
             clipChildren = false
             clipToPadding = false
         }
+        darkGlassEnabled = prefs.getBoolean("dark_glass_enabled", false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                // Let the page reach both horizontal edges; only reserve system bars.
-                view.setPadding(0, bars.top + dp(2), 0, bars.bottom + dp(1))
+                // Full-width page with a small safety inset for the protection island.
+                view.setPadding(0, bars.top + dp(4), 0, bars.bottom + dp(3))
                 insets
             }
         } else {
             @Suppress("DEPRECATION")
-            root.setPadding(0, dp(10), 0, dp(4))
+            root.setPadding(0, dp(14), 0, dp(6))
         }
         setContentView(root)
         root.requestApplyInsets()
@@ -688,9 +700,9 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(1).toFloat()
         }
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
-            // The compact browser row has 48dp touch targets plus a 4dp visual gap.
-            // While the row is hidden this top reservation collapses to zero.
-            setMargins(0, compactToolbarTopReservation, 0, 0)
+            // The always-visible protection island reserves only a small top lane.
+            // The floating bottom dock reserves space only while it is visible.
+            setMargins(0, protectionPillTopReservation, 0, compactToolbarBottomReservation)
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -703,51 +715,108 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(18f, true)
-            elevation = dp(8).toFloat()
-            setPadding(dp(4), 0, dp(4), 0)
+            background = glassBackground(28f, true)
+            elevation = dp(10).toFloat()
+            setPadding(dp(5), dp(4), dp(5), dp(4))
             clipChildren = false
             clipToPadding = false
         }
-        toolbarRoot.addView(ImageView(this).apply {
-            setImageResource(R.drawable.nqv_logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "Logo NQV Browser"
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(2) })
+
+        fun makeDockButton(icon: Int, label: String, onClick: () -> Unit): FrameLayout =
+            FrameLayout(this).apply {
+                isClickable = true
+                isFocusable = true
+                contentDescription = label
+                background = glassBackground(22f, false)
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icon)
+                    imageTintList = android.content.res.ColorStateList.valueOf(
+                        if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 65, 53)
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                setOnClickListener(onClick)
+            }
+
+        backButton = makeDockButton(R.drawable.ic_menu_back, "Quay lại") {
+            activeTab?.let { tab ->
+                if (tab.webView.canGoBack()) {
+                    prepareForHistoryNavigation(tab)
+                    tab.webView.goBack()
+                }
+            }
+        }
+        forwardButton = makeDockButton(R.drawable.ic_menu_forward, "Tiến tới") {
+            activeTab?.let { tab ->
+                if (tab.webView.canGoForward()) {
+                    prepareForHistoryNavigation(tab)
+                    tab.webView.goForward()
+                }
+            }
+        }
+        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
+            marginEnd = dp(3)
+        })
+        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
+            marginEnd = dp(3)
+        })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 18)
-            setPadding(dp(4), 0, dp(6), 0)
-            minimumHeight = dp(40)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.argb(130, 28, 34, 52) else Color.argb(225, 255, 255, 255),
+                Color.argb(215, 255, 255, 255),
+                24
+            )
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            minimumHeight = dp(44)
         }
+
         blockStatus = TextView(this).apply {
             text = "0"
-            textSize = 10f
+            textSize = 9f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(7, 126, 69))
             gravity = Gravity.CENTER
             includeFontPadding = false
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.nqv_adblock_shield, 0, 0, 0)
-            compoundDrawablePadding = dp(2)
             background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
-            setPadding(dp(3), 0, dp(3), 0)
-            minimumHeight = dp(32)
+            setPadding(dp(2), 0, dp(2), 0)
+            minimumHeight = dp(30)
             isClickable = true
             isFocusable = true
-            contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
-            setOnClickListener { showBlockedRequests() }
+            contentDescription = "Số yêu cầu bị chặn trên trang. Chạm để xem khiên NQV."
+            setOnClickListener { showProtectionPanel() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(34), dp(32)).apply { marginEnd = dp(4) })
+        addressShield = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Khiên bảo vệ NQV"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.nqv_adblock_shield)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(14, 148, 82))
+            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            addView(View(this@MainActivity).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.rgb(34, 197, 94))
+                    setStroke(dp(1), Color.WHITE)
+                }
+            }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(6); marginEnd = dp(2)
+            })
+            setOnClickListener { showProtectionPanel() }
+        }
+        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(28), dp(36)))
+        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(22), dp(30)).apply {
+            marginEnd = dp(3)
+        })
+
         addressInput = EditText(this).apply {
-            hint = "Tìm kiếm hoặc nhập địa chỉ"
-            setHintTextColor(textSecondary)
-            setTextColor(Color.rgb(32, 33, 36))
+            hint = "Tìm kiếm hoặc nhập"
+            setHintTextColor(if (darkGlassEnabled) Color.rgb(184, 194, 214) else textSecondary)
+            setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
             textSize = 13f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_GO
@@ -764,9 +833,6 @@ open class MainActivity : android.app.Activity() {
                     true
                 } else false
             }
-            // Some Android emulator keyboards deliver Enter as a hardware key event
-            // without an IME_ACTION_GO callback. Handle the key-up path as well.
-            // submitAddressFromOmnibox deduplicates the two possible callbacks.
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_ENTER && event?.action == KeyEvent.ACTION_UP) {
                     hideOmniboxSuggestions()
@@ -783,17 +849,37 @@ open class MainActivity : android.app.Activity() {
             })
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(3) })
+
+        reloadButton = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Tải lại trang"
+            background = glassBackground(18f, false)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_menu_refresh)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                imageTintList = android.content.res.ColorStateList.valueOf(
+                    if (darkGlassEnabled) Color.WHITE else Color.rgb(48, 67, 55)
+                )
+            }, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            setOnClickListener { activeTab?.webView?.reload() }
+        }
+        addressCard.addView(reloadButton, LinearLayout.LayoutParams(dp(32), dp(36)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+            marginEnd = dp(3)
+        })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(42)
-            background = glassBackground(16f, false)
+            minimumHeight = dp(44)
+            background = glassBackground(18f, false)
             contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_nav_tabs)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
+                imageTintList = android.content.res.ColorStateList.valueOf(
+                    if (darkGlassEnabled) Color.WHITE else Color.rgb(48, 67, 55)
+                )
                 scaleType = ImageView.ScaleType.FIT_CENTER
             }, FrameLayout.LayoutParams(dp(19), dp(21), Gravity.CENTER))
             tabsStatus = TextView(this@MainActivity).apply {
@@ -801,31 +887,79 @@ open class MainActivity : android.app.Activity() {
                 textSize = 8f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.rgb(41, 60, 48))
+                setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
                 includeFontPadding = false
-                background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 8)
+                background = roundedBackground(
+                    if (darkGlassEnabled) Color.rgb(54, 64, 86) else Color.WHITE,
+                    Color.argb(210, 255, 255, 255),
+                    8
+                )
             }
-            addView(tabsStatus, FrameLayout.LayoutParams(dp(19), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            addView(tabsStatus, FrameLayout.LayoutParams(dp(18), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = dp(1)
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
-        toolbarRoot.addView(FrameLayout(this).apply {
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(48)).apply {
+            marginStart = dp(2); marginEnd = dp(2)
+        })
+        toolbarRoot.addView(makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
+            showMoreMenu(toolbarRoot)
+        }, LinearLayout.LayoutParams(dp(44), dp(48)))
+
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
+            leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(4)
+        })
+
+        protectionPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.argb(238, 15, 18, 28))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.argb(100, 255, 255, 255))
+            }
+            elevation = dp(8).toFloat()
+            setPadding(dp(10), 0, dp(10), 0)
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(42)
-            contentDescription = "Menu NQV Browser"
-            background = glassBackground(16f, false)
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.nqv_nav_menu)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-            setOnClickListener { showMoreMenu(toolbarRoot) }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)))
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(48), Gravity.TOP).apply {
-            leftMargin = 0; rightMargin = 0; topMargin = 0
+            contentDescription = "Khiên NQV Đang Hoạt Động"
+            setOnClickListener { showProtectionPanel() }
+        }
+        protectionText = TextView(this).apply {
+            text = "●  Khiên Bật"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            includeFontPadding = false
+        }
+        protectionCount = TextView(this).apply {
+            text = "0"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(134, 239, 172))
+            includeFontPadding = false
+            setPadding(dp(5), 0, 0, 0)
+        }
+        protectionPill.addView(protectionText)
+        protectionPill.addView(protectionCount)
+        root.addView(protectionPill, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(30), Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply { topMargin = dp(1) })
+
+        themeToggle = TextView(this).apply {
+            text = if (darkGlassEnabled) "☀" else "☾"
+            textSize = 19f
+            gravity = Gravity.CENTER
+            setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
+            background = glassBackground(20f, true)
+            contentDescription = if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggleDarkGlassTheme() }
+        }
+        root.addView(themeToggle, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
+            topMargin = 0; marginEnd = dp(10)
         })
         // Wait for attachment so isHardwareAccelerated reflects the real window renderer.
         root.post {
