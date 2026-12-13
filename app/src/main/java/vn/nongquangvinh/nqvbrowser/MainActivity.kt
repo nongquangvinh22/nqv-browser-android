@@ -6714,7 +6714,7 @@ open class MainActivity : android.app.Activity() {
                         if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) {
                             return@evaluateJavascript
                         }
-                        if (candidate !in tabs || candidate.webView.isDestroyed) {
+                        if (candidate !in tabs) {
                             inspect(index + 1)
                             return@evaluateJavascript
                         }
