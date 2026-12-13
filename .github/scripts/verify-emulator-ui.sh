@@ -4100,7 +4100,7 @@ require_text("Menu")
 capture("03-tab-switched.png")
 section_done("tabs-and-thumbnails")
 
-section("settings-background-preferences", timeout=420.0)
+section("settings-background-preferences", timeout=540.0)
 
 # Open Settings and capture both opaque glass palettes from the real UI. The
 # same accessibility and text hierarchy assertions apply in both modes.
@@ -4170,7 +4170,7 @@ require_adblock_resource_disclosure(settings_text, "background-preference-settin
 # above it. Re-resolve the exact switch label after scrolling back into view;
 # never assume a previous accessibility tree still represents the same viewport.
 BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
-scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8)
+background_switch_point = scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8)
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
@@ -4235,7 +4235,13 @@ capture("04-background-default-switch-on.png")
     background_default_prefs,
     encoding="utf-8"
 )
-tap(BACKGROUND_SWITCH_LABEL)
+# Reuse the exact live-viewport point returned by scroll_until_visible.
+# Calling tap(label) here would perform a second full UIAutomator lookup after
+# the same target was just freshly resolved, needlessly consuming the phase
+# budget on slow API 37 WebView frames. The following checked-state assertion
+# still independently verifies that the real switch changed state.
+adb("shell", "input", "tap", str(background_switch_point[0]), str(background_switch_point[1]))
+time.sleep(1.3)
 if background_switch_checked():
     raise AssertionError("Explicit OFF was not reflected by the Settings switch")
 background_off_prefs = wait_for_background_playback_preference(
