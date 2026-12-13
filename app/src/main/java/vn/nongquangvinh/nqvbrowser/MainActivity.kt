@@ -390,6 +390,12 @@ open class MainActivity : android.app.Activity() {
     ) {
         val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (shouldTrack) acceptanceModalDialogs[dialog] = kind
+        // Apply the same touch language to dialogs after their native controls exist.
+        dialog.window?.decorView?.post {
+            dialog.window?.decorView?.let {
+                NqvLiquidTouchStyler.install(it, nativeSurfaceLimit = 3)
+            }
+        }
         // Install one dismiss listener that composes acceptance bookkeeping with
         // the dialog owner's callback. A tracker must never silently replace an
         // app callback supplied by the caller.
@@ -798,6 +804,7 @@ open class MainActivity : android.app.Activity() {
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP).apply {
             leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
         })
+        NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
     }
 
 
@@ -4111,7 +4118,7 @@ open class MainActivity : android.app.Activity() {
                     background = roundedBackground(
                         if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE,
                         if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226),
-                        15
+                        18
                     )
                     elevation = dp(2).toFloat()
                     setPadding(dp(11), dp(11), dp(11), dp(10))
@@ -4191,6 +4198,13 @@ open class MainActivity : android.app.Activity() {
                 card.addView(titleRow)
                 val preview = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBackground(Color.rgb(242, 246, 243), Color.rgb(226, 233, 228), 12)
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
+                        }
+                    }
+                    clipToOutline = true
                     setImageBitmap(tab.thumbnail)
                     if (tab.thumbnail == null) {
                         setImageResource(R.drawable.ic_tab_favicon)
@@ -4224,6 +4238,7 @@ open class MainActivity : android.app.Activity() {
                     setPadding(dp(12), dp(24), dp(12), dp(24))
                 }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
             }
+            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 2)
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
