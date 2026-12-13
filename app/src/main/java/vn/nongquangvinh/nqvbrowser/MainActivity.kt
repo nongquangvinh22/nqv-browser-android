@@ -217,7 +217,22 @@ open class MainActivity : android.app.Activity() {
     private var browserChromeVisible = true
     private var suppressChromeScrollCallbacks = false
     private val compactToolbarBottomReservation get() = dp(64)
-    private val protectionPillTopReservation get() = dp(38)
+    private val dynamicIslandWidthDp: Int
+        get() = DynamicIslandLayoutPolicy.normalizeWidth(
+            prefs.getInt("dynamic_island_width_dp", DynamicIslandLayoutPolicy.DEFAULT_WIDTH_DP)
+        )
+    private val dynamicIslandHeightDp: Int
+        get() = DynamicIslandLayoutPolicy.normalizeHeight(
+            prefs.getInt("dynamic_island_height_dp", DynamicIslandLayoutPolicy.DEFAULT_HEIGHT_DP)
+        )
+    private val protectionPillTopReservation: Int
+        get() {
+            val cutout = currentCenteredCameraCutout() ?: return dp(38)
+            val safeTop = maxOf(currentDisplayCutoutSafeTopPx(), cutout.bottom)
+            val islandHeight = dp(dynamicIslandHeightDp)
+            val islandTop = maxOf(0, (safeTop - islandHeight) / 2)
+            return maxOf(safeTop, islandTop + islandHeight) + dp(6)
+        }
     private var darkGlassEnabled = false
     private var readerModeEnabled = false
     private var pageTapDownX = Float.NaN
@@ -352,10 +367,17 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
         }
-        window.statusBarColor = Color.WHITE
+        window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.WHITE
         window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
@@ -613,6 +635,9 @@ open class MainActivity : android.app.Activity() {
             .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
             .put("protectionPillBounds", rectSnapshot(protectionPill))
+            .put("dynamicIslandWidthDp", dynamicIslandWidthDp)
+            .put("dynamicIslandHeightDp", dynamicIslandHeightDp)
+            .put("dynamicIslandHasCameraCutout", currentCenteredCameraCutout() != null)
             .put("chromeVisible", chromeVisible)
             .put("toolbarAlpha", toolbarRoot.alpha.toDouble())
             .put("toolbarTranslationY", toolbarRoot.translationY.toDouble())
@@ -679,11 +704,31 @@ open class MainActivity : android.app.Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             root.setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                // Full-width page with a small safety inset for the protection island.
-                view.setPadding(0, bars.top + dp(4), 0, bars.bottom + dp(3))
+                val topInset: Int
+                val bottomInset: Int
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                    topInset = bars.top
+                    bottomInset = bars.bottom
+                } else {
+                    @Suppress("DEPRECATION")
+                    run {
+                        topInset = insets.systemWindowInsetTop
+                        bottomInset = insets.systemWindowInsetBottom
+                    }
+                }
+                val centeredCutout = centeredCutoutRect(insets.displayCutout)
+                // Draw into the camera lane only when Android reports a centered
+                // physical cutout. Devices without one keep the regular status inset.
+                view.setPadding(
+                    0,
+                    if (centeredCutout != null) 0 else topInset + dp(4),
+                    0,
+                    bottomInset + dp(3)
+                )
+                view.post { applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0) }
                 insets
             }
         } else {
@@ -948,7 +993,7 @@ open class MainActivity : android.app.Activity() {
         protectionPill.addView(protectionText)
         protectionPill.addView(protectionCount)
         root.addView(protectionPill, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(30), Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            dp(dynamicIslandWidthDp), dp(dynamicIslandHeightDp), Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply { topMargin = dp(1) })
 
         themeToggle = TextView(this).apply {
@@ -963,8 +1008,10 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { toggleDarkGlassTheme() }
         }
         root.addView(themeToggle, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
-            topMargin = 0; marginEnd = dp(10)
+            topMargin = if (currentCenteredCameraCutout() != null) statusBarHeightPx + dp(4) else 0
+            marginEnd = dp(10)
         })
+        applyDynamicIslandLayout()
         // Apply the persisted palette before the first menu/sheet is created so
         // Kính Tối never opens with the stale light-mode text palette.
         applyNativeGlassTheme()
@@ -999,7 +1046,7 @@ open class MainActivity : android.app.Activity() {
 
     private fun createTab(initialUrl: String? = null) {
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
-        val webView = WebView(this)
+        val webView = NqvMediaWebView(this)
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
         tabs.add(tab)
         webContainer.addView(webView, FrameLayout.LayoutParams(
@@ -1563,7 +1610,7 @@ open class MainActivity : android.app.Activity() {
 
                 if (isFinishing || isDestroyed || tab !in tabs) return true
 
-                val replacement = WebView(this@MainActivity)
+                val replacement = NqvMediaWebView(this@MainActivity)
                 tab.webView = replacement
                 val safeParams = oldParams ?: FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2168,6 +2215,12 @@ open class MainActivity : android.app.Activity() {
             "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
             "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
             "try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}},true);" +
+            "var reportIdle=function(kind,delay){setTimeout(function(){var items=Array.from(document.querySelectorAll('audio,video'));" +
+            "var active=items.some(function(v){return !v.paused&&!v.ended&&v.readyState>0;});if(!active){try{" +
+            "console.log('NQV_MEDIA_'+kind+'|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));" +
+            "}catch(ignore){}}},delay);};" +
+            "document.addEventListener('pause',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO'))reportIdle('PAUSED',650);},true);" +
+            "document.addEventListener('ended',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO'))reportIdle('ENDED',250);},true);" +
             "return true;})()"
         web.evaluateJavascript(script) { result ->
             android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
@@ -2231,6 +2284,24 @@ open class MainActivity : android.app.Activity() {
                     }
                 } else {
                     android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
+                }
+            }
+            message.startsWith("NQV_MEDIA_PAUSED|") -> {
+                if (tab === mediaPlaybackTab && tab in tabs) {
+                    android.util.Log.i("NQV-MediaPlayback", "PAGE_MEDIA_PAUSED tabId=${tab.id} active=${activeTab === tab}")
+                    updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
+                    mediaServiceActive = MediaPlaybackService.noteWebMediaPaused(
+                        this,
+                        tab.title,
+                        tab.url
+                    ) || mediaServiceActive
+                }
+            }
+            message.startsWith("NQV_MEDIA_ENDED|") -> {
+                if (tab === mediaPlaybackTab && tab in tabs) {
+                    android.util.Log.i("NQV-MediaPlayback", "PAGE_MEDIA_ENDED tabId=${tab.id} url=${Uri.encode(tab.url)}")
+                    updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
+                    mediaServiceActive = MediaPlaybackService.noteWebMediaEnded(this)
                 }
             }
             message.startsWith("NQV_MEDIA_PLAYING|") -> {
@@ -4345,10 +4416,7 @@ open class MainActivity : android.app.Activity() {
         root.setBackgroundColor(if (darkGlassEnabled) navy else light)
         webContainer.setBackgroundColor(if (darkGlassEnabled) navy else Color.WHITE)
         toolbarRoot.background = glassBackground(28f, true)
-        addressCard.background = roundedBackground(
-            if (darkGlassEnabled) Color.argb(165, 35, 43, 64) else Color.argb(225, 255, 255, 255),
-            Color.argb(215, 255, 255, 255), 24
-        )
+        addressCard.background = glassBackground(24f, true)
         addressInput.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
         addressInput.setHintTextColor(if (darkGlassEnabled) Color.rgb(190, 199, 217) else textSecondary)
         tabsStatus.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
@@ -4365,6 +4433,13 @@ open class MainActivity : android.app.Activity() {
         themeToggle.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
         themeToggle.contentDescription =
             if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = if (darkGlassEnabled) navy else light
+        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        val appearanceFlags = if (darkGlassEnabled) 0 else
+            (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+        window.decorView.systemUiVisibility = layoutFlags or appearanceFlags
+        applyDynamicIslandLayout()
         updateHeader()
     }
 
@@ -4793,7 +4868,7 @@ open class MainActivity : android.app.Activity() {
         val trackerLabel = if (protectionEnabled) "Chặn theo dõi Đang bật" else "Chặn theo dõi Đang tắt"
         action(R.drawable.ic_menu_shield, adLabel, adLabel) { toggleAdBlock() }
         action(R.drawable.ic_menu_shield, trackerLabel, trackerLabel) { toggleAdBlock() }
-        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt NQV Browser") { showSettings() }
+        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt") { showSettings() }
         action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
@@ -5336,6 +5411,68 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(backgroundSwitch, 76)
 
+        addSection("DYNAMIC ISLAND · KHIÊN NQV")
+        fun addIslandSlider(
+            label: String,
+            prefKey: String,
+            minimum: Int,
+            maximum: Int,
+            initial: Int
+        ) {
+            val valueLabel = TextView(this).apply {
+                text = "$label: $initial dp"
+                textSize = 12.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+                includeFontPadding = false
+            }
+            val slider = android.widget.SeekBar(this).apply {
+                max = maximum - minimum
+                progress = (initial - minimum).coerceIn(0, max)
+                contentDescription = label
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(
+                        seekBar: android.widget.SeekBar?,
+                        progress: Int,
+                        fromUser: Boolean
+                    ) {
+                        val value = (minimum + progress).coerceIn(minimum, maximum)
+                        valueLabel.text = "$label: $value dp"
+                        if (fromUser) {
+                            prefs.edit().putInt(prefKey, value).apply()
+                            applyDynamicIslandLayout()
+                        }
+                    }
+                    override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                    override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
+                })
+            }
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBackground(18f, false)
+                setPadding(dp(12), dp(7), dp(12), dp(4))
+                addView(valueLabel, LinearLayout.LayoutParams(-1, dp(24)))
+                addView(slider, LinearLayout.LayoutParams(-1, dp(38)))
+            }
+            panel.addView(card, LinearLayout.LayoutParams(-1, dp(76)).apply {
+                topMargin = dp(7)
+            })
+        }
+        addIslandSlider(
+            "Chiều rộng Dynamic Island",
+            "dynamic_island_width_dp",
+            DynamicIslandLayoutPolicy.MIN_WIDTH_DP,
+            DynamicIslandLayoutPolicy.MAX_WIDTH_DP,
+            dynamicIslandWidthDp
+        )
+        addIslandSlider(
+            "Chiều cao Dynamic Island",
+            "dynamic_island_height_dp",
+            DynamicIslandLayoutPolicy.MIN_HEIGHT_DP,
+            DynamicIslandLayoutPolicy.MAX_HEIGHT_DP,
+            dynamicIslandHeightDp
+        )
+
         addSection("TRẢI NGHIỆM TRANG")
         val desktopSwitch = Switch(this).apply {
             text = "Luôn yêu cầu trang web cho máy tính"
@@ -5458,6 +5595,7 @@ open class MainActivity : android.app.Activity() {
             appendLine("Cài đặt Phát nền: " + if (backgroundPlaybackEnabled()) "BẬT" else "TẮT")
             appendLine("Service foreground: " + if (MediaPlaybackService.isForegroundActive()) "ĐANG CHẠY" else "KHÔNG CHẠY")
             appendLine("MediaSession: " + MediaPlaybackService.sessionDiagnostic())
+            appendLine("Trang tự tạm dừng/kết thúc: " + if (MediaPlaybackService.isPausedByPage) "Có" else "Không")
             appendLine("Thông báo media đang hiện: " + if (MediaPlaybackService.isNotificationVisible(this@MainActivity)) "Có" else "Không")
             appendLine("WebView renderer object: " + if (Build.VERSION.SDK_INT >= 29 && activeTab?.webView?.webViewRenderProcess != null) "Có" else "Không/không quan sát được")
             val rendererTab = mediaPlaybackTab ?: activeTab
@@ -5470,6 +5608,7 @@ open class MainActivity : android.app.Activity() {
             appendLine("Không tối ưu pin: " + if (Build.VERSION.SDK_INT >= 23 && power.isIgnoringBatteryOptimizations(packageName)) "Được miễn" else "Chưa được miễn")
             appendLine("WebView owner: " + if (mediaPlaybackTab != null) "Đã gán" else "Chưa gán")
             appendLine("Audio focus: Chromium/WebView quản lý; API công khai không cho biết owner hiện tại. NQV không gửi yêu cầu focus thứ hai.")
+            appendLine("AudioPlaybackCallback (thụ động): " + MediaPlaybackService.audioPlaybackDiagnostic())
             appendLine("Sự kiện gần nhất: " + (savedDiagnostics.getString("last_event", null) ?: MediaPlaybackService.lastDiagnosticEvent()))
             appendLine("Lý do dừng gần nhất: " + (savedDiagnostics.getString("last_stop_reason", null) ?: MediaPlaybackService.lastStopReason()))
             appendLine("Trạng thái lần ghi cuối: service=" + savedDiagnostics.getBoolean("service_foreground", false) +
@@ -6248,17 +6387,30 @@ open class MainActivity : android.app.Activity() {
         isFocusable = true
     }
 
-    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
-        // Layered translucent glass: lighter haze in day mode and deep navy haze at night.
-        val fill = when {
-            darkGlassEnabled && brighter -> Color.argb(198, 52, 61, 83)
-            darkGlassEnabled -> Color.argb(170, 34, 43, 65)
-            brighter -> Color.argb(205, 255, 255, 255)
-            else -> Color.argb(150, 231, 241, 250)
+    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable {
+        // Two-stop alpha gradient: normal pills 45% -> 18%, bright cards 65% -> 32%.
+        val colors = when {
+            darkGlassEnabled && brighter -> intArrayOf(
+                Color.argb(166, 52, 61, 83),
+                Color.argb(82, 30, 39, 60)
+            )
+            darkGlassEnabled -> intArrayOf(
+                Color.argb(115, 34, 43, 65),
+                Color.argb(46, 21, 29, 48)
+            )
+            brighter -> intArrayOf(
+                Color.argb(166, 255, 255, 255),
+                Color.argb(82, 238, 244, 255)
+            )
+            else -> intArrayOf(
+                Color.argb(115, 248, 251, 255),
+                Color.argb(46, 224, 235, 248)
+            )
         }
-        setColor(fill)
-        cornerRadius = dp((radius + 2f).toInt()).toFloat()
-        setStroke(dp(1), Color.argb(220, 255, 255, 255))
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), Color.argb(166, 255, 255, 255))
+        }
     }
 
     private fun applyGlassWindow(dialog: android.app.Dialog) {
@@ -6269,9 +6421,9 @@ open class MainActivity : android.app.Activity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
                     window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                    window.setBackgroundBlurRadius(dp(26))
+                    window.setBackgroundBlurRadius(dp(28))
                     val attributes = window.attributes
-                    attributes.blurBehindRadius = dp(22)
+                    attributes.blurBehindRadius = dp(28)
                     window.attributes = attributes
                 }
             }
@@ -6394,6 +6546,75 @@ open class MainActivity : android.app.Activity() {
 
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private val statusBarHeightPx: Int
+        get() {
+            val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+            return if (id > 0) resources.getDimensionPixelSize(id) else dp(24)
+        }
+
+    private fun currentCenteredCameraCutout(): android.graphics.Rect? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return centeredCutoutRect(window.decorView.rootWindowInsets?.displayCutout)
+    }
+
+    private fun currentDisplayCutoutSafeTopPx(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0
+        return window.decorView.rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
+    }
+
+    private fun centeredCutoutRect(cutout: android.view.DisplayCutout?): android.graphics.Rect? {
+        cutout ?: return null
+        val centerX = resources.displayMetrics.widthPixels / 2
+        val tolerance = dp(110)
+        return cutout.boundingRects
+            .filter { it.width() > 0 && it.height() > 0 }
+            .minByOrNull { kotlin.math.abs(it.centerX() - centerX) }
+            ?.takeIf { kotlin.math.abs(it.centerX() - centerX) <= tolerance }
+    }
+
+    private fun applyDynamicIslandLayout(
+        cutout: android.graphics.Rect? = currentCenteredCameraCutout(),
+        safeTopPx: Int = currentDisplayCutoutSafeTopPx()
+    ) {
+        if (!::root.isInitialized || !::protectionPill.isInitialized ||
+            !::webContainer.isInitialized || !::themeToggle.isInitialized
+        ) return
+        val islandHeight = dp(dynamicIslandHeightDp)
+        val cutoutBottom = cutout?.bottom ?: 0
+        val hasCameraCutout = cutout != null
+        val islandTop = if (hasCameraCutout) {
+            maxOf(0, (maxOf(safeTopPx, cutoutBottom) - islandHeight) / 2)
+        } else {
+            dp(1)
+        }
+        val pillParams = protectionPill.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(dp(dynamicIslandWidthDp), islandHeight, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+        pillParams.width = dp(dynamicIslandWidthDp)
+        pillParams.height = islandHeight
+        pillParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        pillParams.topMargin = islandTop
+        protectionPill.layoutParams = pillParams
+
+        val contentParams = webContainer.layoutParams as? FrameLayout.LayoutParams
+        if (contentParams != null) {
+            contentParams.topMargin = if (hasCameraCutout) {
+                maxOf(safeTopPx, cutoutBottom, islandTop + islandHeight) + dp(6)
+            } else dp(38)
+            webContainer.layoutParams = contentParams
+        }
+        val themeParams = themeToggle.layoutParams as? FrameLayout.LayoutParams
+        if (themeParams != null) {
+            themeParams.topMargin = if (hasCameraCutout) statusBarHeightPx + dp(4) else 0
+            themeToggle.layoutParams = themeParams
+        }
+        android.util.Log.d(
+            "NQV-DynamicIsland",
+            "LAYOUT widthDp=$dynamicIslandWidthDp heightDp=$dynamicIslandHeightDp " +
+                "centeredCutout=$hasCameraCutout topPx=$islandTop safeTopPx=$safeTopPx"
+        )
+        root.requestLayout()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -6640,6 +6861,25 @@ open class MainActivity : android.app.Activity() {
             .setPositiveButton("Đóng", null))
     }
 
+    private fun updateBackgroundPlaybackVisibilityRetention(
+        tab: BrowserTab,
+        mediaPlaying: Boolean,
+        forceBackground: Boolean = activityInBackground
+    ) {
+        val retain = BackgroundPlaybackVisibilityPolicy.shouldRetain(
+            featureEnabled = backgroundPlaybackEnabled(),
+            privateMode = privateMode || tab.privateMode,
+            activityInBackground = forceBackground,
+            serviceForeground = MediaPlaybackService.isForegroundActive(),
+            mediaPlaying = mediaPlaying,
+            playbackPaused = MediaPlaybackService.isPausedByUser || MediaPlaybackService.isPausedByPage
+        )
+        (tab.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
+            retain,
+            "activity-background=$forceBackground media-playing=$mediaPlaying service=${MediaPlaybackService.isForegroundActive()}"
+        )
+    }
+
     private val mediaMonitorGate = MediaMonitorGenerationGate()
 
     private fun scheduleMediaMonitor(monitor: Runnable, generation: Long, delayMs: Long) {
@@ -6675,6 +6915,7 @@ open class MainActivity : android.app.Activity() {
                     }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
+                    mediaPlaybackTab?.let { updateBackgroundPlaybackVisibilityRetention(it, false) }
                     mediaPlaybackTab = null
                     // No background polling is needed while the feature is disabled.
                     mediaMonitor = null
@@ -6751,13 +6992,15 @@ open class MainActivity : android.app.Activity() {
                                 }
                                 else -> mediaServiceActive = true
                             }
+                            updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = true)
                             android.util.Log.i(
                                 "NQV-MediaPlayback",
                                 "MEDIA_OWNER_VERIFIED serviceCommandAccepted=$mediaServiceActive " +
                                     "foreground=${MediaPlaybackService.isForegroundActive()} ownerChanged=$ownerChanged"
                             )
                         } else if (mediaPlaybackTab === candidate) {
-                            if (MediaPlaybackService.isPausedByUser) {
+                            if (MediaPlaybackService.isPausedByUser || MediaPlaybackService.isPausedByPage) {
+                                updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
                                 android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
                             } else if (activityInBackground) {
                                 mediaNoPlaybackChecks = 0
@@ -6772,6 +7015,7 @@ open class MainActivity : android.app.Activity() {
                                 } else {
                                     mediaServiceActive = true
                                 }
+                                updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = true)
                                 android.util.Log.w(
                                     "NQV-MediaPlayback",
                                     "BACKGROUND_MEDIA_OWNER_RETAINED probe=$result serviceActive=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
@@ -6783,6 +7027,7 @@ open class MainActivity : android.app.Activity() {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                         candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                                     }
+                                    updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
                                     mediaPlaybackTab = null
                                     mediaNoPlaybackChecks = 0
                                 }
@@ -6813,7 +7058,10 @@ open class MainActivity : android.app.Activity() {
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         super.onResume()
-        tabs.forEach { runCatching { it.webView.onResume() } }
+        tabs.forEach {
+            (it.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, "activity-resumed")
+            runCatching { it.webView.onResume() }
+        }
         activeTab?.let { startMediaMonitor(it) }
     }
 
@@ -6839,6 +7087,10 @@ open class MainActivity : android.app.Activity() {
                         MediaPlaybackService.start(this, owner.title, owner.url)
                     }
                 }
+                updateBackgroundPlaybackVisibilityRetention(
+                    owner,
+                    mediaPlaying = !MediaPlaybackService.isPausedByUser && !MediaPlaybackService.isPausedByPage
+                )
                 android.util.Log.i(
                     "NQV-MediaPlayback",
                     "BACKGROUND_FGS_HANDOFF accepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
@@ -6912,6 +7164,13 @@ open class MainActivity : android.app.Activity() {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
             else MediaPlaybackService.setActiveWebView(null)
         } else {
+            mediaPlaybackTab?.let {
+                updateBackgroundPlaybackVisibilityRetention(
+                    it,
+                    mediaPlaying = !MediaPlaybackService.isPausedByUser && !MediaPlaybackService.isPausedByPage,
+                    forceBackground = true
+                )
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 retainedPlaybackWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             }

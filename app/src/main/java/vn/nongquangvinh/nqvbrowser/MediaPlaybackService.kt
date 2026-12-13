@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -36,6 +38,8 @@ class MediaPlaybackService : Service() {
         const val ACTION_PAUSE = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
         const val ACTION_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_STOP"
         const val ACTION_WEB_PLAYING = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_PLAYING"
+        const val ACTION_WEB_PAUSED = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_PAUSED"
+        const val ACTION_WEB_ENDED = "vn.nongquangvinh.nqvbrowser.action.MEDIA_WEB_ENDED"
         const val ACTION_ARM = "vn.nongquangvinh.nqvbrowser.action.MEDIA_ARM"
         private const val ACTION_TEST_SELF_STOP = "vn.nongquangvinh.nqvbrowser.action.MEDIA_TEST_SELF_STOP"
 
@@ -51,11 +55,14 @@ class MediaPlaybackService : Service() {
         @Volatile private var retainedWebView: WebView? = null
         @Volatile var isPausedByUser: Boolean = false
             private set
+        @Volatile var isPausedByPage: Boolean = false
+            private set
         @Volatile private var foregroundActive: Boolean = false
         @Volatile private var sessionActiveSnapshot: Boolean = false
         @Volatile private var wakeLockHeldSnapshot: Boolean = false
         @Volatile private var diagnosticEvent: String = "Chưa khởi động service"
         @Volatile private var diagnosticStopReason: String = "Chưa có dữ liệu dừng"
+        @Volatile private var audioPlaybackConfigSnapshot: String = "Chưa nhận callback"
 
         fun sessionDiagnostic(): String = if (sessionActiveSnapshot) "ACTIVE" else "INACTIVE"
         fun isNotificationVisible(context: Context): Boolean = runCatching {
@@ -65,10 +72,18 @@ class MediaPlaybackService : Service() {
         fun wakeLockDiagnostic(): String = if (wakeLockHeldSnapshot) "HELD" else "RELEASED"
         fun lastDiagnosticEvent(): String = diagnosticEvent
         fun lastStopReason(): String = diagnosticStopReason
+        fun audioPlaybackDiagnostic(): String = audioPlaybackConfigSnapshot
 
         fun isForegroundActive(): Boolean = foregroundActive
 
         fun setActiveWebView(webView: WebView?) {
+            val previous = retainedWebView
+            if (previous !== webView) {
+                (previous as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
+                    false,
+                    "webview-owner-replaced"
+                )
+            }
             retainedWebView = webView
             Log.i("NQV-MediaPlayback", "WEBVIEW_OWNER_SET present=${webView != null}")
         }
@@ -100,6 +115,16 @@ class MediaPlaybackService : Service() {
 
         fun resumeFromPage(context: Context, title: String = "", pageUrl: String = ""): Boolean =
             sendStartIntent(context, ACTION_WEB_PLAYING, title, pageUrl)
+
+        fun noteWebMediaPaused(context: Context, title: String = "", pageUrl: String = ""): Boolean {
+            if (!foregroundActive) return false
+            return sendStartIntent(context, ACTION_WEB_PAUSED, title, pageUrl)
+        }
+
+        fun noteWebMediaEnded(context: Context): Boolean {
+            if (!foregroundActive) return false
+            return sendStartIntent(context, ACTION_WEB_ENDED, "", "")
+        }
 
         private fun sendStartIntent(context: Context, action: String, title: String, pageUrl: String): Boolean {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
@@ -161,12 +186,16 @@ class MediaPlaybackService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var observedAudioManager: AudioManager? = null
+    private var audioPlaybackObserver: AudioManager.AudioPlaybackCallback? = null
+
     override fun onCreate() {
         super.onCreate()
         recordDiagnostic("onCreate: foreground service instance created")
         Log.i("NQV-MediaPlayback", "MediaPlaybackService onCreate")
         createNotificationChannel()
         createMediaSession()
+        registerAudioPlaybackObserver()
         val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NQVBrowser:MediaPlayback").apply {
             setReferenceCounted(false)
@@ -192,6 +221,7 @@ class MediaPlaybackService : Service() {
                 pauseWebMedia(resetPosition = true)
                 isPlaying = false
                 isPausedByUser = false
+                isPausedByPage = false
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 sessionActiveSnapshot = false
@@ -232,6 +262,8 @@ class MediaPlaybackService : Service() {
                 pauseWebMedia(resetPosition = false)
                 isPlaying = false
                 isPausedByUser = true
+                isPausedByPage = false
+                releaseBackgroundPlaybackVisibilityRetention("notification-pause")
                 releaseWakeLock()
                 publishPlaybackState()
                 updateNotification()
@@ -241,6 +273,7 @@ class MediaPlaybackService : Service() {
                 pageUrl = intent?.getStringExtra("url").orEmpty()
                 isPlaying = false
                 isPausedByUser = false
+                isPausedByPage = false
                 mediaSession?.isActive = true
                 updateMediaMetadata()
                 startAsForeground(buildNotification())
@@ -250,25 +283,54 @@ class MediaPlaybackService : Service() {
             }
             ACTION_WEB_PLAYING -> {
                 playProbeGeneration++
+                isPausedByPage = false
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url")?.takeIf { it.isNotBlank() } ?: pageUrl
                 // WebView/Chromium has already started this HTMLMediaElement and owns
                 // its AudioFocusDelegate. Never call play() again or request a second focus.
                 isPlaying = true
                 isPausedByUser = false
+                isPausedByPage = false
                 mediaSession?.isActive = true
                 updateMediaMetadata()
                 if (!isForeground) startAsForeground(buildNotification())
+                (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
+                    true,
+                    "HTMLMediaElement-playing-event"
+                )
                 acquireWakeLock()
                 publishPlaybackState()
                 updateNotification()
                 Log.i("NQV-MediaPlayback", "WEB_MEDIA_PROMOTED_TO_FOREGROUND url=$pageUrl")
+            }
+            ACTION_WEB_PAUSED -> {
+                playProbeGeneration++
+                isPlaying = false
+                isPausedByPage = true
+                releaseBackgroundPlaybackVisibilityRetention("page-media-paused")
+                releaseWakeLock()
+                recordDiagnostic("HTML media paused by page controls", null)
+                publishPlaybackState()
+                updateNotification()
+                Log.i("NQV-MediaPlayback", "WEB_MEDIA_PAUSED foreground=$isForeground page=$pageUrl")
+            }
+            ACTION_WEB_ENDED -> {
+                playProbeGeneration++
+                isPlaying = false
+                isPausedByPage = true
+                releaseBackgroundPlaybackVisibilityRetention("page-media-ended")
+                releaseWakeLock()
+                recordDiagnostic("All HTML media elements ended", null)
+                publishPlaybackState()
+                updateNotification()
+                Log.i("NQV-MediaPlayback", "WEB_MEDIA_ENDED_PAUSED|foreground=$isForeground|page=$pageUrl")
             }
             ACTION_PLAY -> {
                 // Notification/MediaSession Play is only a request. Chromium may reject
                 // HTMLMediaElement.play() without transient user activation; do not claim
                 // Playing or hold the wake lock until WebView state confirms playback.
                 isPausedByUser = false
+                isPausedByPage = false
                 isPlaying = false
                 mediaSession?.isActive = true
                 releaseWakeLock()
@@ -283,6 +345,7 @@ class MediaPlaybackService : Service() {
                 // while Activity is visible. Chromium owns audio focus for HTML media.
                 isPlaying = true
                 isPausedByUser = false
+                isPausedByPage = false
                 mediaSession?.isActive = true
                 updateMediaMetadata()
                 startAsForeground(buildNotification())
@@ -292,6 +355,53 @@ class MediaPlaybackService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun registerAudioPlaybackObserver() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || audioPlaybackObserver != null) return
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val callback = object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                // The callback list is the system's active playback-configuration snapshot.
+                // AudioPlaybackConfiguration intentionally does not expose an isActive getter.
+                val summary = configs.take(8).joinToString(separator = ";") { config ->
+                    "usage=${config.audioAttributes.usage},content=${config.audioAttributes.contentType}"
+                }.ifBlank { "no-visible-playback-configurations" }
+                val snapshot = "activeConfigurations=${configs.size} [$summary]"
+                audioPlaybackConfigSnapshot = snapshot
+                Log.i(
+                    "NQV-AudioFocus",
+                    "AUDIO_PLAYBACK_CONFIG_CHANGED|$snapshot|" +
+                        "focusOwner=WebView/Chromium (exact owner not exposed by public API)"
+                )
+                recordDiagnostic("Audio playback configuration changed: $snapshot")
+            }
+        }
+        runCatching {
+            manager.registerAudioPlaybackCallback(callback, mainHandler)
+            observedAudioManager = manager
+            audioPlaybackObserver = callback
+            Log.i(
+                "NQV-AudioFocus",
+                "PASSIVE_AUDIO_OBSERVER_REGISTERED|doesNotRequestFocus=true|" +
+                    "focusOwner=WebView/Chromium"
+            )
+        }.onFailure { error ->
+            audioPlaybackConfigSnapshot = "Observer không khả dụng: ${error.javaClass.simpleName}"
+            Log.w("NQV-AudioFocus", "PASSIVE_AUDIO_OBSERVER_REGISTRATION_FAILED", error)
+            recordDiagnostic("Audio playback observer registration failed", error.message)
+        }
+    }
+
+    private fun unregisterAudioPlaybackObserver() {
+        val manager = observedAudioManager
+        val callback = audioPlaybackObserver
+        if (manager != null && callback != null) {
+            runCatching { manager.unregisterAudioPlaybackCallback(callback) }
+                .onFailure { Log.w("NQV-AudioFocus", "AUDIO_OBSERVER_UNREGISTER_FAILED", it) }
+        }
+        observedAudioManager = null
+        audioPlaybackObserver = null
     }
 
     private fun recordDiagnostic(event: String, stopReason: String? = null) {
@@ -331,6 +441,8 @@ class MediaPlaybackService : Service() {
                     pauseWebMedia(resetPosition = false)
                     isPlaying = false
                     isPausedByUser = true
+                    isPausedByPage = false
+                    releaseBackgroundPlaybackVisibilityRetention("media-session-pause")
                     releaseWakeLock()
 
                     publishPlaybackState()
@@ -342,6 +454,8 @@ class MediaPlaybackService : Service() {
                     pauseWebMedia(resetPosition = true)
                     isPlaying = false
                     isPausedByUser = false
+                    isPausedByPage = false
+                    releaseBackgroundPlaybackVisibilityRetention("media-session-stop")
                     releaseWakeLock()
 
                     publishPlaybackState()
@@ -564,13 +678,19 @@ class MediaPlaybackService : Service() {
         if (generation != playProbeGeneration) return
         isPlaying = probeAvailable && foundMedia > 0 && playingMedia > 0
         isPausedByUser = false
+        isPausedByPage = false
         if (isPlaying) {
+            (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
+                true,
+                "notification-play-confirmed"
+            )
             acquireWakeLock()
             recordDiagnostic(
                 "Notification Play confirmed by WebView HTML media state",
                 null
             )
         } else {
+            releaseBackgroundPlaybackVisibilityRetention("notification-play-not-confirmed")
             releaseWakeLock()
             val reason = when {
                 !probeAvailable -> "Không đọc được trạng thái media từ WebView"
@@ -585,6 +705,10 @@ class MediaPlaybackService : Service() {
             "NQV-MediaPlayback",
             "PLAY_REQUEST_PROBED|available=$probeAvailable|found=$foundMedia|playing=$playingMedia|confirmed=$isPlaying"
         )
+    }
+
+    private fun releaseBackgroundPlaybackVisibilityRetention(reason: String) {
+        (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, reason)
     }
 
     private fun pauseWebMedia(resetPosition: Boolean) {
@@ -675,7 +799,9 @@ class MediaPlaybackService : Service() {
         isForeground = false
         foregroundActive = false
         isPausedByUser = false
+        isPausedByPage = false
         wakeLockHeldSnapshot = false
+        unregisterAudioPlaybackObserver()
         setActiveWebView(null)
         val foregroundReset = !isForeground && !foregroundActive
         val retainedCleared = retainedWebView == null
