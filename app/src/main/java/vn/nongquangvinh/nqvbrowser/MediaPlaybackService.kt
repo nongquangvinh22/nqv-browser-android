@@ -43,6 +43,8 @@ class MediaPlaybackService : Service() {
         private const val NOTIFICATION_ID = 4107
         private const val REQUEST_PLAY_PAUSE = 4108
         private const val REQUEST_STOP = 4109
+        private const val WAKE_LOCK_LEASE_MS = 12L * 60L * 60L * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 30L * 60L * 1000L
 
         // Retain the renderer while this foreground service owns active background playback.
         // Activity destruction must not drop the WebView/audio pipeline mid-song.
@@ -175,7 +177,11 @@ class MediaPlaybackService : Service() {
         recordDiagnostic("onStartCommand action=${intent?.action ?: "null"}")
         Log.i("NQV-MediaPlayback", "onStartCommand action=${intent?.action} sdk=${Build.VERSION.SDK_INT}")
         if (intent == null && retainedWebView == null) {
-            Log.w("NQV-MediaPlayback", "STICKY_RESTART_WITHOUT_WEBVIEW; cannot restore a destroyed WebView session")
+            recordDiagnostic(
+                "Service restart without retained WebView renderer",
+                "Tiến trình/renderer WebView đã bị hệ thống thu hồi; decoder media cũ không thể tiếp tục sau process death."
+            )
+            Log.w("NQV-MediaPlayback", "STICKY_RESTART_WITHOUT_WEBVIEW; renderer and decoder cannot be restored after process death")
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -184,6 +190,7 @@ class MediaPlaybackService : Service() {
                 playProbeGeneration++
                 recordDiagnostic("ACTION_STOP received", "Người dùng nhấn Dừng")
                 pauseWebMedia(resetPosition = true)
+                isPlaying = false
                 isPausedByUser = false
                 releaseWakeLock()
                 mediaSession?.isActive = false
@@ -595,18 +602,57 @@ class MediaPlaybackService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    private val wakeLockRenewal = object : Runnable {
+        override fun run() {
+            val lock = wakeLock
+            if (!isPlaying || !isForeground || lock == null) {
+                releaseWakeLock()
+                return
+            }
+            runCatching {
+                if (lock.isHeld) lock.release()
+                lock.acquire(WAKE_LOCK_LEASE_MS)
+                wakeLockHeldSnapshot = lock.isHeld
+                recordDiagnostic("Wake lock lease renewed while media remained Playing")
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "WAKE_LOCK_LEASE_RENEWED|held=$wakeLockHeldSnapshot|nextMs=$WAKE_LOCK_RENEW_INTERVAL_MS"
+                )
+            }.onFailure {
+                wakeLockHeldSnapshot = false
+                recordDiagnostic("Wake lock renewal failed", it.message ?: "Wake lock renewal exception")
+                Log.e("NQV-MediaPlayback", "WAKE_LOCK_RENEWAL_FAILED", it)
+            }
+            if (wakeLockHeldSnapshot && isPlaying && isForeground) {
+                mainHandler.postDelayed(this, WAKE_LOCK_RENEW_INTERVAL_MS)
+            }
+        }
+    }
+
     private fun acquireWakeLock() {
         runCatching {
-            wakeLock?.let { if (!it.isHeld) it.acquire(12L * 60L * 60L * 1000L) }
+            wakeLock?.let { if (!it.isHeld) it.acquire(WAKE_LOCK_LEASE_MS) }
             wakeLockHeldSnapshot = wakeLock?.isHeld == true
             recordDiagnostic("Wake lock acquired=$wakeLockHeldSnapshot")
+            mainHandler.removeCallbacks(wakeLockRenewal)
+            if (wakeLockHeldSnapshot && isPlaying && isForeground) {
+                mainHandler.postDelayed(wakeLockRenewal, WAKE_LOCK_RENEW_INTERVAL_MS)
+            }
+        }.onFailure {
+            wakeLockHeldSnapshot = false
+            recordDiagnostic("Wake lock acquire failed", it.message ?: "Wake lock acquire exception")
+            Log.e("NQV-MediaPlayback", "WAKE_LOCK_ACQUIRE_FAILED", it)
         }
     }
 
     private fun releaseWakeLock() {
+        mainHandler.removeCallbacks(wakeLockRenewal)
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
             wakeLockHeldSnapshot = wakeLock?.isHeld == true
+            Log.i("NQV-MediaPlayback", "WAKE_LOCK_RELEASED|held=$wakeLockHeldSnapshot")
+        }.onFailure {
+            Log.w("NQV-MediaPlayback", "WAKE_LOCK_RELEASE_FAILED", it)
         }
     }
 

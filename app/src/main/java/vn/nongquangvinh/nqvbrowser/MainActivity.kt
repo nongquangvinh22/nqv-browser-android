@@ -1506,7 +1506,125 @@ open class MainActivity : android.app.Activity() {
                     }
                 }
             }
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: android.webkit.RenderProcessGoneDetail
+            ): Boolean {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val window = RendererRecoveryPolicy.recordCrash(
+                    tab.rendererCrashesInWindow,
+                    tab.rendererCrashWindowStartedAtElapsedMs,
+                    now
+                )
+                tab.rendererCrashesInWindow = window.count
+                tab.rendererCrashWindowStartedAtElapsedMs = window.startedAtElapsedMs
+                tab.totalRendererCrashes += 1
+                val crashedUrl = tab.url
+                val didCrash = detail.didCrash()
+                val rendererPriority = detail.rendererPriorityAtExit()
+                tab.lastRendererExitSummary =
+                    "didCrash=$didCrash rendererPriority=$rendererPriority url=$crashedUrl"
+                val wasMediaOwner = mediaPlaybackTab === tab
+                android.util.Log.e(
+                    "NQV-WebViewRenderer",
+                    "RENDERER_GONE|tabId=${tab.id}|total=${tab.totalRendererCrashes}|" +
+                        "crashesIn60s=${tab.rendererCrashesInWindow}|didCrash=$didCrash|" +
+                        "priority=$rendererPriority|mediaOwner=$wasMediaOwner|url=${Uri.encode(crashedUrl)}"
+                )
+
+                if (view !== tab.webView) {
+                    android.util.Log.w("NQV-WebViewRenderer", "STALE_RENDERER_CALLBACK_IGNORED")
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    runCatching { view.destroy() }
+                    return true
+                }
+
+                if (wasMediaOwner) {
+                    // A killed Chromium renderer also kills its decoder and HTMLMediaElement.
+                    // Do not fake a Playing state or loop play() without a new user gesture.
+                    mediaPlaybackTab = null
+                    mediaServiceActive = false
+                    MediaPlaybackService.stop(this@MainActivity)
+                    android.util.Log.w(
+                        "NQV-MediaPlayback",
+                        "RENDERER_LOST_MEDIA_DECODER_UNAVAILABLE|recovery=reload_page_user_gesture_required"
+                    )
+                }
+
+                val oldParams = view.layoutParams
+                val oldIndex = webContainer.indexOfChild(view)
+                (view.parent as? ViewGroup)?.removeView(view)
+                runCatching {
+                    view.stopLoading()
+                    view.destroy()
+                }.onFailure {
+                    android.util.Log.w("NQV-WebViewRenderer", "OLD_RENDERER_WEBVIEW_DESTROY_FAILED", it)
+                }
+
+                if (isFinishing || isDestroyed || tab !in tabs) return true
+
+                val replacement = WebView(this@MainActivity)
+                tab.webView = replacement
+                val safeParams = oldParams ?: FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                val insertionIndex = if (oldIndex >= 0) {
+                    oldIndex.coerceIn(0, webContainer.childCount)
+                } else {
+                    webContainer.childCount
+                }
+                webContainer.addView(replacement, insertionIndex, safeParams)
+                replacement.visibility = if (activeTab === tab) View.VISIBLE else View.GONE
+                tab.thumbnailDirty = true
+                tab.thumbnail?.let { bitmap -> runCatching { bitmap.recycle() } }
+                tab.thumbnail = null
+                configureWebView(tab)
+
+                if (RendererRecoveryPolicy.shouldAutoRecover(tab.rendererCrashesInWindow)) {
+                    val attempt = tab.rendererCrashesInWindow
+                    android.util.Log.w(
+                        "NQV-WebViewRenderer",
+                        "RENDERER_RECOVERY_SCHEDULED|attempt=$attempt|" +
+                            "delayMs=${RendererRecoveryPolicy.RETRY_DELAY_MS}|url=${Uri.encode(crashedUrl)}"
+                    )
+                    uiHandler.postDelayed({
+                        if (isFinishing || isDestroyed || tab !in tabs || tab.webView !== replacement) {
+                            android.util.Log.w(
+                                "NQV-WebViewRenderer",
+                                "RENDERER_RECOVERY_CANCELLED|attempt=$attempt|tabStillOwned=${tab in tabs}"
+                            )
+                            return@postDelayed
+                        }
+                        if (isInternalStart(crashedUrl)) {
+                            showStartPage(tab)
+                        } else {
+                            applyDesktopSiteForUrl(replacement, crashedUrl)
+                            replacement.loadUrl(crashedUrl)
+                        }
+                        android.util.Log.i(
+                            "NQV-WebViewRenderer",
+                            "RENDERER_RECOVERY_NAVIGATION_ISSUED|attempt=$attempt|url=${Uri.encode(crashedUrl)}"
+                        )
+                        if (wasMediaOwner && activeTab === tab) {
+                            showToast("Trình kết xuất video đã khởi động lại. Hãy chạm Phát để tiếp tục.")
+                        }
+                    }, RendererRecoveryPolicy.RETRY_DELAY_MS)
+                } else {
+                    android.util.Log.e(
+                        "NQV-WebViewRenderer",
+                        "RENDERER_RECOVERY_LIMIT_REACHED|max=${RendererRecoveryPolicy.MAX_RECOVERIES_PER_WINDOW}|fallback=home"
+                    )
+                    showStartPage(tab)
+                    if (activeTab === tab) {
+                        showToast("Trang gặp lỗi kết xuất liên tiếp. Đã dừng tự tải lại và chuyển về trang chủ.")
+                    }
+                }
+                if (activeTab === tab) updateHeader()
+                return true
+            }
         }
+        web.webChromeClient = object : WebChromeClient() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
                 val consoleText = message.message()
@@ -5343,6 +5461,10 @@ open class MainActivity : android.app.Activity() {
             appendLine("MediaSession: " + MediaPlaybackService.sessionDiagnostic())
             appendLine("Thông báo media đang hiện: " + if (MediaPlaybackService.isNotificationVisible(this@MainActivity)) "Có" else "Không")
             appendLine("WebView renderer object: " + if (Build.VERSION.SDK_INT >= 29 && activeTab?.webView?.webViewRenderProcess != null) "Có" else "Không/không quan sát được")
+            val rendererTab = mediaPlaybackTab ?: activeTab
+            appendLine("Renderer đã kết thúc: tổng=" + (rendererTab?.totalRendererCrashes ?: 0) +
+                ", trong 60 giây=" + (rendererTab?.rendererCrashesInWindow ?: 0))
+            appendLine("Lần renderer gần nhất: " + (rendererTab?.lastRendererExitSummary ?: "Chưa ghi nhận"))
             appendLine("Wake lock: " + MediaPlaybackService.wakeLockDiagnostic())
             appendLine("Thông báo được phép: " + if (notifications.areNotificationsEnabled()) "Có" else "Không")
             appendLine("Tiết kiệm pin: " + if (power.isPowerSaveMode) "ĐANG BẬT" else "Tắt")

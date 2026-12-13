@@ -198,7 +198,7 @@ internal object NqvLiquidTouchStyler {
             halo.onTouch(event)
             if (springScale) {
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> animateScale(1.025f)
+                    MotionEvent.ACTION_DOWN -> animateScale(0.92f)
                     MotionEvent.ACTION_UP -> {
                         animateScale(1f)
                         if (event.x >= 0f && event.x <= target.width &&
@@ -242,7 +242,7 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
     init {
         useShaderPipeline = true
         useHardwareBlurWhenPossible = true
-        enableBackdropBlur = false
+        enableBackdropBlur = true
         enableChromaticAberration = false
         enableChromaticDispersion = false
         enableEdgeHighlight = true
@@ -252,7 +252,7 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         enableAdaptiveTint = false
         cornerRadius = dp(16f)
         enablePressEffect = true
-        pressScale = 1.025f
+        pressScale = 0.92f
         elasticity = 0.18f
         bevelWidth = dp(6f)
         refractionHeight = dp(18f)
@@ -322,7 +322,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
             MotionEvent.ACTION_DOWN -> {
                 android.util.Log.d("NQV-LiquidTouch", "TOUCH_DOWN|renderer=spring_fallback")
                 halo.onTouch(event)
-                animateScale(1.025f)
+                animateScale(0.92f)
                 invalidate()
                 return true
             }
