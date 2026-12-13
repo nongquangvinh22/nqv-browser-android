@@ -4070,6 +4070,253 @@ open class MainActivity : android.app.Activity() {
         )
     }
 
+    private fun trackerBlockedCount(tab: BrowserTab?): Int {
+        if (tab == null) return 0
+        val knownTrackerHosts = listOf(
+            "scorecardresearch.com", "quantserve.com", "doubleclick.net",
+            "googlesyndication.com", "google-analytics.com", "googletagmanager.com",
+            "hotjar.com", "mixpanel.com", "segment.io", "segment.com",
+            "clarity.ms", "amplitude.com", "appsflyer.com", "adjust.com"
+        )
+        return synchronized(tab) {
+            tab.blockedRequests.count { request ->
+                val host = request.host.lowercase(Locale.ROOT)
+                val url = request.url.lowercase(Locale.ROOT)
+                knownTrackerHosts.any { host == it || host.endsWith(".$it") } ||
+                    listOf("/collect", "/analytics", "/pixel", "/beacon", "/telemetry", "/tracker", "/metrics")
+                        .any { it in url }
+            }
+        }
+    }
+
+    private fun toggleDarkGlassTheme() {
+        darkGlassEnabled = !darkGlassEnabled
+        prefs.edit().putBoolean("dark_glass_enabled", darkGlassEnabled).apply()
+        applyNativeGlassTheme()
+        activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
+        showToast(if (darkGlassEnabled) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
+    }
+
+    private fun applyNativeGlassTheme() {
+        if (!::root.isInitialized) return
+        val navy = Color.rgb(10, 16, 31)
+        val light = Color.rgb(228, 238, 247)
+        root.setBackgroundColor(if (darkGlassEnabled) navy else light)
+        webContainer.setBackgroundColor(if (darkGlassEnabled) navy else Color.WHITE)
+        toolbarRoot.background = glassBackground(28f, true)
+        addressCard.background = roundedBackground(
+            if (darkGlassEnabled) Color.argb(165, 35, 43, 64) else Color.argb(225, 255, 255, 255),
+            Color.argb(215, 255, 255, 255), 24
+        )
+        addressInput.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
+        addressInput.setHintTextColor(if (darkGlassEnabled) Color.rgb(190, 199, 217) else textSecondary)
+        tabsStatus.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
+        tabsStatus.background = roundedBackground(
+            if (darkGlassEnabled) Color.rgb(50, 59, 79) else Color.WHITE,
+            Color.argb(215, 255, 255, 255), 8
+        )
+        blockStatus.setTextColor(if (darkGlassEnabled) Color.rgb(167, 243, 190) else Color.rgb(7, 139, 76))
+        (addressShield as? ViewGroup)?.let { group ->
+            (group.getChildAt(0) as? ImageView)?.imageTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(40, 190, 115))
+        }
+        themeToggle.text = if (darkGlassEnabled) "☀" else "☾"
+        themeToggle.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
+        themeToggle.contentDescription =
+            if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+        updateHeader()
+    }
+
+    private fun showProtectionPanel() {
+        val tab = activeTab
+        val totalBlocked = tab?.blockedCount ?: 0
+        val trackers = trackerBlockedCount(tab)
+        val enabled = prefs.getBoolean("adblock_enabled", true)
+        val recent = tab?.let {
+            synchronized(it) { it.blockedRequests.toList().asReversed().take(8) }
+        }.orEmpty()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(28f, true)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        panel.addView(TextView(this).apply {
+            text = if (enabled) "●  Khiên NQV Đang Hoạt Động" else "○  Khiên NQV Đang Tắt"
+            textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            includeFontPadding = false
+        })
+        panel.addView(TextView(this).apply {
+            text = tab?.url?.takeIf { it.startsWith("http") }?.let { safeHost(it) }
+                ?: "Trang chủ NQV Browser"
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+        val stats = GridLayout(this).apply {
+            columnCount = 2
+            useDefaultMargins = false
+        }
+        fun statCard(title: String, value: String, detail: String) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBackground(20f, true)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+            }
+            card.addView(TextView(this).apply {
+                text = value
+                textSize = 26f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(accent)
+                includeFontPadding = false
+            })
+            card.addView(TextView(this).apply {
+                text = title
+                textSize = 12.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+                setPadding(0, dp(4), 0, 0)
+            })
+            card.addView(TextView(this).apply {
+                text = detail
+                textSize = 10.5f
+                setTextColor(textSecondary)
+                setPadding(0, dp(3), 0, 0)
+            })
+            stats.addView(card, GridLayout.LayoutParams().apply {
+                width = 0
+                height = GridLayout.LayoutParams.WRAP_CONTENT
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                setMargins(dp(4), dp(4), dp(4), dp(4))
+            })
+        }
+        statCard("Yêu cầu bị chặn", totalBlocked.toString(), "Bộ đếm thật từ WebView / AdBlock engine")
+        statCard("Tracker nhận diện", trackers.toString(), "Trong nhật ký yêu cầu bị chặn còn lưu")
+        panel.addView(stats, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Tiết kiệm dữ liệu"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            setPadding(dp(2), dp(10), dp(2), dp(3))
+        })
+        panel.addView(TextView(this).apply {
+            text = "NQV đã ngăn $totalBlocked yêu cầu tải trên trang này. WebView hiện không cung cấp đủ Content-Length của các phản hồi bị hủy để tính byte tiết kiệm chính xác, nên ứng dụng không tự ước lượng MB."
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        panel.addView(TextView(this).apply {
+            text = "Tốc độ tải"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            setPadding(dp(2), dp(10), dp(2), dp(3))
+        })
+        panel.addView(TextView(this).apply {
+            text = "Đã loại bỏ $totalBlocked yêu cầu khớp bộ lọc. Thời gian tải thực tế phụ thuộc trang web và kết nối; chưa có phép đo đối chứng để công bố phần trăm tăng tốc."
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        if (recent.isNotEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "Yêu cầu gần đây bị chặn"
+                textSize = 13.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+                setPadding(dp(2), dp(12), dp(2), dp(6))
+            })
+            recent.forEach { item ->
+                panel.addView(TextView(this).apply {
+                    text = item.host.ifBlank { item.url } + "  ·  " + item.resourceType
+                    textSize = 11f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(textSecondary)
+                    setPadding(dp(8), dp(7), dp(8), dp(7))
+                    background = glassBackground(14f, false)
+                }, LinearLayout.LayoutParams(-1, dp(34)).apply { bottomMargin = dp(4) })
+            }
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = false; clipToPadding = false }
+        scroll.addView(panel)
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Khiên NQV")
+            .setView(scroll)
+            .setNegativeButton("Đóng", null)
+            .setPositiveButton(if (enabled) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo") { _, _ ->
+                toggleAdBlock()
+            })
+    }
+
+    private fun showFavoriteEditor() {
+        val defaults = listOf(
+            "https://www.google.com",
+            "https://www.youtube.com",
+            "https://www.wikipedia.org",
+            "https://vnexpress.net"
+        )
+        val stored = runCatching { JSONArray(prefs.getString("home_favorites", "[]")) }.getOrNull()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(22f, true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val fields = defaults.indices.map { index ->
+            val value = stored?.optString(index)?.takeIf { it.startsWith("http") } ?: defaults[index]
+            val field = EditText(this).apply {
+                setSingleLine(true)
+                textSize = 13f
+                setText(value)
+                contentDescription = "Địa chỉ yêu thích \${index + 1}"
+                hint = "https://"
+                setPadding(dp(10), 0, dp(10), 0)
+                background = roundedBackground(
+                    if (darkGlassEnabled) Color.rgb(37, 45, 64) else Color.WHITE,
+                    Color.argb(180, 255, 255, 255), 14
+                )
+                setTextColor(if (darkGlassEnabled) Color.WHITE else textPrimary)
+            }
+            panel.addView(field, LinearLayout.LayoutParams(-1, dp(48)).apply {
+                bottomMargin = dp(7)
+            })
+            field
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Sửa mục yêu thích")
+            .setMessage("Nhập tối đa bốn địa chỉ HTTPS.")
+            .setView(panel)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Lưu") { _, _ ->
+                val values = JSONArray()
+                fields.forEach { field ->
+                    val value = field.text?.toString()?.trim().orEmpty()
+                    values.put(value.takeIf { it.startsWith("https://", true) } ?: "")
+                }
+                prefs.edit().putString("home_favorites", values.toString()).apply()
+                activeTab?.let { showStartPage(it) }
+            })
+    }
+
+    private fun toggleReaderMode() {
+        val tab = activeTab ?: return
+        val script = """
+            (function(){
+              var id='nqv-reader-mode-style',old=document.getElementById(id);
+              if(old){old.remove();return 'Tắt chế độ đọc';}
+              var style=document.createElement('style');style.id=id;
+              style.textContent='html{background:#f7f4ed!important}body{max-width:760px!important;margin:0 auto!important;padding:28px 20px 40px!important;background:#fffdf8!important;color:#24231f!important;font-family:Georgia,serif!important;font-size:18px!important;line-height:1.72!important}img,video,iframe{max-width:100%!important;height:auto!important}header,footer,nav,aside,[role=navigation],[role=banner]{opacity:.35}';
+              document.head.appendChild(style);return 'Bật chế độ đọc';
+            })()
+        """.trimIndent()
+        tab.webView.evaluateJavascript(script) { result ->
+            val enabled = result?.contains("Bật chế độ đọc") == true
+            showToast(if (enabled) "Đã bật chế độ đọc." else "Đã tắt chế độ đọc.")
+        }
+    }
+
     private fun toggleAdBlock() {
         val next = !prefs.getBoolean("adblock_enabled", true)
         prefs.edit().putBoolean("adblock_enabled", next).apply()
