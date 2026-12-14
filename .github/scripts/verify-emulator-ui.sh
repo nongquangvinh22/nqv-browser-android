@@ -7162,7 +7162,7 @@ menu_items_in_order = (
     "Dấu trang",
     "Tải xuống",
     "Lưu hoặc bỏ dấu trang",
-    "Chia sẻ trang",
+    "Chia sẻ liên kết",
     "Tìm trong trang",
     "Dịch trang sang tiếng Việt",
     "Trang chủ",
