@@ -3035,7 +3035,15 @@ def safe_page_tap_point(root):
                 for x1, y1, x2, y2 in clickables
             )
             if not overlaps:
-                return x, y, (left, top, right, bottom), wm_output
+                tap_geometry = {
+                    "density_dpi": density,
+                    "status_bar_clearance_dp": status_bar_clearance_dp,
+                    "status_bar_clearance_px": status_bar_clearance_px,
+                    "reveal_limit_dp": reveal_limit_dp,
+                    "safe_y": (safe_top, safe_bottom),
+                    "top_edge_bottom": top_edge_bottom,
+                }
+                return x, y, (left, top, right, bottom), wm_output, tap_geometry
     raise RuntimeError(
         "No safe non-clickable point found inside WebView; " +
         f"webview={(left,top,right,bottom)} topEdgeBottom={top_edge_bottom} " +
@@ -3046,16 +3054,19 @@ def safe_page_tap_point(root):
 def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
     """Exercise a real in-page tap and wait for the requested native chrome control."""
     root_before = ui_tree()
-    x, y, bounds, wm_output = safe_page_tap_point(root_before)
+    x, y, bounds, wm_output, tap_geometry = safe_page_tap_point(root_before)
     log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
     observed_before = log_before.count("TOUCH_UP_OBSERVED source=activity-window")
     reveal_before = log_before.count("TOUCH_REVEAL source=top-edge")
     shown_before = log_before.count("CHROME_SHOWN")
     (out / (evidence_prefix + "-attempt.txt")).write_text(
         f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; " +
-        f"densityDpi={density:g} statusBarClearanceDp={status_bar_clearance_dp:g} " +
-        f"statusBarClearancePx={status_bar_clearance_px} revealLimitDp={reveal_limit_dp:g} " +
-        f"safeY=({safe_top},{safe_bottom}); wm={wm_output!r}\n",
+        f"densityDpi={tap_geometry['density_dpi']:g} " +
+        f"statusBarClearanceDp={tap_geometry['status_bar_clearance_dp']:g} " +
+        f"statusBarClearancePx={tap_geometry['status_bar_clearance_px']} " +
+        f"revealLimitDp={tap_geometry['reveal_limit_dp']:g} " +
+        f"safeY={tap_geometry['safe_y']}; " +
+        f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n",
         encoding="utf-8"
     )
     adb("shell", "input", "tap", str(x), str(y))
