@@ -961,6 +961,35 @@ def collect_ui_automator_failure_diagnostics(last_error):
     return "ui-automator-failure-diagnostics.txt"
 
 
+def resumed_browser_activity_component():
+    """Return the exact NQV Activity already resumed; never switch browser profiles during recovery."""
+    try:
+        result = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "shell", "dumpsys", "activity", "activities"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=8.0
+        )
+        activity_lines = result.stdout.splitlines()
+        resumed_line = next((
+            line for line in activity_lines if "topResumedActivity" in line
+        ), "")
+        if not resumed_line:
+            resumed_line = next((
+                line for line in activity_lines if "mResumedActivity" in line
+            ), "")
+        for activity_name in (".PrivateActivity", ".MainActivity"):
+            short_component = "vn.nongquangvinh.nqvbrowser/" + activity_name
+            full_component = (
+                "vn.nongquangvinh.nqvbrowser/" +
+                "vn.nongquangvinh.nqvbrowser" + activity_name
+            )
+            if short_component in resumed_line or full_component in resumed_line:
+                return short_component, resumed_line
+        return None, resumed_line or "No resumed Activity line reported"
+    except Exception as error:
+        return None, "Could not inspect resumed Activity: " + repr(error)
+
+
 def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0):
     """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
     Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
@@ -972,8 +1001,10 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     recovery_deadline = time.monotonic() + operation_budget
     # API 35 emulator occasionally loses the UiTestAutomationBridge owner while
     # WebView is still rendering. Use a longer bounded backoff and, only after
-    # repeated null-root failures, re-surface the existing singleTop Activity so
-    # the bridge can attach to a stable foreground window. No UI assertion is skipped.
+    # repeated null-root failures, re-surface only the Activity already resumed.
+    # Never hard-code MainActivity here: doing so can switch away from PrivateActivity
+    # and make the following privacy/cookie checks run against the normal profile.
+    # No UI assertion is skipped.
     backoffs = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
     last_error = "no snapshot attempt completed"
     bridge_recovery_attempted = False
@@ -1053,23 +1084,41 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
             ):
                 bridge_recovery_attempted = True
                 try:
-                    recovered = subprocess.run(
-                        [
-                            "adb", "-s", ADB_DEVICE, "shell", "am", "start", "-W",
-                            "-a", "android.intent.action.MAIN",
-                            "-c", "android.intent.category.LAUNCHER",
-                            "-f", "0x20000000",
-                            "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity"
-                        ],
-                        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, timeout=12.0
-                    )
-                    print(
-                        "[acceptance][uiautomator-bridge-recovery] existing Activity "
-                        f"re-surfaced rc={recovered.returncode}: {recovered.stdout[-1200:]}",
-                        flush=True
-                    )
-                    time.sleep(2.0)
+                    activity_component, resumed_line = resumed_browser_activity_component()
+                    if activity_component is None:
+                        # Do not bring a background browser profile to the front:
+                        # that would invalidate the active UI session and its cookies.
+                        print(
+                            "[acceptance][uiautomator-bridge-recovery] skipped re-surface; "
+                            f"no NQV Activity is currently resumed: {resumed_line}",
+                            flush=True
+                        )
+                    else:
+                        recovered = subprocess.run(
+                            [
+                                "adb", "-s", ADB_DEVICE, "shell", "am", "start", "-W",
+                                "-f", "0x20000000", "-n", activity_component
+                            ],
+                            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, timeout=12.0
+                        )
+                        current_component, current_line = resumed_browser_activity_component()
+                        identity_preserved = current_component == activity_component
+                        print(
+                            "[acceptance][uiautomator-bridge-recovery] "
+                            f"component={activity_component} identity_preserved={identity_preserved} "
+                            f"resumed_before={resumed_line!r} resumed_after={current_line!r} "
+                            f"rc={recovered.returncode}: {recovered.stdout[-1000:]}",
+                            flush=True
+                        )
+                        if recovered.returncode != 0 or not identity_preserved:
+                            print(
+                                "[acceptance][uiautomator-bridge-recovery] warning: "
+                                "foreground Activity identity changed or could not be confirmed; "
+                                "continuing with bounded snapshot retries",
+                                flush=True
+                            )
+                        time.sleep(2.0)
                 except Exception as recovery_error:
                     print(
                         "[acceptance][uiautomator-bridge-recovery] bounded recovery failed: " +
@@ -2775,6 +2824,7 @@ def request_app_navigation_snapshot(timeout=3.5):
     snapshot["snapshotRequest"] = request_output
     print(
         "[acceptance][navigation-snapshot] "
+        f"activity={snapshot.get('activity')} private={snapshot.get('privateMode')} "
         f"tab={snapshot.get('tabId')} kind={snapshot.get('pageKind')} "
         f"url={snapshot.get('webViewUrl')} chrome={snapshot.get('chromeVisible')} "
         f"address={snapshot.get('addressVisible')} modals={snapshot.get('modalKinds')}",
@@ -5758,6 +5808,21 @@ capture("15-fullscreen-restored.png")
 tap("Menu")
 tap("Mở cửa sổ ẩn danh")
 require_text("Ẩn danh", attempts=12)
+private_window_snapshot = request_app_navigation_snapshot(timeout=5.0)
+(out / "16-private-window-activity.txt").write_text(
+    json.dumps(private_window_snapshot, ensure_ascii=False, indent=2),
+    encoding="utf-8"
+)
+if (
+    private_window_snapshot.get("activity") != "PrivateActivity" or
+    private_window_snapshot.get("privateMode") is not True or
+    private_window_snapshot.get("activityForeground") is not True
+):
+    capture("16-private-window-activity-failed.png")
+    raise AssertionError(
+        "Incognito action did not leave the isolated PrivateActivity foreground: " +
+        repr(private_window_snapshot)
+    )
 capture("16-incognito-window.png")
 private_bookmark_url = COOKIE_URL + "_private_bookmark_nqv20261208"
 enter_url(private_bookmark_url)
