@@ -3838,30 +3838,38 @@ if screen_size is None:
     raise AssertionError("Could not read emulator dimensions for bottom dock layout check: " + size_text)
 screen_height = screen_size[1]
 dock_labels = (
-    "Quay lại", "Tiến tới", "Thanh địa chỉ và tìm kiếm",
-    "Tải lại trang", "Mở trình quản lý tab", "Menu NQV Browser"
+    "Quay lại", "Tiến tới", "Khiên bảo vệ NQV",
+    "Thanh địa chỉ và tìm kiếm", "Tải lại trang",
+    "Mở trình quản lý tab", "Menu NQV Browser"
 )
-dock_nodes = [
-    node for node in tree.iter("node")
-    if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-           for label in dock_labels)
-]
-matched_dock_labels = [
-    label for label in dock_labels
-    if any(label.casefold() in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")).casefold()
-           for node in dock_nodes)
-]
-if len(matched_dock_labels) < 5:
-    raise AssertionError("Bottom glass dock is missing controls: " + repr(matched_dock_labels) + "; UI=" + visible[-1800:])
+dock_nodes_by_label = {}
+for label in dock_labels:
+    matches = [
+        node for node in tree.iter("node")
+        if label.casefold() in (
+            node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")
+        ).casefold()
+    ]
+    if not matches:
+        raise AssertionError("Floating dock is missing required control " + label + "; UI=" + visible[-2200:])
+    dock_nodes_by_label[label] = matches[0]
 dock_centers = []
-for node in dock_nodes:
+dock_x_centers = []
+for label in dock_labels:
+    node = dock_nodes_by_label[label]
     bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
-    if len(bounds) == 4:
-        dock_centers.append((bounds[1] + bounds[3]) / 2)
-if not dock_centers or min(dock_centers) < screen_height * 0.80:
+    if len(bounds) != 4:
+        raise AssertionError("Cannot read bounds for dock control " + label)
+    left, top, right, bottom = bounds
+    dock_centers.append((top + bottom) / 2)
+    dock_x_centers.append((left + right) / 2)
+    width_dp = (right - left) * 160.0 / density if "density" in locals() else 0
+if min(dock_centers) < screen_height * 0.80:
     raise AssertionError("Browser controls are not confined to the bottom dock row: " + repr(dock_centers))
 if max(dock_centers) - min(dock_centers) > screen_height * 0.035:
     raise AssertionError("Bottom dock controls do not share one horizontal row: " + repr(dock_centers))
+if dock_x_centers != sorted(dock_x_centers):
+    raise AssertionError("Dock control order differs from back, forward, shield, address, reload, tabs, menu: " + repr(list(zip(dock_labels, dock_x_centers))))
 island_node = next((node for node in tree.iter("node")
     if node.attrib.get("content-desc", "").startswith("Khiên NQV Khiên Bật.")), None)
 if island_node is None:
@@ -3870,6 +3878,14 @@ island_bounds = [int(v) for v in re.findall(r"-?\d+", island_node.attrib.get("bo
 if len(island_bounds) != 4 or (island_bounds[1] + island_bounds[3]) / 2 > screen_height * 0.15:
     raise AssertionError("NQV protection island is not positioned at the top: " + repr(island_bounds))
 capture("45-bottom-glass-dock.png")
+capture("45-home-floating-dock.png")
+# Prove that the WebView remains full-bleed behind the overlay dock.
+dock_snapshot = request_app_navigation_snapshot(timeout=4.0)
+if dock_snapshot.get("webViewportBottomMarginDp") != 0 or dock_snapshot.get("webViewportTopMarginDp") != 0:
+    raise AssertionError("Floating dock reserved permanent WebView space: " + json.dumps(dock_snapshot, ensure_ascii=False))
+if float(dock_snapshot.get("webViewportPercent", 0)) < 98.0:
+    raise AssertionError("WebView does not fill the app viewport behind the dock: " + json.dumps(dock_snapshot, ensure_ascii=False))
+(out / "45-full-bleed-viewport.json").write_text(json.dumps(dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 capture("45-top-protection-island.png")
 (out / "45-bottom-dock-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
@@ -3879,7 +3895,7 @@ if not density_match:
     raise AssertionError("Could not read display density: " + density_text)
 density = float(density_match.group(1))
 touch_rows = ["control\twidth_dp\theight_dp"]
-for label in ("Quay lại", "Tiến tới", "Mở trình quản lý tab", "Menu NQV Browser"):
+for label in ("Quay lại", "Tiến tới", "Khiên bảo vệ NQV", "Tải lại trang", "Mở trình quản lý tab", "Menu NQV Browser"):
     node = None
     for item in tree.iter("node"):
         value = " ".join(item.attrib.get(k, "") for k in ("content-desc", "text"))
