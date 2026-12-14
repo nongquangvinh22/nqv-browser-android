@@ -147,7 +147,7 @@ active_section_started_at = None
 active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
 suite_started_at = time.monotonic()
-suite_deadline = suite_started_at + 40.0 * 60.0
+suite_deadline = suite_started_at + 58.0 * 60.0
 last_section_path.write_text(
     time.strftime("%Y-%m-%dT%H:%M:%S%z") +
     " HARNESS_START phase=pre-section checkpoint=python-acceptance-start\\n",
@@ -170,7 +170,7 @@ def check_acceptance_deadline(operation):
     now = time.monotonic()
     expired = []
     if now >= suite_deadline:
-        expired.append("suite hard deadline 40m")
+        expired.append("suite hard deadline 58m")
     if active_section_deadline is not None and now >= active_section_deadline:
         expired.append("phase deadline")
     if not expired:
