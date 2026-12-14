@@ -3829,7 +3829,7 @@ visible = " ".join(
 # controls themselves must form one compact floating row near the bottom edge.
 for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
               "Mở trình quản lý tab", "Menu NQV Browser", "Thanh địa chỉ và tìm kiếm",
-              "Khiên NQV"):
+              "Khiên bảo vệ NQV"):
     if label.casefold() not in visible.casefold():
         raise AssertionError("Missing Liquid Glass browser element: " + label)
 size_text = adb("shell", "wm", "size")
@@ -7927,7 +7927,7 @@ time.sleep(0.6)
 capture("73-home-glass-light-restored.png")
 
 # The shield panel must report the exact counts from the active tab snapshot.
-tap("Khiên NQV")
+tap("Khiên bảo vệ NQV")
 shield_snapshot = request_app_navigation_snapshot(timeout=3.0)
 shield_ui = ui_text()
 for shield_label in ("Khiên NQV", "Yêu cầu bị chặn", "Tracker nhận diện",
@@ -7959,7 +7959,11 @@ for menu_label in ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng c�
 capture("75-glass-menu.png")
 (out / "75-glass-menu-ui.txt").write_text(menu_ui, encoding="utf-8")
 tap("Đóng menu")
-tap("Chuyển sang Kính Tối")
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=12)
+tap("Cài đặt")
+tap("Chuyển đổi Kính Sáng và Kính Tối")
+tap("Xong")
 time.sleep(0.65)
 tap("Mở trình quản lý tab")
 tabs_glass_ui = ui_text()
@@ -7968,7 +7972,6 @@ if "Tab đã mở" not in tabs_glass_ui or "Thẻ mới" not in tabs_glass_ui or
 capture("76-tabs-glass-dark.png")
 (out / "76-tabs-glass-ui.txt").write_text(tabs_glass_ui, encoding="utf-8")
 tap("Xong")
-tap("Chuyển sang Kính Sáng")
 time.sleep(0.65)
 
 # Open a public website independently of the in-repo acceptance fixture.
