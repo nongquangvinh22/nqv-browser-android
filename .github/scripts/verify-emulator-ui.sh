@@ -310,6 +310,43 @@ ADB_TRANSIENT_ERRORS = (
     "cannot connect to daemon", "more than one device/emulator"
 )
 
+
+def restart_stale_uiautomator_worker():
+    """Terminate only a wedged UIAutomator command process; preserve app/emulator."""
+    try:
+        listing = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "shell", "ps", "-A", "-o", "PID,ARGS"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=8.0
+        ).stdout
+        pids = []
+        for line in listing.splitlines():
+            if "com.android.commands.uiautomator.Launcher" not in line:
+                continue
+            match = re.match(r"^\\s*(\\d+)\\s+", line)
+            if match:
+                pid = int(match.group(1))
+                if pid > 1 and pid not in pids:
+                    pids.append(pid)
+        if not pids:
+            print("[acceptance][uiautomator-recovery] no stale Launcher PID found", flush=True)
+            return False
+        for pid in pids:
+            stopped = subprocess.run(
+                ["adb", "-s", ADB_DEVICE, "shell", "kill", "-TERM", str(pid)],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=5.0
+            )
+            print(
+                f"[acceptance][uiautomator-recovery] sent TERM to stale UIAutomator "
+                f"PID={pid} rc={stopped.returncode}", flush=True
+            )
+        time.sleep(0.8)
+        return True
+    except Exception as error:
+        print("[acceptance][uiautomator-recovery] cleanup unavailable: " + repr(error), flush=True)
+        return False
+
 def _adb_raw(args, timeout=15):
     return subprocess.run(
         ["adb", "-s", ADB_DEVICE, *args], check=False,
@@ -949,6 +986,7 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     backoffs = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
     last_error = "no snapshot attempt completed"
     bridge_recovery_attempted = False
+    stale_worker_recovery_attempted = False
     for attempt in range(attempts):
         remaining = recovery_deadline - time.monotonic()
         if remaining <= 0.05:
@@ -1011,6 +1049,13 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
                 f"error={last_error[-1200:]}",
                 flush=True
             )
+            if (
+                not stale_worker_recovery_attempted and
+                isinstance(error, subprocess.TimeoutExpired) and
+                "uiautomator" in " ".join(str(part) for part in (error.cmd or []))
+            ):
+                stale_worker_recovery_attempted = True
+                restart_stale_uiautomator_worker()
             if (
                 not bridge_recovery_attempted and attempt >= 2 and
                 "null root node returned by UiTestAutomationBridge" in last_error
