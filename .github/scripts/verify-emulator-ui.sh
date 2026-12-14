@@ -4204,6 +4204,73 @@ require_text("Menu")
 capture("03-tab-switched.png")
 section_done("tabs-and-thumbnails")
 
+def tap_theme_with_evidence(expected_label, evidence_prefix):
+    """Capture exact theme target geometry and app logs around one physical tap."""
+    before = ui_tree()
+    nodes = []
+    for node in before.iter("node"):
+        label = (node.attrib.get("content-desc", "").strip()
+                 or node.attrib.get("text", "").strip())
+        if label in ("Chuyển sang Kính Tối", "Chuyển sang Kính Sáng"):
+            bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+            if len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                nodes.append((node, label, bounds))
+    if not nodes:
+        capture(evidence_prefix + "-before-target-missing.png")
+        (out / (evidence_prefix + "-before.txt")).write_text(
+            "Expected theme control absent before tap.\nUI:\n" + ui_text(before) +
+            "\nXML:\n" + ET.tostring(before, encoding="unicode"), encoding="utf-8")
+        raise AssertionError("Theme toggle target absent before tap")
+    # Choose the smallest exact target to avoid tapping a parent with aggregate text.
+    node, label, bounds = min(nodes, key=lambda item: (item[2][2]-item[2][0])*(item[2][3]-item[2][1]))
+    x1, y1, x2, y2 = bounds
+    x, y = (x1+x2)//2, (y1+y2)//2
+    before_record = {
+        "phase": "before", "label": label, "bounds": bounds, "tap": [x,y],
+        "class": node.attrib.get("class"), "clickable": node.attrib.get("clickable"),
+        "enabled": node.attrib.get("enabled"), "visible_to_user": node.attrib.get("visible-to-user"),
+        "focusable": node.attrib.get("focusable")
+    }
+    capture(evidence_prefix + "-before.png")
+    (out / (evidence_prefix + "-before.xml")).write_text(
+        ET.tostring(before, encoding="unicode"), encoding="utf-8")
+    (out / (evidence_prefix + "-before.json")).write_text(
+        json.dumps(before_record, ensure_ascii=False, indent=2), encoding="utf-8")
+    adb("logcat", "-c", check=False)
+    print(f"[acceptance][theme-tap] target={label!r} bounds={bounds} center=({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    time.sleep(0.8)
+    after = ui_tree()
+    after_labels = []
+    for item in after.iter("node"):
+        desc = item.attrib.get("content-desc", "").strip()
+        txt = item.attrib.get("text", "").strip()
+        if desc.startswith("Chuyển sang Kính ") or txt.startswith("Chuyển sang Kính "):
+            after_labels.append({
+                "contentDescription": desc, "text": txt,
+                "bounds": item.attrib.get("bounds"),
+                "clickable": item.attrib.get("clickable"),
+                "visible_to_user": item.attrib.get("visible-to-user")
+            })
+    logs = adb("logcat", "-d", "-s", "NQV-Theme:I", "NQV-DynamicIsland:D", check=False)
+    capture(evidence_prefix + "-after.png")
+    (out / (evidence_prefix + "-after.xml")).write_text(
+        ET.tostring(after, encoding="unicode"), encoding="utf-8")
+    (out / (evidence_prefix + "-after.json")).write_text(
+        json.dumps({"phase":"after","expected":expected_label,"observed":after_labels},
+                   ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / (evidence_prefix + "-logcat.txt")).write_text(
+        "tap_bounds=" + str(bounds) + "\ntap_center=" + str((x,y)) +
+        "\n--- NQV theme logcat ---\n" + logs, encoding="utf-8")
+    print("[acceptance][theme-tap] post-labels=" + json.dumps(after_labels, ensure_ascii=False), flush=True)
+    if expected_label not in ui_text(after):
+        raise AssertionError(
+            "Theme tap did not expose expected accessibility label " + repr(expected_label) +
+            "; evidence=" + evidence_prefix + "; NQV-Theme log=" + logs[-2500:] +
+            "; UI=" + ui_text(after)[-2500:]
+        )
+
+
 section("settings-background-preferences", timeout=540.0)
 
 # Open Settings and capture both opaque glass palettes from the real UI. The
@@ -4215,7 +4282,7 @@ require_text("Cài đặt NQV Browser", attempts=12)
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
 tap("Xong")
-tap("Chuyển sang Kính Tối")
+tap_theme_with_evidence("Chuyển sang Kính Sáng", "49-theme-dark-toggle")
 require_text("Chuyển sang Kính Sáng", attempts=12)
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
@@ -4224,7 +4291,7 @@ require_text("Cài đặt NQV Browser", attempts=12)
 capture("49-settings-dark.png")
 (out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
 tap("Xong")
-tap("Chuyển sang Kính Sáng")
+tap_theme_with_evidence("Chuyển sang Kính Tối", "49-theme-light-toggle")
 require_text("Chuyển sang Kính Tối", attempts=12)
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
