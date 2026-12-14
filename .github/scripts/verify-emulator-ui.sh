@@ -7310,10 +7310,17 @@ for settings_label, evidence_name in (
 scroll_until_visible("Brave adblock-rust")
 engine_settings_text = ui_text()
 require_adblock_resource_disclosure(engine_settings_text, "settings-engine-license-details")
-for label in ("Brave adblock-rust", "EasyList", "uBlock Origin", "AdGuard"):
+# The approved 2.0.3 filter stack is Brave adblock-rust + 1Hosts Lite.
+# Do not assert legacy GPL/CC-BY-SA subscriptions (EasyList/uAssets/AdGuard)
+# or uBlock Origin: they are intentionally not configured or shown in Settings.
+for label in ("Brave adblock-rust", "1Hosts Lite", "MPL-2.0"):
     if label.casefold() not in engine_settings_text.casefold():
         (out / "settings-engine-provider-attribution-failed.txt").write_text(engine_settings_text, encoding="utf-8")
-        raise AssertionError("Settings engine/provider details are not visible: " + label)
+        raise AssertionError("Approved Settings engine/provider attribution is missing: " + label)
+for retired_label in ("EasyList", "uBlock Origin", "AdGuard"):
+    if retired_label.casefold() in engine_settings_text.casefold():
+        (out / "settings-engine-provider-attribution-failed.txt").write_text(engine_settings_text, encoding="utf-8")
+        raise AssertionError("Retired or disallowed filter provider is still advertised in Settings: " + retired_label)
 capture("30-settings-engine-details.png")
 
 scroll_until_visible("Phiên bản 2.0.3")
