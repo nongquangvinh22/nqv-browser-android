@@ -673,7 +673,7 @@ open class MainActivity : android.app.Activity() {
             addressCard.visibility == View.VISIBLE &&
             addressInput.visibility == View.VISIBLE &&
             addressRect.optBoolean("visible", false) &&
-            addressRect.optInt("width", 0) >= dp(120) &&
+            addressRect.optInt("width", 0) >= dp(BottomDockLayoutPolicy.MIN_ADDRESS_WIDTH_DP) &&
             addressRect.optInt("height", 0) >= dp(36)
 
         val webContainerRect = rectSnapshot(webContainer)
@@ -715,6 +715,9 @@ open class MainActivity : android.app.Activity() {
             .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
             .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
+            .put("toolbarBottomMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
+            .put("toolbarLeftMarginDp", (toolbarRoot.left / density).toInt())
+            .put("toolbarRightMarginDp", ((root.width - toolbarRoot.right) / density).toInt())
             .put("dockBackButtonBounds", rectSnapshot(backButton))
             .put("dockForwardButtonBounds", rectSnapshot(forwardButton))
             .put("dockShieldBounds", rectSnapshot(addressShield))
@@ -926,10 +929,7 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { showProtectionPanel() }
         }
 
-        fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginStart = dp(4)
-            marginEnd = dp(4)
-        }
+        fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48))
         toolbarRoot.addView(backButton, dockButtonLayoutParams())
         toolbarRoot.addView(forwardButton, dockButtonLayoutParams())
         toolbarRoot.addView(addressShield, dockButtonLayoutParams())
@@ -1005,9 +1005,7 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.background = glassBackground(21f, true)
         addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(44)))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-            marginStart = dp(4); marginEnd = dp(4)
-        })
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f))
         reloadButton = makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
             activeTab?.webView?.reload()
         }
