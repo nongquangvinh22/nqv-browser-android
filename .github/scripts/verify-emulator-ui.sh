@@ -2942,7 +2942,7 @@ def safe_page_tap_point(root):
         raise RuntimeError("Cannot determine display density for top-edge reveal: " + density_text)
     density = float(density_match.group(1))
     # The floating dock is at the bottom; the reveal gesture must intentionally
-    # touch the narrow top edge of the visible WebView under the protection island.
+    # touch the unobstructed top edge of the WebView; there is no top overlay now.
     top_edge_bottom = min(bottom - 16, top + int(64.0 * density / 160.0))
     safe_top = top + max(8, int(8.0 * density / 160.0))
     safe_bottom = top_edge_bottom - max(4, int(4.0 * density / 160.0))
@@ -2958,7 +2958,7 @@ def safe_page_tap_point(root):
     # actual WebView bounds and avoid every accessibility node marked clickable.
     x_fractions = (0.94, 0.06, 0.50, 0.86, 0.14)
     # Dense fixture pages can place a full row of clickable cards immediately
-    # below the native top chrome. Sampling only 22%/50%/78% of this narrow
+    # below the status bar. Sampling only 22%/50%/78% of this narrow
     # 64dp strip lands inside that row on every x candidate, even though a
     # genuine non-clickable strip still exists between the native chrome and
     # the first page row. Probe from the WebView's top inset outward first;
@@ -3802,23 +3802,22 @@ start_page_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in start_page_tree.iter("node")
 )
-if "Logo NQV Browser" not in start_page_text:
-    raise AssertionError("New NQV logo is missing from the native browser header")
+if "© Nông Quang Vinh" not in start_page_text:
+    raise AssertionError("NQV copyright line is missing from the start page")
 if "Logo NQV Browser trang chủ" not in start_page_text:
     raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
 
-# The sample keeps a small protection island at the top and puts every browser
-# navigation control in one floating glass row at the bottom. The address pill
-# stays available on the home page and on websites.
+# The browser chrome is one fixed bottom glass dock with seven ordered controls.
+# No shield or theme control may float over the page at the top.
 tree = ui_tree()
 visible = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in tree.iter("node")
 )
-# The tiny NQV logo is part of the top protection island; the navigation
-# controls themselves must form one compact floating row near the bottom edge.
-for label in ("Logo NQV Browser", "Logo NQV Browser trang chủ",
+# The NQV logo and copyright are on the start page; all browser actions stay
+# in the one compact floating row near the bottom edge.
+for label in ("Logo NQV Browser trang chủ", "© Nông Quang Vinh",
               "Mở trình quản lý tab", "Menu NQV Browser", "Thanh địa chỉ và tìm kiếm",
               "Khiên bảo vệ NQV"):
     if label.casefold() not in visible.casefold():
@@ -8120,7 +8119,7 @@ tap("Đóng")
 24 Liquid glass controls: 36-liquid-glass-controls.png, 36-liquid-glass-accessibility.txt
 25 Desktop site: 47-desktop-site-off.png, 48-desktop-site-on.png
 26 Userscript store: 50-extension-store.png, 51-userscript-installed.png, 52-userscript-reader-tool-injected.png, 53-userscript-disabled.png, 54-userscript-install-log.txt
-27 Bottom dock: 45-bottom-glass-dock.png, 45-top-protection-island.png, 46-page-viewport.png
+27 Bottom dock: 45-bottom-glass-dock.png, 45-top-overlay-free.png, 46-page-viewport.png
 28 Background: 40-background-home.png, 05-background-notification.png, 42-background-audio-focus.txt, 43-background-task-lifecycle.txt, 44-media-notification.png
 29 Panel screenshots: 55-glass-menu.png, 56-glass-settings.png, 57-glass-history.png, 58-glass-bookmarks.png, 59-glass-downloads.png, 60-glass-tabs.png, 61-glass-adblock-log.png, 62-glass-about.png, 63-glass-extension-store.png
 30 Scroll metrics: 64-scroll-frame-metrics.txt, 65-scroll-after.png, 66-scroll-gfxinfo.txt
