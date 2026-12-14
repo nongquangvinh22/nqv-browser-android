@@ -847,7 +847,7 @@ open class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = glassBackground(28f, true)
             elevation = dp(10).toFloat()
-            setPadding(dp(5), dp(4), dp(5), dp(4))
+            setPadding(dp(3), dp(4), dp(3), dp(4))
             clipChildren = false
             clipToPadding = false
         }
@@ -884,11 +884,17 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(2)
+        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            marginEnd = dp(1)
         })
-        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(2)
+        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            marginEnd = dp(1)
+        })
+        // The shield is a first-class dock control, not embedded in the address
+        // field: this preserves the requested left-to-right order and keeps the
+        // URL input independently tappable.
+        toolbarRoot.addView(addressShield, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            marginEnd = dp(1)
         })
 
         addressCard = LinearLayout(this).apply {
@@ -901,6 +907,7 @@ open class MainActivity : android.app.Activity() {
             )
             setPadding(dp(2), dp(2), dp(2), dp(2))
             minimumHeight = dp(44)
+            minimumWidth = dp(68)
         }
 
         blockStatus = TextView(this).apply {
@@ -938,10 +945,8 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showBlockedRequests() }
         }
-        // The live blocked count is shown in the top protection island. Keeping
-        // a second counter inside the address capsule needlessly steals input width.
-        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(24), dp(36)))
-
+        // The shield lives beside the address field in the dock, leaving this
+        // capsule dedicated to URL/search text and Google suggestions.
         addressInput = EditText(this).apply {
             hint = "Tìm kiếm hoặc nhập"
             setHintTextColor(if (darkGlassEnabled) Color.rgb(184, 194, 214) else textSecondary)
@@ -955,7 +960,7 @@ open class MainActivity : android.app.Activity() {
             includeFontPadding = false
             setSelectAllOnFocus(true)
             contentDescription = "Thanh địa chỉ và tìm kiếm"
-            minimumWidth = dp(120)
+            minimumWidth = dp(36)
             setOnEditorActionListener { _, actionId, event ->
                 val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -980,8 +985,13 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
 
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-            marginEnd = dp(2)
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+            marginEnd = dp(1)
+        })
+        toolbarRoot.addView(makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
+            activeTab?.webView?.reload()
+        }, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            marginEnd = dp(1)
         })
 
         tabsButton = FrameLayout(this).apply {
@@ -1015,15 +1025,18 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
             marginStart = dp(1); marginEnd = dp(1)
         })
         toolbarRoot.addView(makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
-        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
 
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
-            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16) + systemBottomInsetPx
+        // Full-bleed WebView remains MATCH_PARENT behind this compact floating
+        // glass capsule. The dock overlays content; it never reserves viewport
+        // height or adds permanent bottom padding to web pages.
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.BOTTOM).apply {
+            leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(12) + systemBottomInsetPx
         })
 
         protectionPill = LinearLayout(this).apply {
