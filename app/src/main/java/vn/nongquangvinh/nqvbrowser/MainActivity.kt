@@ -4670,7 +4670,12 @@ open class MainActivity : android.app.Activity() {
         protectionCount.text = count.toString()
         protectionPill.contentDescription =
             "Khiên NQV $enabledText. Đã chặn $count yêu cầu; nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
-        addressShield.contentDescription = "Khiên bảo vệ NQV: $enabledText"
+        // The relocated bottom-dock shield is the single native ad-block entry point.
+        // Publish the live per-tab count in its accessibility node so UI automation and
+        // assistive technology read the same source of truth as the protection panel.
+        addressShield.contentDescription =
+            "Khiên bảo vệ NQV. $enabledText. Đã chặn $count yêu cầu; " +
+                "nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
         blockStatus.contentDescription =
             "Đã chặn $count yêu cầu trên trang này. Nhận diện $trackerCount yêu cầu theo dõi."
         activeTab?.takeIf { isInternalStart(it.url) }?.webView?.evaluateJavascript(
