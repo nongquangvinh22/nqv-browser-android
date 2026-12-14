@@ -1679,11 +1679,31 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     runtime_state = request_app_navigation_snapshot(timeout=3.0)
     if runtime_state.get("chromeVisible") is True:
         capture("native-toolbar-target-missing.png")
+        matching_nodes = []
+        for node in root.iter("node"):
+            content = node.attrib.get("content-desc", "").strip()
+            text_value = node.attrib.get("text", "").strip()
+            if needle.casefold() not in (content + " " + text_value).casefold():
+                continue
+            matching_nodes.append({
+                "class": node.attrib.get("class", ""),
+                "contentDescription": content,
+                "text": text_value,
+                "bounds": node.attrib.get("bounds", ""),
+                "clickable": node.attrib.get("clickable", ""),
+                "visibleToUser": node.attrib.get("visible-to-user", ""),
+                "safeTapCenter": _accessibility_center_is_safe(
+                    tuple(int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))),
+                    *parse_wm_size(adb("shell", "wm", "size"))
+                ) if len(re.findall(r"-?\\d+", node.attrib.get("bounds", ""))) == 4 else False
+            })
         (out / "native-toolbar-target-missing.txt").write_text(
             f"Requested native target={needle!r}\\n" +
-            "The live Activity reports chromeVisible=true, but the control is absent " +
-            "from fresh accessibility snapshots. Refusing a coordinate fallback.\\n\\n" +
-            "Runtime snapshot:\\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
+            "The live Activity reports chromeVisible=true, but no safe visible accessibility center was resolved. " +
+            "Refusing a coordinate fallback.\\n\\n" +
+            "Matching accessibility nodes and filter diagnostics:\\n" +
+            json.dumps(matching_nodes, ensure_ascii=False, indent=2) +
+            "\\n\\nRuntime snapshot:\\n" + json.dumps(runtime_state, ensure_ascii=False, indent=2) +
             "\\n\\nVisible accessibility text:\\n" + ui_text(root) +
             "\\n\\nAccessibility XML:\\n" + ET.tostring(root, encoding="unicode"),
             encoding="utf-8"
@@ -1851,6 +1871,33 @@ def ensure_menu_open():
     adb("shell", "input", "tap", str(x), str(y))
     return wait_for_menu_state(True, timeout=10.0)
 
+
+_accessibility_safe_edge_px_cache = None
+
+def _accessibility_safe_edge_px():
+    """24dp safe tap inset, converted using this device's actual display density."""
+    global _accessibility_safe_edge_px_cache
+    if _accessibility_safe_edge_px_cache is None:
+        output = adb("shell", "wm", "density")
+        match = re.search(r"(?:Override )?density:\\s*(\\d+)", output)
+        if not match:
+            raise RuntimeError("Cannot determine display density for accessibility safe bounds: " + output)
+        density_dpi = float(match.group(1))
+        _accessibility_safe_edge_px_cache = int(round(24.0 * density_dpi / 160.0))
+    return _accessibility_safe_edge_px_cache
+
+
+def _accessibility_center_is_safe(bounds, screen_width, screen_height):
+    """A node may extend into a system inset; its actual tap center must remain safe."""
+    left, top, right, bottom = bounds
+    if left < 0 or top < 0 or right > screen_width or bottom > screen_height:
+        return False
+    x = (left + right) // 2
+    y = (top + bottom) // 2
+    inset = _accessibility_safe_edge_px()
+    return inset <= x <= screen_width - inset and inset <= y <= screen_height - inset
+
+
 def exact_visible_center(root, label):
     wm_output = adb("shell", "wm", "size")
     screen = parse_wm_size(wm_output)
@@ -1869,10 +1916,9 @@ def exact_visible_center(root, label):
         if len(bounds) != 4:
             continue
         left, top, right, bottom = bounds
-        if (
-            left < 0 or top < 72 or right > width or bottom > height - 72
-            or right <= left or bottom <= top
-        ):
+        if right <= left or bottom <= top:
+            continue
+        if not _accessibility_center_is_safe((left, top, right, bottom), width, height):
             continue
         area = (right - left) * (bottom - top)
         candidates.append((area, left, top, right, bottom))
@@ -2538,9 +2584,9 @@ def visible_accessibility_center(root, label):
         if len(bounds) != 4:
             continue
         x1, y1, x2, y2 = bounds
-        if x1 < 0 or y1 < 72 or x2 > screen_width or y2 > screen_height - 72:
-            continue
         if x2 <= x1 or y2 <= y1:
+            continue
+        if not _accessibility_center_is_safe((x1, y1, x2, y2), screen_width, screen_height):
             continue
         candidates.append((-(x2-x1)*(y2-y1), (x1+x2)//2, (y1+y2)//2))
     if not candidates:
