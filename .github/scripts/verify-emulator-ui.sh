@@ -7245,14 +7245,15 @@ capture("24-full-menu-bottom.png")
 # is still present, retry the Settings row once rather than mistaking the menu
 # hierarchy for the new dialog.
 tap("Cài đặt")
+# The Settings body is a genuine ScrollView. Validate the initial viewport
+# first; lower controls must be brought into view and asserted individually.
+# Requiring every descendant in one UiAutomator snapshot incorrectly treats
+# off-screen children as missing even though they remain present in the panel.
 required_settings_labels = (
     "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH",
     "Chặn quảng cáo và theo dõi",
     "Phát nền",
-    "Dịch trang sang tiếng Việt",
     "Luôn yêu cầu trang web cho máy tính",
-    "Cửa hàng tiện ích · Userscript cho Android",
-    "Tự bỏ qua quảng cáo video YouTube",
 )
 settings_root = None
 settings_text = ""
@@ -7280,6 +7281,23 @@ if missing_settings_labels:
         "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
     )
 capture("29-settings-high-contrast.png")
+# Scroll to each lower feature control and assert its live visible TextView.
+# This proves the controls are reachable rather than accepting off-screen XML.
+for settings_label, evidence_name in (
+    ("Dịch trang sang tiếng Việt", "29-settings-translation-visible.png"),
+    ("Cửa hàng tiện ích · Userscript cho Android", "29-settings-userscript-visible.png"),
+    ("Tự bỏ qua quảng cáo video YouTube", "29-settings-youtube-assistant-visible.png"),
+):
+    scroll_until_visible(settings_label)
+    visible_settings_text = ui_text()
+    if settings_label.casefold() not in visible_settings_text.casefold():
+        (out / "29-settings-lower-control-failed.txt").write_text(
+            "Expected visible Settings control: " + settings_label + "\\n" + visible_settings_text,
+            encoding="utf-8"
+        )
+        capture("29-settings-lower-control-failed.png")
+        raise AssertionError("Settings control did not become visible after scrolling: " + settings_label)
+    capture(evidence_name)
 (out / "56-glass-settings.png").write_bytes((out / "29-settings-high-contrast.png").read_bytes())
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary text #202124; secondary text #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
