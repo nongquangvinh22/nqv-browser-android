@@ -902,7 +902,7 @@ open class MainActivity : android.app.Activity() {
             }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(6); marginEnd = dp(2)
             })
-            setOnClickListener { showBlockedRequests() }
+            setOnClickListener { showProtectionPanel() }
         }
 
         toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(1) })
