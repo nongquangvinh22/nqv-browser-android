@@ -7209,10 +7209,23 @@ menu_text_all = "\n--- viewport ---\n".join(menu_text_parts)
 missing_menu = [item for item in menu_items_in_order if item.casefold() not in menu_text_all.casefold()]
 if missing_menu:
     raise AssertionError("Menu missing expected items after scrolling: " + repr(missing_menu))
-if len(menu_icon_descriptions) < 17 or len(menu_divider_descriptions) != 3:
+expected_quick_menu_icons = {
+    "Biểu tượng menu: Quay lại",
+    "Biểu tượng menu: Tiến tới",
+    "Biểu tượng menu: Dấu trang",
+    "Biểu tượng menu: Tải xuống",
+    "Biểu tượng menu: Làm mới",
+}
+expected_menu_dividers = {
+    "Đường phân cách nhóm menu: CÀI ĐẶT VÀ THÔNG TIN",
+    "Đường phân cách nhóm menu: LỊCH SỬ VÀ TỆP",
+    "Đường phân cách nhóm menu: CÔNG CỤ TRANG",
+    "Đường phân cách nhóm menu: NQV BROWSER",
+}
+if menu_icon_descriptions != expected_quick_menu_icons or menu_divider_descriptions != expected_menu_dividers:
     raise AssertionError(
-        "Chrome-style menu is missing icons or group separators: "
-        f"icons={len(menu_icon_descriptions)} dividers={sorted(menu_divider_descriptions)}"
+        "Chrome-style menu quick-action icons or section dividers differ from the expected visible UI: "
+        f"icons={sorted(menu_icon_descriptions)} dividers={sorted(menu_divider_descriptions)}"
     )
 (out / "24-full-menu-actions.txt").write_text(menu_text_all, encoding="utf-8")
 (out / "24-menu-hierarchy.txt").write_text(
