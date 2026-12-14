@@ -1092,17 +1092,16 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     )
 
 
-def ui_tree(attempts=8, command_timeout=8.0, collect_failure=True):
-    # Heavy YouTube/WebView frames can briefly drop the UiAutomation owner. Retry
-    # with fresh shell clients and unique XML files; the bounded 28s window is
-    # still subject to the active phase/suite deadline and never bypasses UI checks.
-# UIAutomator's UiTestAutomationBridge can temporarily return a null root
-    # while the launcher/WebView is transitioning. Give the bridge a longer,
-    # bounded recovery window with fresh dump paths and an 8s command ceiling;
-    # every requested target/assertion is still required after a valid tree.
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
+    # AOSP's "uiautomator dump" waits up to 10 seconds for UI idle before it
+    # calls getRootInActiveWindow(). An 8s host timeout can therefore kill a
+    # valid dump before Android's own idle wait has finished. Keep a 4s margin
+    # for shell/IPC and tree serialization, then allow bounded bridge recovery.
+    # Every target and assertion remains mandatory; this only lets Android finish
+    # acquiring the same live accessibility hierarchy without host-side truncation.
     try:
         return uiautomator_snapshot(
-            "nqv-window", attempts=attempts, command_timeout=command_timeout, total_timeout=48.0
+            "nqv-window", attempts=attempts, command_timeout=command_timeout, total_timeout=90.0
         )
     except Exception as error:
         last_error = repr(error)
