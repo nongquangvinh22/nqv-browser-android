@@ -197,6 +197,8 @@ open class MainActivity : android.app.Activity() {
     private var suggestionRunnable: Runnable? = null
     private var suggestionGeneration = 0
     private var videoToolbarGuideDialogShowing = false
+    // Keep the floating dock above gesture/navigation controls while the WebView stays edge-to-edge.
+    private var systemBottomInsetPx: Int = 0
 
     private lateinit var root: FrameLayout
     private lateinit var toolbarRoot: LinearLayout
@@ -795,6 +797,7 @@ open class MainActivity : android.app.Activity() {
                         bottomInset = insets.systemWindowInsetBottom
                     }
                 }
+                systemBottomInsetPx = bottomInset
                 val centeredCutout = centeredCutoutRect(insets.displayCutout)
                 // The browser page is edge-to-edge. System insets are applied
                 // to floating chrome, never as padding on the WebView's parent.
@@ -1019,7 +1022,7 @@ open class MainActivity : android.app.Activity() {
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
-            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16)
+            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16) + systemBottomInsetPx
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -6985,6 +6988,13 @@ open class MainActivity : android.app.Activity() {
             !::webContainer.isInitialized || !::themeToggle.isInitialized
         ) return
         val islandHeight = dp(dynamicIslandHeightDp)
+        (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { toolbarParams ->
+            val desiredBottomMargin = dp(16) + systemBottomInsetPx
+            if (toolbarParams.bottomMargin != desiredBottomMargin) {
+                toolbarParams.bottomMargin = desiredBottomMargin
+                toolbarRoot.layoutParams = toolbarParams
+            }
+        }
         val cutoutBottom = cutout?.bottom ?: 0
         val hasCameraCutout = cutout != null
         val islandTop = if (hasCameraCutout) {
