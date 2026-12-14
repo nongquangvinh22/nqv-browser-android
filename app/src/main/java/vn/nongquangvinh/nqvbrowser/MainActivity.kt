@@ -5709,7 +5709,6 @@ open class MainActivity : android.app.Activity() {
                     prefs.edit().putBoolean("dark_glass_enabled", checked).apply()
                     applyNativeGlassTheme()
                     activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
-                    themeSwitch.text = if (checked) "Kính Tối" else "Kính Sáng"
                     showToast(if (checked) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
                 }
             }
@@ -7196,6 +7195,22 @@ open class MainActivity : android.app.Activity() {
         }
         val scroll = ScrollView(this)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val adToggle = Switch(this).apply {
+            text = "Bật chặn quảng cáo và theo dõi"
+            setTextColor(textPrimary); textSize = 14f
+            isChecked = prefs.getBoolean("adblock_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
+                updateHeader(); activeTab?.webView?.reload()
+            }
+        }
+        panel.addView(adToggle, LinearLayout.LayoutParams(-1, dp(52)))
+        panel.addView(TextView(this).apply {
+            text = "Đã chặn " + tab.blockedCount + " yêu cầu trên trang này · " + trackerBlockedCount(tab) + " yêu cầu theo dõi được nhận diện."
+            textSize = 12f; setTextColor(textSecondary)
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+        })
         scroll.addView(list)
         if (records.isEmpty()) {
             list.addView(TextView(this).apply {
@@ -7252,7 +7267,7 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
         ))
         showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Đã chặn ${records.size} yêu cầu")
+            .setTitle("Đã chặn " + tab.blockedCount + " yêu cầu")
             .setView(panel)
             .setNeutralButton("Xóa nhật ký") { _, _ ->
                 synchronized(tab) {
