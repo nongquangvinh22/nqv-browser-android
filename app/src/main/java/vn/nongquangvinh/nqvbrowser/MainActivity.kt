@@ -4276,7 +4276,7 @@ open class MainActivity : android.app.Activity() {
                 <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               </label>
               <button type="submit" aria-label="NQV Browser home search submit">Tìm</button>
-              <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.8);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
+              <div id="nqv-home-suggestions" role="group" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.8);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
             </form>
             <div class="quick">
               <button id="incognito" type="button">◉  Tab ẩn danh</button>
@@ -4380,10 +4380,14 @@ open class MainActivity : android.app.Activity() {
               window.__nqvRenderSuggestions=function(items){
                 if(!suggestionBox||!Array.isArray(items))return;
                 suggestionBox.textContent='';
-                items.slice(0,7).forEach(function(item){
+                items.slice(0,7).forEach(function(item,index){
                   var row=document.createElement('button');
-                  row.type='button';row.setAttribute('role','option');
+                  // Preserve the native button role so Android WebView exposes a
+                  // genuinely clickable accessibility node for each search result.
+                  row.type='button';
                   row.setAttribute('aria-label','Gợi ý tìm kiếm: '+item);
+                  row.setAttribute('aria-posinset',String(index+1));
+                  row.setAttribute('aria-setsize',String(Math.min(items.length,7)));
                   row.setAttribute('data-nqv-suggestion','true');
                   row.textContent='⌕  '+item;
                   row.style.cssText='box-sizing:border-box;width:100%;min-height:48px;display:flex;align-items:center;padding:0 14px;color:#202124;background:transparent;font:14px Roboto,Arial,sans-serif;border:0;border-bottom:1px solid #edf0ed;cursor:pointer;text-align:left';

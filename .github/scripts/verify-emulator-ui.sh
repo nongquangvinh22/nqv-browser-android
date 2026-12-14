@@ -8154,24 +8154,40 @@ adb("shell", "input", "text", "youtube")
 home_suggest_deadline = time.monotonic() + 15.0
 home_suggest_tree = None
 home_suggest_node = None
-home_suggest_retyped = False
+home_suggest_log = ""
+home_suggest_xml = ""
 while time.monotonic() < home_suggest_deadline:
+    home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
     home_suggest_tree = ui_tree()
+    home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
     home_suggest_node = next((node for node in home_suggest_tree.iter("node")
-        if node.attrib.get("clickable") == "true"
+        if node.attrib.get("clickable", "").casefold() == "true"
+        and node.attrib.get("enabled", "true").casefold() == "true"
         and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
-        and ("⌕" in node.attrib.get("text", "") or "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold())), None)
-    if home_suggest_node is not None: break
-    if not home_suggest_retyped and time.monotonic() >= home_suggest_deadline - 10.0:
-        adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-        adb("shell", "input", "text", "youtube")
-        home_suggest_retyped = True
+        and ("⌕" in node.attrib.get("text", "") or "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold())
+        and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+    home_suggest_fetched = re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) is not None
+    home_suggest_rendered = re.search(r"HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched", home_suggest_log) is not None
+    if home_suggest_node is not None and home_suggest_fetched and home_suggest_rendered:
+        break
     time.sleep(0.35)
 capture("71-google-suggestions-home.png")
 home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
 if len(home_suggest_bounds) != 4:
+    (out / "71-google-suggestions-home-failed.txt").write_text(
+        "Expected one enabled, clickable native button row for the one-time query 'youtube'.\n" +
+        "The query is never retyped; missing accessibility must fail with diagnostics rather than mutate it.\n" +
+        "Native fetch/render log:\n" + home_suggest_log +
+        "\nVisible UI:\n" + ui_text(home_suggest_tree) +
+        "\nAccessibility XML:\n" + home_suggest_xml,
+        encoding="utf-8"
+    )
     capture("71-google-suggestions-home-click-failed.png")
-    raise AssertionError("Google home suggestions were not exposed as a tappable result: " + ui_text()[-2500:])
+    raise AssertionError(
+        "Google home suggestions did not expose a fetched, rendered, enabled clickable button row. " +
+        "queryLength=7 must be fetched and render-dispatched before selection. log=" +
+        home_suggest_log[-2500:] + "; UI=" + ui_text(home_suggest_tree)[-2500:]
+    )
 adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
     str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
 time.sleep(1.8)
