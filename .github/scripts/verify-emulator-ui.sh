@@ -4349,8 +4349,10 @@ tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
 require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
-# Acceptance contract: exactly eight Settings groups, with background playback first.
-settings_group_text = ui_text()
+# Acceptance contract: eight Settings groups in exact source order, verified in their
+# actual scroll viewport one-by-one. A ScrollView intentionally exposes only the
+# current viewport to UiAutomator; off-screen headings must not be required to
+# coexist in a single accessibility dump.
 expected_settings_groups = (
     "PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN",
     "GIAO DIỆN",
@@ -4361,37 +4363,138 @@ expected_settings_groups = (
     "TRẠNG THÁI BỘ LỌC",
     "GIẤY PHÉP VÀ THÔNG TIN",
 )
-missing_settings_groups = [label for label in expected_settings_groups if label.casefold() not in settings_group_text.casefold()]
-settings_group_positions = [settings_group_text.casefold().find(label.casefold()) for label in expected_settings_groups]
-settings_group_report = {
-    "expectedGroups": list(expected_settings_groups),
-    "missingGroups": missing_settings_groups,
-    "positions": settings_group_positions,
-    "backgroundSwitchPosition": settings_group_text.casefold().find("phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"),
-    "themeSwitchPosition": settings_group_text.casefold().find("chuyển đổi kính sáng và kính tối"),
-    "videoSwitchPosition": settings_group_text.casefold().find("bật hoặc tắt thanh công cụ video"),
-}
-if missing_settings_groups or any(position < 0 for position in settings_group_positions) or settings_group_positions != sorted(settings_group_positions):
-    (out / "49-settings-eight-groups-failed.txt").write_text(
-        json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n\\n" + settings_group_text,
+main_activity_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+settings_method_start = main_activity_source.find("private fun showSettings()")
+settings_method_end = main_activity_source.find("private fun showMediaPlaybackDiagnostics()", settings_method_start)
+if settings_method_start < 0 or settings_method_end < 0:
+    raise AssertionError("Cannot inspect the real MainActivity Settings source for the eight-group order.")
+settings_source = main_activity_source[settings_method_start:settings_method_end]
+settings_source_order = re.findall(r'addSection\("([^"]+)"\)', settings_source)
+if settings_source_order != list(expected_settings_groups):
+    (out / "49-settings-source-order-failed.txt").write_text(
+        json.dumps({"expected": list(expected_settings_groups), "actual": settings_source_order},
+                   ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8"
     )
-    capture("49-settings-eight-groups-failed.png")
-    raise AssertionError("Settings must expose all eight ordered groups with playback first: " + repr(settings_group_report))
+    raise AssertionError("MainActivity Settings source does not contain the exact eight ordered groups: " +
+                         repr(settings_source_order))
+
+# The first viewport must show the first Playback group, its switch, and the
+# following Interface group with its Light/Dark and video-toolbar switches.
+initial_settings_text = ui_text()
+initial_fold = initial_settings_text.casefold()
+initial_settings_report = {
+    "playbackGroup": initial_fold.find(expected_settings_groups[0].casefold()),
+    "backgroundSwitch": initial_fold.find("phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"),
+    "interfaceGroup": initial_fold.find(expected_settings_groups[1].casefold()),
+    "themeSwitch": initial_fold.find("chuyển đổi kính sáng và kính tối"),
+    "videoToolbarSwitch": initial_fold.find("bật hoặc tắt thanh công cụ video"),
+}
 if not (
-    0 <= settings_group_report["backgroundSwitchPosition"] < settings_group_positions[1]
-    < settings_group_report["themeSwitchPosition"] < settings_group_report["videoSwitchPosition"]
+    0 <= initial_settings_report["playbackGroup"] <
+    initial_settings_report["backgroundSwitch"] <
+    initial_settings_report["interfaceGroup"] <
+    initial_settings_report["themeSwitch"] <
+    initial_settings_report["videoToolbarSwitch"]
 ):
     (out / "49-settings-playback-first-failed.txt").write_text(
-        json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n\\n" + settings_group_text,
+        json.dumps(initial_settings_report, ensure_ascii=False, indent=2) + "\n\n" + initial_settings_text,
         encoding="utf-8"
     )
     capture("49-settings-playback-first-failed.png")
-    raise AssertionError("Background playback must precede theme and video settings: " + repr(settings_group_report))
-(out / "49-settings-eight-groups.txt").write_text(
-    json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n",
-    encoding="utf-8"
+    raise AssertionError("Playback must be first, before Interface, Light/Dark and video switches: " +
+                         repr(initial_settings_report))
+
+screen_size_text = adb("shell", "wm", "size")
+screen_size = parse_wm_size(screen_size_text)
+if screen_size is None:
+    raise AssertionError("Cannot read display size for Settings group viewport evidence: " + screen_size_text)
+screen_width, screen_height = screen_size
+density_output = adb("shell", "wm", "density")
+density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_output)
+if not density_match:
+    raise AssertionError("Cannot read display density for Settings group viewport evidence: " + density_output)
+density_dpi = float(density_match.group(1))
+settings_group_rows = ["index\tgroup\tcenter_x_px\tcenter_y_px\twidth_dp\theight_dp\tviewport_visible"]
+settings_group_evidence = []
+for index, label in enumerate(expected_settings_groups, start=1):
+    point = scroll_until_visible(label, max_swipes=14, exact_only=True)
+    group_root = ui_tree()
+    group_visible_text = ui_text(group_root)
+    if label.casefold() not in group_visible_text.casefold():
+        (out / "49-settings-group-viewport-failed.txt").write_text(
+            f"index={index}\nexpected={label}\nresolvedPoint={point}\n" +
+            group_visible_text + "\n\n" + ET.tostring(group_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        capture("49-settings-group-viewport-failed.png")
+        raise AssertionError("Settings group heading was not visible in its own scroll viewport: " + label)
+
+    matching_nodes = []
+    for node in group_root.iter("node"):
+        node_text = node.attrib.get("text", "").strip()
+        node_desc = node.attrib.get("content-desc", "").strip()
+        if node_text.casefold() != label.casefold() and node_desc.casefold() != label.casefold():
+            continue
+        bounds = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+        if len(bounds) != 4:
+            continue
+        if node.attrib.get("visible-to-user", "true").casefold() == "false":
+            continue
+        left, top, right, bottom = bounds
+        if right <= left or bottom <= top or left < 0 or top < 0 or right > screen_width or bottom > screen_height:
+            continue
+        matching_nodes.append((-(right-left)*(bottom-top), bounds, node.attrib.get("class", "")))
+    if not matching_nodes:
+        (out / "49-settings-group-bounds-failed.txt").write_text(
+            f"index={index}\nexpected={label}\nresolvedPoint={point}\n" +
+            group_visible_text + "\n\n" + ET.tostring(group_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        capture("49-settings-group-bounds-failed.png")
+        raise AssertionError("Visible Settings group has no valid measured accessibility bounds: " + label)
+
+    _, bounds, node_class = sorted(matching_nodes)[0]
+    left, top, right, bottom = bounds
+    center_x, center_y = point
+    width_dp = (right-left) * 160.0 / density_dpi
+    height_dp = (bottom-top) * 160.0 / density_dpi
+    safe_center = _accessibility_center_is_safe(bounds, screen_width, screen_height)
+    settings_group_evidence.append({
+        "index": index, "label": label, "point": [center_x, center_y],
+        "bounds": bounds, "class": node_class, "widthDp": round(width_dp, 1),
+        "heightDp": round(height_dp, 1), "safeCenter": safe_center
+    })
+    settings_group_rows.append(
+        f"{index}\t{label}\t{center_x}\t{center_y}\t{width_dp:.1f}\t{height_dp:.1f}\ttrue"
+    )
+    (out / f"49-settings-group-{index:02d}.txt").write_text(
+        json.dumps(settings_group_evidence[-1], ensure_ascii=False, indent=2) +
+        "\n\nVISIBLE VIEWPORT:\n" + group_visible_text,
+        encoding="utf-8"
+    )
+    capture(f"49-settings-group-{index:02d}.png")
+
+settings_group_report = {
+    "expectedGroups": list(expected_settings_groups),
+    "sourceOrder": settings_source_order,
+    "visibleInOrder": [item["label"] for item in settings_group_evidence],
+    "viewportEvidence": settings_group_evidence,
+    "initialPlaybackFirstViewport": initial_settings_report,
+}
+if [item["label"] for item in settings_group_evidence] != list(expected_settings_groups):
+    raise AssertionError("Not every Settings group was verified in the required order.")
+(out / "49-settings-eight-groups.tsv").write_text("\n".join(settings_group_rows) + "\n", encoding="utf-8")
+(out / "49-settings-eight-groups.json").write_text(
+    json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
 )
+
+# Re-resolve the real switch in the current viewport before toggling. The
+# heading scroll above ends near Licenses, so this also proves return-to-control
+# navigation through the same measured Settings ScrollView.
+scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True)
+require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
+require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 # Exercise the persisted global video-toolbar setting in both directions.
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
