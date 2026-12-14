@@ -529,10 +529,10 @@ def require_adblock_resource_disclosure(settings_text, context):
     )
 
 def parse_native_adblock_counter(root, screen_height):
-    """Read the count TextView inside the clickable native protection-pill container."""
+    """Read the live count exposed by the clickable native shield in the bottom dock."""
     candidates = []
     for node in root.iter("node"):
-        if node.attrib.get("class") not in ("android.widget.LinearLayout", "android.widget.FrameLayout"):
+        if node.attrib.get("class") != "android.widget.FrameLayout":
             continue
         description = node.attrib.get("content-desc", "").strip()
         match = re.search(r"Đã chặn\s+(\d+)\s+yêu cầu(?:[;.]|$)", description)
@@ -544,45 +544,28 @@ def parse_native_adblock_counter(root, screen_height):
         if len(bounds) != 4:
             continue
         left, top, right, bottom = bounds
-        # The app exposes the shield as a clickable LinearLayout for a single
-        # coherent accessibility target. Its count is a child TextView, not a
-        # clickable TextView of its own. Validate both nodes and their geometry.
-        if left < 0 or right <= left or bottom <= top or bottom > int(screen_height * 0.20):
+        # The redesigned shield is a 48dp clickable FrameLayout inside the
+        # bottom dock. Its real per-tab count is exposed in accessibility text.
+        # Reject the legacy top pill and any lookalike page content.
+        if (left < 0 or right <= left or bottom <= top
+                or top < int(screen_height * 0.65) or bottom > screen_height):
             continue
         count = int(match.group(1))
-        count_nodes = []
-        for child in node.iter("node"):
-            if child is node or child.attrib.get("class") != "android.widget.TextView":
-                continue
-            if child.attrib.get("visible-to-user", "true").lower() == "false":
-                continue
-            if child.attrib.get("text", "").strip() != str(count):
-                continue
-            child_bounds = [int(value) for value in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
-            if len(child_bounds) != 4:
-                continue
-            cx1, cy1, cx2, cy2 = child_bounds
-            if left <= cx1 < cx2 <= right and top <= cy1 < cy2 <= bottom:
-                count_nodes.append((cy1, cx1, child_bounds))
-        if not count_nodes:
-            continue
-        count_nodes.sort(key=lambda item: (item[0], item[1]))
-        _, _, count_bounds = count_nodes[0]
-        candidates.append((top, left, count, bounds, count_bounds, description))
+        candidates.append((top, left, count, bounds, description))
     if not candidates:
         return None, None
     candidates.sort(key=lambda row: (row[0], row[1]))
-    _, _, count, bounds, count_bounds, description = candidates[0]
+    _, _, count, bounds, description = candidates[0]
     return count, {
         "bounds": bounds,
-        "count_bounds": count_bounds,
         "description": description,
+        "location": "bottom-dock",
         "text": str(count),
     }
 
 
 def native_adblock_counter(root=None):
-    """Read the real native shield pill; never accept page text as the counter."""
+    """Read the real native bottom-dock shield; never accept page text as the counter."""
     root = root if root is not None else ui_tree()
     wm_output = adb("shell", "wm", "size")
     screen_size = parse_wm_size(wm_output)
@@ -592,20 +575,28 @@ def native_adblock_counter(root=None):
     return parse_native_adblock_counter(root, screen_height)
 
 
-# Regression fixtures mirror the app's actual accessibility contract: the
-# clickable parent owns the description, while a child TextView exposes the
-# numeric count. A page-only fake counter must never satisfy this parser.
+# Regression fixtures mirror the redesigned accessibility contract: the
+# bottom-dock FrameLayout owns the live count; page text and the old top pill
+# must never satisfy native shield detection.
 _native_shield_fixture = ET.fromstring(
-    '<hierarchy><node class="android.widget.LinearLayout" clickable="true" '
-    'content-desc="Khiên NQV Khiên Bật. Đã chặn 0 yêu cầu; nhận diện 0 yêu cầu theo dõi." '
-    'bounds="[314,79][765,167]"><node class="android.widget.TextView" text="0" '
-    'bounds="[633,106][662,140]" /></node></hierarchy>'
+    '<hierarchy><node class="android.widget.FrameLayout" clickable="true" '
+    'content-desc="Khiên bảo vệ NQV. Khiên Bật. Đã chặn 0 yêu cầu; nhận diện 0 yêu cầu theo dõi." '
+    'bounds="[70,2160][202,2292]"><node class="android.widget.ImageView" '
+    'bounds="[112,2202][160,2250]" /></node></hierarchy>'
 )
 _native_shield_count, _native_shield_node = parse_native_adblock_counter(
     _native_shield_fixture, 2400
 )
-if _native_shield_count != 0 or not _native_shield_node:
-    raise AssertionError("Native shield accessibility regression fixture was not recognized.")
+if (_native_shield_count != 0 or not _native_shield_node
+        or _native_shield_node.get("location") != "bottom-dock"):
+    raise AssertionError("Bottom-dock native shield accessibility regression fixture was not recognized.")
+_legacy_top_shield_fixture = ET.fromstring(
+    '<hierarchy><node class="android.widget.FrameLayout" clickable="true" '
+    'content-desc="Khiên NQV Khiên Bật. Đã chặn 0 yêu cầu; nhận diện 0 yêu cầu theo dõi." '
+    'bounds="[314,79][765,167]" /></hierarchy>'
+)
+if parse_native_adblock_counter(_legacy_top_shield_fixture, 2400) != (None, None):
+    raise AssertionError("Legacy top protection pill incorrectly satisfied bottom-dock shield detection.")
 _page_only_counter_fixture = ET.fromstring(
     '<hierarchy><node class="android.webkit.WebView" clickable="false" '
     'content-desc="Đã chặn 0 yêu cầu"><node class="android.widget.TextView" text="0" '
@@ -614,7 +605,7 @@ _page_only_counter_fixture = ET.fromstring(
 if parse_native_adblock_counter(_page_only_counter_fixture, 2400) != (None, None):
     raise AssertionError("Page-only counter incorrectly satisfied native shield detection.")
 (out / "10-native-shield-parser-tests.txt").write_text(
-    "PASS: clickable native pill + child count TextView; page-only fake counter rejected.\n",
+    "PASS: clickable bottom-dock native shield with live accessibility count; page-only and legacy top-pill fakes rejected.\\n",
     encoding="utf-8"
 )
 
@@ -4970,7 +4961,7 @@ if zero_counter != 0:
     chrome_log = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
     raise AssertionError(
         "Native browser shield did not expose a zero ad-block count before the explicit probe. " +
-        "This checks the clickable native protection pill and its real child count TextView, not WebView text. " +
+        "This checks the clickable native bottom-dock shield and its live accessibility count, not WebView text. " +
         f"nativeShield={zero_shield_node!r}; visibleUI={chrome_baseline_ui[-1800:]}; " +
         "CHROME_LOG " + chrome_log[-2500:]
     )
