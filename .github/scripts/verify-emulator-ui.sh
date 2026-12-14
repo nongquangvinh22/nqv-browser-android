@@ -7563,8 +7563,66 @@ if not (youtube_helper_injected and youtube_playing and youtube_bound):
     encoding="utf-8"
 )
 adb("shell", "input", "keyevent", "4")
-time.sleep(1)
+time.sleep(0.6)
 
+# The first BACK exits the WebChromeClient custom-view fullscreen surface. It
+# does not necessarily leave the document: the HTML5 fixture can keep rendering
+# video frames in the underlying WebView, preventing AOSP UiAutomation's
+# waitForIdle() from returning an accessibility root. The YouTube/helper
+# playback, mini-player, and fullscreen assertions above are already complete.
+# Leave that temporary media document with a bounded sequence of real BACK
+# actions, proving each transition through the Activity-owned navigation snapshot
+# before starting the separate menu/settings accessibility section.
+youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
+youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+youtube_back_steps = 0
+for back_attempt in range(3):
+    if (
+        "youtube.com" not in youtube_exit_url.casefold()
+        and "nqv_youtube_helper_test=1" not in youtube_exit_url.casefold()
+    ):
+        break
+    adb("shell", "input", "keyevent", "4")
+    youtube_back_steps += 1
+    time.sleep(0.55)
+    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
+    youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+
+if (
+    "youtube.com" in youtube_exit_url.casefold()
+    or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
+):
+    capture("23-youtube-media-document-exit-failed.png")
+    raise AssertionError(
+        "Completed YouTube/player acceptance did not leave the temporary active media document "
+        "after 3 bounded BACK transitions. "
+        f"steps={youtube_back_steps} snapshot={json.dumps(youtube_exit_snapshot, ensure_ascii=False)}"
+    )
+if youtube_exit_snapshot.get("activityForeground") is not True:
+    raise AssertionError(
+        "Returning from the YouTube player moved NQV Browser out of the foreground: "
+        + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+    )
+youtube_exit_tree = ui_tree()
+youtube_exit_ui = ui_text(youtube_exit_tree)
+if "NQV Browser expanded video fullscreen".casefold() in youtube_exit_ui.casefold():
+    capture("23-youtube-media-document-exit-failed.png")
+    raise AssertionError(
+        "The native expanded-video surface remained exposed after leaving the temporary media document: "
+        + youtube_exit_ui[-2500:]
+    )
+(out / "23-youtube-media-document-exit.txt").write_text(
+    "PASS: completed YouTube/helper player assertions, then exited the temporary media document "
+    "before the independent menu/settings section.\n"
+    + f"Bounded BACK actions after fullscreen-dismissal={youtube_back_steps}\n"
+    + "Final Activity snapshot="
+    + json.dumps(youtube_exit_snapshot, ensure_ascii=False, indent=2)
+    + "\nAccessibility snapshot bytes="
+    + str(len(ET.tostring(youtube_exit_tree, encoding="utf-8")))
+    + "\n" + youtube_exit_ui,
+    encoding="utf-8"
+)
+capture("23-youtube-media-document-exited.png")
 
 checkpoint("youtube-embed-provider-and-helper-passed")
 section_done("youtube-embed-and-helper")
