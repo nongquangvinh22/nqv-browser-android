@@ -7180,7 +7180,7 @@ menu_items_in_order = (
     "Thêm vào màn hình chính",
     "Cài đặt",
     "Giới thiệu",
-    "Tắt chặn quảng cáo",
+    "Chặn quảng cáo Đang bật",
     "Cập nhật danh sách chặn",
 )
 menu_text_parts = []
