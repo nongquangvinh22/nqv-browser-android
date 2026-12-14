@@ -4509,10 +4509,12 @@ if [item["label"] for item in settings_group_evidence] != list(expected_settings
 # Re-resolve the real switch in the current viewport before toggling. The
 # heading scroll above ends near Licenses, so this also proves return-to-control
 # navigation through the same measured Settings ScrollView.
+# Exercise the video switch in its own measured viewport. The theme switch
+# was already required alongside video in the first Playback/Interface viewport,
+# but the eight-group scroll verification may leave only one of these controls
+# visible at a time; never require an off-screen sibling in the same dump.
 scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True)
 require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
-require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
-# Exercise the persisted global video-toolbar setting in both directions.
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
 capture("49-settings-video-toolbar-off.png")
@@ -4521,6 +4523,10 @@ time.sleep(0.35)
 capture("49-settings-video-toolbar-on.png")
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
+# Re-resolve and verify the Light/Dark control in its own live viewport before
+# exercising it; this avoids a false failure caused by ScrollView clipping.
+scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True)
+require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 tap("Chuyển đổi Kính Sáng và Kính Tối")
 time.sleep(0.6)
 capture("49-settings-dark-after-switch.png")
@@ -4529,6 +4535,8 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
+scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True)
+require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 capture("49-settings-dark.png")
 (out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
 tap("Chuyển đổi Kính Sáng và Kính Tối")
