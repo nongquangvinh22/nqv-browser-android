@@ -2152,6 +2152,9 @@ def scroll_menu_until_visible(needle, max_swipes=16):
     trace = []
     previous_signature = None
     stagnant = 0
+    # The menu may retain its previous scroll offset when reopened. Search both
+    # directions: first toward later rows, then reverse at the first detected edge.
+    direction = 1
     for attempt in range(max_swipes + 1):
         root = ui_tree()
         if not menu_is_open(root):
@@ -2211,17 +2214,23 @@ def scroll_menu_until_visible(needle, max_swipes=16):
         )
         if signature == previous_signature:
             stagnant += 1
+            # A repeated viewport signature means this direction reached an edge
+            # (or the center gesture was intercepted). Reverse direction rather
+            # than issuing sixteen identical swipes at the same boundary.
+            if stagnant == 1:
+                direction *= -1
         else:
             stagnant = 0
         previous_signature = signature
 
         # Long, measured gestures stay inside the ScrollView and avoid the fixed
-        # header/quick-action strip. If a center swipe is intercepted by a row,
-        # alternate near the right gutter without using a fixed target tap.
+        # header/quick-action strip. Reverse the gesture to move toward earlier rows.
         x = right - 24 if stagnant else (left + right) // 2
-        start_y = bottom - 120
-        end_y = top + 120
-        if start_y <= end_y:
+        if direction > 0:
+            start_y, end_y = bottom - 120, top + 120
+        else:
+            start_y, end_y = top + 120, bottom - 120
+        if abs(start_y - end_y) < 300:
             raise RuntimeError("Menu ScrollView has no safe vertical swipe span: " + repr(bounds))
         adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
         time.sleep(0.65)
