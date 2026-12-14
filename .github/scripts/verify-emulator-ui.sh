@@ -1693,7 +1693,7 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
                 "clickable": node.attrib.get("clickable", ""),
                 "visibleToUser": node.attrib.get("visible-to-user", ""),
                 "safeTapCenter": _accessibility_center_is_safe(
-                    tuple(int(v) for v in re.findall(r"-?\\d+", node.attrib.get("bounds", ""))),
+                    tuple(int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))),
                     *parse_wm_size(adb("shell", "wm", "size"))
                 ) if len(re.findall(r"-?\\d+", node.attrib.get("bounds", ""))) == 4 else False
             })
@@ -1879,7 +1879,7 @@ def _accessibility_safe_edge_px():
     global _accessibility_safe_edge_px_cache
     if _accessibility_safe_edge_px_cache is None:
         output = adb("shell", "wm", "density")
-        match = re.search(r"(?:Override )?density:\\s*(\\d+)", output)
+        match = re.search(r"(?:Override )?density:\s*(\d+)", output)
         if not match:
             raise RuntimeError("Cannot determine display density for accessibility safe bounds: " + output)
         density_dpi = float(match.group(1))
