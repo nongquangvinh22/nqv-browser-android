@@ -975,9 +975,10 @@ open class MainActivity : android.app.Activity() {
             })
         }
         val addressOverlay = FrameLayout(this).apply {
-            addView(addressInput, FrameLayout.LayoutParams(-1, dp(40)))
+            // 48dp hit targets are centered over a visually 40dp address capsule.
+            addView(addressInput, FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER))
             addressInput.setPadding(dp(48), 0, dp(48), 0)
-            addView(addressShield, FrameLayout.LayoutParams(dp(48), dp(40), Gravity.START or Gravity.CENTER_VERTICAL))
+            addView(addressShield, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
             val reloadInAddress = FrameLayout(this@MainActivity).apply {
                 isClickable = true; isFocusable = true
                 contentDescription = "Tải lại trang"
@@ -988,10 +989,10 @@ open class MainActivity : android.app.Activity() {
                 }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
                 setOnClickListener { activeTab?.webView?.reload() }
             }
-            addView(reloadInAddress, FrameLayout.LayoutParams(dp(48), dp(40), Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(reloadInAddress, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
         }
-        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(40)))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(2) })
+        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(48)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(2) })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
