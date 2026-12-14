@@ -6850,6 +6850,27 @@ youtube_desktop_ui = ui_text()
 youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
 youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
 capture("33-youtube-desktop-page.png")
+capture("33-youtube-floating-dock.png")
+youtube_dock_tree = ui_tree()
+youtube_dock_text = ui_text(youtube_dock_tree)
+youtube_dock_required = (
+    "Quay lại", "Tiến tới", "Khiên bảo vệ NQV",
+    "Thanh địa chỉ và tìm kiếm", "Tải lại trang",
+    "Mở trình quản lý tab", "Menu NQV Browser"
+)
+youtube_dock_missing = [
+    label for label in youtube_dock_required
+    if label.casefold() not in youtube_dock_text.casefold()
+]
+if youtube_dock_missing:
+    raise AssertionError("YouTube page is missing floating dock controls: " + repr(youtube_dock_missing) + "; UI=" + youtube_dock_text[-2200:])
+youtube_dock_snapshot = request_app_navigation_snapshot(timeout=4.0)
+if "youtube.com/watch" not in str(youtube_dock_snapshot.get("webViewUrl", "")).casefold():
+    raise AssertionError("YouTube floating-dock screenshot is not on the requested watch page: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
+if youtube_dock_snapshot.get("webViewportBottomMarginDp") != 0 or float(youtube_dock_snapshot.get("webViewportPercent", 0)) < 98.0:
+    raise AssertionError("YouTube WebView is not full-bleed behind floating dock: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
+(out / "33-youtube-floating-dock-ui.xml").write_text(ET.tostring(youtube_dock_tree, encoding="unicode"), encoding="utf-8")
+(out / "33-youtube-floating-dock-viewport.json").write_text(json.dumps(youtube_dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 (out / "33-youtube-desktop-layout.txt").write_text(
     "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\\n" +
     "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
