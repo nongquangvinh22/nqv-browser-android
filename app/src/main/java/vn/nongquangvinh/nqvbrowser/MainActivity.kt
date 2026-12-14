@@ -213,6 +213,7 @@ open class MainActivity : android.app.Activity() {
     private lateinit var protectionText: TextView
     private lateinit var protectionCount: TextView
     private lateinit var themeToggle: TextView
+    private lateinit var themeToggleHitTarget: FrameLayout
     private lateinit var backButton: View
     private lateinit var forwardButton: View
     private lateinit var addressShield: View
@@ -1075,14 +1076,27 @@ open class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER
             setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
             background = glassBackground(20f, true)
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        // Give accessibility and touch automation one full-size native target.
+        // The glyph's text bounds were smaller than the actual 38dp control and
+        // could resolve to a narrow hit region on edge-to-edge emulator layouts.
+        themeToggleHitTarget = FrameLayout(this).apply {
             contentDescription = if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
             isClickable = true
             isFocusable = true
-            setOnClickListener { toggleDarkGlassTheme() }
+            setOnClickListener {
+                android.util.Log.i("NQV-Theme", "TOGGLE_TAPPED darkBefore=$darkGlassEnabled")
+                toggleDarkGlassTheme()
+            }
+            addView(themeToggle, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+            elevation = dp(16).toFloat()
         }
-        root.addView(themeToggle, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
+        root.addView(themeToggleHitTarget, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
             topMargin = statusBarHeightPx + dp(4)
-            marginEnd = dp(10)
+            marginEnd = dp(6)
         })
         applyDynamicIslandLayout()
         // Apply the persisted palette before the first menu/sheet is created so
@@ -4692,7 +4706,7 @@ open class MainActivity : android.app.Activity() {
         }
         themeToggle.text = if (darkGlassEnabled) "☀" else "☾"
         themeToggle.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
-        themeToggle.contentDescription =
+        themeToggleHitTarget.contentDescription =
             if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = if (darkGlassEnabled) navy else light
@@ -7012,10 +7026,10 @@ open class MainActivity : android.app.Activity() {
 
         // The WebView remains full-bleed even when the island overlays it.
         // Never reserve a status-bar/camera lane in the page layout.
-        val themeParams = themeToggle.layoutParams as? FrameLayout.LayoutParams
+        val themeParams = themeToggleHitTarget.layoutParams as? FrameLayout.LayoutParams
         if (themeParams != null) {
             themeParams.topMargin = statusBarHeightPx + dp(4)
-            themeToggle.layoutParams = themeParams
+            themeToggleHitTarget.layoutParams = themeParams
         }
         android.util.Log.d(
             "NQV-DynamicIsland",
