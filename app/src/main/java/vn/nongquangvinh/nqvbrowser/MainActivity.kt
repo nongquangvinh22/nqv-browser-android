@@ -974,19 +974,23 @@ open class MainActivity : android.app.Activity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
-        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(32), dp(36)))
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
-        val reloadInAddress = FrameLayout(this).apply {
-            isClickable = true; isFocusable = true
-            contentDescription = "Tải lại trang"
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_menu_refresh)
-                imageTintList = android.content.res.ColorStateList.valueOf(if (darkGlassEnabled) Color.WHITE else Color.rgb(45,65,53))
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
-            setOnClickListener { activeTab?.webView?.reload() }
+        val addressOverlay = FrameLayout(this).apply {
+            addView(addressInput, FrameLayout.LayoutParams(-1, dp(40)))
+            addressInput.setPadding(dp(30), 0, dp(30), 0)
+            addView(addressShield, FrameLayout.LayoutParams(dp(32), dp(36), Gravity.START or Gravity.CENTER_VERTICAL))
+            val reloadInAddress = FrameLayout(this@MainActivity).apply {
+                isClickable = true; isFocusable = true
+                contentDescription = "Tải lại trang"
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.ic_menu_refresh)
+                    imageTintList = android.content.res.ColorStateList.valueOf(if (darkGlassEnabled) Color.WHITE else Color.rgb(45,65,53))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+                setOnClickListener { activeTab?.webView?.reload() }
+            }
+            addView(reloadInAddress, FrameLayout.LayoutParams(dp(32), dp(36), Gravity.END or Gravity.CENTER_VERTICAL))
         }
-        addressCard.addView(reloadInAddress, LinearLayout.LayoutParams(dp(32), dp(36)))
+        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(40)))
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(2) })
 
         tabsButton = FrameLayout(this).apply {
