@@ -3863,7 +3863,7 @@ if not dock_centers or min(dock_centers) < screen_height * 0.80:
 if max(dock_centers) - min(dock_centers) > screen_height * 0.035:
     raise AssertionError("Bottom dock controls do not share one horizontal row: " + repr(dock_centers))
 island_node = next((node for node in tree.iter("node")
-    if "Khiên NQV" in (node.attrib.get("content-desc", "") + " " + node.attrib.get("text", ""))), None)
+    if node.attrib.get("content-desc", "").startswith("Khiên NQV Khiên Bật.")), None)
 if island_node is None:
     raise AssertionError("Top NQV protection island is missing from the accessibility tree")
 island_bounds = [int(v) for v in re.findall(r"-?\d+", island_node.attrib.get("bounds", ""))]
