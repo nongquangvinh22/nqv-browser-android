@@ -323,7 +323,7 @@ def restart_stale_uiautomator_worker():
         for line in listing.splitlines():
             if "com.android.commands.uiautomator.Launcher" not in line:
                 continue
-            match = re.match(r"^\\s*(\\d+)\\s+", line)
+            match = re.match(r"^\s*(\d+)\s+", line)
             if match:
                 pid = int(match.group(1))
                 if pid > 1 and pid not in pids:
@@ -7579,6 +7579,10 @@ capture("67-translation-page-vietnamese.png")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
+# The translation preference is lower in the scrollable Settings panel than the
+# initial viewport. Scroll to the actual row, then re-read a fresh hierarchy;
+# never infer its checked state from a preference/log alone.
+scroll_until_visible("Dịch trang sang tiếng Việt", exact_only=True)
 translation_settings_root = ui_tree()
 translation_settings_nodes = [
     node for node in translation_settings_root.iter("node")
