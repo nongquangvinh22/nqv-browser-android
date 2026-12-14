@@ -217,6 +217,8 @@ open class MainActivity : android.app.Activity() {
     private lateinit var backButton: View
     private lateinit var forwardButton: View
     private lateinit var addressShield: View
+    private lateinit var reloadButton: View
+    private lateinit var menuButton: View
 
     private val accent = Color.rgb(8, 135, 81)
     private var textPrimary = Color.rgb(32, 33, 36)
@@ -713,6 +715,13 @@ open class MainActivity : android.app.Activity() {
             .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
             .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
+            .put("dockBackButtonBounds", rectSnapshot(backButton))
+            .put("dockForwardButtonBounds", rectSnapshot(forwardButton))
+            .put("dockShieldBounds", rectSnapshot(addressShield))
+            .put("dockAddressBounds", rectSnapshot(addressCard))
+            .put("dockReloadBounds", rectSnapshot(reloadButton))
+            .put("dockTabsBounds", rectSnapshot(tabsButton))
+            .put("dockMenuBounds", rectSnapshot(menuButton))
             .put("protectionPillBounds", rectSnapshot(protectionPill))
             .put("dynamicIslandWidthDp", dynamicIslandWidthDp)
             .put("dynamicIslandHeightDp", dynamicIslandHeightDp)
@@ -779,7 +788,7 @@ open class MainActivity : android.app.Activity() {
     private fun buildInterface() {
         darkGlassEnabled = prefs.getBoolean("dark_glass_enabled", false)
         root = FrameLayout(this).apply {
-            setBackgroundColor(if (darkGlassEnabled) Color.rgb(10, 16, 31) else Color.rgb(228, 238, 247))
+            background = NqvMeshBackdropDrawable(darkGlassEnabled)
             clipChildren = false
             clipToPadding = false
         }
@@ -845,9 +854,10 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(28f, true)
-            elevation = dp(10).toFloat()
-            setPadding(dp(3), dp(4), dp(3), dp(4))
+            background = NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
+            elevation = dp(20).toFloat()
+            translationZ = dp(3).toFloat()
+            setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
@@ -856,6 +866,8 @@ open class MainActivity : android.app.Activity() {
             FrameLayout(this).apply {
                 isClickable = true
                 isFocusable = true
+                minimumWidth = dp(BottomDockLayoutPolicy.BUTTON_DP)
+                minimumHeight = dp(BottomDockLayoutPolicy.BUTTON_DP)
                 contentDescription = label
                 background = glassBackground(22f, false)
                 addView(ImageView(this@MainActivity).apply {
@@ -864,7 +876,7 @@ open class MainActivity : android.app.Activity() {
                         if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 65, 53)
                     )
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                }, FrameLayout.LayoutParams(dp(if (label == "Quay lại" || label == "Mở trình quản lý tab") 12 else 10), dp(if (label == "Quay lại" || label == "Mở trình quản lý tab") 12 else 10), Gravity.CENTER))
+                }, FrameLayout.LayoutParams(dp(BottomDockLayoutPolicy.ICON_DP), dp(BottomDockLayoutPolicy.ICON_DP), Gravity.CENTER))
                 setOnClickListener { onClick() }
             }
 
@@ -887,26 +899,34 @@ open class MainActivity : android.app.Activity() {
         addressShield = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
+            minimumWidth = dp(BottomDockLayoutPolicy.BUTTON_DP)
+            minimumHeight = dp(BottomDockLayoutPolicy.BUTTON_DP)
             contentDescription = "Khiên bảo vệ NQV"
+            background = glassBackground(22f, false)
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_adblock_shield)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(14, 148, 82))
-            }, FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER))
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(52, 199, 89))
+            }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
             addView(View(this@MainActivity).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(Color.rgb(34, 197, 94))
+                    setColor(Color.rgb(52, 199, 89))
                     setStroke(dp(1), Color.WHITE)
                 }
-            }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(6); marginEnd = dp(2)
+            }, FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(7); marginEnd = dp(7)
             })
             setOnClickListener { showProtectionPanel() }
         }
 
-        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(1) })
-        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(2) })
+        fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginStart = dp(4)
+            marginEnd = dp(4)
+        }
+        toolbarRoot.addView(backButton, dockButtonLayoutParams())
+        toolbarRoot.addView(forwardButton, dockButtonLayoutParams())
+        toolbarRoot.addView(addressShield, dockButtonLayoutParams())
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -936,18 +956,18 @@ open class MainActivity : android.app.Activity() {
             contentDescription = "Số yêu cầu bị chặn trên trang. Chạm để xem khiên NQV."
             setOnClickListener { showBlockedRequests() }
         }
-        // The shield lives beside the address field in the dock, leaving this
-        // capsule dedicated to URL/search text and Google suggestions.
+        // The address capsule contains only a single-line URL/search field.
         addressInput = EditText(this).apply {
-            hint = "Tìm kiếm hoặc nhập"
+            hint = "Tìm kiếm / địa chỉ"
             setHintTextColor(if (darkGlassEnabled) Color.rgb(184, 194, 214) else textSecondary)
             setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
-            textSize = 13f
+            textSize = 14f
             setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             background = null
-            setPadding(dp(2), 0, dp(2), 0)
+            setPadding(dp(8), 0, dp(8), 0)
             includeFontPadding = false
             setSelectAllOnFocus(true)
             contentDescription = "Thanh địa chỉ và tìm kiếm"
@@ -975,24 +995,17 @@ open class MainActivity : android.app.Activity() {
             })
         }
         val addressOverlay = FrameLayout(this).apply {
-            // 48dp hit targets are centered over a visually 40dp address capsule.
-            addView(addressInput, FrameLayout.LayoutParams(-1, dp(40), Gravity.CENTER))
-            addressInput.setPadding(dp(48), 0, dp(48), 0)
-            addView(addressShield, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
-            val reloadInAddress = FrameLayout(this@MainActivity).apply {
-                isClickable = true; isFocusable = true
-                contentDescription = "Tải lại trang"
-                addView(ImageView(this@MainActivity).apply {
-                    setImageResource(R.drawable.ic_menu_refresh)
-                    imageTintList = android.content.res.ColorStateList.valueOf(if (darkGlassEnabled) Color.WHITE else Color.rgb(45,65,53))
-                    scaleType = ImageView.ScaleType.FIT_CENTER
-                }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
-                setOnClickListener { activeTab?.webView?.reload() }
-            }
-            addView(reloadInAddress, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(addressInput, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.ADDRESS_HEIGHT_DP), Gravity.CENTER))
         }
-        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(48)))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(2) })
+        addressCard.background = glassBackground(21f, true)
+        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(44)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+            marginStart = dp(4); marginEnd = dp(4)
+        })
+        reloadButton = makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
+            activeTab?.webView?.reload()
+        }
+        toolbarRoot.addView(reloadButton, dockButtonLayoutParams())
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
@@ -1006,7 +1019,7 @@ open class MainActivity : android.app.Activity() {
                     if (darkGlassEnabled) Color.WHITE else Color.rgb(48, 67, 55)
                 )
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(19), dp(21), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
             tabsStatus = TextView(this@MainActivity).apply {
                 text = "1"
                 textSize = 8f
@@ -1025,18 +1038,18 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginStart = dp(1); marginEnd = dp(1)
-        })
-        toolbarRoot.addView(makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
+        toolbarRoot.addView(tabsButton, dockButtonLayoutParams())
+        menuButton = makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
-        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        }
+        toolbarRoot.addView(menuButton, dockButtonLayoutParams())
 
-        // Full-bleed WebView remains MATCH_PARENT behind this compact floating
-        // glass capsule. The dock overlays content; it never reserves viewport
-        // height or adds permanent bottom padding to web pages.
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
-            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16) + systemBottomInsetPx
+        // The WebView remains edge-to-edge behind the fixed 64dp capsule.
+        // Page content receives an end-of-document inset; the app viewport stays full bleed.
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {
+            leftMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            rightMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            bottomMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -4070,21 +4083,25 @@ open class MainActivity : android.app.Activity() {
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
             <meta name="color-scheme" content="light dark"><title>NQV Browser</title>
             <style>
-            :root{--ink:#20334a;--muted:#6d7c91;--glass:rgba(255,255,255,.55);--line:rgba(255,255,255,.86);
-              --shadow:0 18px 42px rgba(40,63,111,.12);--accent:#16875d;--accent-soft:#dff5e9}
+            :root{--ink:#20334a;--muted:#6d7c91;--glass:rgba(255,255,255,.65);--line:rgba(255,255,255,.80);
+              --shadow:0 20px 40px -10px rgba(0,0,0,.12),0 5px 16px rgba(40,63,111,.08),inset 0 1px 0 rgba(255,255,255,.80),inset 0 -1px 3px rgba(78,100,145,.12);
+              --accent:#16875d;--accent-soft:#dff5e9}
             *{box-sizing:border-box}
             html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:var(--ink);background:#e8f2ff}
-            body{padding:12px 12px 24px;background:
+            body{padding:12px 12px 108px;background:
               radial-gradient(ellipse at 12% 7%,rgba(112,196,255,.50),transparent 42%),
               radial-gradient(ellipse at 88% 22%,rgba(195,158,255,.43),transparent 38%),
               radial-gradient(ellipse at 20% 76%,rgba(140,235,216,.42),transparent 43%),
               radial-gradient(ellipse at 85% 85%,rgba(255,180,211,.35),transparent 38%),#eaf2ff}
             .page{width:min(680px,100%);margin:0 auto;display:flex;flex-direction:column;gap:16px}
             .glass{position:relative;isolation:isolate;overflow:hidden;background:var(--glass);
-              border:1px solid var(--line);border-radius:30px;box-shadow:var(--shadow);
-              backdrop-filter:blur(24px) saturate(1.55);-webkit-backdrop-filter:blur(24px) saturate(1.55)}
+              border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
+              border-radius:30px;box-shadow:var(--shadow);
+              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
             .hero{padding:17px 18px 20px;min-height:202px}
             .hero:before,.glass:after{content:"";position:absolute;pointer-events:none;inset:0;border-radius:inherit}
+            .glass:after{border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
+              box-shadow:inset 0 1px 0 rgba(255,255,255,.42),inset 0 -1px 3px rgba(65,92,138,.10)}
             .hero:before{background:linear-gradient(135deg,rgba(255,255,255,.54),transparent 54%,rgba(255,255,255,.15));z-index:-1}
             .hero-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
             .hero-brand{display:flex;align-items:center;gap:9px;min-width:0;font-size:11px;font-weight:750;letter-spacing:.5px;color:#405d79}
@@ -4093,8 +4110,8 @@ open class MainActivity : android.app.Activity() {
               border:1px solid rgba(255,255,255,.65);border-radius:18px;padding:7px 10px}
             .hero-copy{padding:19px 2px 0}
             .hero-copy .kicker{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#537997;font-weight:800}
-            .hero-copy h1{font-size:30px;line-height:1.08;margin:7px 0 3px;font-weight:800;letter-spacing:-.8px;color:#253c5c}
-            .hero-copy h2{font-size:18px;line-height:1.2;margin:0;font-weight:700;color:#39658a}
+            .hero-copy h1{font-size:28px;line-height:1.08;margin:7px 0 3px;font-weight:700;letter-spacing:-.6px;color:#253c5c}
+            .hero-copy h2{font-size:15px;line-height:1.3;margin:0;font-weight:700;color:#39658a}
             .hero-copy p{font-size:12px;line-height:1.55;color:#627890;margin:8px 0 0;max-width:460px}
             .search{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 12px;min-height:54px}
             .search-field{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:40px;text-decoration:none;cursor:text}
@@ -4156,21 +4173,23 @@ open class MainActivity : android.app.Activity() {
             .empty-recent{display:none;color:#7e8b83;font-size:11px;padding:12px 7px}
             .note{text-align:center;color:#8194aa;font-size:10px;padding:2px 0 8px}
             .nqv-touchable{position:relative;isolation:isolate;overflow:hidden;touch-action:manipulation;
-              transform:translateZ(0);transition:transform .28s cubic-bezier(.18,.86,.24,1.18),box-shadow .22s ease,border-color .20s ease;
+              transform:translateZ(0);transition:transform .4s cubic-bezier(.34,1.56,.64,1),box-shadow .22s ease,border-color .20s ease;
               will-change:transform}
             .nqv-touchable:before{content:"";position:absolute;z-index:0;inset:-14%;pointer-events:none;opacity:0;border-radius:inherit;
               background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),
               rgba(255,255,255,.78),rgba(158,223,255,.30) 25%,transparent 65%);transition:opacity .16s ease}
-            .nqv-touchable.nqv-touching{transform:scale(1.025);border-color:rgba(255,255,255,.97);
+            .nqv-touchable.nqv-touching{transform:scale(.96);border-color:rgba(255,255,255,.97);
               box-shadow:0 7px 18px rgba(38,78,132,.17),inset 0 1px 0 rgba(255,255,255,.85)}
             .nqv-touchable.nqv-touching:before{opacity:1}
             .nqv-touchable>*{position:relative;z-index:1}
             html[data-theme="dark"] body{background:
-              radial-gradient(ellipse at 10% 5%,rgba(43,77,135,.48),transparent 44%),
-              radial-gradient(ellipse at 90% 23%,rgba(77,55,127,.38),transparent 40%),
-              radial-gradient(ellipse at 20% 82%,rgba(24,102,97,.30),transparent 44%),#080e1c;color:#f3f6ff}
-            html[data-theme="dark"] .glass{background:rgba(44,53,75,.58);border-color:rgba(255,255,255,.20);
-              box-shadow:0 18px 42px rgba(0,0,0,.26);backdrop-filter:blur(25px) saturate(1.35)}
+              radial-gradient(ellipse at 10% 5%,rgba(43,77,135,.52),transparent 44%),
+              radial-gradient(ellipse at 90% 23%,rgba(77,55,127,.44),transparent 40%),
+              radial-gradient(ellipse at 20% 82%,rgba(57,86,154,.20),transparent 44%),#0A0A0C;color:#f3f6ff}
+            html[data-theme="dark"] .glass{background:rgba(28,28,35,.60);border-color:rgba(255,255,255,.30);
+              border-top-color:rgba(255,255,255,.80);
+              box-shadow:0 20px 40px -10px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 3px rgba(0,0,0,.22);
+              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
             html[data-theme="dark"] .hero-copy h1,html[data-theme="dark"] .hero-copy h2,
             html[data-theme="dark"] .hero-brand,html[data-theme="dark"] .section-head strong,
             html[data-theme="dark"] .shortcut,html[data-theme="dark"] .recent .title,
@@ -4676,6 +4695,12 @@ open class MainActivity : android.app.Activity() {
         addressShield.contentDescription =
             "Khiên bảo vệ NQV. $enabledText. Đã chặn $count yêu cầu; " +
                 "nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
+        (addressShield as? ViewGroup)?.getChildAt(1)?.background =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(if (enabled) Color.rgb(52, 199, 89) else Color.rgb(142, 147, 156))
+                setStroke(dp(1), Color.WHITE)
+            }
         blockStatus.contentDescription =
             "Đã chặn $count yêu cầu trên trang này. Nhận diện $trackerCount yêu cầu theo dõi."
         activeTab?.takeIf { isInternalStart(it.url) }?.webView?.evaluateJavascript(
@@ -4725,10 +4750,13 @@ open class MainActivity : android.app.Activity() {
         textPrimary = if (darkGlassEnabled) Color.rgb(245, 247, 255) else Color.rgb(32, 33, 36)
         textSecondary = if (darkGlassEnabled) Color.rgb(190, 199, 217) else Color.rgb(95, 99, 104)
         dividerColor = if (darkGlassEnabled) Color.argb(90, 220, 230, 255) else Color.rgb(218, 220, 224)
-        root.setBackgroundColor(if (darkGlassEnabled) navy else light)
+        root.background = NqvMeshBackdropDrawable(darkGlassEnabled)
         webContainer.setBackgroundColor(if (darkGlassEnabled) navy else Color.WHITE)
-        toolbarRoot.background = glassBackground(28f, true)
-        addressCard.background = glassBackground(24f, true)
+        toolbarRoot.background = NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
+        toolbarRoot.elevation = dp(20).toFloat()
+        toolbarRoot.translationZ = dp(3).toFloat()
+        addressCard.background = glassBackground(21f, true)
+        refreshDockIconTints()
         addressInput.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
         addressInput.setHintTextColor(if (darkGlassEnabled) Color.rgb(190, 199, 217) else textSecondary)
         tabsStatus.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
@@ -4753,6 +4781,25 @@ open class MainActivity : android.app.Activity() {
         window.decorView.systemUiVisibility = layoutFlags or appearanceFlags
         applyDynamicIslandLayout()
         updateHeader()
+    }
+
+
+    private fun refreshDockIconTints() {
+        if (!::toolbarRoot.isInitialized) return
+        val tint = android.content.res.ColorStateList.valueOf(
+            if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 55, 74)
+        )
+        fun visit(view: View) {
+            if (view is ImageView) view.imageTintList = tint
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+        }
+        visit(toolbarRoot)
+        (addressShield as? ViewGroup)?.getChildAt(0)?.let { icon ->
+            (icon as? ImageView)?.imageTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(52, 199, 89))
+        }
     }
 
     private fun showProtectionPanel() {
@@ -7702,4 +7749,105 @@ open class MainActivity : android.app.Activity() {
         tabs.clear()
         super.onDestroy()
     }
+}
+
+/** Mesh gradient behind the internal start page and translucent browser chrome. */
+private class NqvMeshBackdropDrawable(private val dark: Boolean) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val boundsRect = android.graphics.RectF()
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        boundsRect.set(bounds)
+        if (boundsRect.isEmpty) return
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.LinearGradient(
+            0f, boundsRect.top, boundsRect.width(), boundsRect.bottom,
+            if (dark) intArrayOf(Color.rgb(10, 10, 12), Color.rgb(15, 15, 23))
+            else intArrayOf(Color.rgb(242, 244, 248), Color.rgb(224, 231, 255)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(boundsRect, paint)
+        paint.shader = null
+        val radius = maxOf(boundsRect.width(), boundsRect.height()) * 0.68f
+        val blobs = if (dark) listOf(
+            Triple(boundsRect.width() * 0.12f, boundsRect.height() * 0.13f, Color.rgb(40, 74, 148)),
+            Triple(boundsRect.width() * 0.88f, boundsRect.height() * 0.28f, Color.rgb(85, 53, 145)),
+            Triple(boundsRect.width() * 0.26f, boundsRect.height() * 0.84f, Color.rgb(35, 66, 112))
+        ) else listOf(
+            Triple(boundsRect.width() * 0.12f, boundsRect.height() * 0.10f, Color.rgb(147, 205, 255)),
+            Triple(boundsRect.width() * 0.88f, boundsRect.height() * 0.22f, Color.rgb(205, 180, 255)),
+            Triple(boundsRect.width() * 0.23f, boundsRect.height() * 0.84f, Color.rgb(173, 235, 220))
+        )
+        blobs.forEachIndexed { index, blob ->
+            val alpha = if (dark) 78 - index * 10 else 92 - index * 12
+            paint.shader = android.graphics.RadialGradient(
+                blob.first, blob.second, radius,
+                intArrayOf(Color.argb(alpha, Color.red(blob.third), Color.green(blob.third), Color.blue(blob.third)), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f), android.graphics.Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(boundsRect, paint)
+        }
+        paint.shader = null
+    }
+
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+    @Deprecated("Drawable opacity is intentionally opaque")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.OPAQUE
+}
+
+/** Layered translucent capsule with a bright upper specular rim and a softer inner bevel. */
+private class NqvDockGlassDrawable(
+    private val density: Float,
+    private val dark: Boolean
+) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rect = android.graphics.RectF()
+    private val edge = android.graphics.Path()
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        rect.set(bounds)
+        if (rect.isEmpty) return
+        val radius = 32f * density
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.LinearGradient(
+            rect.left, rect.top, rect.left, rect.bottom,
+            if (dark) intArrayOf(Color.argb(153, 28, 28, 35), Color.argb(140, 22, 22, 30))
+            else intArrayOf(Color.argb(166, 255, 255, 255), Color.argb(135, 236, 241, 252)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radius, radius, paint)
+        paint.shader = null
+
+        val inner = android.graphics.RectF(rect).apply { inset(0.75f * density, 0.75f * density) }
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = maxOf(0.7f, density)
+        paint.color = if (dark) Color.argb(38, 255, 255, 255) else Color.argb(77, 255, 255, 255)
+        canvas.drawRoundRect(inner, radius - density, radius - density, paint)
+
+        edge.reset()
+        edge.moveTo(rect.left + radius, rect.top + 0.75f * density)
+        edge.quadTo(rect.left + 0.25f * density, rect.top + 0.75f * density, rect.left + 0.75f * density, rect.top + radius)
+        edge.moveTo(rect.right - radius, rect.top + 0.75f * density)
+        edge.quadTo(rect.right - 0.25f * density, rect.top + 0.75f * density, rect.right - 0.75f * density, rect.top + radius)
+        paint.strokeWidth = 1.1f * density
+        paint.shader = android.graphics.LinearGradient(
+            rect.left, rect.top, rect.right, rect.top,
+            intArrayOf(Color.argb(204, 255, 255, 255), Color.argb(128, 255, 255, 255), Color.argb(204, 255, 255, 255)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawPath(edge, paint)
+        paint.shader = null
+
+        val bevel = android.graphics.RectF(rect).apply { inset(1.6f * density, 1.6f * density) }
+        paint.strokeWidth = 0.55f * density
+        paint.color = if (dark) Color.argb(24, 255, 255, 255) else Color.argb(45, 255, 255, 255)
+        canvas.drawRoundRect(bevel, radius - 1.5f * density, radius - 1.5f * density, paint)
+        paint.style = android.graphics.Paint.Style.FILL
+    }
+
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+    @Deprecated("Drawable opacity is intentionally translucent")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
 }
