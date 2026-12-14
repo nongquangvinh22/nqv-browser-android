@@ -796,20 +796,14 @@ open class MainActivity : android.app.Activity() {
                     }
                 }
                 val centeredCutout = centeredCutoutRect(insets.displayCutout)
-                // Draw into the camera lane only when Android reports a centered
-                // physical cutout. Devices without one keep the regular status inset.
-                view.setPadding(
-                    0,
-                    if (centeredCutout != null) 0 else topInset + dp(4),
-                    0,
-                    bottomInset + dp(3)
-                )
+                // The browser page is edge-to-edge. System insets are applied
+                // to floating chrome, never as padding on the WebView's parent.
+                view.setPadding(0, 0, 0, 0)
                 view.post { applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0) }
                 insets
             }
         } else {
-            @Suppress("DEPRECATION")
-            root.setPadding(0, dp(14), 0, dp(6))
+            root.setPadding(0, 0, 0, 0)
         }
         setContentView(root)
         root.requestApplyInsets()
@@ -6996,7 +6990,7 @@ open class MainActivity : android.app.Activity() {
         val islandTop = if (hasCameraCutout) {
             maxOf(0, (maxOf(safeTopPx, cutoutBottom) - islandHeight) / 2)
         } else {
-            dp(1)
+            statusBarHeightPx + dp(4)
         }
         val pillParams = protectionPill.layoutParams as? FrameLayout.LayoutParams
             ?: FrameLayout.LayoutParams(dp(dynamicIslandWidthDp), islandHeight, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
@@ -7006,13 +7000,8 @@ open class MainActivity : android.app.Activity() {
         pillParams.topMargin = islandTop
         protectionPill.layoutParams = pillParams
 
-        val contentParams = webContainer.layoutParams as? FrameLayout.LayoutParams
-        if (contentParams != null) {
-            contentParams.topMargin = if (hasCameraCutout) {
-                maxOf(safeTopPx, cutoutBottom, islandTop + islandHeight) + dp(6)
-            } else dp(38)
-            webContainer.layoutParams = contentParams
-        }
+        // The WebView remains full-bleed even when the island overlays it.
+        // Never reserve a status-bar/camera lane in the page layout.
         val themeParams = themeToggle.layoutParams as? FrameLayout.LayoutParams
         if (themeParams != null) {
             themeParams.topMargin = if (hasCameraCutout) statusBarHeightPx + dp(4) else 0
