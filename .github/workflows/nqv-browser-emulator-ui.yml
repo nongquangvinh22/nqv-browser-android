@@ -18,7 +18,7 @@ jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 70
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -113,12 +113,11 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        # The complete 34-section acceptance suite includes on-device translation,
-        # background-service recovery, and screenshot evidence. The 25-minute cap
-        # previously truncated the suite before its final sections. Individual
-        # waits are now monotonic-deadline bounded; this is the full-suite budget,
-        # not a substitute for fixing a stalled assertion.
-        timeout-minutes: 40
+        # The last complete attempt reached this final section at 39m41s and
+        # exhausted the former 40-minute suite budget before it could run. Keep all
+        # assertions intact; allow 58m for the bounded acceptance suite, 60m for
+        # this emulator step, and 70m for build + artifact export and cleanup.
+        timeout-minutes: 60
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
