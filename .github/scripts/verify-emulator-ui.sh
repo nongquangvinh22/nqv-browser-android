@@ -124,7 +124,7 @@ import time
 import traceback as traceback_module
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 out = Path("screenshots")
 startup_migration_log_path = Path("/tmp/nqv-browser-startup-media-migration.log")
@@ -8150,55 +8150,100 @@ if "NQV Browser home search field" not in home_search_accessibility:
     capture("71-google-suggestions-home-input-missing.png")
     raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
 tap("NQV Browser home search field")
-adb("shell", "input", "text", "youtube")
-home_suggest_deadline = time.monotonic() + 15.0
+# Set the focused home field once through the debug-only exact input bridge.
+# Shell keyboard synthesis emits intermediate queries (2/5/6 chars) whose
+# asynchronous results correctly become stale before the final value settles.
+# Exact DOM read-back plus one input event makes this acceptance query stable.
+adb("shell", "logcat", "-c")
+home_suggest_input_match, home_suggest_input_evidence = set_focused_browser_input_exact(
+    "youtube", "home", "home-google-suggest-exact-input"
+)
+(out / "71-google-suggestions-home-input.txt").write_text(
+    home_suggest_input_evidence + "\nmatching_readback=" + str(home_suggest_input_match),
+    encoding="utf-8"
+)
+home_suggest_deadline = time.monotonic() + 20.0
 home_suggest_tree = None
 home_suggest_node = None
 home_suggest_log = ""
 home_suggest_xml = ""
+home_suggest_fetched = False
+home_suggest_rendered = False
 while time.monotonic() < home_suggest_deadline:
     home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-    home_suggest_tree = ui_tree()
-    home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
-    home_suggest_node = next((node for node in home_suggest_tree.iter("node")
-        if node.attrib.get("clickable", "").casefold() == "true"
-        and node.attrib.get("enabled", "true").casefold() == "true"
-        and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
-        and ("⌕" in node.attrib.get("text", "") or "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold())
-        and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
     home_suggest_fetched = re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) is not None
-    home_suggest_rendered = re.search(r"HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched", home_suggest_log) is not None
-    if home_suggest_node is not None and home_suggest_fetched and home_suggest_rendered:
-        break
+    home_suggest_rendered = re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log) is not None
+    if home_suggest_fetched and home_suggest_rendered:
+        home_suggest_tree = ui_tree()
+        home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
+        home_suggest_node = next((node for node in home_suggest_tree.iter("node")
+            if node.attrib.get("clickable", "").casefold() == "true"
+            and node.attrib.get("enabled", "true").casefold() == "true"
+            and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
+            and "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold()
+            and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+        if home_suggest_node is not None:
+            break
     time.sleep(0.35)
 capture("71-google-suggestions-home.png")
 home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
-if len(home_suggest_bounds) != 4:
+home_suggest_label = home_suggest_node.attrib.get("content-desc", "") if home_suggest_node is not None else ""
+home_suggest_label_match = re.fullmatch(r"Gợi ý tìm kiếm:\s*(.+)", home_suggest_label)
+home_suggest_expected_query = home_suggest_label_match.group(1).strip() if home_suggest_label_match else ""
+if (
+    len(home_suggest_bounds) != 4 or not home_suggest_input_match
+    or not home_suggest_fetched or not home_suggest_rendered
+    or not home_suggest_expected_query
+):
+    failure_ui = ui_text(home_suggest_tree) if home_suggest_tree is not None else ui_text()
     (out / "71-google-suggestions-home-failed.txt").write_text(
-        "Expected one enabled, clickable native button row for the one-time query 'youtube'.\n" +
-        "The query is never retyped; missing accessibility must fail with diagnostics rather than mutate it.\n" +
-        "Native fetch/render log:\n" + home_suggest_log +
-        "\nVisible UI:\n" + ui_text(home_suggest_tree) +
+        "Expected exact input read-back, a fetched+rendered response for queryLength=7, " +
+        "and one enabled clickable native suggestion button.\n" +
+        "Input exact-readback:\n" + home_suggest_input_evidence +
+        "\nfetch_seen=" + str(home_suggest_fetched) + " render_seen=" + str(home_suggest_rendered) +
+        "\nNative fetch/render log:\n" + home_suggest_log +
+        "\nVisible UI:\n" + failure_ui +
         "\nAccessibility XML:\n" + home_suggest_xml,
         encoding="utf-8"
     )
     capture("71-google-suggestions-home-click-failed.png")
     raise AssertionError(
-        "Google home suggestions did not expose a fetched, rendered, enabled clickable button row. " +
-        "queryLength=7 must be fetched and render-dispatched before selection. log=" +
-        home_suggest_log[-2500:] + "; UI=" + ui_text(home_suggest_tree)[-2500:]
+        "Google home suggestion must be fetched/rendered for the exact one-shot query 'youtube', " +
+        "then exposed as an enabled clickable native button. input=" + str(bool(home_suggest_input_match)) +
+        " fetch=" + str(home_suggest_fetched) + " render=" + str(home_suggest_rendered) +
+        " label=" + repr(home_suggest_label) + " log=" + home_suggest_log[-2500:] +
+        "; UI=" + failure_ui[-2500:]
     )
+(out / "71-google-suggestions-home.txt").write_text(
+    "PASS: exact focused input; live provider fetch+render; selected row=" +
+    home_suggest_label + "\n" + home_suggest_log,
+    encoding="utf-8"
+)
 adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
     str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
 time.sleep(1.8)
 home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
-if "google.com/search" not in home_suggest_selected.get("webViewUrl", "") or "youtube" not in home_suggest_selected.get("webViewUrl", "").casefold():
-    raise AssertionError("Tapping a Google home suggestion did not navigate to the selected query: " + repr(home_suggest_selected))
+home_suggest_selected_url = home_suggest_selected.get("webViewUrl", "")
+home_suggest_selected_query = parse_qs(urlsplit(home_suggest_selected_url).query).get("q", [])
+if (
+    "google.com/search" not in home_suggest_selected_url
+    or home_suggest_selected_query != [home_suggest_expected_query]
+):
+    raise AssertionError(
+        "Tapping the visible Google suggestion did not navigate to its exact selected query. " +
+        "expected=" + repr(home_suggest_expected_query) +
+        " actual=" + repr(home_suggest_selected_query) +
+        " snapshot=" + repr(home_suggest_selected)
+    )
 home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=\d+ count=[1-9]", home_suggest_log):
+if not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) or \
+   not re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log):
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
-    raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
+    raise AssertionError("Home search did not fetch and render live suggestions for the exact query: " + home_suggest_log[-3000:])
+(out / "71-google-suggestions-result.txt").write_text(
+    "HOME SUGGESTIONS LOG\nselected=" + home_suggest_expected_query + "\n" + home_suggest_log,
+    encoding="utf-8"
+)
 # Return to the home page before testing the native address field on a website.
 # Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
 tap("Trang chủ")
