@@ -8140,7 +8140,8 @@ section_done("translation-and-restore")
 section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeout=360.0)
 
 # 2.0.3: test Google Suggest from both the home-page search field and bottom-dock omnibox.
-tap("Logo NQV Browser")
+# Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
+tap("Trang chủ")
 time.sleep(1.5)
 # Match the stable semantic label exposed by the actual home-page input.
 # Its Vietnamese placeholder is independently verified by the start-page DOM probe.
@@ -8183,7 +8184,8 @@ if "HOME_SUGGESTIONS_FETCHED" not in home_suggest_log or not re.search(r"HOME_SU
     raise AssertionError("Home search did not receive live Google suggestions: " + home_suggest_log[-3000:])
 (out / "71-google-suggestions-result.txt").write_text("HOME SUGGESTIONS LOG\\n" + home_suggest_log, encoding="utf-8")
 # Return to the home page before testing the native address field on a website.
-tap("Logo NQV Browser")
+# Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
+tap("Trang chủ")
 time.sleep(1.2)
 enter_url(FIXTURE_URL)
 tap("Thanh địa chỉ và tìm kiếm")
@@ -8256,7 +8258,8 @@ if "nhạc remix" not in decoded_address.casefold():
 (out / "70-url-display-decoding.txt").write_text("Input URL: " + encoded_url + "\\nDisplayed UI: " + decoded_address, encoding="utf-8")
 
 # Check compact chrome and reserved home safe area from actual UI bounds.
-tap("Logo NQV Browser")
+# Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
+tap("Trang chủ")
 time.sleep(1.2)
 capture("70-bottom-glass-dock.png")
 capture("70-home-safe-area.png")
