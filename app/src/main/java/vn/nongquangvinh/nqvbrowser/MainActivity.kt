@@ -1081,7 +1081,7 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { toggleDarkGlassTheme() }
         }
         root.addView(themeToggle, FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP or Gravity.END).apply {
-            topMargin = if (currentCenteredCameraCutout() != null) statusBarHeightPx + dp(4) else 0
+            topMargin = statusBarHeightPx + dp(4)
             marginEnd = dp(10)
         })
         applyDynamicIslandLayout()
@@ -7014,7 +7014,7 @@ open class MainActivity : android.app.Activity() {
         // Never reserve a status-bar/camera lane in the page layout.
         val themeParams = themeToggle.layoutParams as? FrameLayout.LayoutParams
         if (themeParams != null) {
-            themeParams.topMargin = if (hasCameraCutout) statusBarHeightPx + dp(4) else 0
+            themeParams.topMargin = statusBarHeightPx + dp(4)
             themeToggle.layoutParams = themeParams
         }
         android.util.Log.d(
