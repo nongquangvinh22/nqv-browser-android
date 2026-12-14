@@ -272,7 +272,7 @@ Không đánh dấu hoàn thành nếu thiếu screenshot thật từ emulator h
 |---|---|---|
 | 21 | Trang chủ Kính Sáng: hero “Không gian Kính Lỏng”, ngày, Xin chào/Khám phá ngay, tìm kiếm, bốn yêu thích, báo cáo quyền riêng tư, đề xuất, logo NQV và copyright | `01-start-page.png`, `01-home-search-dom-check.txt`, `01-start-page-ui.txt` |
 | 22 | Trang chủ Kính Tối dùng nền navy và card kính xám/chữ sáng; công tắc mặt trăng/mặt trời đổi theme, lưu qua khởi động lại | `72-home-glass-dark.png`, `72-home-glass-theme-state.txt`, `73-home-glass-light-restored.png` |
-| 23 | Dock kính nổi ở đáy có sáu control; viên bảo vệ nhỏ ở đỉnh; các control cùng một hàng và vùng chạm tối thiểu 48dp | `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `touch-targets.tsv` |
+| 23 | Dock kính cố định đáy có bảy control đúng thứ tự, không có lớp phủ khiên/trăng trên đầu; các vùng chạm tối thiểu 48dp | `45-bottom-glass-dock.png`, `45-top-overlay-free.png`, `touch-targets.tsv` |
 | 24 | Chạm viên khiên mở Khiên NQV; blocked/tracker counters phải khớp các record thực tế, không dựng MB tiết kiệm hay phần trăm tăng tốc nếu thiếu dữ liệu | `74-nqv-shield-panel.png`, `74-shield-real-counters.txt` |
 | 25 | Menu kính nổi nằm phía trên dock, gồm Chế độ đọc, Thêm dấu trang, Chặn quảng cáo/Chặn theo dõi, Tải lại và Cài đặt NQV; chia sẻ liên kết có khi ở trang web | `47-native-toolbar-menu-open.png`, `75-glass-menu-ui.txt` |
 | 26 | Màn hình tab nền kính tối mờ có thumbnail, nút đóng từng tab, Thẻ mới và Xong | `02-tab-grid.png`, `76-tabs-glass-dark.png`, `02-tab-search-ui.txt` |
