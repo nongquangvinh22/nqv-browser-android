@@ -2987,11 +2987,25 @@ def safe_page_tap_point(root):
     if not density_match:
         raise RuntimeError("Cannot determine display density for top-edge reveal: " + density_text)
     density = float(density_match.group(1))
-    # The floating dock is at the bottom; the reveal gesture must intentionally
-    # touch the unobstructed top edge of the WebView; there is no top overlay now.
-    top_edge_bottom = min(bottom - 16, top + int(64.0 * density / 160.0))
-    safe_top = top + max(8, int(8.0 * density / 160.0))
-    safe_bottom = top_edge_bottom - max(4, int(4.0 * density / 160.0))
+    # The top system status bar still owns its inset even though the Activity
+    # draws edge-to-edge behind a transparent bar. An 8dp inset can land inside
+    # that system-owned strip (as observed on the Pixel 2 emulator: y=23px),
+    # where ADB input is consumed before Activity.dispatchTouchEvent receives
+    # ACTION_UP. Start below the default 24dp status bar plus a 4dp guard.
+    # Keep the tap inside the app's independently asserted 64dp top-edge reveal
+    # region; this changes the tap location, not the required event assertions.
+    status_bar_clearance_dp = 28.0
+    reveal_limit_dp = 64.0
+    status_bar_clearance_px = max(1, int(round(status_bar_clearance_dp * density / 160.0)))
+    top_edge_bottom = min(bottom - 16, top + int(round(reveal_limit_dp * density / 160.0)))
+    safe_top = top + status_bar_clearance_px
+    safe_bottom = top_edge_bottom - max(4, int(round(4.0 * density / 160.0)))
+    if safe_top >= safe_bottom:
+        raise RuntimeError(
+            "No touchable WebView strip remains below the system status bar and inside " +
+            f"the {reveal_limit_dp:g}dp reveal range; webview={(left, top, right, bottom)} " +
+            f"densityDpi={density:g} safeY={(safe_top, safe_bottom)}"
+        )
     clickables = []
     for node in root.iter("node"):
         if node.attrib.get("clickable", "").lower() != "true":
@@ -3038,7 +3052,10 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
     reveal_before = log_before.count("TOUCH_REVEAL source=top-edge")
     shown_before = log_before.count("CHROME_SHOWN")
     (out / (evidence_prefix + "-attempt.txt")).write_text(
-        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; wm={wm_output!r}\n",
+        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; " +
+        f"densityDpi={density:g} statusBarClearanceDp={status_bar_clearance_dp:g} " +
+        f"statusBarClearancePx={status_bar_clearance_px} revealLimitDp={reveal_limit_dp:g} " +
+        f"safeY=({safe_top},{safe_bottom}); wm={wm_output!r}\n",
         encoding="utf-8"
     )
     adb("shell", "input", "tap", str(x), str(y))
