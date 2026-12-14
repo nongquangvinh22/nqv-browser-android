@@ -5710,8 +5710,11 @@ if abs(hidden_height - visible_height) > 2:
     )
 if float(hidden_metrics["webViewportPercent"]) < 99.0:
     raise AssertionError("Hidden-dock WebView must remain full-bleed: " + repr(hidden_metrics))
-if not 54 <= int(hidden_metrics["toolbarHeightDp"]) <= 58:
-    raise AssertionError("Bottom dock exceeded the compact one-row height: " + repr(hidden_metrics))
+# toolbarHeightDp measures toolbarRoot's stable layout bounds, not the
+# translated/visible portion. The approved capsule remains 64dp while hidden;
+# visibility is asserted independently above via chromeVisible=false.
+if not 62 <= int(hidden_metrics["toolbarHeightDp"]) <= 66:
+    raise AssertionError("Hidden bottom dock lost its approved 64dp one-row layout: " + repr(hidden_metrics))
 viewport_report = (
     "NQV Browser floating bottom dock / full-page viewport acceptance\n"
     "VISIBLE before scroll: " + json.dumps(visible_metrics, ensure_ascii=False, sort_keys=True) + "\n"
