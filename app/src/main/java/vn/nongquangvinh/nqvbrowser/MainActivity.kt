@@ -884,6 +884,27 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        addressShield = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Khiên bảo vệ NQV"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.nqv_adblock_shield)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(14, 148, 82))
+            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            addView(View(this@MainActivity).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.rgb(34, 197, 94))
+                    setStroke(dp(1), Color.WHITE)
+                }
+            }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(6); marginEnd = dp(2)
+            })
+            setOnClickListener { showBlockedRequests() }
+        }
+
         toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginEnd = dp(1)
         })
@@ -923,26 +944,6 @@ open class MainActivity : android.app.Activity() {
             isClickable = true
             isFocusable = true
             contentDescription = "Số yêu cầu bị chặn trên trang. Chạm để xem khiên NQV."
-            setOnClickListener { showBlockedRequests() }
-        }
-        addressShield = FrameLayout(this).apply {
-            isClickable = true
-            isFocusable = true
-            contentDescription = "Khiên bảo vệ NQV"
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.nqv_adblock_shield)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(14, 148, 82))
-            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
-            addView(View(this@MainActivity).apply {
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(Color.rgb(34, 197, 94))
-                    setStroke(dp(1), Color.WHITE)
-                }
-            }, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(6); marginEnd = dp(2)
-            })
             setOnClickListener { showBlockedRequests() }
         }
         // The shield lives beside the address field in the dock, leaving this
