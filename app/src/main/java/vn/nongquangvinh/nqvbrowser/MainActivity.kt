@@ -884,16 +884,16 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginEnd = dp(1)
         })
-        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginEnd = dp(1)
         })
         // The shield is a first-class dock control, not embedded in the address
         // field: this preserves the requested left-to-right order and keeps the
         // URL input independently tappable.
-        toolbarRoot.addView(addressShield, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+        toolbarRoot.addView(addressShield, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginEnd = dp(1)
         })
 
@@ -985,12 +985,12 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
 
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
             marginEnd = dp(1)
         })
         toolbarRoot.addView(makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
             activeTab?.webView?.reload()
-        }, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginEnd = dp(1)
         })
 
@@ -1025,18 +1025,18 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
             marginStart = dp(1); marginEnd = dp(1)
         })
         toolbarRoot.addView(makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
 
         // Full-bleed WebView remains MATCH_PARENT behind this compact floating
         // glass capsule. The dock overlays content; it never reserves viewport
         // height or adds permanent bottom padding to web pages.
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.BOTTOM).apply {
-            leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(12) + systemBottomInsetPx
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
+            leftMargin = dp(4); rightMargin = dp(4); bottomMargin = dp(12) + systemBottomInsetPx
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -5053,7 +5053,7 @@ open class MainActivity : android.app.Activity() {
                 setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
         sheet.addView(header, LinearLayout.LayoutParams(-1, dp(50)))
 
         val quick = LinearLayout(this).apply {
@@ -5085,7 +5085,7 @@ open class MainActivity : android.app.Activity() {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 }, FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
             }
-            cell.addView(circle, LinearLayout.LayoutParams(dp(44), dp(44)))
+            cell.addView(circle, LinearLayout.LayoutParams(dp(48), dp(48)))
             cell.addView(TextView(this@MainActivity).apply {
                 text = label; textSize = 10.5f; gravity = Gravity.CENTER; maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END; setTextColor(textSecondary); includeFontPadding = false
@@ -6955,7 +6955,7 @@ open class MainActivity : android.app.Activity() {
                     UserScriptStore.remove(this@MainActivity, item.id)
                     showExtensionStore()
                 }
-            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
             panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
         showGlassDialog(AlertDialog.Builder(this)
