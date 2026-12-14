@@ -3802,8 +3802,10 @@ start_page_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in start_page_tree.iter("node")
 )
+if "Xin chào, Nông Quang Vinh" not in start_page_text:
+    raise AssertionError("Start page greeting does not match the approved NQV Browser home design")
 if "© Nông Quang Vinh" not in start_page_text:
-    raise AssertionError("NQV copyright line is missing from the start page")
+    raise AssertionError("NQV copyright line is missing from the start page hero")
 if "Logo NQV Browser trang chủ" not in start_page_text:
     raise AssertionError("New NQV logo image is missing from the start page accessibility tree")
 (out / "01-start-page-ui.txt").write_text(start_page_text, encoding="utf-8")
