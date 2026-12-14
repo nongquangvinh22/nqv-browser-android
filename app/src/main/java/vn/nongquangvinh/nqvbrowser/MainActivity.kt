@@ -864,7 +864,7 @@ open class MainActivity : android.app.Activity() {
                         if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 65, 53)
                     )
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                }, FrameLayout.LayoutParams(dp(if (label == "Quay lại" || label == "Mở trình quản lý tab") 12 else 10), dp(if (label == "Quay lại" || label == "Mở trình quản lý tab") 12 else 10), Gravity.CENTER))
                 setOnClickListener { onClick() }
             }
 
@@ -892,7 +892,7 @@ open class MainActivity : android.app.Activity() {
                 setImageResource(R.drawable.nqv_adblock_shield)
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(14, 148, 82))
-            }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER))
             addView(View(this@MainActivity).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
                     shape = android.graphics.drawable.GradientDrawable.OVAL
@@ -976,8 +976,8 @@ open class MainActivity : android.app.Activity() {
         }
         val addressOverlay = FrameLayout(this).apply {
             addView(addressInput, FrameLayout.LayoutParams(-1, dp(40)))
-            addressInput.setPadding(dp(30), 0, dp(30), 0)
-            addView(addressShield, FrameLayout.LayoutParams(dp(32), dp(36), Gravity.START or Gravity.CENTER_VERTICAL))
+            addressInput.setPadding(dp(48), 0, dp(48), 0)
+            addView(addressShield, FrameLayout.LayoutParams(dp(48), dp(40), Gravity.START or Gravity.CENTER_VERTICAL))
             val reloadInAddress = FrameLayout(this@MainActivity).apply {
                 isClickable = true; isFocusable = true
                 contentDescription = "Tải lại trang"
@@ -988,7 +988,7 @@ open class MainActivity : android.app.Activity() {
                 }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
                 setOnClickListener { activeTab?.webView?.reload() }
             }
-            addView(reloadInAddress, FrameLayout.LayoutParams(dp(32), dp(36), Gravity.END or Gravity.CENTER_VERTICAL))
+            addView(reloadInAddress, FrameLayout.LayoutParams(dp(48), dp(40), Gravity.END or Gravity.CENTER_VERTICAL))
         }
         addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(40)))
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(2) })
@@ -6792,7 +6792,7 @@ open class MainActivity : android.app.Activity() {
         }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
-            setStroke(dp(1), Color.argb(166, 255, 255, 255))
+            setStroke(dp(1), Color.argb(192, 255, 255, 255))
         }
     }
 
