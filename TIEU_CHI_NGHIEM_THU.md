@@ -19,7 +19,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 | 08 | Logo NQV mới có mặt ở adaptive launcher icon, thanh đầu trang, trang chủ, About và shortcut ghim; ảnh sắc nét, không còn logo xanh lá cũ | `00-launcher-icon.png`, `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
 | 09 | Trang web dài: toolbar tự ẩn khi cuộn xuống, hiện lại khi chạm; không che/cắt nội dung | `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` | Chưa nghiệm thu |
 | 10 | Menu có Mở cửa sổ ẩn danh; nhãn Ẩn danh; profile riêng; không lưu history/cookie thường; có Đóng phiên ẩn danh | `16-incognito-window.png`, `17-private-cookie-isolated.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png`, `18-normal-profile-prefs.txt` | Chưa nghiệm thu |
-| 11 | Giao diện Liquid Glass pastel Kính Sáng và navy Kính Tối; dock viên thuốc nổi ở đáy có Quay lại/Tiến tới/địa chỉ-khiên/Tải lại/tab/menu; viên bảo vệ nhỏ luôn ở đỉnh; dock ẩn thu hồi 64dp vùng WebView; vùng chạm chính tối thiểu 48dp | `01-start-page.png`, `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `14-bottom-dock-viewport-measurements.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
+| 11 | Kính đa lớp: blur 40/saturate 1.8; Sáng rgba(255,255,255,.65), Tối rgba(28,28,35,.60), cạnh trên bắt sáng hai lớp; mesh pastel/#0A0A0C; dock viên thuốc cố định đáy cao 64dp, bo32, lề trái/phải/dưới16dp, thứ tự Quay lại/Tiến tới/Khiên/Địa chỉ/Tải lại/Tab/Menu; không có island khiên hay nút trăng phía trên; icon36dp, vùng chạm48dp; thanh video52dp cách dock12dp khi bật; phần cuối trang chừa108dp | `01-start-page.png`, `45-bottom-glass-dock.png`, `45-top-overlay-free.png`, `14-bottom-dock-viewport-measurements.txt`, `touch-targets.tsv` | Chưa nghiệm thu |
 | 12 | Brave adblock-rust JNI dùng network rules/exceptions và cosmetic selectors tương thích; duy nhất subscription 1Hosts Lite MPL-2.0; resource GPL scriptlet/redirect không đóng gói; YouTube helper được nghiệm thu riêng và không tuyên bố chặn mọi in-stream ads | `02-cosmetic-engine-ui.txt`, `10-ad-block-log.png`, `20-filter-cache-files.txt`, `20-engine-settings.png`, `06-youtube-page.png`, `06-youtube-ad-watchdog-test.txt`, LICENSES và third-party notices | Chưa nghiệm thu |
 | 13 | Menu → Giới thiệu hiển thị chính xác phiên bản 2.0.3, nguồn/giấy phép và © Nông Quang Vinh | `07-about-version.png`, `07-third-party-licenses.png` | Chưa nghiệm thu |
 | 14 | Dòng © Nông Quang Vinh hiển thị trong giao diện và About | `01-start-page.png`, `07-about-version.png` | Chưa nghiệm thu |
@@ -35,7 +35,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 
 - `00-launcher-icon.png` — NQV Browser trong app drawer.
 - `01-start-page.png`, `01-start-page-ui.txt` — màn hình chính Liquid Glass Kính Sáng và accessibility dump.
-- `45-bottom-glass-dock.png`, `45-top-protection-island.png`, `45-bottom-dock-ui.xml` — dock đáy một hàng và viên khiên bảo vệ ở đỉnh.
+- `45-bottom-glass-dock.png`, `45-top-overlay-free.png`, `45-bottom-dock-ui.xml` — dock kính đáy 64dp và xác minh không có lớp phủ khiên phía trên.
 - `02-tab-preview-page.png`, `02-tab-grid.png`, `02-tab-search-ui.txt` — trang tab mẫu, lưới và kết quả tìm.
 - `03-tab-closed.png`, `03-tab-switched.png` — sau khi đóng/chuyển tab.
 - `touch-targets.tsv` — kích thước dp của 6 vùng chạm chính.
@@ -45,7 +45,7 @@ Chỉ đánh dấu **Đạt** khi có log, screenshot hoặc kiểm tra thủ c�
 - `08-cookie-first-load.png`, `09-cookie-persisted.png`, `17-private-cookie-isolated.png` — cookie mới/lưu/riêng tư.
 - `10-ad-block-log.png`, `10-ad-block-log-ui.txt` — request fixture bị chặn và nhật ký.
 - `11-history-long-title-url.png`, `12-bookmarks.png`, `13-download-manager.png` — lịch sử, dấu trang, tải xuống.
-- `14-bottom-glass-dock-visible-before-scroll.png`, `14-bottom-glass-dock-hidden-after-scroll.png`, `14-bottom-dock-viewport-measurements.txt/json` — số đo dock 56dp, bottom inset 64dp → 0dp, viewport WebView trước/sau.
+- `14-bottom-glass-dock-visible-before-scroll.png`, `14-bottom-glass-dock-hidden-after-scroll.png`, `14-bottom-dock-viewport-measurements.txt/json` — số đo dock 64dp, lề trái/phải/dưới16dp, viewport WebView full bleed và trạng thái ẩn/hiện.
 - `14-fullscreen-hidden.png`, `15-fullscreen-restored.png` — dock ẩn/hiện qua cuộn và chạm mép trên.
 - `16-incognito-window.png`, `18-private-bookmarks.png`, `18-private-history-not-saved.png`, `18-private-session-closed.png` — quy trình ẩn danh.
 - `19-private-bookmark-visible-in-normal-profile.png` — bookmark lưu từ private xuất hiện ở profile thường.
