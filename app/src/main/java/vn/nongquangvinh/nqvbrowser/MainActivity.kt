@@ -905,18 +905,8 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { showBlockedRequests() }
         }
 
-        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(1)
-        })
-        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(1)
-        })
-        // The shield is a first-class dock control, not embedded in the address
-        // field: this preserves the requested left-to-right order and keeps the
-        // URL input independently tappable.
-        toolbarRoot.addView(addressShield, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(1)
-        })
+        toolbarRoot.addView(backButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(1) })
+        toolbarRoot.addView(forwardButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(2) })
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -926,9 +916,9 @@ open class MainActivity : android.app.Activity() {
                 Color.argb(215, 255, 255, 255),
                 24
             )
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-            minimumHeight = dp(44)
-            minimumWidth = dp(68)
+            setPadding(dp(3), 0, dp(3), 0)
+            minimumHeight = dp(40)
+            minimumWidth = dp(112)
         }
 
         blockStatus = TextView(this).apply {
@@ -984,16 +974,20 @@ open class MainActivity : android.app.Activity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
+        addressCard.addView(addressShield, LinearLayout.LayoutParams(dp(32), dp(36)))
         addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(40), 1f))
-
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-            marginEnd = dp(1)
-        })
-        toolbarRoot.addView(makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
-            activeTab?.webView?.reload()
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
-            marginEnd = dp(1)
-        })
+        val reloadInAddress = FrameLayout(this).apply {
+            isClickable = true; isFocusable = true
+            contentDescription = "Tải lại trang"
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_menu_refresh)
+                imageTintList = android.content.res.ColorStateList.valueOf(if (darkGlassEnabled) Color.WHITE else Color.rgb(45,65,53))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            setOnClickListener { activeTab?.webView?.reload() }
+        }
+        addressCard.addView(reloadInAddress, LinearLayout.LayoutParams(dp(32), dp(36)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(2) })
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
@@ -1037,7 +1031,7 @@ open class MainActivity : android.app.Activity() {
         // glass capsule. The dock overlays content; it never reserves viewport
         // height or adds permanent bottom padding to web pages.
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM).apply {
-            leftMargin = dp(4); rightMargin = dp(4); bottomMargin = dp(12) + systemBottomInsetPx
+            leftMargin = dp(14); rightMargin = dp(14); bottomMargin = dp(16) + systemBottomInsetPx
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -1080,9 +1074,7 @@ open class MainActivity : android.app.Activity() {
         }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) })
         protectionPill.addView(protectionText)
         protectionPill.addView(protectionCount)
-        root.addView(protectionPill, FrameLayout.LayoutParams(
-            dp(dynamicIslandWidthDp), dp(dynamicIslandHeightDp), Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        ).apply { topMargin = dp(1) })
+        protectionPill.visibility = View.GONE // top Dynamic Island removed
 
         themeToggle = TextView(this).apply {
             text = if (darkGlassEnabled) "☀" else "☾"
@@ -1108,10 +1100,7 @@ open class MainActivity : android.app.Activity() {
             addView(themeToggle, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
             elevation = dp(16).toFloat()
         }
-        root.addView(themeToggleHitTarget, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
-            topMargin = statusBarHeightPx + dp(4)
-            marginEnd = dp(6)
-        })
+        themeToggleHitTarget.visibility = View.GONE // theme control moved to Settings
         applyDynamicIslandLayout()
         // Apply the persisted palette before the first menu/sheet is created so
         // Kính Tối never opens with the stale light-mode text palette.
@@ -3110,6 +3099,11 @@ open class MainActivity : android.app.Activity() {
         }
         val nativeHiddenAtInjection = if (ownerTab != null && nativePreferenceKey != null)
             prefs.getBoolean(nativePreferenceKey, false) else false
+        if (!prefs.getBoolean("video_toolbar_enabled", true)) {
+            android.util.Log.i("NQV-VideoTools", "TOOLBAR_DISABLED_BY_SETTINGS")
+            web.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+            return
+        }
         val script = """
             (function(){
               try{
@@ -5703,6 +5697,39 @@ open class MainActivity : android.app.Activity() {
             }
             panel.addView(card, LinearLayout.LayoutParams(-1, dp(height)).apply { topMargin = dp(7) })
         }
+        addSection("GIAO DIỆN")
+        val themeSwitch = Switch(this).apply {
+            text = if (darkGlassEnabled) "Kính Tối" else "Kính Sáng"
+            contentDescription = "Chuyển đổi Kính Sáng và Kính Tối"
+            setTextColor(textPrimary); textSize = 14f; minHeight = dp(48)
+            isChecked = darkGlassEnabled
+            setOnCheckedChangeListener { _, checked ->
+                if (darkGlassEnabled != checked) {
+                    darkGlassEnabled = checked
+                    prefs.edit().putBoolean("dark_glass_enabled", checked).apply()
+                    applyNativeGlassTheme()
+                    activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
+                    themeSwitch.text = if (checked) "Kính Tối" else "Kính Sáng"
+                    showToast(if (checked) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
+                }
+            }
+        }
+        addSwitchCard(themeSwitch, 60)
+        val videoToolbarSwitch = Switch(this).apply {
+            text = "Thanh công cụ video: Tải video / Nghe nền / Ghim video / Phim ảnh"
+            contentDescription = "Bật hoặc tắt thanh công cụ video"
+            setTextColor(textPrimary); textSize = 14f; minHeight = dp(52)
+            isChecked = prefs.getBoolean("video_toolbar_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("video_toolbar_enabled", checked).apply()
+                tabs.forEach { tab ->
+                    if (checked) injectVideoToolbar(tab.webView)
+                    else tab.webView.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+                }
+                showToast(if (checked) "Đã bật thanh công cụ video." else "Đã tắt thanh công cụ video.")
+            }
+        }
+        addSwitchCard(videoToolbarSwitch, 76)
         addSection("TÌM KIẾM")
         val engineLabel = TextView(this).apply {
             text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
@@ -5765,69 +5792,7 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(backgroundSwitch, 76)
 
-        addSection("DYNAMIC ISLAND · KHIÊN NQV")
-        fun addIslandSlider(
-            label: String,
-            prefKey: String,
-            minimum: Int,
-            maximum: Int,
-            initial: Int
-        ) {
-            val valueLabel = TextView(this).apply {
-                text = "$label: $initial dp"
-                textSize = 12.5f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(textPrimary)
-                includeFontPadding = false
-            }
-            val slider = android.widget.SeekBar(this).apply {
-                max = maximum - minimum
-                progress = (initial - minimum).coerceIn(0, max)
-                contentDescription = label
-                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(
-                        seekBar: android.widget.SeekBar?,
-                        progress: Int,
-                        fromUser: Boolean
-                    ) {
-                        val value = (minimum + progress).coerceIn(minimum, maximum)
-                        valueLabel.text = "$label: $value dp"
-                        if (fromUser) {
-                            prefs.edit().putInt(prefKey, value).apply()
-                            applyDynamicIslandLayout()
-                        }
-                    }
-                    override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
-                    override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) = Unit
-                })
-            }
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                background = glassBackground(18f, false)
-                setPadding(dp(12), dp(7), dp(12), dp(4))
-                addView(valueLabel, LinearLayout.LayoutParams(-1, dp(24)))
-                addView(slider, LinearLayout.LayoutParams(-1, dp(38)))
-            }
-            panel.addView(card, LinearLayout.LayoutParams(-1, dp(76)).apply {
-                topMargin = dp(7)
-            })
-        }
-        addIslandSlider(
-            "Chiều rộng Dynamic Island",
-            "dynamic_island_width_dp",
-            DynamicIslandLayoutPolicy.MIN_WIDTH_DP,
-            DynamicIslandLayoutPolicy.MAX_WIDTH_DP,
-            dynamicIslandWidthDp
-        )
-        addIslandSlider(
-            "Chiều cao Dynamic Island",
-            "dynamic_island_height_dp",
-            DynamicIslandLayoutPolicy.MIN_HEIGHT_DP,
-            DynamicIslandLayoutPolicy.MAX_HEIGHT_DP,
-            dynamicIslandHeightDp
-        )
-
-        addSection("TRẢI NGHIỆM TRANG")
+        // Top Dynamic Island controls removed; page remains unobstructed.\n\n        addSection("TRẢI NGHIỆM TRANG")
         val desktopSwitch = Switch(this).apply {
             text = "Luôn yêu cầu trang web cho máy tính"
             setTextColor(textPrimary)
@@ -7031,51 +6996,17 @@ open class MainActivity : android.app.Activity() {
         cutout: android.graphics.Rect? = currentCenteredCameraCutout(),
         safeTopPx: Int = currentDisplayCutoutSafeTopPx()
     ) {
-        if (!::root.isInitialized || !::protectionPill.isInitialized ||
-            !::webContainer.isInitialized || !::themeToggle.isInitialized
-        ) return
-        val islandHeight = dp(dynamicIslandHeightDp)
-        (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { toolbarParams ->
-            val desiredBottomMargin = dp(16) + systemBottomInsetPx
-            if (toolbarParams.bottomMargin != desiredBottomMargin) {
-                toolbarParams.bottomMargin = desiredBottomMargin
-                toolbarRoot.layoutParams = toolbarParams
+        // Compatibility hook only. No top overlay is attached.
+        if (!::toolbarRoot.isInitialized) return
+        (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+            val margin = dp(16) + systemBottomInsetPx
+            if (params.bottomMargin != margin) {
+                params.bottomMargin = margin
+                toolbarRoot.layoutParams = params
             }
         }
-        val cutoutBottom = cutout?.bottom ?: 0
-        val hasCameraCutout = cutout != null
-        val islandTop = if (hasCameraCutout) {
-            maxOf(0, (maxOf(safeTopPx, cutoutBottom) - islandHeight) / 2)
-        } else {
-            statusBarHeightPx + dp(4)
-        }
-        val pillParams = protectionPill.layoutParams as? FrameLayout.LayoutParams
-            ?: FrameLayout.LayoutParams(dp(dynamicIslandWidthDp), islandHeight, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-        pillParams.width = dp(dynamicIslandWidthDp)
-        pillParams.height = islandHeight
-        pillParams.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-        pillParams.topMargin = islandTop
-        protectionPill.layoutParams = pillParams
-
-        // The WebView remains full-bleed even when the island overlays it.
-        // Never reserve a status-bar/camera lane in the page layout.
-        val themeParams = themeToggleHitTarget.layoutParams as? FrameLayout.LayoutParams
-        if (themeParams != null) {
-            themeParams.topMargin = statusBarHeightPx + dp(4)
-            themeToggleHitTarget.layoutParams = themeParams
-        }
-        android.util.Log.d(
-            "NQV-DynamicIsland",
-            "LAYOUT widthDp=$dynamicIslandWidthDp heightDp=$dynamicIslandHeightDp " +
-                "centeredCutout=$hasCameraCutout topPx=$islandTop safeTopPx=$safeTopPx"
-        )
-        // Keep the theme control above the page, island and translucent overlays.
-        // It occupies only the dedicated 48dp corner target and must receive the tap.
-        if (::themeToggleHitTarget.isInitialized) {
-            themeToggleHitTarget.bringToFront()
-            themeToggleHitTarget.translationZ = dp(24).toFloat()
-        }
-        root.requestLayout()
+        if (::protectionPill.isInitialized) protectionPill.visibility = View.GONE
+        if (::themeToggleHitTarget.isInitialized) themeToggleHitTarget.visibility = View.GONE
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
