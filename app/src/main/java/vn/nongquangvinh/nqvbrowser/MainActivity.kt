@@ -834,7 +834,7 @@ open class MainActivity : android.app.Activity() {
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
             // The always-visible protection island reserves only a small top lane.
             // The floating bottom dock reserves space only while it is visible.
-            setMargins(0, protectionPillTopReservation, 0, compactToolbarBottomReservation)
+            setMargins(0, 0, 0, 0)
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -2370,10 +2370,12 @@ open class MainActivity : android.app.Activity() {
                             val expectedQuery = JSONObject.quote(query)
                             tab.webView.evaluateJavascript(
                                 "(function(){var i=document.getElementById('q');" +
-                                    "if(i && i.value.trim()===${expectedQuery} && window.__nqvRenderSuggestions) " +
-                                    "window.__nqvRenderSuggestions($json);})()",
-                                null
-                            )
+                                    "if(i && i.value.trim()===" + expectedQuery + " && window.__nqvRenderSuggestions) {" +
+                                    "window.__nqvRenderSuggestions(" + json + ");return 'render-dispatched';}" +
+                                    "return 'query-or-renderer-mismatch';})()"
+                            ) { result ->
+                                android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_RENDER_DISPATCHED result=" + result)
+                            }
                         }
                     }
                 }
@@ -4292,17 +4294,21 @@ open class MainActivity : android.app.Activity() {
                 if(!suggestionBox||!Array.isArray(items))return;
                 suggestionBox.textContent='';
                 items.slice(0,7).forEach(function(item){
-                  var row=document.createElement('div');
-                  row.setAttribute('role','option');
+                  var row=document.createElement('button');
+                  row.type='button';row.setAttribute('role','option');
+                  row.setAttribute('aria-label','Gợi ý tìm kiếm: '+item);
+                  row.setAttribute('data-nqv-suggestion','true');
                   row.textContent='⌕  '+item;
-                  row.style.cssText='min-height:44px;display:flex;align-items:center;padding:0 14px;color:#202124;font:14px Roboto,Arial,sans-serif;border-bottom:1px solid #edf0ed;cursor:pointer';
+                  row.style.cssText='box-sizing:border-box;width:100%;min-height:48px;display:flex;align-items:center;padding:0 14px;color:#202124;background:transparent;font:14px Roboto,Arial,sans-serif;border:0;border-bottom:1px solid #edf0ed;cursor:pointer;text-align:left';
                   row.addEventListener('click',function(){
                     searchInput.value=item;suggestionBox.style.display='none';
+                    console.log('NQV_HOME_SUGGESTION_SELECTED|'+encodeURIComponent(item));
                     document.getElementById('search').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
                   });
                   suggestionBox.appendChild(row);
                 });
                 suggestionBox.style.display=items.length?'block':'none';
+                console.log('NQV_HOME_SUGGESTIONS_RENDERED|count='+suggestionBox.querySelectorAll('[data-nqv-suggestion=true]').length+'|visible='+(suggestionBox.getBoundingClientRect().height>0));
               };
               if(searchInput){
                 searchInput.addEventListener('input',function(){
@@ -7125,21 +7131,17 @@ open class MainActivity : android.app.Activity() {
     private fun updateWebViewportForChrome(shouldShowChrome: Boolean) {
         if (!::webContainer.isInitialized || fullscreenCustomView != null || miniPlayer != null) return
         val params = webContainer.layoutParams as? FrameLayout.LayoutParams ?: return
-        val targetBottom = if (shouldShowChrome) compactToolbarBottomReservation else 0
-        val previousBottom = params.bottomMargin
-        if (previousBottom == targetBottom) return
-
-        params.bottomMargin = targetBottom
-        webContainer.layoutParams = params
-        suppressChromeScrollCallbacks = true
+        // Dock and Dynamic Island animate as overlays; WebView bounds stay full-bleed.
+        if (params.topMargin != 0 || params.bottomMargin != 0) {
+            params.topMargin = 0
+            params.bottomMargin = 0
+            webContainer.layoutParams = params
+        }
         android.util.Log.d(
             "NQV-BrowserChrome",
-            "VIEWPORT_RESIZE chromeVisible=$shouldShowChrome bottomMarginPx=" + targetBottom +
-                " deltaPx=" + (targetBottom - previousBottom)
+            "FULL_BLEED_OVERLAY chromeVisible=$shouldShowChrome topMarginPx=" + params.topMargin +
+                " bottomMarginPx=" + params.bottomMargin + " webHeightPx=" + webContainer.height
         )
-        // The dock is at the bottom of the page viewport. Expanding/collapsing this
-        // inset does not move the document's top line, so scrollY remains untouched.
-        webContainer.postDelayed({ suppressChromeScrollCallbacks = false }, 220L)
     }
 
     private fun setBrowserFullscreen(fullscreen: Boolean) {

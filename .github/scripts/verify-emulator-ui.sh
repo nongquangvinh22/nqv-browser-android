@@ -5343,10 +5343,12 @@ if visible_viewport.get("chromeVisible") is not True:
     raise AssertionError("Compact toolbar must be visible before the scroll measurement: " + repr(visible_metrics))
 if not 54 <= int(visible_metrics["toolbarHeightDp"]) <= 58:
     raise AssertionError("Bottom glass dock is not a compact one-row control surface (expected 56dp): " + repr(visible_metrics))
-if not 34 <= int(visible_metrics["webViewportTopMarginDp"]) <= 42:
-    raise AssertionError("WebView must remain below the small top protection island: " + repr(visible_metrics))
-if not 60 <= int(visible_metrics["webViewportBottomMarginDp"]) <= 68:
-    raise AssertionError("Visible WebView must reserve the 64dp bottom glass dock: " + repr(visible_metrics))
+if int(visible_metrics["webViewportTopMarginDp"]) != 0:
+    raise AssertionError("Full-bleed WebView top margin must be zero: " + repr(visible_metrics))
+if int(visible_metrics["webViewportBottomMarginDp"]) != 0:
+    raise AssertionError("Full-bleed WebView bottom margin must be zero: " + repr(visible_metrics))
+if float(visible_metrics["webViewportPercent"]) < 99.0:
+    raise AssertionError("WebView must cover at least 99% of app content height: " + repr(visible_metrics))
 capture("14-bottom-glass-dock-visible-before-scroll.png")
 adb("logcat", "-c")
 # Use a slow deliberate gesture over the actual web page, not the system navigation bar.
@@ -5373,11 +5375,13 @@ if int(hidden_metrics.get("webViewportBottomMarginDp", -1)) != 0:
     raise AssertionError("Hidden bottom dock left a blank reservation below the webpage: " + repr(hidden_metrics))
 visible_height = int(visible_metrics["webViewportHeightDp"])
 hidden_height = int(hidden_metrics["webViewportHeightDp"])
-if hidden_height < visible_height + 60:
+if abs(hidden_height - visible_height) > 2:
     raise AssertionError(
-        "Hiding the bottom dock did not reclaim its vertical space: before=" +
+        "WebView bounds changed when the floating dock animated: before=" +
         repr(visible_metrics) + " after=" + repr(hidden_metrics)
     )
+if float(hidden_metrics["webViewportPercent"]) < 99.0:
+    raise AssertionError("Hidden-dock WebView must remain full-bleed: " + repr(hidden_metrics))
 if not 54 <= int(hidden_metrics["toolbarHeightDp"]) <= 58:
     raise AssertionError("Bottom dock exceeded the compact one-row height: " + repr(hidden_metrics))
 viewport_report = (
@@ -7679,7 +7683,9 @@ home_suggest_retyped = False
 while time.monotonic() < home_suggest_deadline:
     home_suggest_tree = ui_tree()
     home_suggest_node = next((node for node in home_suggest_tree.iter("node")
-        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()), None)
+        if node.attrib.get("clickable") == "true"
+        and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
+        and ("⌕" in node.attrib.get("text", "") or "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold())), None)
     if home_suggest_node is not None: break
     if not home_suggest_retyped and time.monotonic() >= home_suggest_deadline - 10.0:
         adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
