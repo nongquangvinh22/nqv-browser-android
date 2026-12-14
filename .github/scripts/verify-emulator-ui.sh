@@ -3876,6 +3876,20 @@ if dock_snapshot.get("webViewportBottomMarginDp") != 0 or dock_snapshot.get("web
     raise AssertionError("Floating dock reserved permanent WebView space: " + json.dumps(dock_snapshot, ensure_ascii=False))
 if float(dock_snapshot.get("webViewportPercent", 0)) < 98.0:
     raise AssertionError("WebView does not fill the app viewport behind the dock: " + json.dumps(dock_snapshot, ensure_ascii=False))
+for metric, expected in (("toolbarBottomMarginDp", 16), ("toolbarLeftMarginDp", 16), ("toolbarRightMarginDp", 16)):
+    actual = dock_snapshot.get(metric)
+    if not isinstance(actual, (int, float)) or abs(actual - expected) > 1:
+        raise AssertionError(f"Bottom dock {metric} must be {expected}dp: " + json.dumps(dock_snapshot, ensure_ascii=False))
+dock_order_keys = ("dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds", "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds")
+dock_order_boxes = []
+for key in dock_order_keys:
+    box = dock_snapshot.get(key)
+    if not isinstance(box, dict) or box.get("visible") is not True or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+        raise AssertionError("A required bottom dock control is not visible/measurable: " + key + " " + repr(box))
+    dock_order_boxes.append(box)
+for left_box, right_box in zip(dock_order_boxes, dock_order_boxes[1:]):
+    if int(left_box["right"]) > int(right_box["left"]):
+        raise AssertionError("Bottom dock control order or hit-target spacing is invalid: " + json.dumps(dock_order_boxes, ensure_ascii=False))
 (out / "45-full-bleed-viewport.json").write_text(json.dumps(dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 capture("45-top-overlay-free.png")
 (out / "45-bottom-dock-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
@@ -5426,8 +5440,8 @@ if missing_metrics:
     raise AssertionError("Visible browser viewport snapshot is missing measurements: " + repr(missing_metrics) + "; " + repr(visible_metrics))
 if visible_viewport.get("chromeVisible") is not True:
     raise AssertionError("Compact toolbar must be visible before the scroll measurement: " + repr(visible_metrics))
-if not 54 <= int(visible_metrics["toolbarHeightDp"]) <= 58:
-    raise AssertionError("Bottom glass dock is not a compact one-row control surface (expected 56dp): " + repr(visible_metrics))
+if not 62 <= int(visible_metrics["toolbarHeightDp"]) <= 66:
+    raise AssertionError("Bottom glass dock is not the approved 64dp capsule: " + repr(visible_metrics))
 if int(visible_metrics["webViewportTopMarginDp"]) != 0:
     raise AssertionError("Full-bleed WebView top margin must be zero: " + repr(visible_metrics))
 if int(visible_metrics["webViewportBottomMarginDp"]) != 0:
