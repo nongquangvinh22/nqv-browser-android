@@ -4674,10 +4674,29 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun toggleDarkGlassTheme() {
-        darkGlassEnabled = !darkGlassEnabled
+        val previous = darkGlassEnabled
+        darkGlassEnabled = !previous
         prefs.edit().putBoolean("dark_glass_enabled", darkGlassEnabled).apply()
+        android.util.Log.i(
+            "NQV-Theme",
+            "TOGGLE_STATE_CHANGED previous=$previous current=$darkGlassEnabled"
+        )
         applyNativeGlassTheme()
+        if (::themeToggleHitTarget.isInitialized) {
+            themeToggleHitTarget.contentDescription =
+                if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+            themeToggleHitTarget.isClickable = true
+            themeToggleHitTarget.isFocusable = true
+            themeToggleHitTarget.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            themeToggleHitTarget.invalidate()
+            themeToggleHitTarget.refreshDrawableState()
+            themeToggleHitTarget.announceForAccessibility(themeToggleHitTarget.contentDescription)
+        }
         activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
+        android.util.Log.i(
+            "NQV-Theme",
+            "TOGGLE_APPLIED dark=$darkGlassEnabled label=${themeToggleHitTarget.contentDescription}"
+        )
         showToast(if (darkGlassEnabled) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
     }
 
@@ -7036,6 +7055,12 @@ open class MainActivity : android.app.Activity() {
             "LAYOUT widthDp=$dynamicIslandWidthDp heightDp=$dynamicIslandHeightDp " +
                 "centeredCutout=$hasCameraCutout topPx=$islandTop safeTopPx=$safeTopPx"
         )
+        // Keep the theme control above the page, island and translucent overlays.
+        // It occupies only the dedicated 48dp corner target and must receive the tap.
+        if (::themeToggleHitTarget.isInitialized) {
+            themeToggleHitTarget.bringToFront()
+            themeToggleHitTarget.translationZ = dp(24).toFloat()
+        }
         root.requestLayout()
     }
 
