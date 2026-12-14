@@ -857,6 +857,12 @@ open class MainActivity : android.app.Activity() {
             background = NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
             elevation = dp(20).toFloat()
             translationZ = dp(3).toFloat()
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(BottomDockLayoutPolicy.RADIUS_DP).toFloat())
+                }
+            }
+            clipToOutline = false
             setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
@@ -938,7 +944,7 @@ open class MainActivity : android.app.Activity() {
             )
             setPadding(dp(3), 0, dp(3), 0)
             minimumHeight = dp(40)
-            minimumWidth = dp(112)
+            minimumWidth = dp(BottomDockLayoutPolicy.MIN_ADDRESS_WIDTH_DP)
         }
 
         blockStatus = TextView(this).apply {
@@ -7055,7 +7061,7 @@ open class MainActivity : android.app.Activity() {
         // Compatibility hook only. No top overlay is attached.
         if (!::toolbarRoot.isInitialized) return
         (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            val margin = dp(16) + systemBottomInsetPx
+            val margin = dp(BottomDockLayoutPolicy.EDGE_DP)
             if (params.bottomMargin != margin) {
                 params.bottomMargin = margin
                 toolbarRoot.layoutParams = params
