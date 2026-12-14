@@ -4349,6 +4349,49 @@ tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
 require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
+# Acceptance contract: exactly eight Settings groups, with background playback first.
+settings_group_text = ui_text()
+expected_settings_groups = (
+    "PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN",
+    "GIAO DIỆN",
+    "TÌM KIẾM",
+    "BẢO VỆ VÀ QUẢN LÝ QUẢNG CÁO",
+    "TRẢI NGHIỆM TRANG",
+    "CÔNG CỤ VÀ TIỆN ÍCH",
+    "TRẠNG THÁI BỘ LỌC",
+    "GIẤY PHÉP VÀ THÔNG TIN",
+)
+missing_settings_groups = [label for label in expected_settings_groups if label.casefold() not in settings_group_text.casefold()]
+settings_group_positions = [settings_group_text.casefold().find(label.casefold()) for label in expected_settings_groups]
+settings_group_report = {
+    "expectedGroups": list(expected_settings_groups),
+    "missingGroups": missing_settings_groups,
+    "positions": settings_group_positions,
+    "backgroundSwitchPosition": settings_group_text.casefold().find("phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"),
+    "themeSwitchPosition": settings_group_text.casefold().find("chuyển đổi kính sáng và kính tối"),
+    "videoSwitchPosition": settings_group_text.casefold().find("bật hoặc tắt thanh công cụ video"),
+}
+if missing_settings_groups or any(position < 0 for position in settings_group_positions) or settings_group_positions != sorted(settings_group_positions):
+    (out / "49-settings-eight-groups-failed.txt").write_text(
+        json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n\\n" + settings_group_text,
+        encoding="utf-8"
+    )
+    capture("49-settings-eight-groups-failed.png")
+    raise AssertionError("Settings must expose all eight ordered groups with playback first: " + repr(settings_group_report))
+if not (
+    0 <= settings_group_report["backgroundSwitchPosition"] < settings_group_positions[1]
+    < settings_group_report["themeSwitchPosition"] < settings_group_report["videoSwitchPosition"]
+):
+    (out / "49-settings-playback-first-failed.txt").write_text(
+        json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n\\n" + settings_group_text,
+        encoding="utf-8"
+    )
+    capture("49-settings-playback-first-failed.png")
+    raise AssertionError("Background playback must precede theme and video settings: " + repr(settings_group_report))
+(out / "49-settings-eight-groups.txt").write_text(
+    json.dumps(settings_group_report, ensure_ascii=False, indent=2) + "\\n",
+    encoding="utf-8"
+)
 # Exercise the persisted global video-toolbar setting in both directions.
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
