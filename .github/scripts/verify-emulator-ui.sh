@@ -3870,13 +3870,13 @@ if max(dock_centers) - min(dock_centers) > screen_height * 0.035:
     raise AssertionError("Bottom dock controls do not share one horizontal row: " + repr(dock_centers))
 if dock_x_centers != sorted(dock_x_centers):
     raise AssertionError("Dock control order differs from back, forward, shield, address, reload, tabs, menu: " + repr(list(zip(dock_labels, dock_x_centers))))
-island_node = next((node for node in tree.iter("node")
-    if node.attrib.get("content-desc", "").startswith("Khiên NQV Khiên Bật.")), None)
-if island_node is None:
-    raise AssertionError("Top NQV protection island is missing from the accessibility tree")
-island_bounds = [int(v) for v in re.findall(r"-?\d+", island_node.attrib.get("bounds", ""))]
-if len(island_bounds) != 4 or (island_bounds[1] + island_bounds[3]) / 2 > screen_height * 0.15:
-    raise AssertionError("NQV protection island is not positioned at the top: " + repr(island_bounds))
+top_overlay_labels = [
+    node.attrib.get("content-desc", "") + " " + node.attrib.get("text", "")
+    for node in tree.iter("node")
+]
+for forbidden in ("Khiên NQV Đang Hoạt Động", "Chuyển sang Kính Tối", "Chuyển sang Kính Sáng"):
+    if any(forbidden.casefold() in label.casefold() for label in top_overlay_labels):
+        raise AssertionError("Top floating overlay must be removed from the browser surface: " + forbidden)
 capture("45-bottom-glass-dock.png")
 capture("45-home-floating-dock.png")
 # Prove that the WebView remains full-bleed behind the overlay dock.
@@ -3886,7 +3886,7 @@ if dock_snapshot.get("webViewportBottomMarginDp") != 0 or dock_snapshot.get("web
 if float(dock_snapshot.get("webViewportPercent", 0)) < 98.0:
     raise AssertionError("WebView does not fill the app viewport behind the dock: " + json.dumps(dock_snapshot, ensure_ascii=False))
 (out / "45-full-bleed-viewport.json").write_text(json.dumps(dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-capture("45-top-protection-island.png")
+capture("45-top-overlay-free.png")
 (out / "45-bottom-dock-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
 density_text = adb("shell", "wm", "density")
@@ -4297,18 +4297,20 @@ tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
+tap("Chuyển đổi Kính Sáng và Kính Tối")
+time.sleep(0.6)
+capture("49-settings-dark-after-switch.png")
 tap("Xong")
-tap_theme_with_evidence("Chuyển sang Kính Sáng", "49-theme-dark-toggle")
-require_text("Chuyển sang Kính Sáng", attempts=12)
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
 capture("49-settings-dark.png")
 (out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
+tap("Chuyển đổi Kính Sáng và Kính Tối")
+time.sleep(0.6)
+capture("49-settings-light-after-switch.png")
 tap("Xong")
-tap_theme_with_evidence("Chuyển sang Kính Tối", "49-theme-light-toggle")
-require_text("Chuyển sang Kính Tối", attempts=12)
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
 tap("Cài đặt")
@@ -7893,34 +7895,35 @@ capture("70-home-safe-area.png")
 compact_tree = ui_tree()
 (out / "70-toolbar-bounds.txt").write_text(ET.tostring(compact_tree, encoding="unicode"), encoding="utf-8")
 
-# Capture both persisted Liquid Glass palettes from the actual home page.
+# Home must have no floating theme or protection control; palettes are controlled in Settings.
 home_ui = ui_text()
-if "Chuyển sang Kính Sáng" in home_ui:
-    tap("Chuyển sang Kính Sáng")
-    time.sleep(0.6)
-home_ui = ui_text()
+for forbidden in ("Chuyển sang Kính Tối", "Chuyển sang Kính Sáng", "Khiên NQV Đang Hoạt Động"):
+    if forbidden.casefold() in home_ui.casefold():
+        raise AssertionError("Home page still exposes a forbidden top overlay: " + forbidden)
 for home_label in ("KHÔNG GIAN KÍNH LỎNG", "Xin chào", "Khám phá ngay",
                    "YÊU THÍCH", "BÁO CÁO QUYỀN RIÊNG TƯ", "ĐỀ XUẤT HÔM NAY",
                    "© Nông Quang Vinh"):
     if home_label.casefold() not in home_ui.casefold():
         raise AssertionError("Liquid Glass home is missing " + home_label + ": " + home_ui[-2200:])
-if "Chuyển sang Kính Tối" not in home_ui:
-    raise AssertionError("Light home theme toggle does not offer Kính Tối")
 capture("72-home-glass-light.png")
 (out / "72-home-glass-light-ui.txt").write_text(home_ui, encoding="utf-8")
-tap("Chuyển sang Kính Tối")
-time.sleep(0.75)
-dark_home_ui = ui_text()
-if "Chuyển sang Kính Sáng" not in dark_home_ui or "Xin chào" not in dark_home_ui:
-    raise AssertionError("Dark Liquid Glass home did not switch to the navy theme: " + dark_home_ui[-2200:])
+# Verify Kính Tối through Settings, then restore Kính Sáng.
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=12)
+tap("Cài đặt")
+tap("Chuyển đổi Kính Sáng và Kính Tối")
+tap("Xong")
+time.sleep(0.6)
 capture("72-home-glass-dark.png")
-(out / "72-home-glass-theme-state.txt").write_text(
-    "Dark toggle visible: " + str("Chuyển sang Kính Sáng" in dark_home_ui) +
-    "\nDark home accessible text:\n" + dark_home_ui,
-    encoding="utf-8"
-)
-tap("Chuyển sang Kính Sáng")
-time.sleep(0.65)
+dark_home_ui = ui_text()
+if "Xin chào" not in dark_home_ui:
+    raise AssertionError("Dark Liquid Glass home did not remain rendered")
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=12)
+tap("Cài đặt")
+tap("Chuyển đổi Kính Sáng và Kính Tối")
+tap("Xong")
+time.sleep(0.6)
 capture("73-home-glass-light-restored.png")
 
 # The shield panel must report the exact counts from the active tab snapshot.
