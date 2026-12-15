@@ -6937,7 +6937,8 @@ open class MainActivity : android.app.Activity() {
             setPadding(0, dp(8), 0, dp(12))
             contentDescription = "© Nông Quang Vinh"
         }, LinearLayout.LayoutParams(-1, -2))
-        panel.addView(actionText("Nguồn & giấy phép mã nguồn mở", false).apply {
+        panel.addView(actionText("Nguồn & giấy phép bên thứ ba", false).apply {
+            contentDescription = "Nguồn & giấy phép bên thứ ba"
             setOnClickListener { showThirdPartyLicenses() }
         }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         panel.background = glassBackground(24f, true)

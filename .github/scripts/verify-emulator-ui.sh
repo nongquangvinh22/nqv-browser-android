@@ -9962,6 +9962,14 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
+# Resolve the About page action within its own measured ScrollView. If the button is
+# below the current viewport, scroll that exact container before tapping; never use
+# screen-wide guessed swipe coordinates or relax the exact visible-label assertion.
+scroll_until_visible(
+    "Nguồn & giấy phép bên thứ ba",
+    exact_only=True,
+    scroll_container_description="Thông tin Giới thiệu NQV Browser"
+)
 tap("Nguồn & giấy phép bên thứ ba")
 license_text = ui_text()
 assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
