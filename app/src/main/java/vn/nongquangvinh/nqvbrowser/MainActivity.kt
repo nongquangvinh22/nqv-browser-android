@@ -863,7 +863,7 @@ open class MainActivity : android.app.Activity() {
                         view is android.widget.HorizontalScrollView)
                     .put("importantForAccessibility", view.importantForAccessibility)
                     .put("resourceId", resourceName)
-                    .put("bounds", "[\${visibleRect.left},\${visibleRect.top}][\${visibleRect.right},\${visibleRect.bottom}]")
+                    .put("bounds", "[${visibleRect.left},${visibleRect.top}][${visibleRect.right},${visibleRect.bottom}]")
                 )
             }
             if (view is ViewGroup && view !is WebView) {
@@ -910,7 +910,7 @@ open class MainActivity : android.app.Activity() {
                 file.writeText(nodes.toString(), Charsets.UTF_8)
                 android.util.Log.i(
                     "NQV-ViewSnapshot",
-                    "UI_TREE_READY|id=$requestId|file=\${file.name}|nodes=\${nodes.length()}|source=native+webdom"
+                    "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom"
                 )
             }.onFailure {
                 android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId", it)
@@ -962,7 +962,7 @@ open class MainActivity : android.app.Activity() {
             }.getOrNull()
             val parsed = runCatching { JSONArray(decoded ?: "[]") }.getOrNull()
             if (parsed == null) {
-                android.util.Log.w("NQV-ViewSnapshot", "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|raw=\${raw.orEmpty().take(400)}")
+                android.util.Log.w("NQV-ViewSnapshot", "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|raw=${raw.orEmpty().take(400)}")
                 finishSnapshot(null)
             } else {
                 finishSnapshot(parsed)
