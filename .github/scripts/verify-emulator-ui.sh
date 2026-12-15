@@ -8790,10 +8790,22 @@ tap("Xong")
 time.sleep(0.65)
 tap("Mở trình quản lý tab")
 tabs_glass_ui = ui_text()
-if "Tab đã mở" not in tabs_glass_ui or "Thẻ mới" not in tabs_glass_ui or "Xong" not in tabs_glass_ui:
-    raise AssertionError("Open-tabs glass sheet is missing its new-tab/done controls: " + tabs_glass_ui[-2400:])
+# AlertDialog action buttons are rendered by the Material theme in all-caps
+# (for example, "XONG" and "＋ THẺ MỚI"). Validate the same required labels
+# case-insensitively; do not mistake Android's visual casing for missing controls.
+tabs_glass_folded = tabs_glass_ui.casefold()
 capture("76-tabs-glass-dark.png")
 (out / "76-tabs-glass-ui.txt").write_text(tabs_glass_ui, encoding="utf-8")
+required_tabs_controls = ("Tab đã mở", "Thẻ mới", "Xong")
+missing_tabs_controls = [
+    label for label in required_tabs_controls
+    if label.casefold() not in tabs_glass_folded
+]
+if missing_tabs_controls:
+    raise AssertionError(
+        "Open-tabs glass sheet is missing required controls " +
+        repr(missing_tabs_controls) + ": " + tabs_glass_ui[-2400:]
+    )
 tap("Xong")
 time.sleep(0.65)
 
