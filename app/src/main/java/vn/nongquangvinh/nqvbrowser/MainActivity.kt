@@ -902,6 +902,13 @@ open class MainActivity : android.app.Activity() {
         // cannot obtain an active root window.
         homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
         omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
+        // Dialog windows are independent Android roots, not descendants of the Activity root.
+        // Include the currently tracked, visible dialog decor views so app-owned snapshots
+        // can verify the real menu/settings/history surface after UIAutomator null-root events.
+        acceptanceModalDialogs.keys
+            .filter { it.isShowing }
+            .mapNotNull { it.window?.decorView }
+            .forEach(::addNativeNode)
 
         val web = activeTab?.webView
         val finishSnapshot: (JSONArray?) -> Unit = { domNodes ->
