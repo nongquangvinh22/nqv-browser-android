@@ -7844,6 +7844,26 @@ def assert_fixed_dock_page(expected_title, evidence_name):
         )
     if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
         raise AssertionError("The fixed dock is covered/hidden on " + expected_title + ": " + repr(snapshot))
+    # The dynamic DockPageHost must remain a passive child of the Activity root.
+    # If marked clickable before its children exist, NqvLiquidTouchStyler treats
+    # it as an atomic control and wraps it in a glass surface that intercepts
+    # all later ScrollView gestures and child clicks.
+    host_contract = {
+        "parentIsRoot": snapshot.get("dockPageHostParentIsRoot"),
+        "clickable": snapshot.get("dockPageHostClickable"),
+        "focusable": snapshot.get("dockPageHostFocusable"),
+        "parentClass": snapshot.get("dockPageHostParentClass"),
+    }
+    if (
+        host_contract["parentIsRoot"] is not True
+        or host_contract["clickable"] is not False
+        or host_contract["focusable"] is not False
+    ):
+        raise AssertionError(
+            "Dock page host is intercepting its dynamic children on " + expected_title +
+            "; expected a passive Activity-root child: " + repr(host_contract) +
+            "; snapshot=" + repr(snapshot)
+        )
 
     density_output = adb("shell", "wm", "density", check=False)
     density_match = re.search(r"(?im)^\s*(?:Override|Physical)\s+density:\s*(\d+)\s*$", density_output)
@@ -7903,6 +7923,7 @@ def assert_fixed_dock_page(expected_title, evidence_name):
         "dock_geometry_dp": measured_geometry,
         "seven_controls": measured_controls,
         "page_bounds_px": page_bounds,
+        "dock_page_host_input_contract": host_contract,
         "activity_snapshot": snapshot,
     }
     (out / ("dock-measure-" + evidence_name + ".json")).write_text(

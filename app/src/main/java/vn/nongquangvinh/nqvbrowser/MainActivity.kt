@@ -759,6 +759,10 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageVisible", ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown)
             .put("dockPageTitle", dockPageTitle ?: "")
             .put("dockPageBounds", if (::dockPageHost.isInitialized) rectSnapshot(dockPageHost) else JSONObject())
+            .put("dockPageHostClickable", ::dockPageHost.isInitialized && dockPageHost.isClickable)
+            .put("dockPageHostFocusable", ::dockPageHost.isInitialized && dockPageHost.isFocusable)
+            .put("dockPageHostParentIsRoot", ::dockPageHost.isInitialized && dockPageHost.parent === root)
+            .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
         android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
@@ -1026,8 +1030,13 @@ open class MainActivity : android.app.Activity() {
         // Real browser pages sit between WebView content and the always-visible dock.
         dockPageHost = FrameLayout(this).apply {
             visibility = View.GONE
-            isClickable = true
-            isFocusable = true
+            // Dynamic page host, not a standalone button. The root LiquidTouchStyler
+            // is installed while this frame is empty; marking it clickable at that
+            // moment wraps it as an atomic touch target. That wrapper intercepts
+            // subsequent ScrollView gestures and child taps after Settings/About
+            // content is attached. Keep touch ownership with the real child views.
+            isClickable = false
+            isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             clipChildren = false
             clipToPadding = false
