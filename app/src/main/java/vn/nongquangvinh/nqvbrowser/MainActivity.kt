@@ -1912,10 +1912,16 @@ open class MainActivity : android.app.Activity() {
                         failedHost == "youtube-nocookie.com" || failedHost.endsWith(".youtube-nocookie.com") ||
                         failedHost == "googlevideo.com" || failedHost.endsWith(".googlevideo.com")
                     ) {
+                        val requestReferer = request.requestHeaders.entries
+                            .firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+                        val requestResourceType = guessResourceType(request)
+                        val coreResourceAllowed = isYoutubeCoreResource(request, requestResourceType, tab.url)
                         android.util.Log.w(
                             "NQV-YouTube-WebView",
                             "RESOURCE_HTTP_ERROR url=${request.url} mainFrame=${request.isForMainFrame} " +
-                                "status=${errorResponse.statusCode} reason=${errorResponse.reasonPhrase}"
+                                "status=${errorResponse.statusCode} reason=${errorResponse.reasonPhrase} " +
+                                "type=$requestResourceType coreAllowed=$coreResourceAllowed " +
+                                "page=${Uri.encode(tab.url)} referer=${Uri.encode(requestReferer)}"
                         )
                     }
                 }

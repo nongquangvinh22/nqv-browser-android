@@ -7124,6 +7124,17 @@ else:
         # fallback acceptance below must still complete.
         youtube_embed_http_403_lines = []
         youtube_embed_provider_http_403_paths = []
+        youtube_embed_http_403_pattern = re.compile(
+            r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?][^ ]*)?(?:\\s|$)"
+        )
+        # Regression guard: the real next endpoint includes a query string before
+        # WebView appends mainFrame/status fields; the parser must retain the path.
+        youtube_embed_http_403_probe = (
+            "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
+            "mainFrame=false status=403"
+        )
+        if not youtube_embed_http_403_pattern.search(youtube_embed_http_403_probe):
+            raise AssertionError("YouTube HTTP 403 parser rejected a query-bearing IFrame API URL.")
         for error_line in youtube_embed_log.splitlines():
             if (
                 "NQV-YouTube-WebView" not in error_line or
@@ -7131,10 +7142,7 @@ else:
                 "status=403" not in error_line
             ):
                 continue
-            match = re.search(
-                r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?] | )",
-                error_line
-            )
+            match = youtube_embed_http_403_pattern.search(error_line)
             if not match:
                 continue
             request_path = match.group(1)
@@ -7156,6 +7164,21 @@ else:
             if was_core_allowed and not was_core_filtered:
                 youtube_embed_provider_http_403_paths.append(request_path)
         youtube_embed_provider_http_403 = bool(youtube_embed_provider_http_403_paths)
+
+        if youtube_embed_http_403_lines and not youtube_embed_provider_http_403:
+            write_youtube_failure_artifacts(
+                "23-youtube-embed-403-not-attested",
+                "YouTube returned HTTP 403 for an IFrame API request, but the exact request was not proven " +
+                "to have passed the native core-resource policy. Do not classify an unverified 403 as an " +
+                "external provider restriction.",
+                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
+            )
+            raise AssertionError(
+                "YouTube IFrame API returned HTTP 403 without an exact CORE_ALLOW/coreAllowed=true " +
+                "attestation for the same request path and fixture page, or the path was CORE_FILTERED. " +
+                "Inspect request referer and coreAllowed evidence. " +
+                "\\n".join(youtube_embed_http_403_lines[-5:])
+            )
 
         if youtube_embed_code in ("101", "150") or embed_bot_gate:
             embed_provider_blocked = True
