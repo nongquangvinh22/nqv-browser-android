@@ -135,6 +135,8 @@ jobs:
           grep -Fq 'not 100% free/open-source software' THIRD_PARTY_NOTICES.md
           grep -Fq 'NGOẠI LỆ GIẤY PHÉP' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
           grep -Fq 'KHÔNG PHẢI FOSS' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'thống kê về hiệu năng và mức sử dụng API tới Google' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'sends metrics about API performance and utilization to Google' THIRD_PARTY_NOTICES.md
           grep -Fq 'Google ML Kit SDKs are not open-source dependencies.' app/build.gradle.kts
           echo "PASS: both pinned ML Kit SDKs are explicitly marked proprietary in Gradle, THIRD_PARTY_NOTICES and the in-app license screen."
 

@@ -6454,7 +6454,7 @@ open class MainActivity : android.app.Activity() {
             Google ML Kit Translate 17.0.3 + Language ID 17.0.6
             SDK độc quyền của Google, theo Google SDK License Agreement và ML Kit Terms of Service. Không được phân loại là MIT/BSD/Apache/MPL/ISC hay mã nguồn mở.
             NQV chủ động công bố đây là ngoại lệ runtime độc quyền. Khi hai dependency này còn trong APK, không được quảng bá bản APK là 100% phần mềm tự do/mã nguồn mở.
-            Model dịch tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Xử lý suy luận diễn ra trên thiết bị theo điều khoản ML Kit; SDK vẫn có thể liên hệ máy chủ Google để cập nhật model hoặc khả năng tương thích phần cứng.
+            Model dịch tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Nội dung đầu vào và kết quả dịch được xử lý hoàn toàn trên thiết bị, không gửi lên máy chủ Google để xử lý. Tuy vậy, ML Kit vẫn gửi thống kê về hiệu năng và mức sử dụng API tới Google; SDK cũng có thể liên hệ máy chủ để cập nhật model hoặc thông tin tương thích phần cứng.
             Điều khoản SDK: https://developer.android.com/studio/terms
             Điều khoản ML Kit: https://developers.google.com/ml-kit/terms
 
