@@ -2414,9 +2414,28 @@ def scroll_until_visible(
                         "The exact measured ScrollView is absent/not scrollable: " +
                         scroll_container_description + "; candidates=" + repr(candidates)
                     )
-                bounds = [int(value) for value in re.findall(r"-?\\d+", scroll_view.attrib.get("bounds", ""))]
+                bounds_text = scroll_view.attrib.get("bounds", "")
+                # UIAutomator format is e.g. "[76,263][1004,2112]". Parse the
+                # four comma-delimited integers directly; do not let regex
+                # escaping silently turn a valid measured rectangle into [].
+                bounds_parts = (
+                    bounds_text.replace("[", " ")
+                    .replace("]", " ")
+                    .replace(",", " ")
+                    .split()
+                )
+                try:
+                    bounds = [int(value) for value in bounds_parts]
+                except ValueError as error:
+                    raise RuntimeError(
+                        "ScrollView bounds contain non-integer coordinates: " +
+                        repr(bounds_text) + "; parts=" + repr(bounds_parts)
+                    ) from error
                 if len(bounds) != 4:
-                    raise RuntimeError("ScrollView has invalid measured bounds: " + repr(scroll_view.attrib))
+                    raise RuntimeError(
+                        "ScrollView must expose exactly four measured coordinates: " +
+                        repr(bounds_text) + "; parsed=" + repr(bounds)
+                    )
                 left, top, right, bottom = bounds
                 width, height = right - left, bottom - top
                 if left < 0 or top < 72 or right <= left or bottom <= top or width < 300 or height < 400:
