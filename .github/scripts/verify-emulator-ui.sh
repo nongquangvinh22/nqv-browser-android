@@ -8305,7 +8305,7 @@ if translation_source not in translation_before:
 capture("67-translation-source-english.png")
 adb("logcat", "-c")
 tap("Menu")
-tap("Dịch trang sang tiếng Việt")
+tap("Dịch bằng Google Translate")
 translation_log = ""
 translation_failure_ui = ""
 translation_failure = False
@@ -8374,6 +8374,12 @@ if translation_source in translation_after or "chào buổi sáng" not in transl
     encoding="utf-8"
 )
 capture("67-translation-page-vietnamese.png")
+if "Powered by Google Translate" not in translation_after:
+    capture("67-translation-google-attribution-missing.png")
+    raise AssertionError(
+        "The translated WebView did not visibly display the required Powered by Google Translate attribution badge."
+    )
+capture("67-translation-google-attribution.png")
 
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
@@ -8381,11 +8387,11 @@ tap("Cài đặt")
 # The translation preference is lower in the scrollable Settings panel than the
 # initial viewport. Scroll to the actual row, then re-read a fresh hierarchy;
 # never infer its checked state from a preference/log alone.
-scroll_until_visible("Dịch trang sang tiếng Việt", exact_only=True)
+scroll_until_visible("Dịch bằng Google Translate", exact_only=True)
 translation_settings_root = ui_tree()
 translation_settings_nodes = [
     node for node in translation_settings_root.iter("node")
-    if "dịch trang sang tiếng việt" in (
+    if "dịch bằng google translate" in (
         node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     ).casefold()
 ]
@@ -8401,7 +8407,7 @@ tap("Xong")
 translation_restore_log_before = bounded_logcat_snapshot(["NQV-Translate:V"], timeout=4.0)
 translation_restore_markers_before = translation_restore_log_before.count("TRANSLATION_RESTORED")
 tap("Menu")
-tap("Tắt dịch trang")
+tap("Tắt dịch bằng Google Translate")
 translation_restore_log = ""
 translation_restore_marker = ""
 translation_restore_deadline = time.monotonic() + 20.0
@@ -8417,7 +8423,8 @@ while time.monotonic() < translation_restore_deadline:
             "TRANSLATION_TOGGLE enabled=false" in translation_restore_log and
             "allOriginalsRestored=true" in translation_restore_marker and
             "translatedFlag=false" in translation_restore_marker and
-            "failureCount=0" in translation_restore_marker
+            "failureCount=0" in translation_restore_marker and
+            "attributionRemoved=true" in translation_restore_marker
         ):
             break
         # A callback arrived but reports a real restore failure; do not retry it
@@ -8843,7 +8850,7 @@ license_text = ui_text()
 assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
 capture("84-open-source-licenses-fixed-dock.png")
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "thống kê về hiệu năng và mức sử dụng API tới Google"):
+for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "Powered by Google Translate", "device/per-installation identifiers", "input/output size", "DỊCH TỰ ĐỘNG", "THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")

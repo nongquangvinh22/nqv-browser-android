@@ -138,7 +138,12 @@ jobs:
           grep -Fq 'thống kê về hiệu năng và mức sử dụng API tới Google' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
           grep -Fq 'sends metrics about API performance and utilization to Google' THIRD_PARTY_NOTICES.md
           grep -Fq 'Google ML Kit SDKs are not open-source dependencies.' app/build.gradle.kts
-          echo "PASS: both pinned ML Kit SDKs are explicitly marked proprietary in Gradle, THIRD_PARTY_NOTICES and the in-app license screen."
+          grep -Fq 'device/per-installation identifiers' THIRD_PARTY_NOTICES.md
+          grep -Fq 'Dịch bằng Google Translate' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'Powered by Google Translate' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE.' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'translation-terms' THIRD_PARTY_NOTICES.md
+          echo "PASS: proprietary ML Kit exception, data disclosures, Google Translate attribution, and disclaimer are present in the UI and notices."
 
       - name: Lưu APK cài đặt được
         uses: actions/upload-artifact@v4

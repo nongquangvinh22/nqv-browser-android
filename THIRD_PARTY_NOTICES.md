@@ -72,14 +72,22 @@ NQV Browser 2.0.3 intentionally retains the following Google ML Kit runtime depe
 
 **Project exception and consequence:** these two dependencies are an explicitly approved proprietary-runtime exception to the project's preferred permissive/open-source dependency set. Accordingly, the APK is not 100% free/open-source software (FOSS); do not claim full-FOSS compliance while these dependencies remain. NQV's integration and browser UI code are maintained in this repository; NQV does not republish Google's SDK binaries or ML Kit model files as source.
 
-**Runtime and privacy trade-off:** translation models are downloaded on demand, so the first translation requires an internet connection and additional local storage. Translation inference is performed on-device. Google's ML Kit terms say the input data and translation outputs are not sent to Google servers for processing. However, ML Kit sends metrics about API performance and utilization to Google, and may contact Google services for model updates and hardware-compatibility information. Google says app publishers are responsible for informing users about this metrics processing as required by applicable law. Removing these SDKs would require replacing the current local translation runtime and revalidating page extraction, language identification, translation, DOM restoration, storage, performance and offline behavior.
+**Runtime and privacy trade-off:** translation models are downloaded on demand, so first use requires internet and additional local storage. Translation inference is performed on-device; page text and translated content are not sent to Google servers for translation. The Google Android data-disclosure page says ML Kit collects device information (manufacturer, model, OS version/build and available ML accelerators), app information (package and version), device/per-installation identifiers, performance/latency metrics, API configuration, input/output size, feature version, event types and error codes. Language ID additionally collects identified languages. Translate collects configured source/destination languages and uses Firebase Remote Config and Firebase Installations for remote-configuration diagnostics. Google says this collected data is encrypted in transit over HTTPS and is not shared with third parties. SDK connectivity for model/remote configuration and telemetry remains a data-processing exception even though translation itself is local.
+
+**Mandatory Google Translate attribution:** Google’s ML Kit on-device translation usage guidelines explicitly incorporate the Cloud Translation API attribution requirements as applicable to applications. NQV labels the triggering action “Dịch bằng Google Translate” and displays a linked “Powered by Google Translate” text-attribution badge on the translated WebView until the user restores the original page. The About/help and third-party notice disclose this use and link to Google Translate. The app includes the Google-provided translation disclaimer below. Removing these SDKs would require replacing the current local translation runtime and revalidating page extraction, language identification, translation, DOM restoration, storage, performance and offline behavior.
 
 Official terms:
 - Google SDK License Agreement: https://developer.android.com/studio/terms
 - ML Kit Terms and Privacy: https://developers.google.com/ml-kit/terms
-- ML Kit overview: https://developers.google.com/ml-kit/guides
+- ML Kit Android data disclosure: https://developers.google.com/ml-kit/android-data-disclosure
+- On-device translation usage guidelines and attribution: https://developers.google.com/ml-kit/language/translation/translation-terms
+- Google Translate attribution requirements: https://docs.cloud.google.com/translate/attribution
+- Google Translate: https://translate.google.com/
 
 This is a deliberate, visible exception—not an assertion that the dependency is open source. Reassess it before any future claim that the entire APK contains only MIT/BSD/Apache/MPL/ISC-licensed software.
+
+Google Translate disclaimer made available in-app:
+> THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE. GOOGLE DISCLAIMS ALL WARRANTIES RELATED TO THE TRANSLATIONS, EXPRESS OR IMPLIED, INCLUDING ANY WARRANTIES OF ACCURACY, RELIABILITY, AND ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
 ## App attribution
 

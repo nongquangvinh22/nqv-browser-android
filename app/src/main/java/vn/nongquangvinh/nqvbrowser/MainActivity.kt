@@ -3085,8 +3085,9 @@ open class MainActivity : android.app.Activity() {
 
                 val payload = JSONArray()
                 translated.forEach { payload.put(it) }
+                val showGoogleAttribution = !sourceLanguage.equals("vi", ignoreCase = true)
                 val applyScript = """
-                    (function(values){
+                    (function(values, showGoogleAttribution){
                       var nodes = window.__nqvTranslationNodes || [];
                       var applied = 0;
                       var failures = [];
@@ -3105,14 +3106,41 @@ open class MainActivity : android.app.Activity() {
                       }
                       var ok = applied === values.length && failures.length === 0;
                       window.__nqvPageTranslated = ok;
+                      var badgeId = '__nqv_google_translate_attribution';
+                      var badge = document.getElementById(badgeId);
+                      if (ok && showGoogleAttribution) {
+                        if (!badge) {
+                          badge = document.createElement('a');
+                          badge.id = badgeId;
+                          badge.href = 'https://translate.google.com/';
+                          badge.target = '_blank';
+                          badge.rel = 'noopener noreferrer';
+                          badge.setAttribute('role', 'note');
+                          badge.setAttribute('aria-label', 'Powered by Google Translate');
+                          badge.setAttribute('data-nqv-ignore-translation', 'true');
+                          badge.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;display:inline-flex;align-items:center;padding:7px 10px;border:1px solid rgba(95,99,104,.28);border-radius:8px;background:rgba(255,255,255,.97);color:#5f6368;font:500 12px/1.25 Roboto,Arial,sans-serif;letter-spacing:.1px;text-decoration:none;box-shadow:0 2px 8px rgba(60,64,67,.18);max-width:calc(100vw - 24px);';
+                          (document.body || document.documentElement).appendChild(badge);
+                        }
+                        badge.textContent = 'Powered by Google Translate';
+                      } else if (badge) {
+                        badge.remove();
+                        badge = null;
+                      }
+                      var attributionText = badge ? String(badge.textContent || '').trim() : '';
+                      var attributionHref = badge ? String(badge.href || '') : '';
+                      var attributionPresent = !!badge && attributionText === 'Powered by Google Translate' &&
+                        attributionHref.indexOf('https://translate.google.com/') === 0;
                       return {
                         ok: ok,
                         applied: applied,
                         expected: values.length,
                         currentNodeCount: nodes.length,
-                        failures: failures
+                        failures: failures,
+                        attributionPresent: attributionPresent,
+                        attributionText: attributionText,
+                        attributionHref: attributionHref
                       };
-                    })($payload)
+                    })($payload, $showGoogleAttribution)
                 """.trimIndent()
 
                 tab.webView.evaluateJavascript(applyScript) { applied ->
@@ -3122,9 +3150,16 @@ open class MainActivity : android.app.Activity() {
                     }.getOrNull()
                     val appliedCount = applyResult?.optInt("applied", -1) ?: -1
                     val expectedCount = applyResult?.optInt("expected", translated.size) ?: translated.size
+                    val attributionPresent = applyResult?.optBoolean("attributionPresent", false) == true
+                    val attributionOk = !showGoogleAttribution || (
+                        attributionPresent &&
+                        applyResult?.optString("attributionText") == "Powered by Google Translate" &&
+                        applyResult.optString("attributionHref").startsWith("https://translate.google.com/")
+                    )
                     val applyOk = applyResult?.optBoolean("ok", false) == true &&
                         appliedCount == translated.size &&
-                        expectedCount == translated.size
+                        expectedCount == translated.size &&
+                        attributionOk
 
                     android.util.Log.i(
                         "NQV-Translate",
@@ -3132,6 +3167,8 @@ open class MainActivity : android.app.Activity() {
                             " source=" + sourceLanguage +
                             " translated=" + translated.size +
                             " applied=" + appliedCount +
+                            " attributionRequired=" + showGoogleAttribution +
+                            " attributionPresent=" + attributionPresent +
                             " result=" + (applyResult?.toString() ?: (applied ?: "<null>"))
                     )
                     if (!applyOk) {
@@ -3148,9 +3185,11 @@ open class MainActivity : android.app.Activity() {
 
                     android.util.Log.i(
                         "NQV-Translate",
-                        "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount
+                        "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount +
+                            " attributionRequired=" + showGoogleAttribution +
+                            " attributionPresent=" + attributionPresent
                     )
-                    showToast("Đã dịch nội dung trang sang tiếng Việt.")
+                    showToast("Đã dịch nội dung trang bằng Google Translate.")
                 }
             }
         }
@@ -3166,6 +3205,9 @@ open class MainActivity : android.app.Activity() {
                 var expected=Math.min(nodes.length,originals.length);
                 var restored=0;
                 var failures=[];
+                var attribution=document.getElementById('__nqv_google_translate_attribution');
+                if(attribution) attribution.remove();
+                var attributionRemoved=!document.getElementById('__nqv_google_translate_attribution');
                 for(var i=0;i<expected;i++){
                   var node=nodes[i];
                   if(!node||!node.isConnected){
@@ -3189,8 +3231,9 @@ open class MainActivity : android.app.Activity() {
                   failureCount:failures.length,
                   failures:failures,
                   translatedFlag:window.__nqvPageTranslated===true,
+                  attributionRemoved:attributionRemoved,
                   allOriginalsRestored:nodes.length===originals.length &&
-                    restored===nodes.length && failures.length===0
+                    restored===nodes.length && failures.length===0 && attributionRemoved
                 });
               } catch(e) {
                 return JSON.stringify({error:String(e),allOriginalsRestored:false});
@@ -3216,6 +3259,7 @@ open class MainActivity : android.app.Activity() {
                     " allOriginalsRestored=" + result.optBoolean("allOriginalsRestored", false) +
                     " translatedFlag=" + result.optBoolean("translatedFlag", true) +
                     " failureCount=" + result.optInt("failureCount", -1) +
+                    " attributionRemoved=" + result.optBoolean("attributionRemoved", false) +
                     " totalNodes=" + result.optInt("totalNodes", -1) +
                     " totalOriginals=" + result.optInt("totalOriginals", -1) +
                     " error=" + result.optString("error", "none")
@@ -5515,7 +5559,7 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_share, "Chia sẻ liên kết", "Chia sẻ liên kết trang hiện tại") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
         action(R.drawable.ic_menu_refresh, "Tải lại trang", "Tải lại trang hiện tại") { activeTab?.webView?.reload() }
-        val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch trang" else "Dịch trang sang tiếng Việt"
+        val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch bằng Google Translate" else "Dịch bằng Google Translate"
         action(R.drawable.ic_menu_translate, translationLabel, translationLabel) { togglePageTranslation() }
         action(R.drawable.ic_menu_extension, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
         val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
@@ -6260,7 +6304,7 @@ open class MainActivity : android.app.Activity() {
         addSwitchCard(desktopSwitch, 64)
 
         val translationSwitch = Switch(this).apply {
-            text = "Dịch trang sang tiếng Việt"
+            text = "Dịch bằng Google Translate"
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
@@ -6269,7 +6313,7 @@ open class MainActivity : android.app.Activity() {
                 prefs.edit().putBoolean("translate_to_vietnamese", checked).apply()
                 if (checked) activeTab?.let { applyPageTranslation(it) }
                 else activeTab?.let { restorePageTranslation(it) }
-                showToast(if (checked) "Đang dịch trang bằng mô hình trên thiết bị." else "Đã khôi phục văn bản gốc.")
+                showToast(if (checked) "Đang dịch bằng Google Translate trên thiết bị." else "Đã khôi phục văn bản gốc.")
             }
         }
         addSwitchCard(translationSwitch, 60)
@@ -6454,9 +6498,20 @@ open class MainActivity : android.app.Activity() {
             Google ML Kit Translate 17.0.3 + Language ID 17.0.6
             SDK độc quyền của Google, theo Google SDK License Agreement và ML Kit Terms of Service. Không được phân loại là MIT/BSD/Apache/MPL/ISC hay mã nguồn mở.
             NQV chủ động công bố đây là ngoại lệ runtime độc quyền. Khi hai dependency này còn trong APK, không được quảng bá bản APK là 100% phần mềm tự do/mã nguồn mở.
-            Model dịch tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Nội dung đầu vào và kết quả dịch được xử lý hoàn toàn trên thiết bị, không gửi lên máy chủ Google để xử lý. Tuy vậy, ML Kit vẫn gửi thống kê về hiệu năng và mức sử dụng API tới Google; SDK cũng có thể liên hệ máy chủ để cập nhật model hoặc thông tin tương thích phần cứng.
+            MODEL, GIẤY PHÉP VÀ QUYỀN RIÊNG TƯ
+            Model dịch được tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Văn bản trang và nội dung bản dịch được xử lý trên thiết bị, không gửi lên máy chủ Google để thực hiện việc dịch.
+            Theo công bố dữ liệu Android của Google, ML Kit vẫn thu thập và gửi qua HTTPS dữ liệu chẩn đoán/analytics: thông tin thiết bị (nhà sản xuất, model, phiên bản/build Android và bộ tăng tốc ML sẵn có); thông tin ứng dụng (package name, phiên bản); device/per-installation identifiers; hiệu năng/độ trễ; cấu hình API; kích thước đầu vào/đầu ra; phiên bản tính năng; loại sự kiện và mã lỗi.
+            Riêng Language ID thu thập ngôn ngữ được nhận diện. Translate thu thập ngôn ngữ nguồn/đích đã cấu hình và dùng Firebase Remote Config/Firebase Installations cho chẩn đoán cấu hình từ xa. Google nêu dữ liệu thu thập được mã hóa khi truyền và không chia sẻ với bên thứ ba. Đây là telemetry, không phải gửi toàn bộ nội dung trang lên Google để dịch.
+            Google Translate attribution: nút được ghi “Dịch bằng Google Translate”; sau khi dịch thành công, trang hiển thị nhãn “Powered by Google Translate” có liên kết tới https://translate.google.com/ ngay trên WebView.
+            Hướng dẫn attribution: https://developers.google.com/ml-kit/language/translation/translation-terms
+            Thông tin dữ liệu: https://developers.google.com/ml-kit/android-data-disclosure
+            Google Translate: https://translate.google.com/
             Điều khoản SDK: https://developer.android.com/studio/terms
             Điều khoản ML Kit: https://developers.google.com/ml-kit/terms
+
+            TUYÊN BỐ DỊCH TỰ ĐỘNG
+            Bản dịch máy có thể không chính xác. NQV không bảo đảm độ chính xác, độ tin cậy hoặc tính phù hợp của bản dịch. Khi có khác biệt, hãy đối chiếu nội dung gốc.
+            THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE. GOOGLE DISCLAIMS ALL WARRANTIES RELATED TO THE TRANSLATIONS, EXPRESS OR IMPLIED, INCLUDING ANY WARRANTIES OF ACCURACY, RELIABILITY, AND ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
             NGUỒN THAM KHẢO ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
 
@@ -6523,7 +6578,7 @@ open class MainActivity : android.app.Activity() {
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(TextView(this).apply {
-            text = "Trình duyệt web tiếng Việt, ưu tiên trải nghiệm rõ ràng và quyền riêng tư."
+            text = "Trình duyệt web tiếng Việt, ưu tiên quyền riêng tư. Tính năng dịch trang dùng Google ML Kit trên thiết bị và gắn nhãn Powered by Google Translate khi có bản dịch."
             textSize = 14f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
