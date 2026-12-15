@@ -23,6 +23,33 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Validate live Debug UI snapshot contract
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          dollar = chr(36)
+          slash = chr(92)
+          required = (
+              "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
+              'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'DOCK_PAGE_SHOWN|title=' + dollar + '{Uri.encode(title)}',
+          )
+          forbidden = (
+              'file=' + slash + dollar + '{file.name}',
+              'nodes=' + slash + dollar + '{nodes.length()}',
+              slash + dollar + '{visibleRect.left}',
+              'DOCK_PAGE_SHOWN|title=' + slash + dollar + '{Uri.encode(title)}',
+          )
+          missing = [item for item in required if item not in source]
+          stale = [item for item in forbidden if item in source]
+          if missing or stale:
+              raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
+          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          PY
+
       - name: Validate translation WebView JavaScript
         uses: actions/setup-node@v4
         with:

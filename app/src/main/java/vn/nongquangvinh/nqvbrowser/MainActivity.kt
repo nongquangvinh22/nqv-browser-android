@@ -871,6 +871,12 @@ open class MainActivity : android.app.Activity() {
             }
         }
         addNativeNode(root)
+        // PopupWindow content lives in a separate Android window, not necessarily
+        // under the Activity root. Include its live views explicitly so the Debug
+        // fallback preserves measured, clickable suggestion rows when UIAutomator
+        // cannot obtain an active root window.
+        homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
+        omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
 
         val web = activeTab?.webView
         val finishSnapshot: (JSONArray?) -> Unit = { domNodes ->
@@ -6354,7 +6360,7 @@ open class MainActivity : android.app.Activity() {
             it.translationY = 0f
         }
         toolbarRoot.bringToFront()
-        android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_SHOWN|title=\${Uri.encode(title)}")
+        android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_SHOWN|title=${Uri.encode(title)}")
         root.invalidate()
     }
 
