@@ -5793,7 +5793,7 @@ open class MainActivity : android.app.Activity() {
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.nqv_nav_home, "Trang chủ", "Trang chủ") { createTab() }
         action(R.drawable.ic_menu_find, "Chế độ đọc", "Bật hoặc tắt chế độ đọc") { toggleReaderMode() }
-        action(R.drawable.ic_menu_bookmark_add, "Thêm dấu trang", "Thêm hoặc bỏ dấu trang cho trang hiện tại") { toggleBookmark() }
+        action(R.drawable.ic_menu_bookmark_add, "Thêm dấu trang", "Thêm dấu trang. Thêm hoặc bỏ dấu trang cho trang hiện tại") { toggleBookmark() }
         action(R.drawable.ic_menu_share, "Chia sẻ liên kết", "Chia sẻ liên kết trang hiện tại") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
         action(R.drawable.ic_menu_refresh, "Tải lại trang", "Tải lại trang hiện tại") { activeTab?.webView?.reload() }
