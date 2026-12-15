@@ -963,7 +963,7 @@ open class MainActivity : android.app.Activity() {
             (function(){
               try{
                 var output=[];
-                var selector='button,a,input,label,textarea,select,[role],[aria-label],[contenteditable="true"],h1,h2,h3,h4,p';
+                var selector='button,a,input,label,textarea,select,img[alt],[role],[aria-label],[contenteditable="true"],h1,h2,h3,h4,p';
                 Array.prototype.forEach.call(document.querySelectorAll(selector),function(el){
                   if(output.length>=500)return;
                   var r=el.getBoundingClientRect(),s=window.getComputedStyle(el);
@@ -974,7 +974,7 @@ open class MainActivity : android.app.Activity() {
                   var tag=(el.tagName||'').toLowerCase();
                   var text=(tag==='input'||tag==='textarea')?(el.value||''):(el.innerText||el.textContent||'');
                   text=String(text).replace(/\s+/g,' ').trim().slice(0,220);
-                  var description=String(el.getAttribute('aria-label')||el.title||'').trim().slice(0,220);
+                  var description=String(el.getAttribute('aria-label')||(tag==='img'?el.getAttribute('alt'):'')||el.title||'').trim().slice(0,220);
                   var role=String(el.getAttribute('role')||tag);
                   var labelTarget=tag==='label'&&!!(el.htmlFor&&document.getElementById(el.htmlFor));
                   var clickable=/^(button|a|input|textarea|select)$/.test(tag)||role==='button'||labelTarget;
