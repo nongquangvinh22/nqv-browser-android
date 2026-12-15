@@ -5128,7 +5128,9 @@ open class MainActivity : android.app.Activity() {
             }
             val desiredHeight = dp(8) + dp(49) * suggestions.take(7).size
             val popupHeight = desiredHeight.coerceAtMost(availableHeight)
-            val popup = PopupWindow(scroll, popupWidth, popupHeight, true).apply {
+            // Keep touchable suggestion rows from taking Android window/input focus away
+            // from the WebView form. The focused search input must continue receiving Enter.
+            val popup = PopupWindow(scroll, popupWidth, popupHeight, false).apply {
                 elevation = dp(14).toFloat()
                 isTouchable = true
                 isOutsideTouchable = true
