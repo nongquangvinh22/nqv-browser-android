@@ -6325,7 +6325,7 @@ open class MainActivity : android.app.Activity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
         ).apply { topMargin = dp(7) })
         addSection("GIẤY PHÉP VÀ THÔNG TIN")
-        panel.addView(actionText("Nguồn & giấy phép mã nguồn mở", false).apply {
+        panel.addView(actionText("Nguồn & giấy phép bên thứ ba", false).apply {
             setOnClickListener { showThirdPartyLicenses() }
         }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(7) })
         panel.addView(TextView(this).apply {
@@ -6449,6 +6449,15 @@ open class MainActivity : android.app.Activity() {
             Dữ liệu [] do NQV tự tạo; thay thế resource asset của AAR và được CI kiểm tra trong APK.
             Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / redirect cần tài nguyên không được đóng gói.
 
+            NGOẠI LỆ GIẤY PHÉP — THÀNH PHẦN ĐỘC QUYỀN (KHÔNG PHẢI FOSS)
+
+            Google ML Kit Translate 17.0.3 + Language ID 17.0.6
+            SDK độc quyền của Google, theo Google SDK License Agreement và ML Kit Terms of Service. Không được phân loại là MIT/BSD/Apache/MPL/ISC hay mã nguồn mở.
+            NQV chủ động công bố đây là ngoại lệ runtime độc quyền. Khi hai dependency này còn trong APK, không được quảng bá bản APK là 100% phần mềm tự do/mã nguồn mở.
+            Model dịch tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Xử lý suy luận diễn ra trên thiết bị theo điều khoản ML Kit; SDK vẫn có thể liên hệ máy chủ Google để cập nhật model hoặc khả năng tương thích phần cứng.
+            Điều khoản SDK: https://developer.android.com/studio/terms
+            Điều khoản ML Kit: https://developers.google.com/ml-kit/terms
+
             NGUỒN THAM KHẢO ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
 
             Prismal · MIT · tham khảo spring physics / radial glow, không đóng gói.
@@ -6485,7 +6494,7 @@ open class MainActivity : android.app.Activity() {
             setLineSpacing(dp(3).toFloat(), 1f)
             background = glassBackground(20f, true)
             setPadding(dp(14), dp(14), dp(14), dp(14))
-            contentDescription = "Nguồn và giấy phép mã nguồn mở"
+            contentDescription = "Nguồn và giấy phép bên thứ ba, gồm ngoại lệ độc quyền"
         }
         val licenseScroll = ScrollView(this).apply {
             isFillViewport = true
