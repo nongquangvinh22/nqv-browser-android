@@ -9975,7 +9975,7 @@ license_text = ui_text()
 assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
 capture("84-open-source-licenses-fixed-dock.png")
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "Powered by Google Translate", "device/per-installation identifiers", "input/output size", "DỊCH TỰ ĐỘNG", "THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE"):
+for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "Powered by Google Translate", "device/per-installation identifiers", "kích thước đầu vào/đầu ra", "DỊCH TỰ ĐỘNG", "THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
