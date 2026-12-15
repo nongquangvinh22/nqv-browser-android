@@ -896,6 +896,11 @@ open class MainActivity : android.app.Activity() {
             }
         }
         addNativeNode(root)
+        // HTML5 fullscreen and the native mini-player are attached to window.decorView,
+        // outside the Activity content root above. Include only the two live, Activity-owned
+        // overlay references so their real accessibility nodes and measured bounds are visible.
+        fullscreenContainer?.let(::addNativeNode)
+        miniPlayer?.let(::addNativeNode)
         // PopupWindow content lives in a separate Android window, not necessarily
         // under the Activity root. Include its live views explicitly so the Debug
         // fallback preserves measured, clickable suggestion rows when UIAutomator
