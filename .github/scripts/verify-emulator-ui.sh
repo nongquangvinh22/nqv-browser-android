@@ -2353,49 +2353,116 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     return ((x1 + x2) // 2, (y1 + y2) // 2), ui_text(root), ET.tostring(root, encoding="unicode")
 
 
-def scroll_until_visible(needle, max_swipes=10, exact_only=False):
-    # Controls may lie before OR after the current viewport. First scan toward
-    # the bottom, then reverse toward the top. This is essential for Settings:
-    # the resource/license disclosure is near the bottom, while Phát nền is
-    # above it. Every candidate is still re-resolved from a fresh UI tree and
-    # must be visible-to-user with valid physical display bounds before tapping.
-    directions = (
-        ("down", 1600, 950),  # finger moves up; content advances toward the bottom
-        ("up", 950, 1600),    # finger moves down; content returns toward the top
-    )
+def scroll_until_visible(
+    needle, max_swipes=10, exact_only=False, scroll_container_description=None
+):
+    # Every target remains mandatory and is re-resolved from a fresh hierarchy.
+    # Dock-page screens (including Settings) swipe inside their measured
+    # ScrollView bounds rather than using stale full-screen coordinates.
+    directions = ("down", "up")
     total_swipes = 0
     last_visible_text = ""
     last_xml_text = ""
-    for direction, start_y, end_y in directions:
+    trace = []
+    for direction in directions:
         for attempt in range(max_swipes + 1):
             point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
             last_visible_text, last_xml_text = visible_text, xml_text
             if point is not None:
+                trace.append(
+                    f"PASS target={needle!r} point={point} total_swipes={total_swipes} "
+                    f"direction={direction} direction_attempt={attempt}"
+                )
                 (out / "scroll-target-visible.txt").write_text(
                     f"{needle} visible at {point} after {total_swipes} swipe(s); "
                     f"direction={direction}, direction_attempt={attempt}\n" + visible_text,
                     encoding="utf-8"
                 )
                 (out / "scroll-target-scroll-trace.txt").write_text(
-                    f"PASS target={needle!r} point={point} total_swipes={total_swipes} "
-                    f"direction={direction} direction_attempt={attempt}\n",
-                    encoding="utf-8"
+                    "\n".join(trace) + "\n", encoding="utf-8"
                 )
                 return point
             if attempt == max_swipes:
                 break
-            adb("shell", "input", "swipe", "540", str(start_y), "540", str(end_y), "500")
+
+            if scroll_container_description:
+                live_root = ui_tree()
+                scroll_view = next((
+                    node for node in live_root.iter("node")
+                    if node.attrib.get("class", "") == "android.widget.ScrollView"
+                    and node.attrib.get("content-desc", "").strip() == scroll_container_description
+                    and node.attrib.get("scrollable", "").casefold() == "true"
+                ), None)
+                if scroll_view is None:
+                    candidates = [
+                        {
+                            "class": node.attrib.get("class", ""),
+                            "description": node.attrib.get("content-desc", ""),
+                            "scrollable": node.attrib.get("scrollable", ""),
+                            "bounds": node.attrib.get("bounds", "")
+                        }
+                        for node in live_root.iter("node")
+                        if node.attrib.get("class", "").endswith("ScrollView")
+                    ]
+                    diagnostic = (
+                        f"target={needle!r} expected_scroll_container={scroll_container_description!r} "
+                        f"candidates={candidates!r}\n{ui_text(live_root)}\n" +
+                        ET.tostring(live_root, encoding="unicode")
+                    )
+                    (out / "scroll-target-container-missing.txt").write_text(diagnostic, encoding="utf-8")
+                    raise RuntimeError(
+                        "The exact measured ScrollView is absent/not scrollable: " +
+                        scroll_container_description + "; candidates=" + repr(candidates)
+                    )
+                bounds = [int(value) for value in re.findall(r"-?\\d+", scroll_view.attrib.get("bounds", ""))]
+                if len(bounds) != 4:
+                    raise RuntimeError("ScrollView has invalid measured bounds: " + repr(scroll_view.attrib))
+                left, top, right, bottom = bounds
+                width, height = right - left, bottom - top
+                if left < 0 or top < 72 or right <= left or bottom <= top or width < 300 or height < 400:
+                    raise RuntimeError("ScrollView bounds are not a safe scroll viewport: " + repr(bounds))
+                vertical_inset = min(150, max(72, height // 10))
+                x = (left + right) // 2
+                start_y = bottom - vertical_inset if direction == "down" else top + vertical_inset
+                end_y = top + vertical_inset if direction == "down" else bottom - vertical_inset
+                if abs(start_y - end_y) < 300:
+                    raise RuntimeError("ScrollView has no safe vertical gesture span: " + repr(bounds))
+                visible_children = []
+                for child in scroll_view.iter("node"):
+                    label = (child.attrib.get("text", "") or child.attrib.get("content-desc", "")).strip()
+                    child_bounds = [int(v) for v in re.findall(r"-?\\d+", child.attrib.get("bounds", ""))]
+                    if label and len(child_bounds) == 4:
+                        visible_children.append((label, child_bounds[1], child_bounds[3]))
+                trace.append(
+                    f"attempt={attempt} direction={direction} target={needle!r} "
+                    f"scroll_bounds={bounds} swipe=({x},{start_y})->({x},{end_y}) "
+                    f"visible_children={visible_children[-10:]}"
+                )
+                (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
+                adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
+            else:
+                start_y, end_y = (1600, 950) if direction == "down" else (950, 1600)
+                trace.append(
+                    f"attempt={attempt} direction={direction} target={needle!r} "
+                    f"swipe=(540,{start_y})->(540,{end_y}) legacy_screen_coordinates=true"
+                )
+                (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
+                adb("shell", "input", "swipe", "540", str(start_y), "540", str(end_y), "500")
             total_swipes += 1
             time.sleep(0.7)
+
     (out / "scroll-target-not-visible.txt").write_text(
         last_visible_text + "\n" + last_xml_text, encoding="utf-8"
     )
-    (out / "scroll-target-scroll-trace.txt").write_text(
+    trace.append(
         f"FAIL target={needle!r} total_swipes={total_swipes} "
-        f"directions={directions!r}\n",
-        encoding="utf-8"
+        f"expected_scroll_container={scroll_container_description!r} directions={directions!r}"
     )
-    raise RuntimeError("Could not scroll control into visible viewport in either direction: " + needle)
+    (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
+    raise RuntimeError(
+        "Could not scroll control into visible viewport in either direction: " + needle +
+        "; container=" + repr(scroll_container_description) + "; trace=" + repr(trace[-6:])
+    )
 
 def scroll_menu_until_visible(needle, max_swipes=16):
     """Scroll the actual menu ScrollView with measured bounds until its exact row is visible."""
@@ -4615,7 +4682,7 @@ density_dpi = float(density_match.group(1))
 settings_group_rows = ["index\tgroup\tcenter_x_px\tcenter_y_px\twidth_dp\theight_dp\tviewport_visible"]
 settings_group_evidence = []
 for index, label in enumerate(expected_settings_groups, start=1):
-    point = scroll_until_visible(label, max_swipes=14, exact_only=True)
+    point = scroll_until_visible(label, max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
     group_root = ui_tree()
     group_visible_text = ui_text(group_root)
     if label.casefold() not in group_visible_text.casefold():
@@ -4693,7 +4760,7 @@ if [item["label"] for item in settings_group_evidence] != list(expected_settings
 # was already required alongside video in the first Playback/Interface viewport,
 # but the eight-group scroll verification may leave only one of these controls
 # visible at a time; never require an off-screen sibling in the same dump.
-scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True)
+scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
 require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
@@ -4705,7 +4772,7 @@ capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
 # Re-resolve and verify the Light/Dark control in its own live viewport before
 # exercising it; this avoids a false failure caused by ScrollView clipping.
-scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True)
+scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
 require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 tap("Chuyển đổi Kính Sáng và Kính Tối")
 time.sleep(0.6)
@@ -4715,7 +4782,7 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
-scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True)
+scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
 require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 capture("49-settings-dark.png")
 (out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
@@ -4741,7 +4808,7 @@ while time.monotonic() < settings_disclosure_deadline:
     try:
         # Scroll to the exact shared phrase, then poll a fresh tree. A single
         # immediate UIAutomator dump after Dialog launch can return the previous view.
-        scroll_until_visible(ADBLOCK_RESOURCE_DISCLOSURE, max_swipes=8)
+        scroll_until_visible(ADBLOCK_RESOURCE_DISCLOSURE, max_swipes=8, scroll_container_description="Danh sách cài đặt NQV Browser")
     except Exception as error:
         settings_scroll_error = repr(error)
     try:
@@ -4771,7 +4838,7 @@ require_adblock_resource_disclosure(settings_text, "background-preference-settin
 # above it. Re-resolve the exact switch label after scrolling back into view;
 # never assume a previous accessibility tree still represents the same viewport.
 BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
-background_switch_point = scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8)
+background_switch_point = scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8, scroll_container_description="Danh sách cài đặt NQV Browser")
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
 settings_tree = ui_tree()
