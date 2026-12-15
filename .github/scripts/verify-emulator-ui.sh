@@ -4353,24 +4353,86 @@ require_text("Menu")
 section_done("startup-and-home-launcher")
 
 # Fast, acceptance-only guard for the public-site URL normalization path. Keep
-# the full late-suite public-site test below: this smoke check catches URL-parser
-# regressions in the first seconds of the emulator run instead of after all
-# media, YouTube, translation, menu, and settings phases have executed.
-section("early-public-site-navigation-smoke", timeout=120.0)
+# the full late-suite public-site test below. Run this smoke in the isolated
+# private Activity so its navigation cannot rename, reorder, or add history to
+# the normal-profile tab that tabs-and-thumbnails expects to remain untouched.
+section("early-public-site-navigation-smoke", timeout=180.0)
 early_public_url = "https://example.com"
-early_public_before = request_app_navigation_snapshot(timeout=3.0)
-early_public_before_tab = str(early_public_before.get("tabId") or "")
-if early_public_before.get("pageKind") != "home" or not early_public_before_tab:
+early_public_main_before = request_app_navigation_snapshot(timeout=3.0)
+early_public_main_tab = str(early_public_main_before.get("tabId") or "")
+if (
+    early_public_main_before.get("activity") != "MainActivity"
+    or early_public_main_before.get("privateMode") is not False
+    or early_public_main_before.get("pageKind") != "home"
+    or int(early_public_main_before.get("tabCount", 0)) != 1
+    or not early_public_main_tab
+    or early_public_main_before.get("modalKinds")
+    or video_guide_seen
+):
+    capture("00-early-public-site-main-baseline-failed.png")
     raise AssertionError(
-        "Early public-site smoke requires the freshly launched home page and active tab: " +
-        repr(early_public_before)
+        "Private smoke isolation requires one untouched normal-profile home tab and no modal: " +
+        repr(early_public_main_before)
     )
+
+def early_smoke_normal_history_state(raw_prefs):
+    if "__NQV_PREFS_MISSING__" in raw_prefs:
+        return None
+    try:
+        prefs_root = ET.fromstring(raw_prefs)
+    except Exception as error:
+        raise AssertionError(
+            "Could not parse normal-profile SharedPreferences before/after the private smoke: " +
+            repr(error) + "; content=" + raw_prefs[-2500:]
+        )
+    history_node = prefs_root.find("./string[@name='history']")
+    return None if history_node is None else (history_node.text or "[]")
+
+normal_prefs_command = (
+    "if [ -f shared_prefs/nqv_browser.xml ]; then "
+    "cat shared_prefs/nqv_browser.xml; else echo __NQV_PREFS_MISSING__; fi"
+)
+early_smoke_normal_prefs_before_raw = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "sh", "-c",
+    normal_prefs_command, check=False
+)
+early_smoke_normal_history_before = early_smoke_normal_history_state(
+    early_smoke_normal_prefs_before_raw
+)
+
+# PrivateActivity has its own :private process and WebView data-directory
+# suffix. enter_url() chooses the process-local navigation receiver from the
+# actual top-resumed Activity, so the same real input/submit/navigation checks
+# run without touching the normal profile's tab or cookie jar.
+tap("Menu")
+tap("Mở cửa sổ ẩn danh")
+require_text("Ẩn danh", attempts=12)
+early_public_private_before = request_app_navigation_snapshot(timeout=5.0)
+early_public_private_tab = str(early_public_private_before.get("tabId") or "")
+if (
+    early_public_private_before.get("activity") != "PrivateActivity"
+    or early_public_private_before.get("privateMode") is not True
+    or early_public_private_before.get("activityForeground") is not True
+    or early_public_private_before.get("pageKind") != "home"
+    or int(early_public_private_before.get("tabCount", 0)) != 1
+    or not early_public_private_tab
+    or early_public_private_before.get("modalKinds")
+):
+    capture("00-early-public-site-private-baseline-failed.png")
+    raise AssertionError(
+        "The smoke did not receive a fresh, modal-free private home tab: " +
+        repr(early_public_private_before)
+    )
+
 enter_url(early_public_url)
-early_public_after = request_app_navigation_snapshot(timeout=3.0)
+early_public_after = request_app_navigation_snapshot(timeout=5.0)
 early_public_after_url = str(early_public_after.get("webViewUrl") or "")
 if (
-    early_public_after.get("tabId") != early_public_before_tab
+    early_public_after.get("activity") != "PrivateActivity"
+    or early_public_after.get("privateMode") is not True
+    or early_public_after.get("tabId") != early_public_private_tab
     or early_public_after.get("pageKind") != "website"
+    or early_public_after.get("modalKinds")
     or not _is_direct_navigation_destination(
         early_public_url, quote(early_public_after_url, safe="-_.!~*'()")
     )
@@ -4378,22 +4440,141 @@ if (
 ):
     capture("00-early-public-site-navigation-failed.png")
     (out / "00-early-public-site-navigation-failed.txt").write_text(
-        "Expected a fully loaded direct example.com navigation on the same original tab.\n" +
-        "Before=" + repr(early_public_before) + "\nAfter=" + repr(early_public_after),
+        "Expected a fully loaded direct example.com navigation in the same private Activity/tab.\n" +
+        "PrivateBefore=" + repr(early_public_private_before) +
+        "\nPrivateAfter=" + repr(early_public_after),
         encoding="utf-8"
     )
     raise AssertionError(
-        "Early direct public-site navigation did not complete on the same tab: " +
+        "Early direct public-site navigation did not complete in the same private tab: " +
         repr(early_public_after)
     )
+
+# Prove the private WebView directory/cookie reset really belongs to the
+# isolated :private process; do not infer cookie isolation from the tab label.
+private_profile_log = ""
+private_profile_deadline = time.monotonic() + 8.0
+while time.monotonic() < private_profile_deadline:
+    private_profile_log = adb(
+        "logcat", "-d", "-s", "NQV-PrivateProfile:I", check=False
+    )
+    if (
+        re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
+        and re.search(r"STARTUP_COOKIES_CLEARED=(?:true|false) process=.*:private", private_profile_log)
+    ):
+        break
+    time.sleep(0.25)
+if not (
+    re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
+    and re.search(r"STARTUP_COOKIES_CLEARED=(?:true|false) process=.*:private", private_profile_log)
+):
+    capture("00-early-public-site-private-profile-failed.png")
+    (out / "00-early-public-site-private-profile-failed.txt").write_text(
+        "Expected the dedicated nqv_private WebView directory cleanup and CookieManager clear callback.\n" +
+        private_profile_log[-8000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Private smoke did not prove its isolated WebView directory and cookie reset: " +
+        private_profile_log[-2500:]
+    )
+
 capture("00-early-public-site-navigation.png")
+# Close the temporary private session instead of navigating the normal tab back
+# to home. This discards the temporary tab and returns to the exact original tab.
+tap("Menu")
+tap("Đóng phiên ẩn danh")
+require_text("Thường", attempts=12)
+early_public_main_restored = None
+early_public_restore_errors = []
+early_public_restore_deadline = time.monotonic() + 12.0
+while time.monotonic() < early_public_restore_deadline:
+    try:
+        candidate = request_app_navigation_snapshot(timeout=2.5)
+        if (
+            candidate.get("activity") == "MainActivity"
+            and candidate.get("privateMode") is False
+            and candidate.get("activityForeground") is True
+        ):
+            early_public_main_restored = candidate
+            break
+    except Exception as error:
+        early_public_restore_errors.append(repr(error))
+    time.sleep(0.25)
+
+if early_public_main_restored is None:
+    capture("00-early-public-site-main-restore-failed.png")
+    (out / "00-early-public-site-main-restore-failed.txt").write_text(
+        "Private session close did not restore the normal MainActivity.\n" +
+        "Errors=" + repr(early_public_restore_errors[-8:]) +
+        "\nLast snapshot candidate=" + repr(candidate if 'candidate' in locals() else None),
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Closing the temporary private session did not restore MainActivity: " +
+        repr(early_public_restore_errors[-8:])
+    )
+
+early_public_main_restored_root = ui_tree()
+early_public_main_restored_ui = ui_text(early_public_main_restored_root)
+early_smoke_normal_prefs_after_raw = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "sh", "-c",
+    normal_prefs_command, check=False
+)
+early_smoke_normal_history_after = early_smoke_normal_history_state(
+    early_smoke_normal_prefs_after_raw
+)
+early_public_main_restored_valid = (
+    early_public_main_restored.get("tabId") == early_public_main_tab
+    and int(early_public_main_restored.get("tabCount", 0)) ==
+        int(early_public_main_before.get("tabCount", 0))
+    and early_public_main_restored.get("pageKind") == "home"
+    and early_public_main_restored.get("webViewUrl") == early_public_main_before.get("webViewUrl")
+    and early_public_main_restored.get("webViewTitle") == early_public_main_before.get("webViewTitle")
+    and not early_public_main_restored.get("modalKinds")
+    and start_page_is_active(early_public_main_restored_root)
+    and not video_toolbar_guide_dialog_present(early_public_main_restored_root)
+    and not video_guide_seen
+    and early_smoke_normal_history_after == early_smoke_normal_history_before
+)
+if not early_public_main_restored_valid:
+    capture("00-early-public-site-main-restore-failed.png")
+    (out / "00-early-public-site-main-restore-failed.txt").write_text(
+        "Normal-profile tab/history/title/modal state changed across the temporary private smoke.\n" +
+        "MainBefore=" + repr(early_public_main_before) +
+        "\nPrivateBefore=" + repr(early_public_private_before) +
+        "\nPrivateAfter=" + repr(early_public_after) +
+        "\nMainRestored=" + repr(early_public_main_restored) +
+        "\nNormalHistoryBefore=" + repr(early_smoke_normal_history_before) +
+        "\nNormalHistoryAfter=" + repr(early_smoke_normal_history_after) +
+        "\nRestoredUI=" + early_public_main_restored_ui[-5000:] +
+        "\nPrivateProfileLog=" + private_profile_log[-5000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Private smoke did not restore the original normal tab/title/count/history/modal state. " +
+        "MainBefore=" + repr(early_public_main_before) +
+        "; MainRestored=" + repr(early_public_main_restored) +
+        "; historyBefore=" + repr(early_smoke_normal_history_before) +
+        "; historyAfter=" + repr(early_smoke_normal_history_after)
+    )
+
+capture("00-main-start-page-restored-after-smoke.png")
 (out / "00-early-public-site-navigation.txt").write_text(
-    "PASS: fresh-launch home search submitted example.com and the live Activity reported " +
-    "the same tab on the loaded public website.\n" +
-    "Before=" + repr(early_public_before) + "\nAfter=" + repr(early_public_after),
+    "PASS: public-site smoke performed a real direct example.com navigation in a temporary " +
+    "PrivateActivity tab, proved the dedicated nqv_private WebView directory/cookie reset, " +
+    "then closed the private session. The original MainActivity tab ID, single-tab count, " +
+    "home URL/title, persisted normal-profile history and modal/video-guide state were unchanged.\n" +
+    "MainBefore=" + repr(early_public_main_before) +
+    "\nPrivateBefore=" + repr(early_public_private_before) +
+    "\nPrivateAfter=" + repr(early_public_after) +
+    "\nMainRestored=" + repr(early_public_main_restored) +
+    "\nNormalHistoryBefore=" + repr(early_smoke_normal_history_before) +
+    "\nNormalHistoryAfter=" + repr(early_smoke_normal_history_after) +
+    "\nPrivateProfileLog=" + private_profile_log,
     encoding="utf-8"
 )
-checkpoint("early-public-site-navigation-smoke-passed")
+checkpoint("early-public-site-navigation-smoke-passed-and-main-tab-restored")
 section_done("early-public-site-navigation-smoke")
 
 section("tabs-and-thumbnails", timeout=420.0)
