@@ -223,6 +223,8 @@ open class MainActivity : android.app.Activity() {
     private lateinit var webContainer: FrameLayout
     private lateinit var dockPageHost: FrameLayout
     private var dockPageTitle: String? = null
+    private data class DockPageEntry(val surface: View, val title: String, val label: CharSequence?)
+    private val dockPageStack = mutableListOf<DockPageEntry>()
     private lateinit var addressInput: EditText
     private lateinit var blockStatus: TextView
     private lateinit var tabsStatus: TextView
@@ -4852,7 +4854,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun navigate(input: String) {
-        if (dockPageIsVisible()) closeDockPage()
+        while (dockPageIsVisible()) closeDockPage()
         val value = input.trim()
         if (value.isEmpty()) {
             addressInput.clearFocus()
@@ -6000,6 +6002,12 @@ open class MainActivity : android.app.Activity() {
     private fun showDockPage(title: String, content: View, accessibilityLabel: String) {
         if (!::dockPageHost.isInitialized || !::toolbarRoot.isInitialized) return
         if (!browserChromeVisible) setBrowserFullscreen(false)
+        if (dockPageIsVisible() && dockPageTitle != title) {
+            val existingSurface = dockPageHost.getChildAt(0)
+            if (existingSurface != null) {
+                dockPageStack.add(DockPageEntry(existingSurface, dockPageTitle.orEmpty(), dockPageHost.contentDescription))
+            }
+        }
         dockPageTitle = title
         dockPageHost.removeAllViews()
         dockPageHost.background = NqvMeshBackdropDrawable(darkGlassEnabled)
@@ -6067,11 +6075,23 @@ open class MainActivity : android.app.Activity() {
 
     private fun closeDockPage(): Boolean {
         if (!dockPageIsVisible()) return false
-        dockPageHost.visibility = View.GONE
         dockPageHost.removeAllViews()
-        dockPageTitle = null
+        if (dockPageStack.isNotEmpty()) {
+            val previous = dockPageStack.removeAt(dockPageStack.lastIndex)
+            dockPageTitle = previous.title
+            dockPageHost.contentDescription = previous.label
+            dockPageHost.addView(previous.surface, FrameLayout.LayoutParams(-1, -1))
+            dockPageHost.visibility = View.VISIBLE
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "DOCK_PAGE_RESTORED|title=" + Uri.encode(previous.title) + "|stackDepth=" + dockPageStack.size
+            )
+        } else {
+            dockPageHost.visibility = View.GONE
+            dockPageTitle = null
+            android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_CLOSED")
+        }
         addressInput.clearFocus()
-        android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_CLOSED")
         root.invalidate()
         return true
     }
@@ -6325,7 +6345,7 @@ open class MainActivity : android.app.Activity() {
         // opaque glass surface. AlertDialog's native title/footer are separate windows
         // regions and allowed the page title and toolbar to bleed through around them.
         scroll.isFillViewport = true
-        showDockPage("Cài đặt", scroll, "NQV Browser · Nội dung cài đặt")
+        showDockPage("Cài đặt NQV Browser", scroll, "NQV Browser · Nội dung cài đặt")
     }
 
     private fun showMediaPlaybackDiagnostics() {

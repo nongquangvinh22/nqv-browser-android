@@ -1141,6 +1141,118 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     )
 
 
+def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
+    """Read Debug app's live native View tree and WebView DOM after UIAutomator fails.
+    This is not a mock: every node's text, description, bounds, clickable and enabled
+    state are taken from the current screen. Existing selectors and real tap checks
+    continue to run against this measured hierarchy.
+    """
+    request_id = "nqv-view-" + str(time.monotonic_ns())
+    component = "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    broadcast_output = adb(
+        "shell", "am", "broadcast", "-n", component,
+        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT",
+        "--es", "requestId", request_id, timeout=8, check=False
+    )
+    deadline = time.monotonic() + timeout
+    ready = None
+    log_output = ""
+    ready_pattern = re.compile(
+        r"UI_TREE_READY\|id=" + re.escape(request_id) +
+        r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
+    )
+    while time.monotonic() < deadline:
+        log_output = adb(
+            "shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I",
+            check=False, timeout=4
+        )
+        for line in log_output.splitlines():
+            match = ready_pattern.search(line)
+            if match:
+                ready = (match.group(1), int(match.group(2)))
+                break
+        if ready:
+            break
+        time.sleep(0.25)
+    if ready is None:
+        raise RuntimeError(
+            "Debug view/DOM snapshot not ready before deadline; broadcast=" +
+            broadcast_output[-900:] + "; log=" + log_output[-1600:]
+        )
+
+    file_name, announced_nodes = ready
+    if Path(file_name).name != file_name or not file_name.startswith("nqv-ui-tree-" + request_id):
+        raise RuntimeError("Unsafe app snapshot cache file name: " + repr(file_name))
+    cache_path = "cache/" + file_name
+    raw_json = ""
+    try:
+        raw_json = adb(
+            "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path,
+            timeout=8, check=False
+        )
+        try:
+            records = json.loads(raw_json)
+        except Exception as error:
+            raise RuntimeError(
+                "App snapshot JSON invalid: " + repr(error) + "; payload=" + raw_json[-1200:]
+            ) from error
+        if not isinstance(records, list) or not records:
+            raise RuntimeError("App snapshot contained no live UI nodes: " + repr(type(records)))
+        root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            bounds = str(item.get("bounds", ""))
+            if len(re.findall(r"-?\d+", bounds)) != 4:
+                continue
+            attrs = {
+                "source": str(item.get("source", "")),
+                "class": str(item.get("class", "")),
+                "text": str(item.get("text", "")),
+                "content-desc": str(item.get("contentDescription", "")),
+                "clickable": str(bool(item.get("clickable", False))).lower(),
+                "enabled": str(bool(item.get("enabled", True))).lower(),
+                "focusable": str(bool(item.get("focusable", False))).lower(),
+                "checkable": str(bool(item.get("checkable", False))).lower(),
+                "checked": str(bool(item.get("checked", False))).lower(),
+                "selected": str(bool(item.get("selected", False))).lower(),
+                "scrollable": str(bool(item.get("scrollable", False))).lower(),
+                "resource-id": str(item.get("resourceId", "")),
+                "bounds": bounds,
+            }
+            if item.get("role"):
+                attrs["role"] = str(item["role"])
+            ET.SubElement(root, "node", attrs)
+        if len(root) == 0:
+            raise RuntimeError(
+                "App snapshot has no nodes with measured visible bounds; announced=" +
+                str(announced_nodes) + "; payload=" + raw_json[-1200:]
+            )
+        evidence = {
+            "reason": reason,
+            "request_id": request_id,
+            "announced_nodes": announced_nodes,
+            "parsed_nodes": len(root),
+            "records": records,
+        }
+        (out / "uiautomator-app-view-fallback.json").write_text(
+            json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8"
+        )
+        print(
+            "[acceptance][uiautomator-fallback] live-app-view+webdom " +
+            "reason=" + repr(reason) + " nodes=" + str(len(root)) +
+            " request=" + request_id,
+            flush=True
+        )
+        return root
+    finally:
+        adb(
+            "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "rm", "-f", cache_path,
+            timeout=5, check=False
+        )
+
+
 def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
     # AOSP's "uiautomator dump" waits up to 10 seconds for UI idle before it
     # calls getRootInActiveWindow(). An 8s host timeout can therefore kill a
@@ -1154,13 +1266,21 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
         )
     except Exception as error:
         last_error = repr(error)
-        if not collect_failure:
-            raise RuntimeError("Bounded UIAutomator snapshot unavailable: " + last_error) from error
-        diagnostic_file = collect_ui_automator_failure_diagnostics(last_error)
-        raise RuntimeError(
-            f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
-            last_error + "; Android post-mortem saved to screenshots/" + diagnostic_file
-        ) from error
+        try:
+            # Keep Android UIAutomator as primary. Only after its native hierarchy
+            # fails, read the current app View tree and WebView DOM in Debug. All
+            # existing semantic selectors, enabled/clickable checks, measured
+            # bounds, real coordinate taps and navigation assertions remain active.
+            return application_ui_tree_snapshot(reason=last_error[-900:], timeout=12.0)
+        except Exception as fallback_error:
+            combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
+            if not collect_failure:
+                raise RuntimeError("Bounded UI hierarchy unavailable: " + combined) from error
+            diagnostic_file = collect_ui_automator_failure_diagnostics(combined)
+            raise RuntimeError(
+                f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
+                combined + "; Android post-mortem saved to screenshots/" + diagnostic_file
+            ) from error
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
@@ -7626,6 +7746,94 @@ capture("23-youtube-media-document-exited.png")
 
 checkpoint("youtube-embed-provider-and-helper-passed")
 section_done("youtube-embed-and-helper")
+def assert_fixed_dock_page(expected_title, evidence_name):
+    """Prove the seven native dock controls remain visible and correctly measured."""
+    snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if not snapshot.get("dockPageVisible", False):
+        raise AssertionError("In-app page host is not visible: " + repr(snapshot))
+    if snapshot.get("dockPageTitle") != expected_title:
+        raise AssertionError(
+            "Unexpected in-app page title: expected=" + repr(expected_title) +
+            " actual=" + repr(snapshot.get("dockPageTitle")) + " snapshot=" + repr(snapshot)
+        )
+    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
+        raise AssertionError("The fixed dock is covered/hidden on " + expected_title + ": " + repr(snapshot))
+
+    density_output = adb("shell", "wm", "density", check=False)
+    density_match = re.search(r"(?im)^\s*(?:Override|Physical)\s+density:\s*(\d+)\s*$", density_output)
+    if not density_match:
+        raise AssertionError("Could not read display density to measure dock targets: " + density_output)
+    density = int(density_match.group(1)) / 160.0
+    geometry = {
+        "toolbarHeightDp": (62.0, 66.0),
+        "toolbarLeftMarginDp": (14.0, 18.0),
+        "toolbarRightMarginDp": (14.0, 18.0),
+        "toolbarBottomMarginDp": (14.0, 18.0),
+    }
+    measured_geometry = {}
+    for key, (minimum, maximum) in geometry.items():
+        actual = float(snapshot.get(key, -1))
+        measured_geometry[key] = actual
+        if not minimum <= actual <= maximum:
+            raise AssertionError(
+                "Fixed dock geometry outside target on " + expected_title +
+                ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
+            )
+
+    controls = (
+        ("Quay lại", "dockBackButtonBounds", 48.0),
+        ("Tiến tới", "dockForwardButtonBounds", 48.0),
+        ("Khiên bảo vệ NQV", "dockShieldBounds", 48.0),
+        ("Thanh địa chỉ", "dockAddressBounds", 44.0),
+        ("Tải lại trang", "dockReloadBounds", 48.0),
+        ("Mở trình quản lý tab", "dockTabsBounds", 48.0),
+        ("Menu NQV Browser", "dockMenuBounds", 48.0),
+    )
+    measured_controls = {}
+    for label, key, minimum_width in controls:
+        rect = snapshot.get(key) or {}
+        if not rect.get("visible", False):
+            raise AssertionError("Dock control not visible on " + expected_title + ": " + label + " " + repr(rect))
+        width_dp = float(rect.get("width", 0)) / density
+        height_dp = float(rect.get("height", 0)) / density
+        measured_controls[label] = {
+            "width_dp": round(width_dp, 2),
+            "height_dp": round(height_dp, 2),
+        }
+        if width_dp < minimum_width - 0.5 or height_dp < 47.0:
+            raise AssertionError(
+                "Dock touch target is undersized on " + expected_title + ": " +
+                label + " measured=" + repr(measured_controls[label])
+            )
+
+    page_bounds = snapshot.get("dockPageBounds") or {}
+    if not page_bounds.get("visible", False):
+        raise AssertionError("Dock page does not have visible measured bounds: " + repr(page_bounds))
+    evidence = {
+        "page": expected_title,
+        "density_dpi": int(density_match.group(1)),
+        "dock_geometry_dp": measured_geometry,
+        "seven_controls": measured_controls,
+        "page_bounds_px": page_bounds,
+        "activity_snapshot": snapshot,
+    }
+    (out / ("dock-measure-" + evidence_name + ".json")).write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+    print(
+        "[acceptance][fixed-dock] page=" + repr(expected_title) +
+        " controls=7/7 height_dp=" + str(measured_geometry["toolbarHeightDp"]) +
+        " left/right/bottom=" + repr((
+            measured_geometry["toolbarLeftMarginDp"],
+            measured_geometry["toolbarRightMarginDp"],
+            measured_geometry["toolbarBottomMarginDp"]
+        )),
+        flush=True
+    )
+    return snapshot
+
+
 section("menu-settings-branding-and-scroll", timeout=420.0)
 
 # (17) Chrome-style menu, icon/divider structure and high-contrast settings.
@@ -7804,6 +8012,8 @@ if missing_settings_labels:
         "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
     )
 capture("29-settings-high-contrast.png")
+settings_dock_snapshot = assert_fixed_dock_page("Cài đặt NQV Browser", "settings-top")
+capture("80-settings-fixed-dock.png")
 # Scroll to each lower feature control and assert its live visible TextView.
 # This proves the controls are reachable rather than accepting off-screen XML.
 for settings_label, evidence_name in (
@@ -7852,6 +8062,8 @@ for label in ("Phiên bản 2.0.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
 capture("31-settings-version-copyright.png")
+assert_fixed_dock_page("Cài đặt NQV Browser", "settings-footer")
+capture("80-settings-footer-fixed-dock.png")
 (out / "29-settings-ui.txt").write_text(
     "Material Light; primary #202124; secondary #5F6368; surfaces #FFFFFF/#F8F9FA.\n" +
     "TOP:\n" + settings_text + "\n\nENGINE:\n" + engine_settings_text +
@@ -8379,7 +8591,17 @@ if not isinstance(shield_snapshot.get("blockedRequestCount"), int) or not isinst
     encoding="utf-8"
 )
 capture("74-nqv-shield-panel.png")
-tap("Đóng")
+assert_fixed_dock_page("Khiên bảo vệ NQV", "shield")
+capture("81-shield-fixed-dock.png")
+tap("Mở nhật ký yêu cầu bị chặn")
+blocked_log_ui = ui_text()
+if "Bật chặn quảng cáo và theo dõi".casefold() not in blocked_log_ui.casefold():
+    raise AssertionError("Blocked-request page is missing its real AdBlock switch: " + blocked_log_ui[-1800:])
+assert_fixed_dock_page("Nhật ký chặn", "blocked-log")
+capture("81-blocked-log-fixed-dock.png")
+tap("Xong")
+assert_fixed_dock_page("Khiên bảo vệ NQV", "shield-restored")
+tap("Xong")
 
 # Capture the bottom-menu sheet and the dark glass tab grid.
 tap("Menu NQV Browser")
@@ -8437,12 +8659,18 @@ scroll_until_visible("Chẩn đoán phát nền")
 tap("Chẩn đoán phát nền")
 diagnostics_text = ui_text()
 capture("73-background-diagnostics.png")
+assert_fixed_dock_page("Chẩn đoán phát nền", "background-diagnostics")
+capture("82-background-diagnostics-fixed-dock.png")
 for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
     if required.casefold() not in diagnostics_text.casefold():
         raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
 (out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
-tap("Đóng")
+tap("Xong")
 time.sleep(0.35)
+settings_after_diagnostics_snapshot = request_app_navigation_snapshot(timeout=3.0)
+if (not settings_after_diagnostics_snapshot.get("dockPageVisible", False) or
+    settings_after_diagnostics_snapshot.get("dockPageTitle") != "Cài đặt NQV Browser"):
+    raise AssertionError("Closing diagnostics did not restore the parent Settings page: " + repr(settings_after_diagnostics_snapshot))
 settings_after_diagnostics_tree = ui_tree()
 settings_after_diagnostics_text = ui_text(settings_after_diagnostics_tree)
 if "Cài đặt NQV Browser" not in settings_after_diagnostics_text:
@@ -8467,6 +8695,10 @@ if "Cài đặt NQV Browser" in browser_toolbar_after_settings_text or not any(
         "Settings did not fully dismiss or the main Menu toolbar target did not return: " +
         browser_toolbar_after_settings_text[-2500:]
     )
+settings_closed_snapshot = request_app_navigation_snapshot(timeout=3.0)
+if settings_closed_snapshot.get("dockPageVisible", False) or not settings_closed_snapshot.get("chromeVisible", False):
+    raise AssertionError("Closing Settings did not restore the browser with its fixed dock: " + repr(settings_closed_snapshot))
+capture("82-settings-closed-fixed-dock.png")
 capture("73-background-diagnostics-settings-closed.png")
 
 # About/version and copyright are checked last, after the browser feature tests.
@@ -8474,6 +8706,8 @@ tap("Menu NQV Browser")
 scroll_until_visible("Giới thiệu", exact_only=True)
 tap("Giới thiệu")
 root = ui_tree()
+about_snapshot = assert_fixed_dock_page("Giới thiệu NQV Browser", "about")
+capture("83-about-fixed-dock.png")
 visible_text = " ".join(
     node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
     for node in root.iter("node")
@@ -8497,12 +8731,20 @@ capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
 tap("Nguồn & giấy phép mã nguồn mở")
 license_text = ui_text()
+assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
+capture("84-open-source-licenses-fixed-dock.png")
 capture("74-open-source-licenses.png")
 for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
-tap("Đóng")
+tap("Xong")
+assert_fixed_dock_page("Giới thiệu NQV Browser", "about-restored")
+tap("Xong")
+about_closed_snapshot = request_app_navigation_snapshot(timeout=3.0)
+if about_closed_snapshot.get("dockPageVisible", False) or not about_closed_snapshot.get("chromeVisible", False):
+    raise AssertionError("Closing About did not restore the browser and fixed dock: " + repr(about_closed_snapshot))
+capture("84-about-closed-fixed-dock.png")
 (out / "acceptance-evidence-index.txt").write_text(
     """NQV Browser 2.0.3 emulator evidence index
 2.0.3-01 Floating bottom dock / safe area / URL display: 70-bottom-glass-dock.png, 70-toolbar-bounds.txt, 70-home-safe-area.png, 70-url-display-decoding.png, 70-url-display-decoding.txt
@@ -8510,7 +8752,7 @@ tap("Đóng")
 2.0.3-03 Shield / menu / tabs / public site: 74-nqv-shield-panel.png, 74-shield-real-counters.txt, 75-glass-menu.png, 76-tabs-glass-dark.png, 77-public-website.png, 77-public-website.txt
 2.0.3-02 Google suggestions: 71-google-suggestions-home.png, 71-google-suggestions-omnibox.png, 71-google-suggestions-result.txt
 2.0.3-03 Video toolbar collapse/auto-hide/restore/persistence: 72-video-tools-hidden.png, 72-video-tools-persisted-hidden.png, 72-video-tools-restored.png, 72-video-tools-auto-hidden.png, 72-video-tools-visible-after-tap.png, 72-video-tools-state.txt
-2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
+2.0.3-04 Background diagnostics: 73-background-diagnostics.png, 73-background-service-recovery.txt\n2.0.3-05 Fixed dock across app pages: 80-settings-fixed-dock.png, 80-settings-footer-fixed-dock.png, 81-shield-fixed-dock.png, 81-blocked-log-fixed-dock.png, 82-background-diagnostics-fixed-dock.png, 82-settings-closed-fixed-dock.png, 83-about-fixed-dock.png, 84-open-source-licenses-fixed-dock.png, 84-about-closed-fixed-dock.png; dock-measure-*.json\n2.0.3-05 Open-source attribution: 74-open-source-licenses.png, 74-open-source-licenses.txt
 01 Tabs: 02-tab-grid.png, 02-tab-search-ui.txt, 03-tab-closed.png, 03-tab-switched.png, touch-targets.tsv
 02 History: 11-history-long-title-url.png, 11-history-ui.txt
 03 Background media: 04-background-foreground.png, 05-background-notification.png, 05-screen-off-media-service.txt
