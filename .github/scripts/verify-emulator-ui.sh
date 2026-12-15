@@ -2901,6 +2901,60 @@ def _is_http_navigation_url(value):
         return False
 
 
+def _is_direct_navigation_destination(requested_url, destination_encoded):
+    """
+    Match the exact requested HTTP(S) destination while accounting only for the
+    browser's canonical root-path spelling: an empty path and "/" are equivalent.
+    Host, scheme, port, credentials, any non-root path, query, and fragment remain
+    exact. This does not accept redirects to another destination.
+    """
+    destination_url = _decode_navigation_event_url(destination_encoded)
+    try:
+        requested = urlsplit(str(requested_url or ""))
+        destination = urlsplit(destination_url)
+        requested_port = requested.port
+        destination_port = destination.port
+    except (TypeError, ValueError):
+        return False
+
+    if not requested.hostname or not destination.hostname:
+        return False
+    return (
+        requested.scheme.casefold() == destination.scheme.casefold()
+        and requested.hostname.casefold() == destination.hostname.casefold()
+        and requested_port == destination_port
+        and requested.username == destination.username
+        and requested.password == destination.password
+        and (requested.path or "/") == (destination.path or "/")
+        and requested.query == destination.query
+        and requested.fragment == destination.fragment
+    )
+
+
+# Keep root-path URL normalization narrow and covered before the long emulator suite.
+_direct_url_match_cases = (
+    ("https://example.com", "https%3A%2F%2Fexample.com%2F", True),
+    ("https://example.com/", "https%3A%2F%2Fexample.com", True),
+    ("https://example.com/a", "https%3A%2F%2Fexample.com%2Fa", True),
+    ("https://example.com/a", "https%3A%2F%2Fexample.com%2Fb", False),
+    ("https://example.com", "https%3A%2F%2Fexample.org%2F", False),
+    ("https://example.com?x=1", "https%3A%2F%2Fexample.com%2F%3Fx%3D2", False),
+)
+for _requested_url, _destination_encoded, _expected_match in _direct_url_match_cases:
+    _actual_match = _is_direct_navigation_destination(_requested_url, _destination_encoded)
+    if _actual_match is not _expected_match:
+        raise AssertionError(
+            "Direct-navigation URL normalization regression: "
+            f"requested={_requested_url!r}, destination={_destination_encoded!r}, "
+            f"expected={_expected_match}, actual={_actual_match}"
+        )
+(out / "direct-navigation-url-normalization-tests.txt").write_text(
+    "PASS: only an empty HTTP(S) root path and '/' normalize as equivalent; "
+    "host/path/query mismatches remain rejected.\n",
+    encoding="utf-8"
+)
+
+
 def _is_expected_youtube_provider_redirect(requested_url, final_url):
     """
     A YouTube request may legitimately be replaced with Google's login,
@@ -3945,7 +3999,7 @@ def enter_url(url):
                 if not destination_url:
                     continue
 
-                if destination_encoded == expected_navigation_url:
+                if _is_direct_navigation_destination(url, destination_encoded):
                     candidate_kind = "direct"
                     redirect_line = ""
                 elif _is_expected_youtube_provider_redirect(url, destination_encoded):
@@ -4297,6 +4351,50 @@ time.sleep(5)
 dismiss_system_anr(max_attempts=5)
 require_text("Menu")
 section_done("startup-and-home-launcher")
+
+# Fast, acceptance-only guard for the public-site URL normalization path. Keep
+# the full late-suite public-site test below: this smoke check catches URL-parser
+# regressions in the first seconds of the emulator run instead of after all
+# media, YouTube, translation, menu, and settings phases have executed.
+section("early-public-site-navigation-smoke", timeout=120.0)
+early_public_url = "https://example.com"
+early_public_before = request_app_navigation_snapshot(timeout=3.0)
+early_public_before_tab = str(early_public_before.get("tabId") or "")
+if early_public_before.get("pageKind") != "home" or not early_public_before_tab:
+    raise AssertionError(
+        "Early public-site smoke requires the freshly launched home page and active tab: " +
+        repr(early_public_before)
+    )
+enter_url(early_public_url)
+early_public_after = request_app_navigation_snapshot(timeout=3.0)
+early_public_after_url = str(early_public_after.get("webViewUrl") or "")
+if (
+    early_public_after.get("tabId") != early_public_before_tab
+    or early_public_after.get("pageKind") != "website"
+    or not _is_direct_navigation_destination(
+        early_public_url, quote(early_public_after_url, safe="-_.!~*'()")
+    )
+    or int(early_public_after.get("webViewProgress", 0)) < 95
+):
+    capture("00-early-public-site-navigation-failed.png")
+    (out / "00-early-public-site-navigation-failed.txt").write_text(
+        "Expected a fully loaded direct example.com navigation on the same original tab.\n" +
+        "Before=" + repr(early_public_before) + "\nAfter=" + repr(early_public_after),
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Early direct public-site navigation did not complete on the same tab: " +
+        repr(early_public_after)
+    )
+capture("00-early-public-site-navigation.png")
+(out / "00-early-public-site-navigation.txt").write_text(
+    "PASS: fresh-launch home search submitted example.com and the live Activity reported " +
+    "the same tab on the loaded public website.\n" +
+    "Before=" + repr(early_public_before) + "\nAfter=" + repr(early_public_after),
+    encoding="utf-8"
+)
+checkpoint("early-public-site-navigation-smoke-passed")
+section_done("early-public-site-navigation-smoke")
 
 section("tabs-and-thumbnails", timeout=420.0)
 
