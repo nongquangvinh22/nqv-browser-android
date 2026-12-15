@@ -8013,7 +8013,7 @@ menu_items_in_order = (
     "Lưu hoặc bỏ dấu trang",
     "Chia sẻ liên kết",
     "Tìm trong trang",
-    "Dịch trang sang tiếng Việt",
+    "Dịch bằng Google Translate",
     "Trang chủ",
     "Cửa hàng tiện ích",
     "Yêu cầu trang web cho máy tính",
@@ -8126,7 +8126,7 @@ capture("80-settings-fixed-dock.png")
 # Scroll to each lower feature control and assert its live visible TextView.
 # This proves the controls are reachable rather than accepting off-screen XML.
 for settings_label, evidence_name in (
-    ("Dịch trang sang tiếng Việt", "29-settings-translation-visible.png"),
+    ("Dịch bằng Google Translate", "29-settings-google-translate-visible.png"),
     ("Cửa hàng tiện ích · Userscript cho Android", "29-settings-userscript-visible.png"),
     ("Tự bỏ qua quảng cáo video YouTube", "29-settings-youtube-assistant-visible.png"),
 ):
