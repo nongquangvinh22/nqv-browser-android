@@ -5013,7 +5013,9 @@ open class MainActivity : android.app.Activity() {
                     isFocusable = true
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                     background = android.graphics.drawable.RippleDrawable(
-                        android.content.res.ColorStateList.valueOf(Color.argb(34, accent)),
+                        android.content.res.ColorStateList.valueOf(
+                        Color.argb(34, Color.red(accent), Color.green(accent), Color.blue(accent))
+                    ),
                         android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),
                         null
                     )
@@ -5045,7 +5047,7 @@ open class MainActivity : android.app.Activity() {
                 isFillViewport = false
                 isVerticalScrollBarEnabled = false
                 clipToPadding = false
-                addView(rows, android.widget.ScrollView.LayoutParams(-1, -2))
+                addView(rows, android.view.ViewGroup.LayoutParams(-1, -2))
             }
             val desiredHeight = dp(8) + dp(49) * suggestions.take(7).size
             val popupHeight = desiredHeight.coerceAtMost(availableHeight)
