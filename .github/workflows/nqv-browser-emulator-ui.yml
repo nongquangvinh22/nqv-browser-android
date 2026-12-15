@@ -35,6 +35,7 @@ jobs:
           bash -n .github/scripts/verify-emulator-ui.sh
           python3 - <<'PY'
           import ast
+          import re
           from pathlib import Path
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
@@ -61,7 +62,36 @@ jobs:
           )
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
-          print("PASS: emulator shell syntax, embedded Python AST, and required sys import")
+
+          youtube_pattern_nodes = [
+              node.value.args[0]
+              for node in ast.walk(tree)
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "youtube_embed_http_403_pattern"
+                      for target in node.targets)
+              and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute)
+              and node.value.func.attr == "compile"
+              and node.value.args
+          ]
+          if len(youtube_pattern_nodes) != 1:
+              raise SystemExit(
+                  "Expected exactly one embedded YouTube HTTP 403 regex, found "
+                  + str(len(youtube_pattern_nodes))
+              )
+          youtube_pattern_source = ast.literal_eval(youtube_pattern_nodes[0])
+          youtube_pattern = re.compile(youtube_pattern_source)
+          youtube_probe = (
+              "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
+              "mainFrame=false status=403"
+          )
+          youtube_match = youtube_pattern.search(youtube_probe)
+          if youtube_match is None or youtube_match.group(1) != "youtubei/v1/next":
+              raise SystemExit(
+                  "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
+                  + repr(youtube_pattern_source)
+              )
+          print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
       - name: Set up Java 21

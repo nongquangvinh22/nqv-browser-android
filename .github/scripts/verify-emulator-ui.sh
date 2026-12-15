@@ -7125,7 +7125,7 @@ else:
         youtube_embed_http_403_lines = []
         youtube_embed_provider_http_403_paths = []
         youtube_embed_http_403_pattern = re.compile(
-            r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?][^ ]*)?(?:\\s|$)"
+            r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?][^ ]*)?(?:\s|$)"
         )
         # Regression guard: the real next endpoint includes a query string before
         # WebView appends mainFrame/status fields; the parser must retain the path.
