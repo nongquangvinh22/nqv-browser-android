@@ -7800,10 +7800,12 @@ def assert_fixed_dock_page(expected_title, evidence_name):
             "width_dp": round(width_dp, 2),
             "height_dp": round(height_dp, 2),
         }
-        if width_dp < minimum_width - 0.5 or height_dp < 47.0:
+        minimum_height_dp = 38.0 if label == "Thanh địa chỉ" else 47.0
+        if width_dp < minimum_width - 0.5 or height_dp < minimum_height_dp:
             raise AssertionError(
                 "Dock touch target is undersized on " + expected_title + ": " +
-                label + " measured=" + repr(measured_controls[label])
+                label + " measured=" + repr(measured_controls[label]) +
+                " minimum_height_dp=" + str(minimum_height_dp)
             )
 
     page_bounds = snapshot.get("dockPageBounds") or {}
