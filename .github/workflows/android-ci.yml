@@ -125,6 +125,19 @@ jobs:
           print("PASS: APK ships only the NQV-owned empty adblock resource catalog; no GPL/legacy LGPL notice asset.")
           PY
 
+      - name: Verify proprietary Google ML Kit exception is disclosed
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fq 'com.google.mlkit:translate:17.0.3' app/build.gradle.kts
+          grep -Fq 'com.google.mlkit:language-id:17.0.6' app/build.gradle.kts
+          grep -Fq 'Google ML Kit Translate 17.0.3' THIRD_PARTY_NOTICES.md
+          grep -Fq 'not 100% free/open-source software' THIRD_PARTY_NOTICES.md
+          grep -Fq 'NGOẠI LỆ GIẤY PHÉP' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'KHÔNG PHẢI FOSS' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'Google ML Kit SDKs are not open-source dependencies.' app/build.gradle.kts
+          echo "PASS: both pinned ML Kit SDKs are explicitly marked proprietary in Gradle, THIRD_PARTY_NOTICES and the in-app license screen."
+
       - name: Lưu APK cài đặt được
         uses: actions/upload-artifact@v4
         with:
