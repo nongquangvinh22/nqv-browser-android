@@ -8126,41 +8126,201 @@ youtube_dock_missing = [
 ]
 if youtube_dock_missing:
     raise AssertionError("YouTube page is missing floating dock controls: " + repr(youtube_dock_missing) + "; UI=" + youtube_dock_text[-2200:])
+def youtube_desktop_ua_watch_entries(log_text):
+    """Return desktop-UA applications that actually targeted a YouTube watch URL."""
+    entries = []
+    for index, line in enumerate(log_text.splitlines()):
+        match = re.search(
+            r"DESKTOP_UA_APPLIED enabled=true .*?host=([^ ]+) url=(https?://\S+)",
+            line
+        )
+        if not match:
+            continue
+        logged_host = match.group(1).casefold()
+        logged_url = match.group(2)
+        parsed = urlsplit(logged_url)
+        parsed_host = (parsed.hostname or "").casefold()
+        is_youtube_host = parsed_host == "youtube.com" or parsed_host.endswith(".youtube.com")
+        if (
+            logged_host == parsed_host and is_youtube_host and
+            parsed.path.casefold() == "/watch" and
+            parse_qs(parsed.query).get("app", []) == ["desktop"]
+        ):
+            entries.append((index, line, logged_url))
+    return entries
+
+
+def youtube_desktop_sorry_redirect_evidence(final_url, log_text):
+    """Attest only Google /sorry/index redirecting a desktop YouTube watch request."""
+    try:
+        final = urlsplit(final_url)
+        final_host = (final.hostname or "").casefold()
+        if final_host not in ("google.com", "www.google.com") or final.path.casefold() != "/sorry/index":
+            return None
+        continue_values = parse_qs(final.query).get("continue", [])
+        if len(continue_values) != 1:
+            return None
+        continue_url = continue_values[0]
+        target = urlsplit(continue_url)
+        target_host = (target.hostname or "").casefold()
+        if (
+            not (target_host == "youtube.com" or target_host.endswith(".youtube.com")) or
+            target.path.casefold() != "/watch" or
+            parse_qs(target.query).get("app", []) != ["desktop"]
+        ):
+            return None
+
+        lines = log_text.splitlines()
+        for enabled_index, enabled_line, enabled_url in youtube_desktop_ua_watch_entries(log_text):
+            enabled_target = urlsplit(enabled_url)
+            if (
+                (enabled_target.hostname or "").casefold() != target_host or
+                enabled_target.path != target.path or
+                parse_qs(enabled_target.query).get("app", []) != ["desktop"]
+            ):
+                continue
+            for reset_line in lines[enabled_index + 1:]:
+                reset = re.search(
+                    r"DESKTOP_UA_APPLIED enabled=false .*?host=([^ ]+) url=(https?://\S+)",
+                    reset_line
+                )
+                if not reset:
+                    continue
+                reset_url = urlsplit(reset.group(2))
+                reset_host = (reset_url.hostname or "").casefold()
+                if (
+                    reset.group(1).casefold() == reset_host == final_host and
+                    reset_url.path.casefold() == "/sorry/index" and
+                    parse_qs(reset_url.query).get("continue", []) == [continue_url]
+                ):
+                    return {
+                        "final_url": final_url,
+                        "continue_url": continue_url,
+                        "desktop_ua_enabled_line": enabled_line,
+                        "google_sorry_ua_reset_line": reset_line,
+                    }
+        return None
+    except Exception:
+        return None
+
+
+# Positive and negative parser probes keep the provider exception narrow.
+_youtube_sorry_probe_target = "https://www.youtube.com/watch?v=nqv-probe&app=desktop"
+_youtube_sorry_probe_url = (
+    "https://www.google.com/sorry/index?continue=" +
+    quote(_youtube_sorry_probe_target, safe="") + "&q=provider-probe"
+)
+_youtube_sorry_probe_log = (
+    "DESKTOP_UA_APPLIED enabled=true chrome=124.0 host=www.youtube.com url=" +
+    _youtube_sorry_probe_target + "\n" +
+    "DESKTOP_UA_APPLIED enabled=false chrome=124.0 host=www.google.com url=" +
+    _youtube_sorry_probe_url
+)
+if youtube_desktop_sorry_redirect_evidence(_youtube_sorry_probe_url, _youtube_sorry_probe_log) is None:
+    raise AssertionError("Google sorry provider-redirect classifier rejected its exact positive fixture.")
+if youtube_desktop_sorry_redirect_evidence(
+    _youtube_sorry_probe_url, "\n".join(reversed(_youtube_sorry_probe_log.splitlines()))
+) is not None:
+    raise AssertionError("Google sorry provider-redirect classifier accepted a reversed UA/redirect trace.")
+if youtube_desktop_sorry_redirect_evidence(
+    "https://www.google.com/search?q=youtube.com/watch", _youtube_sorry_probe_log
+) is not None:
+    raise AssertionError("Google sorry provider-redirect classifier accepted an unrelated Google search page.")
+
 youtube_dock_snapshot = request_app_navigation_snapshot(timeout=4.0)
-if "youtube.com/watch" not in str(youtube_dock_snapshot.get("webViewUrl", "")).casefold():
-    raise AssertionError("YouTube floating-dock screenshot is not on the requested watch page: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
+youtube_dock_url = str(youtube_dock_snapshot.get("webViewUrl", ""))
+youtube_dock_parts = urlsplit(youtube_dock_url)
+youtube_dock_host = (youtube_dock_parts.hostname or "").casefold()
+youtube_dock_query = parse_qs(youtube_dock_parts.query)
+youtube_desktop_watch_loaded = (
+    (youtube_dock_host == "youtube.com" or youtube_dock_host.endswith(".youtube.com")) and
+    youtube_dock_parts.path.casefold() == "/watch" and
+    youtube_dock_query.get("app", []) == ["desktop"]
+)
+youtube_desktop_ua_entries = youtube_desktop_ua_watch_entries(youtube_desktop_viewport_log)
+if not youtube_desktop_ua_entries:
+    raise AssertionError(
+        "YouTube ?app=desktop did not apply the desktop User-Agent to the actual watch URL before navigation: " +
+        youtube_desktop_viewport_log[-3000:]
+    )
+youtube_desktop_provider_evidence = youtube_desktop_sorry_redirect_evidence(
+    youtube_dock_url, youtube_desktop_viewport_log
+)
+youtube_desktop_provider_blocked = youtube_desktop_provider_evidence is not None
+if not youtube_desktop_watch_loaded and not (youtube_desktop_provider_blocked or google_bot_gate):
+    raise AssertionError(
+        "The requested YouTube desktop watch page neither loaded nor produced the narrowly attested " +
+        "Google /sorry/index redirect. Current URL=" + repr(youtube_dock_url) +
+        "; snapshot=" + json.dumps(youtube_dock_snapshot, ensure_ascii=False) +
+        "; UA log=" + youtube_desktop_viewport_log[-3000:]
+    )
+if youtube_desktop_provider_blocked:
+    (out / "33-youtube-desktop-provider-blocked.txt").write_text(
+        "CLASSIFICATION: PROVIDER_UNAVAILABLE (not an app desktop-viewport failure).\n" +
+        "Google served /sorry/index instead of the requested YouTube watch document.\n" +
+        "The continue target is exactly a youtube.com/watch request with app=desktop, and the " +
+        "native log proves DESKTOP_UA_APPLIED enabled=true for that YouTube URL before Google " +
+        "received the navigation and the app reset UA for the Google host.\n" +
+        "The 980px assertion is not applicable because the YouTube document was not delivered; " +
+        "it remains mandatory whenever the top-level document is the requested YouTube watch URL.\n\n" +
+        "Final URL: " + youtube_desktop_provider_evidence["final_url"] + "\n" +
+        "Continue target: " + youtube_desktop_provider_evidence["continue_url"] + "\n" +
+        "Desktop UA enable: " + youtube_desktop_provider_evidence["desktop_ua_enabled_line"] + "\n" +
+        "Google sorry UA reset: " + youtube_desktop_provider_evidence["google_sorry_ua_reset_line"] + "\n",
+        encoding="utf-8"
+    )
 if youtube_dock_snapshot.get("webViewportBottomMarginDp") != 0 or float(youtube_dock_snapshot.get("webViewportPercent", 0)) < 98.0:
-    raise AssertionError("YouTube WebView is not full-bleed behind floating dock: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
+    raise AssertionError("YouTube/Google provider page is not full-bleed behind floating dock: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
 (out / "33-youtube-floating-dock-ui.xml").write_text(ET.tostring(youtube_dock_tree, encoding="unicode"), encoding="utf-8")
 (out / "33-youtube-floating-dock-viewport.json").write_text(json.dumps(youtube_dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
 (out / "33-youtube-desktop-layout.txt").write_text(
-    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\\n" +
+    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\n" +
+    "Final top-level URL: " + youtube_dock_url + "\n" +
+    "Classification: " + ("PROVIDER_UNAVAILABLE: Google /sorry/index" if youtube_desktop_provider_blocked else ("Google provider challenge" if google_bot_gate else "YouTube desktop watch document loaded")) + "\n" +
     "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
-    "\\nViewport compatibility log:\\n" + youtube_desktop_viewport_log +
-    "\\nCore resource decisions:\\n" + youtube_desktop_core_log +
-    "\\nAccessibility/UI:\\n" + youtube_desktop_ui,
+    "\nViewport compatibility log:\n" + youtube_desktop_viewport_log +
+    "\nCore resource decisions:\n" + youtube_desktop_core_log +
+    "\nAccessibility/UI:\n" + youtube_desktop_ui,
     encoding="utf-8"
 )
-if "DESKTOP_UA_APPLIED enabled=true" not in youtube_desktop_viewport_log:
-    raise AssertionError("YouTube ?app=desktop did not apply the desktop User-Agent before navigation: " + youtube_desktop_viewport_log[-3000:])
-if youtube_helper_injected and "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
-    raise AssertionError("YouTube desktop document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
-if youtube_helper_injected and "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
-    raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
-if youtube_helper_injected and (
-        "rootMinWidth" not in youtube_desktop_viewport_log or
-        "980px" not in youtube_desktop_viewport_log or
-        "rootMaxWidth" not in youtube_desktop_viewport_log or
-        "rootOverflowX" not in youtube_desktop_viewport_log or
-        "auto" not in youtube_desktop_viewport_log
-):
-    raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
+# The desktop viewport assertion remains mandatory when the actual top-level
+# document is YouTube /watch?app=desktop. Only a strictly attested Google /sorry
+# redirect or the already-recognized bot gate explains a missing YouTube document.
+if youtube_desktop_watch_loaded:
+    if "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
+        raise AssertionError("YouTube desktop watch document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
+    if "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
+        raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
+    if (
+            "rootMinWidth" not in youtube_desktop_viewport_log or
+            "980px" not in youtube_desktop_viewport_log or
+            "rootMaxWidth" not in youtube_desktop_viewport_log or
+            "rootOverflowX" not in youtube_desktop_viewport_log or
+            "auto" not in youtube_desktop_viewport_log
+    ):
+        raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
 youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
-youtube_provider_blocked = embed_provider_blocked or google_bot_gate or youtube_page_bot_gate
+youtube_provider_blocked = (
+    embed_provider_blocked or google_bot_gate or youtube_page_bot_gate or
+    youtube_desktop_provider_blocked
+)
 youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
 youtube_bound = "NQV_YT_MINI_BOUND" in youtube_page_log
 
-if youtube_helper_injected:
+# A helper-install event before a Google redirect is not proof that the final
+# top-level page is still YouTube. Only drive its real player while /watch is current.
+if youtube_desktop_provider_blocked:
+    (out / "23-youtube-provider-gate.txt").write_text(
+        "PROVIDER_UNAVAILABLE: Google redirected the top-level YouTube desktop watch request " +
+        "to the attested /sorry/index interstitial before the YouTube watch document could be used.\n" +
+        "The app applied its desktop UA to the YouTube watch URL first; the subsequent mobile-UA " +
+        "reset is for the Google host and does not indicate a YouTube desktop-mode regression.\n" +
+        "The independent local HTML5 helper/native mini-player acceptance continues below.\n\n" +
+        (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
+        encoding="utf-8"
+    )
+    capture("23-youtube-provider-gate.png")
+elif youtube_helper_injected:
     capture("23-youtube-helper-installed.png")
     if youtube_playing and youtube_bound:
         # When YouTube actually serves a playable page, verify its real player.
@@ -8195,17 +8355,17 @@ if youtube_helper_injected:
             "UI=" + youtube_page_ui[-2200:] + "; log=" + youtube_page_log[-4000:]
         )
 else:
-    if not google_bot_gate:
+    if not google_bot_gate and not youtube_desktop_provider_blocked:
         capture("23-youtube-helper-not-injected.png")
         raise AssertionError(
             "MainActivity did not install its YouTube helper and there was no recognized Google anti-bot page. "
             "Native log=" + youtube_native_log[-4000:] + "; UI=" + youtube_page_ui[-2200:]
         )
     (out / "23-youtube-provider-gate.txt").write_text(
-        "Google redirected the top-level YouTube request to its reCAPTCHA unusual-traffic page "
-        "before YouTube JavaScript could run.\n"
-        "The browser cannot inject a helper into a YouTube document that the provider did not deliver.\n"
-        + youtube_page_ui + "\n\nNative log=\n" + youtube_native_log,
+        "Google redirected the top-level YouTube request to a recognized provider challenge " +
+        "before YouTube JavaScript could run.\n" +
+        "The browser cannot inject a helper into a YouTube document that the provider did not deliver.\n" +
+        (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
         encoding="utf-8"
     )
     capture("23-youtube-provider-gate.png")
@@ -8214,7 +8374,7 @@ else:
 # app helper against a debug-only local HTML5 player with the same
 # .html5-video-player DOM contract. This proves helper install/bind/minimize/
 # restore, but does NOT claim that a real YouTube stream played.
-if not (youtube_helper_injected and youtube_playing and youtube_bound):
+if not (youtube_desktop_watch_loaded and youtube_helper_injected and youtube_playing and youtube_bound):
     if not youtube_provider_blocked:
         raise AssertionError("YouTube helper fixture fallback is allowed only after a recognized provider block")
     tap("Trang chủ")
