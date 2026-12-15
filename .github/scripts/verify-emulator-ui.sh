@@ -2493,8 +2493,8 @@ def scroll_until_visible(
         "; container=" + repr(scroll_container_description) + "; trace=" + repr(trace[-6:])
     )
 
-def scroll_menu_until_visible(needle, max_swipes=16):
-    """Scroll the actual menu ScrollView with measured bounds until its exact row is visible."""
+def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
+    """Scroll the actual menu ScrollView with measured bounds until its requested row is visible."""
     trace = []
     previous_signature = None
     stagnant = 0
@@ -2507,7 +2507,7 @@ def scroll_menu_until_visible(needle, max_swipes=16):
             raise RuntimeError(
                 "Menu closed while searching for " + needle + "; current UI=" + ui_text(root)[-1800:]
             )
-        point, visible_text, xml_text = locate_visible(needle, exact_only=True)
+        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
         if point is not None:
             (out / "settings-menu-scroll-trace.txt").write_text(
                 "\n".join(trace) + f"\nPASS target={needle!r} point={point} swipes={attempt}\n",
@@ -2582,7 +2582,7 @@ def scroll_menu_until_visible(needle, max_swipes=16):
         time.sleep(0.65)
 
     root = ui_tree()
-    point, visible_text, xml_text = locate_visible(needle, exact_only=True)
+    point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
     (out / "settings-menu-scroll-trace.txt").write_text(
         "\n".join(trace) + f"\nFAIL target={needle!r} finalPoint={point}\n",
         encoding="utf-8"
@@ -2593,7 +2593,7 @@ def scroll_menu_until_visible(needle, max_swipes=16):
     )
     capture("settings-menu-scroll-failed.png")
     raise RuntimeError(
-        "Could not scroll the menu ScrollView to exact row " + needle +
+        "Could not scroll the menu ScrollView to requested row " + needle +
         "; trace=" + repr(trace[-6:]) + "; UI=" + visible_text[-1800:]
     )
 
@@ -8752,14 +8752,34 @@ tap("Xong")
 assert_fixed_dock_page("Khiên bảo vệ NQV", "shield-restored")
 tap("Xong")
 
-# Capture the bottom-menu sheet and the dark glass tab grid.
+# Capture and verify the bottom-menu sheet. The menu is a real ScrollView:
+# UIAutomator only exposes rows in the current viewport, not every off-screen row.
 tap("Menu NQV Browser")
-menu_ui = ui_text()
-for menu_label in ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng cáo",
-                   "Chặn theo dõi", "Tải lại trang", "Cài đặt NQV"):
-    if menu_label.casefold() not in menu_ui.casefold():
-        raise AssertionError("Liquid Glass menu is missing " + menu_label + ": " + menu_ui[-2400:])
+menu_initial_root = ui_tree()
+if not menu_is_open(menu_initial_root):
+    raise AssertionError("Liquid Glass menu did not open from the bottom dock: " + ui_text(menu_initial_root)[-2400:])
+menu_initial_ui = ui_text(menu_initial_root)
 capture("75-glass-menu.png")
+menu_viewport_evidence = ["INITIAL VIEWPORT\n" + menu_initial_ui]
+menu_labels = ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng cáo",
+               "Chặn theo dõi", "Tải lại trang", "Cài đặt NQV")
+for menu_label in menu_labels:
+    # Ad/tracker rows have live status suffixes (Đang bật/Đang tắt), so locate
+    # their visible row by stable prefix; still require the feature name in UI.
+    exact_only = menu_label not in ("Chặn quảng cáo", "Chặn theo dõi")
+    scroll_menu_until_visible(menu_label, max_swipes=16, exact_only=exact_only)
+    viewport_root = ui_tree()
+    viewport_ui = ui_text(viewport_root)
+    if not menu_is_open(viewport_root) or menu_label.casefold() not in viewport_ui.casefold():
+        raise AssertionError("Liquid Glass menu is missing " + menu_label + " after measured scrolling: " + viewport_ui[-2400:])
+    menu_viewport_evidence.append("VISIBLE ROW: " + menu_label + "\n" + viewport_ui)
+    if menu_label == "Chặn quảng cáo":
+        capture("83-menu-action-dialog.png")
+        (out / "83-menu-action-dialog-ui.txt").write_text(
+            viewport_ui + "\n\nACCESSIBILITY XML\n" + ET.tostring(viewport_root, encoding="unicode"),
+            encoding="utf-8"
+        )
+menu_ui = "\n\n--- NEXT MEASURED MENU VIEWPORT ---\n\n".join(menu_viewport_evidence)
 (out / "75-glass-menu-ui.txt").write_text(menu_ui, encoding="utf-8")
 tap("Đóng menu")
 tap("Menu")
