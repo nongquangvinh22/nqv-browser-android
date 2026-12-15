@@ -146,6 +146,8 @@ active_section = None
 active_section_started_at = None
 active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
+youtube_ui_source = "app-owned"
+youtube_uiautomator_fallback_used = False
 suite_started_at = time.monotonic()
 suite_deadline = suite_started_at + 58.0 * 60.0
 last_section_path.write_text(
@@ -203,11 +205,20 @@ def checkpoint(name):
 
 def section(name, timeout=360.0):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    global youtube_ui_source, youtube_uiautomator_fallback_used
     check_acceptance_deadline("section-start:" + name)
     active_section = name
     active_section_started_at = time.monotonic()
     active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
     last_checkpoint = name + ":start"
+    if name == "youtube-embed-and-helper":
+        youtube_ui_source = "app-owned"
+        youtube_uiautomator_fallback_used = False
+        print(
+            "[acceptance][youtube-ui-source] primary=app-owned-view+webdom; "
+            "UIAutomator is fallback-only with one bounded attempt",
+            flush=True
+        )
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(f"{stamp} START {name} timeout={timeout:.0f}s" + chr(10))
@@ -887,13 +898,8 @@ def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
     return last_log, any(marker in last_log for marker in markers)
 
 def youtube_ui_snapshot(timeout=5.0):
-    """Obtain a bounded YouTube-page accessibility snapshot with short local recovery."""
-    attempts = 3
-    per_attempt = max(1.5, min(3.0, timeout / 2.0))
-    root = uiautomator_snapshot(
-        "nqv-youtube-window", attempts=attempts, command_timeout=per_attempt,
-        total_timeout=timeout
-    )
+    """Read the live app-owned native View + WebView DOM tree; never loop UIAutomator recovery."""
+    root = ui_tree(attempts=1, command_timeout=14.0, collect_failure=False)
     return ui_text(root), ET.tostring(root, encoding="unicode")
 
 def write_youtube_failure_artifacts(prefix, message, log_text):
@@ -1303,12 +1309,63 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
 
 
 def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
-    # AOSP's "uiautomator dump" waits up to 10 seconds for UI idle before it
-    # calls getRootInActiveWindow(). An 8s host timeout can therefore kill a
-    # valid dump before Android's own idle wait has finished. Keep a 4s margin
-    # for shell/IPC and tree serialization, then allow bounded bridge recovery.
-    # Every target and assertion remains mandatory; this only lets Android finish
-    # acquiring the same live accessibility hierarchy without host-side truncation.
+    # On the real-YouTube phase, prefer the app's current View + WebView DOM dump.
+    # Run all existing semantic selectors, measured-bounds checks and real input
+    # assertions against that live tree; it is the same fallback source already
+    # accepted by the general harness, simply promoted before UIAutomator recovery.
+    # If it is unavailable, switch once to a single bounded UIAutomator attempt.
+    # Never repeat the 10-attempt/null-root recovery loop inside this phase.
+    global youtube_ui_source, youtube_uiautomator_fallback_used
+    if active_section == "youtube-embed-and-helper":
+        if youtube_ui_source == "app-owned":
+            try:
+                remaining = check_acceptance_deadline("youtube-app-owned-ui-tree")
+                root = application_ui_tree_snapshot(
+                    reason="youtube-phase-primary-app-owned-view+webdom",
+                    timeout=min(8.0, remaining)
+                )
+                check_acceptance_deadline("youtube-app-owned-ui-tree-complete")
+                print(
+                    "[acceptance][youtube-ui-source] app-owned-view+webdom PASS "
+                    f"nodes={len(root)}",
+                    flush=True
+                )
+                return root
+            except Exception as app_error:
+                if youtube_uiautomator_fallback_used:
+                    raise RuntimeError(
+                        "YouTube app-owned UI snapshot failed after the one allowed "
+                        "UIAutomator fallback was already consumed: " + repr(app_error)
+                    ) from app_error
+                youtube_uiautomator_fallback_used = True
+                youtube_ui_source = "uiautomator-single"
+                print(
+                    "[acceptance][youtube-ui-source] app-owned snapshot unavailable; "
+                    "switching once to UIAutomator single-attempt fallback: " +
+                    repr(app_error),
+                    flush=True
+                )
+        if youtube_ui_source == "uiautomator-single":
+            remaining = check_acceptance_deadline("youtube-uiautomator-fallback")
+            try:
+                root = uiautomator_snapshot(
+                    "nqv-youtube-window", attempts=1,
+                    command_timeout=min(14.0, remaining),
+                    total_timeout=min(16.0, remaining)
+                )
+                print(
+                    "[acceptance][youtube-ui-source] UIAutomator single-attempt fallback PASS",
+                    flush=True
+                )
+                return root
+            except Exception as fallback_error:
+                raise RuntimeError(
+                    "YouTube UI evidence unavailable from app-owned snapshot and the "
+                    "single bounded UIAutomator fallback; repeated recovery is disabled. " +
+                    repr(fallback_error)
+                ) from fallback_error
+
+    # Outside YouTube, preserve the existing primary UIAutomator path and recovery.
     try:
         return uiautomator_snapshot(
             "nqv-window", attempts=attempts, command_timeout=command_timeout, total_timeout=90.0
@@ -3623,6 +3680,51 @@ def enter_url(url):
     while time.monotonic() < deadline:
         snapshot = request_app_navigation_snapshot(timeout=3.0)
         last_snapshot = snapshot
+
+        # YouTube navigation often begins from the new-tab page after tapping
+        # the real Menu -> Trang chủ action. Its live app snapshot already
+        # contains a request-correlated WebView DOMRect, a native WebView screen
+        # rect and the active tab id. Re-resolve that same DOM target from a
+        # second fresh Activity snapshot instead of asking UIAutomator for the
+        # same home hierarchy (which is where API 35 null-root recovery stalled).
+        if (
+            active_section == "youtube-embed-and-helper"
+            and snapshot.get("pageKind") == "home"
+        ):
+            point, home_evidence = home_search_dom_point_from_snapshot(snapshot)
+            if point is None:
+                last_reason = "YouTube home fast-path waiting for app-owned DOM: " + str(home_evidence)
+                print("[acceptance][url-state] " + last_reason, flush=True)
+                time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                continue
+            fresh_snapshot = request_app_navigation_snapshot(timeout=2.5)
+            fresh_point, fresh_evidence = home_search_dom_point_from_snapshot(fresh_snapshot)
+            if (
+                fresh_snapshot.get("tabId") != snapshot.get("tabId")
+                or fresh_snapshot.get("pageKind") != "home"
+                or fresh_snapshot.get("activityForeground") is not True
+                or fresh_snapshot.get("modalKinds")
+                or fresh_point is None
+            ):
+                last_reason = (
+                    "YouTube home fast-path target changed before tap; "
+                    f"first={home_evidence!r} fresh={fresh_evidence!r} "
+                    f"snapshot={fresh_snapshot!r}"
+                )
+                print("[acceptance][url-state] " + last_reason, flush=True)
+                time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+                continue
+            selected_point, selected_home, selected_state, selected_evidence = (
+                fresh_point, True, "home-search-live-DOMRect-youtube", fresh_evidence
+            )
+            print(
+                "[acceptance][url-state] verified app-owned YouTube home target "
+                f"tab={fresh_snapshot.get('tabId')} point={fresh_point} "
+                f"source={fresh_evidence.get('source')}",
+                flush=True
+            )
+            break
+
         last_tree = ui_tree()
         last_visible = ui_text(last_tree)
 
