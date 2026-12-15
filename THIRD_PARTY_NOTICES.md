@@ -61,6 +61,26 @@ The engine's built-in NQV network rules remain available before the first succes
 The WebView home and floating video controls use NQV-authored CSS pointer-position highlights and short transform transitions. The native helper uses Android system haptic feedback, which respects system touch-feedback settings. The existing WebView player, service, MediaSession, adblock engine, downloads and private-profile logic remain separate from the visual effect.
 
 
+## Explicit proprietary dependency exception — Google ML Kit
+
+NQV Browser 2.0.3 intentionally retains the following Google ML Kit runtime dependencies for the existing on-device page-translation feature:
+
+- `com.google.mlkit:translate:17.0.3` — Google ML Kit Translate.
+- `com.google.mlkit:language-id:17.0.6` — Google ML Kit Language Identification.
+
+**License classification:** these are Google-provided proprietary SDK components governed by the Google SDK License Agreement and the ML Kit Terms of Service. NQV does not represent these SDK binaries or their model files as MIT, BSD, Apache-2.0, MPL-2.0, ISC, or other open-source licensed software. The Apache-2.0 license shown on some Google ML Kit sample repositories applies to those sample source files; it must not be mistaken for a license grant covering the ML Kit SDK binaries/models.
+
+**Project exception and consequence:** these two dependencies are an explicitly approved proprietary-runtime exception to the project's preferred permissive/open-source dependency set. While they remain, the distributable APK must **not** be described as 100% free/open-source software. NQV's integration and browser UI code are maintained in this repository; NQV does not republish Google's SDK binaries or ML Kit model files as source.
+
+**Runtime and privacy trade-off:** translation models are downloaded on demand, so the first translation requires an internet connection and additional local storage. Translation inference is performed on-device. Google's ML Kit terms state that input data and translation output are not sent to Google servers for processing; ML Kit may still contact Google services for model updates and hardware-compatibility information. Removing these SDKs would require replacing the current local translation runtime and revalidating page extraction, language identification, translation, DOM restoration, storage, performance and offline behavior.
+
+Official terms:
+- Google SDK License Agreement: https://developer.android.com/studio/terms
+- ML Kit Terms and Privacy: https://developers.google.com/ml-kit/terms
+- ML Kit overview: https://developers.google.com/ml-kit/guides
+
+This is a deliberate, visible exception—not an assertion that the dependency is open source. Reassess it before any future claim that the entire APK contains only MIT/BSD/Apache/MPL/ISC-licensed software.
+
 ## App attribution
 
 NQV Browser application and branding: **© Nông Quang Vinh**.
