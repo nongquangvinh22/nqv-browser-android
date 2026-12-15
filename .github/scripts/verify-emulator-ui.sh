@@ -4375,30 +4375,113 @@ if (
         repr(early_public_main_before)
     )
 
-def early_smoke_normal_history_state(raw_prefs):
-    if "__NQV_PREFS_MISSING__" in raw_prefs:
-        return None
+NORMAL_PREFS_PACKAGE = "vn.nongquangvinh.nqvbrowser"
+NORMAL_PREFS_RELATIVE_PATH = "shared_prefs/nqv_browser.xml"
+# Use direct adb shell argv vectors, not a nested "sh -c" script. adb shell already
+# invokes the Android shell; this avoids another quoting/parse layer in mksh.
+NORMAL_PREFS_LS_COMMAND = (
+    "shell", "run-as", NORMAL_PREFS_PACKAGE, "ls", "-l", NORMAL_PREFS_RELATIVE_PATH,
+)
+NORMAL_PREFS_CAT_COMMAND = (
+    "shell", "run-as", NORMAL_PREFS_PACKAGE, "cat", NORMAL_PREFS_RELATIVE_PATH,
+)
+
+
+def classify_normal_profile_prefs_listing(output):
+    if NORMAL_PREFS_RELATIVE_PATH in output and "No such file or directory" in output:
+        return "missing"
+    if not output.strip():
+        raise AssertionError(
+            "run-as ls returned no output; refusing to treat an unknown command failure as a missing file."
+        )
+    if NORMAL_PREFS_RELATIVE_PATH not in output:
+        raise AssertionError(
+            "Could not verify SharedPreferences with direct run-as ls; possible run-as/permission/package error: " +
+            output[-2500:]
+        )
+    if "Permission denied" in output:
+        raise AssertionError("Permission denied checking SharedPreferences: " + output[-2500:])
+    return "present"
+
+
+def parse_normal_profile_history_xml(raw_prefs):
+    if not raw_prefs.strip():
+        return ("empty", None)
     try:
         prefs_root = ET.fromstring(raw_prefs)
     except Exception as error:
         raise AssertionError(
-            "Could not parse normal-profile SharedPreferences before/after the private smoke: " +
+            "SharedPreferences file exists but is not valid XML; this is a real read/content failure: " +
             repr(error) + "; content=" + raw_prefs[-2500:]
         )
     history_node = prefs_root.find("./string[@name='history']")
-    return None if history_node is None else (history_node.text or "[]")
+    return ("present", None if history_node is None else (history_node.text or "[]"))
 
-normal_prefs_command = (
-    "if [ -f shared_prefs/nqv_browser.xml ]; then "
-    "cat shared_prefs/nqv_browser.xml; else echo __NQV_PREFS_MISSING__; fi"
+
+def read_normal_profile_history_state():
+    listing = adb(*NORMAL_PREFS_LS_COMMAND, check=False)
+    state = classify_normal_profile_prefs_listing(listing)
+    if state == "missing":
+        print("[acceptance][prefs] normal-profile SharedPreferences file is explicitly absent", flush=True)
+        return ("missing", None)
+    # Exact file existence is proven. A real cat/run-as/permission failure must raise.
+    raw_prefs = adb(*NORMAL_PREFS_CAT_COMMAND, check=True)
+    result = parse_normal_profile_history_xml(raw_prefs)
+    if result[0] == "empty":
+        print("[acceptance][prefs] SharedPreferences exists but is zero bytes", flush=True)
+    return result
+
+
+def validate_normal_profile_prefs_reader():
+    expected_ls = (
+        "shell", "run-as", NORMAL_PREFS_PACKAGE, "ls", "-l", NORMAL_PREFS_RELATIVE_PATH,
+    )
+    expected_cat = (
+        "shell", "run-as", NORMAL_PREFS_PACKAGE, "cat", NORMAL_PREFS_RELATIVE_PATH,
+    )
+    if NORMAL_PREFS_LS_COMMAND != expected_ls or NORMAL_PREFS_CAT_COMMAND != expected_cat:
+        raise AssertionError("SharedPreferences direct argv contract changed.")
+    for command in (NORMAL_PREFS_LS_COMMAND, NORMAL_PREFS_CAT_COMMAND):
+        if any(token in command for token in ("sh", "-c", "if", "then", "fi", ";")):
+            raise AssertionError("Nested shell syntax is forbidden in the adb argv: " + repr(command))
+    if classify_normal_profile_prefs_listing(
+        "ls: shared_prefs/nqv_browser.xml: No such file or directory"
+    ) != "missing":
+        raise AssertionError("Missing file was not distinguished.")
+    if classify_normal_profile_prefs_listing(
+        "-rw------- 1 u0_a123 u0_a123 128 2026-12-15 15:00 shared_prefs/nqv_browser.xml"
+    ) != "present":
+        raise AssertionError("Existing file was not recognized.")
+    for error_output in (
+        "", "run-as: package not debuggable",
+        "ls: shared_prefs/nqv_browser.xml: Permission denied",
+    ):
+        try:
+            classify_normal_profile_prefs_listing(error_output)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Unknown or permission error was swallowed: " + repr(error_output))
+    if parse_normal_profile_history_xml("") != ("empty", None):
+        raise AssertionError("Zero-byte file handling changed.")
+    if parse_normal_profile_history_xml("<map><string name='history'>[]</string></map>") != ("present", "[]"):
+        raise AssertionError("Valid XML history parsing failed.")
+    try:
+        parse_normal_profile_history_xml("/system/bin/sh: syntax error: unexpected 'then'")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Shell diagnostics were incorrectly accepted as XML.")
+
+
+validate_normal_profile_prefs_reader()
+(out / "00-normal-profile-prefs-reader-tests.txt").write_text(
+    "PASS: direct argv, no nested shell syntax; missing/present/empty/valid/malformed/permission cases checked.\\n" +
+    "ls_command=" + repr(NORMAL_PREFS_LS_COMMAND) + "\\n" +
+    "cat_command=" + repr(NORMAL_PREFS_CAT_COMMAND) + "\\n",
+    encoding="utf-8"
 )
-early_smoke_normal_prefs_before_raw = adb(
-    "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "sh", "-c",
-    normal_prefs_command, check=False
-)
-early_smoke_normal_history_before = early_smoke_normal_history_state(
-    early_smoke_normal_prefs_before_raw
-)
+early_smoke_normal_history_before = read_normal_profile_history_state()
 
 # PrivateActivity has its own :private process and WebView data-directory
 # suffix. enter_url() chooses the process-local navigation receiver from the
@@ -4517,13 +4600,7 @@ if early_public_main_restored is None:
 
 early_public_main_restored_root = ui_tree()
 early_public_main_restored_ui = ui_text(early_public_main_restored_root)
-early_smoke_normal_prefs_after_raw = adb(
-    "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "sh", "-c",
-    normal_prefs_command, check=False
-)
-early_smoke_normal_history_after = early_smoke_normal_history_state(
-    early_smoke_normal_prefs_after_raw
-)
+early_smoke_normal_history_after = read_normal_profile_history_state()
 early_public_main_restored_valid = (
     early_public_main_restored.get("tabId") == early_public_main_tab
     and int(early_public_main_restored.get("tabCount", 0)) ==
