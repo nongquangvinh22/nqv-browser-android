@@ -617,6 +617,55 @@ def require_text(needle, attempts=8):
         time.sleep(0.8)
     raise AssertionError("Expected UI text not found: " + needle)
 
+
+def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="private-session-close"):
+    """
+    Wait for the actual MainActivity and prove it has resumed the exact normal-profile
+    tab that was active before opening PrivateActivity. The regular home screen has no
+    standalone 'Thường' label; mode/profile identity is owned by the Activity snapshot.
+    """
+    expected = {
+        key: expected_snapshot.get(key)
+        for key in ("tabId", "tabCount", "pageKind", "webViewUrl", "webViewTitle")
+    }
+    deadline = time.monotonic() + timeout
+    last_snapshot = None
+    errors = []
+    while time.monotonic() < deadline:
+        try:
+            candidate = request_app_navigation_snapshot(timeout=3.0)
+            last_snapshot = candidate
+            restored = (
+                candidate.get("activity") == "MainActivity"
+                and candidate.get("privateMode") is False
+                and candidate.get("activityForeground") is True
+                and candidate.get("modalKinds") == []
+                and all(candidate.get(key) == value for key, value in expected.items())
+            )
+            if restored:
+                root = ui_tree()
+                visible = ui_text(root)
+                evidence = (
+                    f"context={context}\nExpected normal snapshot={expected!r}\n"
+                    f"Restored normal snapshot={candidate!r}\n"
+                    f"Restored UI text={visible}\n"
+                )
+                filename = re.sub(r"[^a-z0-9-]+", "-", context.casefold()).strip("-")
+                (out / f"{filename}-normal-profile-restored.txt").write_text(
+                    evidence, encoding="utf-8"
+                )
+                return candidate, root, visible
+        except Exception as error:
+            errors.append(repr(error))
+        time.sleep(0.25)
+
+    raise AssertionError(
+        "Closing PrivateActivity did not restore the same normal-profile Activity/tab "
+        f"within {timeout:.1f}s; context={context}; expected={expected!r}; "
+        f"lastSnapshot={last_snapshot!r}; errors={errors[-8:]!r}"
+    )
+
+
 def parse_media_recovery_evidence(log_text):
     """Require a causally ordered Activity/WebView -> FGS -> MediaSession recovery chain."""
     lines = log_text.splitlines()
@@ -4758,39 +4807,17 @@ capture("00-early-public-site-navigation.png")
 # to home. This discards the temporary tab and returns to the exact original tab.
 tap("Menu")
 tap("Đóng phiên ẩn danh")
-require_text("Thường", attempts=12)
-early_public_main_restored = None
-early_public_restore_errors = []
-early_public_restore_deadline = time.monotonic() + 12.0
-while time.monotonic() < early_public_restore_deadline:
-    try:
-        candidate = request_app_navigation_snapshot(timeout=2.5)
-        if (
-            candidate.get("activity") == "MainActivity"
-            and candidate.get("privateMode") is False
-            and candidate.get("activityForeground") is True
-        ):
-            early_public_main_restored = candidate
-            break
-    except Exception as error:
-        early_public_restore_errors.append(repr(error))
-    time.sleep(0.25)
-
-if early_public_main_restored is None:
-    capture("00-early-public-site-main-restore-failed.png")
-    (out / "00-early-public-site-main-restore-failed.txt").write_text(
-        "Private session close did not restore the normal MainActivity.\n" +
-        "Errors=" + repr(early_public_restore_errors[-8:]) +
-        "\nLast snapshot candidate=" + repr(candidate if 'candidate' in locals() else None),
-        encoding="utf-8"
-    )
-    raise AssertionError(
-        "Closing the temporary private session did not restore MainActivity: " +
-        repr(early_public_restore_errors[-8:])
-    )
-
-early_public_main_restored_root = ui_tree()
-early_public_main_restored_ui = ui_text(early_public_main_restored_root)
+# Do not require the non-existent standalone word "Thường" from the normal home UI.
+# Wait for the live Activity snapshot and prove the exact original normal tab is back.
+(
+    early_public_main_restored,
+    early_public_main_restored_root,
+    early_public_main_restored_ui,
+) = wait_for_normal_profile_restore(
+    early_public_main_before,
+    timeout=12.0,
+    context="00-early-public-site",
+)
 early_smoke_normal_history_after = read_normal_profile_history_state()
 early_public_main_restored_valid = (
     early_public_main_restored.get("tabId") == early_public_main_tab
@@ -6577,6 +6604,18 @@ require_text("Menu")
 capture("15-fullscreen-restored.png")
 
 # (10) Open the isolated private profile and verify its cookie jar is clean.
+late_private_normal_before = request_app_navigation_snapshot(timeout=5.0)
+if (
+    late_private_normal_before.get("activity") != "MainActivity"
+    or late_private_normal_before.get("privateMode") is not False
+    or late_private_normal_before.get("activityForeground") is not True
+    or not late_private_normal_before.get("tabId")
+    or late_private_normal_before.get("modalKinds")
+):
+    raise AssertionError(
+        "Late private-session test must start from a live normal-profile tab: " +
+        repr(late_private_normal_before)
+    )
 tap("Menu")
 tap("Mở cửa sổ ẩn danh")
 require_text("Ẩn danh", attempts=12)
@@ -6625,8 +6664,22 @@ capture("18-private-history-not-saved.png")
 tap("Đã hiểu")
 tap("Menu")
 tap("Đóng phiên ẩn danh")
-time.sleep(3)
-require_text("Thường", attempts=12)
+(
+    late_private_normal_restored,
+    late_private_normal_restored_root,
+    late_private_normal_restored_ui,
+) = wait_for_normal_profile_restore(
+    late_private_normal_before,
+    timeout=12.0,
+    context="18-late-private-session",
+)
+(out / "18-late-private-normal-restore.json").write_text(
+    json.dumps(late_private_normal_restored, ensure_ascii=False, indent=2) + "\n",
+    encoding="utf-8"
+)
+(out / "18-late-private-normal-restore-ui.txt").write_text(
+    late_private_normal_restored_ui, encoding="utf-8"
+)
 capture("18-private-session-closed.png")
 tap("Menu")
 tap("Lịch sử duyệt web")
