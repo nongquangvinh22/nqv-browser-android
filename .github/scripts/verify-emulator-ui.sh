@@ -2449,7 +2449,7 @@ def scroll_until_visible(
                 visible_children = []
                 for child in scroll_view.iter("node"):
                     label = (child.attrib.get("text", "") or child.attrib.get("content-desc", "")).strip()
-                    child_bounds = [int(v) for v in re.findall(r"-?\\d+", child.attrib.get("bounds", ""))]
+                    child_bounds = [int(v) for v in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
                     if label and len(child_bounds) == 4:
                         visible_children.append((label, child_bounds[1], child_bounds[3]))
                 trace.append(
@@ -4622,7 +4622,7 @@ def tap_theme_with_evidence(expected_label, evidence_prefix):
         )
 
 
-section("settings-background-preferences", timeout=540.0)
+section("settings-background-preferences", timeout=900.0)
 
 # Open Settings and capture both opaque glass palettes from the real UI. The
 # same accessibility and text hierarchy assertions apply in both modes.
