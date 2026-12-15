@@ -4517,7 +4517,7 @@ open class MainActivity : android.app.Activity() {
               <div class="hero-top">
                 <div class="hero-brand">
                   <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
-                  <span>© Nông Quang Vinh</span>
+                  <span>KHÔNG GIAN KÍNH LỎNG</span>
                 </div>
                 <time class="date" id="today-date">Hôm nay</time>
               </div>
