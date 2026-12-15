@@ -1915,8 +1915,9 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
 MENU_ACTIONS = {
     "tab mới", "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
     "lịch sử duyệt web", "dấu trang", "tải xuống", "lưu hoặc bỏ dấu trang",
-    "trang chủ", "chia sẻ trang", "tìm trong trang", "dịch trang sang tiếng việt",
-    "tắt dịch trang", "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
+    "trang chủ", "chia sẻ trang", "tìm trong trang",
+    "dịch bằng google translate", "tắt dịch bằng google translate",
+    "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
     "tắt trang web cho máy tính", "thêm vào màn hình chính", "cài đặt",
     "giới thiệu", "tắt chặn quảng cáo", "bật chặn quảng cáo", "cập nhật danh sách chặn",
 }
