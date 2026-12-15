@@ -1913,13 +1913,22 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
 # button while the sheet is already open closes it; every menu action must first
 # inspect the live hierarchy so a previous dialog transition cannot invert state.
 MENU_ACTIONS = {
-    "tab mới", "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
-    "lịch sử duyệt web", "dấu trang", "tải xuống", "lưu hoặc bỏ dấu trang",
-    "trang chủ", "chia sẻ trang", "tìm trong trang",
+    # Keep this routing allowlist aligned with the live showMoreMenu() row labels
+    # and their accessibility descriptions. Menu actions must use the bounded,
+    # scroll-aware locator instead of the generic visible-node tap path.
+    "tab mới", "tạo tab mới", "tab ẩn danh mới", "mở tab ẩn danh mới",
+    "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
+    "lịch sử duyệt web", "dấu trang", "tải xuống", "thêm dấu trang",
+    "trang chủ", "chế độ đọc", "bật hoặc tắt chế độ đọc",
+    "chia sẻ liên kết", "chia sẻ liên kết trang hiện tại",
+    "tìm trong trang", "tải lại trang", "tải lại trang hiện tại",
     "dịch bằng google translate", "tắt dịch bằng google translate",
     "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
-    "tắt trang web cho máy tính", "thêm vào màn hình chính", "cài đặt",
-    "giới thiệu", "tắt chặn quảng cáo", "bật chặn quảng cáo", "cập nhật danh sách chặn",
+    "tắt trang web cho máy tính", "thêm vào màn hình chính",
+    "cài đặt", "cài đặt nqv", "giới thiệu",
+    "chặn quảng cáo đang bật", "chặn quảng cáo đang tắt",
+    "chặn theo dõi đang bật", "chặn theo dõi đang tắt",
+    "cập nhật danh sách chặn",
 }
 
 def menu_is_open(root=None):
@@ -5743,7 +5752,7 @@ if "NQV Browser Acceptance Fixture".casefold() not in history_text.casefold():
 
 # (5) Explicitly save a bookmark in the regular profile.
 tap("Menu")
-tap("Lưu hoặc bỏ dấu trang")
+tap("Thêm dấu trang")
 time.sleep(1)
 tap("Menu")
 tap("Dấu trang")
@@ -6039,7 +6048,7 @@ capture("17-private-cookie-isolated.png")
 
 # Saving a bookmark is an explicit action and should be shared with the regular profile.
 tap("Menu")
-tap("Lưu hoặc bỏ dấu trang")
+tap("Thêm dấu trang")
 tap("Menu")
 tap("Dấu trang")
 private_bookmarks = require_text("NQV Browser Acceptance Fixture")
@@ -8034,7 +8043,7 @@ menu_items_in_order = (
     "Lịch sử duyệt web",
     "Dấu trang",
     "Tải xuống",
-    "Lưu hoặc bỏ dấu trang",
+    "Thêm dấu trang",
     "Chia sẻ liên kết",
     "Tìm trong trang",
     "Dịch bằng Google Translate",
