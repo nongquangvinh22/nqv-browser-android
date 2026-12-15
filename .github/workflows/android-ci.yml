@@ -125,6 +125,8 @@ jobs:
           print("PASS: APK ships only the NQV-owned empty adblock resource catalog; no GPL/legacy LGPL notice asset.")
           PY
 
+      # Keep these checks aligned with the exact in-app disclosure copy. This guards
+      # the pinned proprietary SDK exception, telemetry categories and Google Translate attribution.
       - name: Verify proprietary Google ML Kit exception is disclosed
         shell: bash
         run: |
