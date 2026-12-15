@@ -65,8 +65,8 @@ The WebView home and floating video controls use NQV-authored CSS pointer-positi
 
 NQV Browser 2.0.3 intentionally retains the following Google ML Kit runtime dependencies for the existing on-device page-translation feature:
 
-- `com.google.mlkit:translate:17.0.3` — Google ML Kit Translate.
-- `com.google.mlkit:language-id:17.0.6` — Google ML Kit Language Identification.
+- **Google ML Kit Translate 17.0.3** — `com.google.mlkit:translate:17.0.3`.
+- **Google ML Kit Language ID 17.0.6** — `com.google.mlkit:language-id:17.0.6`.
 
 **License classification:** these are Google-provided proprietary SDK components governed by the Google SDK License Agreement and the ML Kit Terms of Service. NQV does not represent these SDK binaries or their model files as MIT, BSD, Apache-2.0, MPL-2.0, ISC, or other open-source licensed software. The Apache-2.0 license shown on some Google ML Kit sample repositories applies to those sample source files; it must not be mistaken for a license grant covering the ML Kit SDK binaries/models.
 
