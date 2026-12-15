@@ -611,17 +611,23 @@ open class MainActivity : android.app.Activity() {
                         var input=document.getElementById('q');
                         if(!input) return JSON.stringify({ok:false,focused:false,value:'',reason:'home-input-not-found'});
                         var focusedBefore=document.activeElement===input;
-                        var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
-                        if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
-                        else input.value=$expectedJson;
-                        input.dispatchEvent(new Event('input',{bubbles:true}));
-                        input.dispatchEvent(new Event('change',{bubbles:true}));
+                        var alreadyExact=input.value===$expectedJson;
+                        if(!alreadyExact){
+                          var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+                          if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
+                          else input.value=$expectedJson;
+                          input.dispatchEvent(new Event('input',{bubbles:true}));
+                          input.dispatchEvent(new Event('change',{bubbles:true}));
+                        }
                         return JSON.stringify({
                           ok:input.value===$expectedJson,
                           focused:focusedBefore && document.activeElement===input,
+                          documentHasFocus:document.hasFocus(),
+                          inputFocused:document.activeElement===input,
+                          alreadyExact:alreadyExact,
                           value:input.value,
                           length:input.value.length,
-                          reason:focusedBefore?'exact-dom-value-readback':'home-input-not-focused'
+                          reason:focusedBefore?(alreadyExact?'exact-dom-readback-unchanged':'exact-dom-value-readback'):'home-input-not-focused'
                         });
                       } catch(e) {
                         return JSON.stringify({ok:false,focused:false,value:'',reason:String(e)});
@@ -703,11 +709,28 @@ open class MainActivity : android.app.Activity() {
         val appContentHeightPx = root.height
         val viewportParams = webContainer.layoutParams as? FrameLayout.LayoutParams
         val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
+        val decorView = window.decorView
+        val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE)
+            as? InputMethodManager
+        val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        val imeAcceptingText = inputMethodManager?.isAcceptingText == true
+        val focusedViewName = window.currentFocus?.javaClass?.name.orEmpty()
+        val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
+        val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
         val snapshot = JSONObject()
             .put("requestId", requestId)
             .put("ready", true)
             .put("activity", javaClass.simpleName)
             .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+            .put("windowHasFocus", decorView.hasWindowFocus())
+            .put("webViewHasFocus", web.hasFocus())
+            .put("webViewHasWindowFocus", web.hasWindowFocus())
+            .put("windowCurrentFocusClass", focusedViewName)
+            .put("imeVisible", imeVisible)
+            .put("imeAcceptingText", imeAcceptingText)
+            .put("homeSuggestionsPopupShowing", suggestionsPopupShowing)
+            .put("homeSuggestionsPopupFocusable", suggestionsPopupFocusable)
             .put("privateMode", privateMode)
             .put("tabId", tab.id)
             .put("tabCount", tabs.size)
@@ -780,8 +803,13 @@ open class MainActivity : android.app.Activity() {
                     var style=window.getComputedStyle(q);
                     return JSON.stringify({
                       ready:true,documentUrl:location.href,
+                       inputValue:q.value||'',
+                       inputFocused:document.activeElement===q,
+                       documentHasFocus:document.hasFocus(),
+                       visibilityState:document.visibilityState||'',
                       left:r.left,top:r.top,width:r.width,height:r.height,
                       viewportWidth:window.innerWidth,viewportHeight:window.innerHeight,
+                       visualViewportHeight:window.visualViewport?window.visualViewport.height:window.innerHeight,
                       dpr:window.devicePixelRatio,scrollX:window.scrollX,scrollY:window.scrollY,
                       visible:!!(r.width>0 && r.height>0 && style.display!=='none' &&
                         style.visibility!=='hidden' && Number(style.opacity)>0),
@@ -2624,7 +2652,7 @@ open class MainActivity : android.app.Activity() {
                 if (query.length >= 2 && query.length <= 120) {
                     fetchGoogleSuggestions(query) { suggestions ->
                         if (generation == homeSuggestionGeneration &&
-                            tab in tabs && activeTab === tab && isInternalStart(tab.url)
+                            tab in tabs && activeTab === tab && isHomeSearchTab(tab)
                         ) {
                             android.util.Log.i(
                                 "NQV-SearchSuggest",
@@ -2637,6 +2665,16 @@ open class MainActivity : android.app.Activity() {
             }
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
             message == "NQV_HOME_EDIT_FAVORITES" -> showFavoriteEditor()
+            message.startsWith("NQV_HOME_SEARCH_FOCUS|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-Navigation", "HOME_SEARCH_FOCUS|tabId=${tab.id}|" + message.substringAfter('|'))
+                }
+            }
+            message.startsWith("NQV_HOME_SEARCH_BLUR|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-Navigation", "HOME_SEARCH_BLUR|tabId=${tab.id}|" + message.substringAfter('|'))
+                }
+            }
             message.startsWith("NQV_HOME_SEARCH_ENTER_KEYDOWN|") -> {
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     android.util.Log.i(
@@ -4681,6 +4719,12 @@ open class MainActivity : android.app.Activity() {
               };
               if(searchInput){
                 if($acceptanceDebug){
+                  searchInput.addEventListener('focus',function(){
+                    console.log('NQV_HOME_SEARCH_FOCUS|active='+(document.activeElement===searchInput));
+                  },true);
+                  searchInput.addEventListener('blur',function(){
+                    console.log('NQV_HOME_SEARCH_BLUR|active='+(document.activeElement===searchInput));
+                  },true);
                   searchInput.addEventListener('keydown',function(event){
                     if(event.key==='Enter'||event.keyCode===13){
                       console.log('NQV_HOME_SEARCH_ENTER_KEYDOWN|trusted='+event.isTrusted+
@@ -5117,6 +5161,12 @@ open class MainActivity : android.app.Activity() {
                 "HOME_SUGGESTIONS_NATIVE_SHOWN queryLength=${query.length} count=${suggestions.take(7).size} " +
                     "bounds=$popupLeft,$popupTop,${popupLeft + popupWidth},${popupTop + popupHeight}"
             )
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                android.util.Log.i(
+                    "NQV-Navigation",
+                    "HOME_SUGGESTION_POPUP_SHOWN|tabId=${tab.id}|focusable=${popup.isFocusable}"
+                )
+            }
             android.util.Log.i(
                 "NQV-SearchSuggest",
                 "HOME_SUGGESTIONS_RENDER_DISPATCHED result=render-dispatched-native-accessibility"

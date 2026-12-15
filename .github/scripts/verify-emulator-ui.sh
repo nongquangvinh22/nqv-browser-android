@@ -3097,7 +3097,10 @@ def request_app_navigation_snapshot(timeout=3.5):
         f"activity={snapshot.get('activity')} private={snapshot.get('privateMode')} "
         f"tab={snapshot.get('tabId')} kind={snapshot.get('pageKind')} "
         f"url={snapshot.get('webViewUrl')} chrome={snapshot.get('chromeVisible')} "
-        f"address={snapshot.get('addressVisible')} modals={snapshot.get('modalKinds')}",
+        f"address={snapshot.get('addressVisible')} modals={snapshot.get('modalKinds')} "
+        f"windowFocus={snapshot.get('windowHasFocus')} webFocus={snapshot.get('webViewHasFocus')} "
+        f"webWindowFocus={snapshot.get('webViewHasWindowFocus')} imeVisible={snapshot.get('imeVisible')} "
+        f"imeAccepting={snapshot.get('imeAcceptingText')} popup={snapshot.get('homeSuggestionsPopupShowing')}",
         flush=True
     )
     return snapshot
@@ -3866,22 +3869,109 @@ def enter_url(url):
         selected_state=selected_state,
         private_mode=private_mode
     )
+    enter_attempt_evidence = []
+    home_focus_snapshot = None
+
+    def home_input_state(snapshot):
+        dom = (snapshot or {}).get("homeDom") or {}
+        return {
+            "activity": (snapshot or {}).get("activity"),
+            "privateMode": (snapshot or {}).get("privateMode"),
+            "activityForeground": (snapshot or {}).get("activityForeground"),
+            "tabId": (snapshot or {}).get("tabId"),
+            "pageKind": (snapshot or {}).get("pageKind"),
+            "windowHasFocus": (snapshot or {}).get("windowHasFocus"),
+            "webViewHasFocus": (snapshot or {}).get("webViewHasFocus"),
+            "webViewHasWindowFocus": (snapshot or {}).get("webViewHasWindowFocus"),
+            "windowCurrentFocusClass": (snapshot or {}).get("windowCurrentFocusClass"),
+            "imeVisible": (snapshot or {}).get("imeVisible"),
+            "imeAcceptingText": (snapshot or {}).get("imeAcceptingText"),
+            "homeSuggestionsPopupShowing": (snapshot or {}).get("homeSuggestionsPopupShowing"),
+            "homeSuggestionsPopupFocusable": (snapshot or {}).get("homeSuggestionsPopupFocusable"),
+            "documentHasFocus": dom.get("documentHasFocus"),
+            "inputFocused": dom.get("inputFocused"),
+            "inputValueExact": dom.get("inputValue") == url,
+            "inputValueLength": len(str(dom.get("inputValue") or "")),
+            "visibilityState": dom.get("visibilityState"),
+            "modalCount": (snapshot or {}).get("modalCount"),
+        }
+
+    def home_input_ready(snapshot):
+        state = home_input_state(snapshot)
+        return (
+            state["activity"] == ("PrivateActivity" if private_mode else "MainActivity")
+            and state["privateMode"] is private_mode
+            and state["activityForeground"] is True
+            and state["tabId"] == expected_tab_id
+            and state["pageKind"] == "home"
+            and state["windowHasFocus"] is True
+            and state["webViewHasFocus"] is True
+            and state["webViewHasWindowFocus"] is True
+            and state["documentHasFocus"] is True
+            and state["inputFocused"] is True
+            and state["inputValueExact"] is True
+            and state["visibilityState"] == "visible"
+            and not state["homeSuggestionsPopupShowing"]
+            and state["modalCount"] == 0
+        )
+
+    if selected_home:
+        ready_deadline = time.monotonic() + 7.0
+        ready_attempt = 0
+        popup_dismiss_tap_used = False
+        while time.monotonic() < ready_deadline:
+            ready_attempt += 1
+            home_focus_snapshot = request_app_navigation_snapshot(timeout=3.0)
+            focus_state = home_input_state(home_focus_snapshot)
+            enter_attempt_evidence.append(
+                f"pre-enter-focus-probe={ready_attempt}|state={focus_state!r}"
+            )
+            if home_input_ready(home_focus_snapshot):
+                print(
+                    "[acceptance][url-submit] HOME_INPUT_READY " +
+                    f"attempt={ready_attempt} state={focus_state!r}",
+                    flush=True
+                )
+                break
+            if (
+                focus_state["homeSuggestionsPopupShowing"] is True
+                and focus_state["inputValueExact"] is True
+                and not popup_dismiss_tap_used
+            ):
+                print(
+                    "[acceptance][url-submit] native Suggest popup visible; retapping same input once",
+                    flush=True
+                )
+                adb("shell", "input", "tap", str(x), str(y), timeout=12)
+                popup_dismiss_tap_used = True
+            else:
+                time.sleep(0.2)
+        else:
+            (out / "01-url-navigation-started.txt").write_text(
+                "NavigationStarted=False\nReason=home-input-native-focus-not-ready-before-Enter\n" +
+                "\n".join(enter_attempt_evidence),
+                encoding="utf-8"
+            )
+            capture("01-home-search-focus-not-ready.png")
+            raise AssertionError(
+                "Exact DOM value was present but Activity/window/WebView focus was not ready; Enter was not sent. " +
+                repr(home_input_state(home_focus_snapshot))
+            )
+
     print(
         f"[acceptance][url-submit] exact-input-focused target={input_target} " +
-        f"tab={expected_tab_id} chars={len(url)}; dispatching Enter without UI probes",
+        f"tab={expected_tab_id} chars={len(url)}; dispatching Enter attempt=1",
         flush=True
     )
     if selected_home:
-        capture("01-home-search-url-entry.png")
         (out / "01-home-search-url-entry.txt").write_text(
             "Exact URL read back from the focused NQV home search DOM input before submit.\n" +
             f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
             f"baselineSnapshot={baseline_snapshot!r}\n" + input_evidence +
-            "\nNo UI hierarchy or Activity snapshot was requested between focus confirmation and Enter.\n",
+            "\nNative Activity/window/WebView and DOM focus were observed before Enter.\n",
             encoding="utf-8"
         )
     else:
-        capture("01-native-omnibox-url-entry.png")
         (out / "01-native-omnibox-url-entry.txt").write_text(
             "Exact URL read back from the focused native address EditText before submit.\n" +
             f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
@@ -3889,8 +3979,108 @@ def enter_url(url):
             "\nNo UI hierarchy or Activity snapshot was requested between focus confirmation and Enter.\n",
             encoding="utf-8"
         )
+
     adb("shell", "input", "keyevent", "66")
+    enter_attempt_evidence.append("enter-attempt=1|command=adb-shell-input-keyevent-66")
     navigation_after_enter = ""
+    if selected_home:
+        first_deadline = time.monotonic() + 2.0
+        first_log = ""
+        first_keydown = first_form = first_submit = first_requested = False
+        while time.monotonic() < first_deadline:
+            first_log = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=1.0)
+            first_keydown = ("HOME_SEARCH_ENTER_KEYDOWN|tabId=" + expected_tab_id + "|") in first_log
+            first_form = ("HOME_SEARCH_FORM_SUBMIT_SEEN|tabId=" + expected_tab_id + "|") in first_log
+            first_submit = any(
+                fields.get("url") == expected_navigation_url
+                and (not fields.get("tabId") or fields.get("tabId") == expected_tab_id)
+                for _, fields in _navigation_event_records(first_log, "ADDRESS_SUBMIT_RECEIVED|")
+            )
+            first_requested = any(
+                fields.get("url") == expected_navigation_url
+                and (not fields.get("tabId") or fields.get("tabId") == expected_tab_id)
+                for _, fields in _navigation_event_records(first_log, "NAVIGATION_REQUESTED|")
+            )
+            if first_keydown or first_form or first_submit or first_requested:
+                break
+            time.sleep(0.15)
+
+        enter_attempt_evidence.append(
+            f"enter-attempt=1-observation|keydown={first_keydown}|formSubmit={first_form}|" +
+            f"addressSubmit={first_submit}|navigationRequested={first_requested}"
+        )
+        if not (first_keydown or first_form or first_submit or first_requested):
+            retry_snapshot = request_app_navigation_snapshot(timeout=3.5)
+            retry_state = home_input_state(retry_snapshot)
+            retry_proof = (
+                retry_snapshot.get("activity") == ("PrivateActivity" if private_mode else "MainActivity")
+                and retry_snapshot.get("tabId") == expected_tab_id
+                and retry_snapshot.get("privateMode") is private_mode
+                and retry_snapshot.get("activityForeground") is True
+                and retry_snapshot.get("pageKind") == "home"
+                and retry_state["inputValueExact"] is True
+                and retry_state["documentHasFocus"] is True
+                and retry_state["inputFocused"] is True
+                and retry_state["modalCount"] == 0
+            )
+            retry_log = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=1.0)
+            retry_keydown = ("HOME_SEARCH_ENTER_KEYDOWN|tabId=" + expected_tab_id + "|") in retry_log
+            retry_form = ("HOME_SEARCH_FORM_SUBMIT_SEEN|tabId=" + expected_tab_id + "|") in retry_log
+            retry_submit = any(
+                fields.get("url") == expected_navigation_url
+                and (not fields.get("tabId") or fields.get("tabId") == expected_tab_id)
+                for _, fields in _navigation_event_records(retry_log, "ADDRESS_SUBMIT_RECEIVED|")
+            )
+            retry_requested = any(
+                fields.get("url") == expected_navigation_url
+                and (not fields.get("tabId") or fields.get("tabId") == expected_tab_id)
+                for _, fields in _navigation_event_records(retry_log, "NAVIGATION_REQUESTED|")
+            )
+            no_submit_observed = not (retry_keydown or retry_form or retry_submit or retry_requested)
+            enter_attempt_evidence.append(
+                f"enter-retry-proof|sameActivityTabExactInput={retry_proof}|noEnterOrSubmitEvents={no_submit_observed}|" +
+                f"state={retry_state!r}"
+            )
+            if retry_proof and no_submit_observed:
+                refocus_snapshot = retry_snapshot
+                if not home_input_ready(refocus_snapshot):
+                    if (
+                        retry_state["homeSuggestionsPopupShowing"] is True
+                        and retry_state["inputValueExact"] is True
+                        and not popup_dismiss_tap_used
+                    ):
+                        adb("shell", "input", "tap", str(x), str(y), timeout=12)
+                        popup_dismiss_tap_used = True
+                    refocus_deadline = time.monotonic() + 5.0
+                    while time.monotonic() < refocus_deadline:
+                        refocus_snapshot = request_app_navigation_snapshot(timeout=3.0)
+                        if home_input_ready(refocus_snapshot):
+                            break
+                        time.sleep(0.2)
+                if home_input_ready(refocus_snapshot):
+                    print(
+                        "[acceptance][url-submit] first Enter had no keydown/form/submit; " +
+                        "same tab and exact input focus re-proved; sending one retry",
+                        flush=True
+                    )
+                    adb("shell", "input", "keyevent", "66")
+                    enter_attempt_evidence.append(
+                        "enter-attempt=2|reason=first-key-not-delivered-same-input-and-focus-proven"
+                    )
+                else:
+                    enter_attempt_evidence.append(
+                        "enter-retry-suppressed|reason=native-focus-not-restored|state=" +
+                        repr(home_input_state(refocus_snapshot))
+                    )
+            else:
+                enter_attempt_evidence.append(
+                    "enter-retry-suppressed|reason=first-key-or-submit-event-observed"
+                )
+        navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
+        capture("01-home-search-url-entry.png")
+    else:
+        navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
+        capture("01-native-omnibox-url-entry.png")
     navigation_started = False
     matching_submit_line = ""
     matching_requested_line = ""
@@ -4086,6 +4276,7 @@ def enter_url(url):
         f"Matching PAGE_FINISHED event={matching_finish_line!r}\n" +
         f"Final Activity snapshot={final_snapshot!r}\n" +
         f"Matching NATIVE_DOWNLOAD_DISPATCHED={matching_download_line!r}\n" +
+        "Enter attempt evidence:\n" + "\n".join(enter_attempt_evidence) + "\n" +
         "Navigation log:\n" + navigation_after_enter,
         encoding="utf-8"
     )
