@@ -27,7 +27,7 @@ jobs:
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
