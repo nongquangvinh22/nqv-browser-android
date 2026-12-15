@@ -211,6 +211,8 @@ open class MainActivity : android.app.Activity() {
     private var pipPendingTabId: String? = null
     private var pageTranslationEngine: PageTranslationEngine? = null
     private var omniboxSuggestionsPopup: PopupWindow? = null
+    private var homeSuggestionsPopup: PopupWindow? = null
+    private var homeSuggestionGeneration = 0
     private var suggestionRunnable: Runnable? = null
     private var suggestionGeneration = 0
     private var videoToolbarGuideDialogShowing = false
@@ -2611,22 +2613,21 @@ open class MainActivity : android.app.Activity() {
                 }
             }
             message == "NQV_HOME_INCOGNITO" -> openPrivateMode()
+            message == "NQV_HOME_SUGGEST_HIDE" -> dismissHomeSuggestionsPopup()
             message.startsWith("NQV_HOME_SUGGEST|") -> {
                 val query = Uri.decode(message.substringAfter('|')).trim()
+                val generation = ++homeSuggestionGeneration
+                dismissHomeSuggestionsPopup(invalidateGeneration = false)
                 if (query.length >= 2 && query.length <= 120) {
                     fetchGoogleSuggestions(query) { suggestions ->
-                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
-                            android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}")
-                            val json = JSONArray(suggestions).toString()
-                            val expectedQuery = JSONObject.quote(query)
-                            tab.webView.evaluateJavascript(
-                                "(function(){var i=document.getElementById('q');" +
-                                    "if(i && i.value.trim()===" + expectedQuery + " && window.__nqvRenderSuggestions) {" +
-                                    "window.__nqvRenderSuggestions(" + json + ");return 'render-dispatched';}" +
-                                    "return 'query-or-renderer-mismatch';})()"
-                            ) { result ->
-                                android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_RENDER_DISPATCHED result=" + result)
-                            }
+                        if (generation == homeSuggestionGeneration &&
+                            tab in tabs && activeTab === tab && isInternalStart(tab.url)
+                        ) {
+                            android.util.Log.i(
+                                "NQV-SearchSuggest",
+                                "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}"
+                            )
+                            showHomeSuggestionPopup(tab, query, suggestions, generation)
                         }
                     }
                 }
@@ -4657,7 +4658,11 @@ open class MainActivity : android.app.Activity() {
                 searchInput.addEventListener('input',function(){
                   var q=searchInput.value.trim();
                   if(suggestionTimer)clearTimeout(suggestionTimer);
-                  if(q.length<2){if(suggestionBox)suggestionBox.style.display='none';return;}
+                  if(q.length<2){
+                    if(suggestionBox)suggestionBox.style.display='none';
+                    console.log('NQV_HOME_SUGGEST_HIDE');
+                    return;
+                  }
                   suggestionTimer=setTimeout(function(){
                     if(q!==lastSuggestion){lastSuggestion=q;console.log('NQV_HOME_SUGGEST|'+encodeURIComponent(q));}
                   },260);
@@ -4866,6 +4871,224 @@ open class MainActivity : android.app.Activity() {
         android.util.Log.i("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
     }
 
+    /**
+     * The home page is rendered inside WebView, but its suggestion rows must be
+     * exposed as real Android accessibility/click targets. Some Android System
+     * WebView versions flatten dynamically inserted DOM buttons into non-clickable
+     * accessibility text nodes. Render the fetched rows in a native PopupWindow,
+     * positioned from the live search-form DOM bounds, so touch, TalkBack and
+     * UiAutomator all operate on the same actual Android TextViews.
+     */
+    private fun dismissHomeSuggestionsPopup(invalidateGeneration: Boolean = true) {
+        if (invalidateGeneration) homeSuggestionGeneration++
+        val popup = homeSuggestionsPopup
+        homeSuggestionsPopup = null
+        popup?.setOnDismissListener(null)
+        popup?.dismiss()
+    }
+
+    private fun showHomeSuggestionPopup(
+        tab: BrowserTab,
+        query: String,
+        suggestions: List<String>,
+        generation: Int
+    ) {
+        if (suggestions.isEmpty() || generation != homeSuggestionGeneration ||
+            tab !in tabs || activeTab !== tab || !isInternalStart(tab.url) ||
+            isFinishing || isDestroyed
+        ) {
+            dismissHomeSuggestionsPopup(invalidateGeneration = false)
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_RENDER_DISPATCHED result=render-dispatched-empty-or-stale"
+            )
+            return
+        }
+
+        val expectedQuery = JSONObject.quote(query)
+        val anchorScript = """
+            (function(){
+              var input=document.getElementById('q');
+              var form=document.getElementById('search');
+              if(!input||!form||input.value.trim()!==$expectedQuery)return null;
+              var rect=form.getBoundingClientRect();
+              var style=window.getComputedStyle(form);
+              var visible=rect.width>0&&rect.height>0&&style.display!=='none'&&
+                style.visibility!=='hidden'&&Number(style.opacity)>0;
+              if(!visible)return null;
+              return JSON.stringify({
+                query:input.value.trim(),
+                left:rect.left,top:rect.top,right:rect.right,bottom:rect.bottom,
+                visible:visible
+              });
+            })()
+        """.trimIndent()
+
+        tab.webView.evaluateJavascript(anchorScript) { raw ->
+            if (generation != homeSuggestionGeneration || tab !in tabs ||
+                activeTab !== tab || !isInternalStart(tab.url) || isFinishing || isDestroyed
+            ) return@evaluateJavascript
+
+            val decoded = runCatching {
+                val parsed = org.json.JSONTokener(raw ?: "null").nextValue()
+                parsed as? String
+            }.getOrNull()
+            val geometry = decoded?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val actualQuery = geometry?.optString("query").orEmpty()
+            val visible = geometry?.optBoolean("visible", false) == true
+            val leftCss = geometry?.optDouble("left", Double.NaN) ?: Double.NaN
+            val topCss = geometry?.optDouble("top", Double.NaN) ?: Double.NaN
+            val rightCss = geometry?.optDouble("right", Double.NaN) ?: Double.NaN
+            val bottomCss = geometry?.optDouble("bottom", Double.NaN) ?: Double.NaN
+            if (
+                actualQuery != query || !visible ||
+                !leftCss.isFinite() || !topCss.isFinite() ||
+                !rightCss.isFinite() || !bottomCss.isFinite() ||
+                rightCss <= leftCss || bottomCss <= topCss ||
+                root.width <= 0 || root.height <= 0
+            ) {
+                android.util.Log.w(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_ANCHOR_FAILED queryLength=${query.length} " +
+                        "actualQuery=${Uri.encode(actualQuery)} visible=$visible " +
+                        "rect=${leftCss},${topCss},${rightCss},${bottomCss}"
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=anchor-failed"
+                )
+                return@evaluateJavascript
+            }
+
+            val webLocation = IntArray(2)
+            val rootLocation = IntArray(2)
+            tab.webView.getLocationInWindow(webLocation)
+            root.getLocationInWindow(rootLocation)
+            val scale = tab.webView.scale.coerceAtLeast(0.1f)
+            val searchLeft = webLocation[0] - rootLocation[0] + (leftCss * scale).toInt()
+            val searchTop = webLocation[1] - rootLocation[1] + (topCss * scale).toInt()
+            val searchRight = webLocation[0] - rootLocation[0] + (rightCss * scale).toInt()
+            val searchBottom = webLocation[1] - rootLocation[1] + (bottomCss * scale).toInt()
+            val horizontalMargin = dp(12)
+            val maxWidth = (root.width - horizontalMargin * 2).coerceAtLeast(dp(220))
+            val popupWidth = (searchRight - searchLeft).coerceIn(dp(220), maxWidth)
+            val popupLeft = searchLeft.coerceIn(
+                horizontalMargin,
+                (root.width - horizontalMargin - popupWidth).coerceAtLeast(horizontalMargin)
+            )
+            val popupTop = searchBottom + dp(6)
+            // Reserve the fixed seven-control dock and gesture area; rows remain
+            // scrollable rather than being placed underneath the browser controls.
+            val availableHeight = root.height - popupTop - dp(96)
+            if (availableHeight < dp(56)) {
+                android.util.Log.w(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_ANCHOR_FAILED reason=insufficient-viewport " +
+                        "root=${root.width}x${root.height} top=$popupTop available=$availableHeight"
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=viewport-too-small"
+                )
+                return@evaluateJavascript
+            }
+
+            val rows = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                background = glassBackground(18f, true)
+            }
+            suggestions.take(7).forEachIndexed { index, suggestion ->
+                val row = TextView(this).apply {
+                    text = "⌕   $suggestion"
+                    contentDescription = "Gợi ý tìm kiếm: $suggestion"
+                    textSize = 14f
+                    setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
+                    gravity = Gravity.CENTER_VERTICAL
+                    minHeight = dp(48)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    isClickable = true
+                    isFocusable = true
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    background = android.graphics.drawable.RippleDrawable(
+                        android.content.res.ColorStateList.valueOf(Color.argb(34, accent)),
+                        android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),
+                        null
+                    )
+                    setOnClickListener {
+                        if (generation != homeSuggestionGeneration ||
+                            tab !in tabs || activeTab !== tab || !isInternalStart(tab.url)
+                        ) {
+                            dismissHomeSuggestionsPopup()
+                            return@setOnClickListener
+                        }
+                        dismissHomeSuggestionsPopup()
+                        android.util.Log.i(
+                            "NQV-SearchSuggest",
+                            "HOME_SUGGESTION_SELECTED index=$index query=${Uri.encode(suggestion)}"
+                        )
+                        navigate(suggestion)
+                    }
+                }
+                rows.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
+                if (index < suggestions.take(7).lastIndex) {
+                    rows.addView(View(this).apply {
+                        setBackgroundColor(if (darkGlassEnabled) Color.argb(34, 255, 255, 255)
+                            else Color.rgb(237, 240, 237))
+                    }, LinearLayout.LayoutParams(-1, dp(1)))
+                }
+            }
+
+            val scroll = android.widget.ScrollView(this).apply {
+                isFillViewport = false
+                isVerticalScrollBarEnabled = false
+                clipToPadding = false
+                addView(rows, android.widget.ScrollView.LayoutParams(-1, -2))
+            }
+            val desiredHeight = dp(8) + dp(49) * suggestions.take(7).size
+            val popupHeight = desiredHeight.coerceAtMost(availableHeight)
+            val popup = PopupWindow(scroll, popupWidth, popupHeight, true).apply {
+                elevation = dp(14).toFloat()
+                isTouchable = true
+                isOutsideTouchable = true
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+                setOnDismissListener {
+                    if (homeSuggestionsPopup === this) homeSuggestionsPopup = null
+                }
+            }
+            dismissHomeSuggestionsPopup(invalidateGeneration = false)
+            homeSuggestionsPopup = popup
+            runCatching {
+                popup.showAtLocation(root, Gravity.TOP or Gravity.START, popupLeft, popupTop)
+            }.onFailure { error ->
+                if (homeSuggestionsPopup === popup) homeSuggestionsPopup = null
+                android.util.Log.e(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_POPUP_SHOW_FAILED queryLength=${query.length}",
+                    error
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=popup-show-failed"
+                )
+                return@evaluateJavascript
+            }
+
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_NATIVE_SHOWN queryLength=${query.length} count=${suggestions.take(7).size} " +
+                    "bounds=$popupLeft,$popupTop,${popupLeft + popupWidth},${popupTop + popupHeight}"
+            )
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_RENDER_DISPATCHED result=render-dispatched-native-accessibility"
+            )
+        }
+    }
+
     private fun submitAddressFromOmnibox(rawInput: String) {
         val value = rawInput.trim()
         hideOmniboxSuggestions()
@@ -4913,6 +5136,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun navigate(input: String) {
+        dismissHomeSuggestionsPopup()
         while (dockPageIsVisible()) closeDockPage()
         val value = input.trim()
         if (value.isEmpty()) {
