@@ -600,10 +600,7 @@ open class MainActivity : android.app.Activity() {
                     if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
             }
             "home" -> {
-                val homeWebUrl = tab.webView.url.orEmpty()
-                val isHomeTab = isInternalStart(tab.url) || isInternalStart(homeWebUrl) ||
-                    (!tab.startPageHtml.isNullOrBlank() && homeWebUrl.contains("start.nqv.local"))
-                if (!isHomeTab) {
+                if (!isHomeSearchTab(tab)) {
                     report(false, false, "", "active-tab-is-not-home")
                     return
                 }
@@ -2640,8 +2637,24 @@ open class MainActivity : android.app.Activity() {
             }
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
             message == "NQV_HOME_EDIT_FAVORITES" -> showFavoriteEditor()
+            message.startsWith("NQV_HOME_SEARCH_ENTER_KEYDOWN|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_ENTER_KEYDOWN|tabId=${tab.id}|" + message.substringAfter('|')
+                    )
+                }
+            }
+            message.startsWith("NQV_HOME_SEARCH_SUBMIT|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_FORM_SUBMIT_SEEN|tabId=${tab.id}|" + message.substringAfter('|')
+                    )
+                }
+            }
             message.startsWith("NQV_HOME_SEARCH|") -> {
-                if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                if (tab in tabs && activeTab === tab && isHomeSearchTab(tab)) {
                     val query = Uri.decode(message.substringAfter('|'))
                     val sourceTabId = tab.id
                     // console.log is delivered while Chromium is still dispatching the
@@ -2649,7 +2662,7 @@ open class MainActivity : android.app.Activity() {
                     // WebChromeClient.onConsoleMessage: enqueue the app navigation after
                     // preventDefault and the renderer's current event have unwound.
                     uiHandler.post {
-                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                        if (tab in tabs && activeTab === tab && isHomeSearchTab(tab)) {
                             android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
                             if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                                 android.util.Log.i(
@@ -2666,6 +2679,12 @@ open class MainActivity : android.app.Activity() {
                         }
                     }
                 } else {
+                    android.util.Log.w(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_SUBMISSION_IGNORED|inTabs=${tab in tabs}|" +
+                            "active=${activeTab === tab}|home=${isHomeSearchTab(tab)}|" +
+                            "tabUrl=${Uri.encode(tab.url)}|webViewUrl=${Uri.encode(tab.webView.url.orEmpty())}"
+                    )
                     android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
                 }
             }
@@ -4661,6 +4680,14 @@ open class MainActivity : android.app.Activity() {
                 console.log('NQV_HOME_SUGGESTIONS_RENDERED|count='+suggestionBox.querySelectorAll('[data-nqv-suggestion=true]').length+'|visible='+(suggestionBox.getBoundingClientRect().height>0));
               };
               if(searchInput){
+                if($acceptanceDebug){
+                  searchInput.addEventListener('keydown',function(event){
+                    if(event.key==='Enter'||event.keyCode===13){
+                      console.log('NQV_HOME_SEARCH_ENTER_KEYDOWN|trusted='+event.isTrusted+
+                        '|active='+(document.activeElement===searchInput));
+                    }
+                  },true);
+                }
                 searchInput.addEventListener('input',function(){
                   var q=searchInput.value.trim();
                   if(suggestionTimer)clearTimeout(suggestionTimer);
@@ -4900,7 +4927,7 @@ open class MainActivity : android.app.Activity() {
         generation: Int
     ) {
         if (suggestions.isEmpty() || generation != homeSuggestionGeneration ||
-            tab !in tabs || activeTab !== tab || !isInternalStart(tab.url) ||
+            tab !in tabs || activeTab !== tab || !isHomeSearchTab(tab) ||
             isFinishing || isDestroyed
         ) {
             dismissHomeSuggestionsPopup(invalidateGeneration = false)
@@ -4932,7 +4959,7 @@ open class MainActivity : android.app.Activity() {
 
         tab.webView.evaluateJavascript(anchorScript) { raw ->
             if (generation != homeSuggestionGeneration || tab !in tabs ||
-                activeTab !== tab || !isInternalStart(tab.url) || isFinishing || isDestroyed
+                activeTab !== tab || !isHomeSearchTab(tab) || isFinishing || isDestroyed
             ) return@evaluateJavascript
 
             val decoded = runCatching {
@@ -7804,6 +7831,17 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
+
+    /**
+     * Resolve the actual home page from both the tab model and its WebView.
+     * PrivateActivity may retain about:blank in BrowserTab.url while the
+     * generated home document is already loaded at start.nqv.local.
+     */
+    private fun isHomeSearchTab(tab: BrowserTab): Boolean {
+        val webViewUrl = tab.webView.url.orEmpty()
+        return isInternalStart(tab.url) || isInternalStart(webViewUrl) ||
+            (!tab.startPageHtml.isNullOrBlank() && webViewUrl.contains("start.nqv.local"))
+    }
 
     private fun safeHost(url: String): String = runCatching { Uri.parse(url).host ?: "NQV Browser" }.getOrDefault("NQV Browser")
 
