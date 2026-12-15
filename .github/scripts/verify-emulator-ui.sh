@@ -8498,7 +8498,7 @@ capture("67-translation-original-restored.png")
 
 checkpoint("translation-and-restore-passed")
 section_done("translation-and-restore")
-section("google-suggest-compact-toolbar-background-diagnostics-and-about", timeout=360.0)
+section("google-suggestions-home-and-omnibox", timeout=240.0)
 
 # 2.0.3: test Google Suggest from both the home-page search field and bottom-dock omnibox.
 # Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
@@ -8669,6 +8669,9 @@ if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
     raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
 (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
 
+checkpoint("google-suggestions-home-and-omnibox-passed")
+section_done("google-suggestions-home-and-omnibox")
+section("url-display-and-home-theme", timeout=240.0)
 
 # Verify readable URL display while retaining the exact encoded navigation target.
 encoded_url = "https://nqv-fixture.test/browser-fixture.html?query=nh%E1%BA%A1c+remix"
@@ -8718,6 +8721,9 @@ tap("Chuyển đổi Kính Sáng và Kính Tối")
 tap("Xong")
 time.sleep(0.6)
 capture("73-home-glass-light-restored.png")
+checkpoint("url-display-and-home-theme-passed")
+section_done("url-display-and-home-theme")
+section("shield-panel-and-fixed-dock", timeout=240.0)
 
 # The shield panel must report the exact counts from the active tab snapshot.
 tap("Khiên bảo vệ NQV")
@@ -8751,6 +8757,9 @@ capture("81-blocked-log-fixed-dock.png")
 tap("Xong")
 assert_fixed_dock_page("Khiên bảo vệ NQV", "shield-restored")
 tap("Xong")
+checkpoint("shield-panel-and-fixed-dock-passed")
+section_done("shield-panel-and-fixed-dock")
+section("glass-menu-scroll-and-actions", timeout=300.0)
 
 # Capture and verify the bottom-menu sheet. The menu is a real ScrollView:
 # UIAutomator only exposes rows in the current viewport, not every off-screen row.
@@ -8782,6 +8791,9 @@ for menu_label in menu_labels:
 menu_ui = "\n\n--- NEXT MEASURED MENU VIEWPORT ---\n\n".join(menu_viewport_evidence)
 (out / "75-glass-menu-ui.txt").write_text(menu_ui, encoding="utf-8")
 tap("Đóng menu")
+checkpoint("glass-menu-scroll-and-actions-passed")
+section_done("glass-menu-scroll-and-actions")
+section("theme-toggle-and-tab-grid", timeout=240.0)
 tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=12)
 tap("Cài đặt")
@@ -8808,6 +8820,9 @@ if missing_tabs_controls:
     )
 tap("Xong")
 time.sleep(0.65)
+checkpoint("theme-toggle-and-tab-grid-passed")
+section_done("theme-toggle-and-tab-grid")
+section("public-site-and-background-diagnostics", timeout=300.0)
 
 # Open a public website independently of the in-repo acceptance fixture.
 public_url = "https://example.com"
@@ -8881,6 +8896,9 @@ if settings_closed_snapshot.get("dockPageVisible", False) or not settings_closed
     raise AssertionError("Closing Settings did not restore the browser with its fixed dock: " + repr(settings_closed_snapshot))
 capture("82-settings-closed-fixed-dock.png")
 capture("73-background-diagnostics-settings-closed.png")
+checkpoint("public-site-and-background-diagnostics-passed")
+section_done("public-site-and-background-diagnostics")
+section("about-and-third-party-licenses", timeout=300.0)
 
 # About/version and copyright are checked last, after the browser feature tests.
 tap("Menu NQV Browser")
@@ -8974,8 +8992,8 @@ NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a 
 """,
     encoding="utf-8"
 )
-checkpoint("google-suggest-compact-toolbar-background-diagnostics-and-about-passed")
-section_done("google-suggest-compact-toolbar-background-diagnostics-and-about")
+checkpoint("about-and-third-party-licenses-passed")
+section_done("about-and-third-party-licenses")
 PY
 
 adb shell wm size
