@@ -3747,41 +3747,15 @@ def enter_url(url):
     )
     adb("shell", "input", "tap", str(x), str(y), timeout=12)
 
-    # ADB input text is unreliable for long URLs and punctuation on API 37.
-    # The selected control has just been tapped; now use the Debug bridge to set
-    # and read back the exact focused input value before any submit key is sent.
-    input_target = "home" if selected_home else "omnibox"
-    private_mode = bool((last_snapshot or {}).get("privateMode", False))
-    typed_input_log, input_evidence = set_focused_browser_input_exact(
-        url=url,
-        target=input_target,
-        selected_state=selected_state,
-        private_mode=private_mode
-    )
-    typed_tree = ui_tree()
-    typed_ui = ui_text(typed_tree)
-    if selected_home:
-        capture("01-home-search-url-entry.png")
-        (out / "01-home-search-url-entry.txt").write_text(
-            "Exact URL read back from the focused NQV home search DOM input before submit.\n" +
-            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
-            input_evidence + "\nUI:\n" + typed_ui,
-            encoding="utf-8"
-        )
-    else:
-        capture("01-native-omnibox-url-entry.png")
-        (out / "01-native-omnibox-url-entry.txt").write_text(
-            "Exact URL read back from the focused native address EditText before submit.\n" +
-            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
-            input_evidence + "\nUI:\n" + typed_ui,
-            encoding="utf-8"
-        )
-
-    # MainActivity state is authoritative before and after the actual edit.
+    # Capture Activity/tab identity and pre-submit navigation markers BEFORE
+    # focusing the HTML/native input. Accessibility dumps and diagnostic
+    # broadcasts are intentionally kept out of the focused-input -> Enter window:
+    # the previous run proved the value was exact while focused, but observed no
+    # form-submit event after several UI snapshots had run in between.
     baseline_snapshot = request_app_navigation_snapshot(timeout=2.5)
     if baseline_snapshot.get("tabId") != selected_evidence.get("tabId", baseline_snapshot.get("tabId")):
         raise AssertionError(
-            "Active tab changed after URL entry but before submit; refusing to submit into a different tab. " +
+            "Active tab changed before URL entry; refusing to submit into a different tab. " +
             repr(baseline_snapshot)
         )
     baseline_page_url = (
@@ -3826,6 +3800,41 @@ def enter_url(url):
         if fields.get("url") == expected_navigation_url
     ]
     expected_tab_id = str(selected_evidence.get("tabId") or baseline_snapshot.get("tabId") or "")
+
+    # The last stateful observation is the exact focused-input read-back. Send
+    # Enter immediately afterwards: do not run UIAutomator, capture a fresh
+    # Activity snapshot, or otherwise move focus before the real submit key.
+    input_target = "home" if selected_home else "omnibox"
+    private_mode = bool(baseline_snapshot.get("privateMode", False))
+    typed_input_log, input_evidence = set_focused_browser_input_exact(
+        url=url,
+        target=input_target,
+        selected_state=selected_state,
+        private_mode=private_mode
+    )
+    print(
+        f"[acceptance][url-submit] exact-input-focused target={input_target} " +
+        f"tab={expected_tab_id} chars={len(url)}; dispatching Enter without UI probes",
+        flush=True
+    )
+    if selected_home:
+        capture("01-home-search-url-entry.png")
+        (out / "01-home-search-url-entry.txt").write_text(
+            "Exact URL read back from the focused NQV home search DOM input before submit.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            f"baselineSnapshot={baseline_snapshot!r}\n" + input_evidence +
+            "\nNo UI hierarchy or Activity snapshot was requested between focus confirmation and Enter.\n",
+            encoding="utf-8"
+        )
+    else:
+        capture("01-native-omnibox-url-entry.png")
+        (out / "01-native-omnibox-url-entry.txt").write_text(
+            "Exact URL read back from the focused native address EditText before submit.\n" +
+            f"Input source={selected_state}\npoint={(x,y)}\nevidence={selected_evidence}\n" +
+            f"baselineSnapshot={baseline_snapshot!r}\n" + input_evidence +
+            "\nNo UI hierarchy or Activity snapshot was requested between focus confirmation and Enter.\n",
+            encoding="utf-8"
+        )
     adb("shell", "input", "keyevent", "66")
     navigation_after_enter = ""
     navigation_started = False
