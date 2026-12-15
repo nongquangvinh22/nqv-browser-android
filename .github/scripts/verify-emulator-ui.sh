@@ -1268,6 +1268,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
                 "clickable": str(bool(item.get("clickable", False))).lower(),
                 "enabled": str(bool(item.get("enabled", True))).lower(),
                 "focusable": str(bool(item.get("focusable", False))).lower(),
+                "important-for-accessibility": str(item.get("importantForAccessibility", "")),
                 "checkable": str(bool(item.get("checkable", False))).lower(),
                 "checked": str(bool(item.get("checked", False))).lower(),
                 "selected": str(bool(item.get("selected", False))).lower(),
@@ -9401,23 +9402,155 @@ home_suggest_log = ""
 home_suggest_xml = ""
 home_suggest_fetched = False
 home_suggest_rendered = False
+home_suggest_screenshot_captured = False
+home_suggest_runtime_before = {}
+home_suggest_runtime_after_first_app_snapshot = {}
+home_suggest_runtime_after_uiautomator = {}
+home_suggest_runtime_after_final_app_snapshot = {}
+home_suggest_ime_focus = {}
+home_suggest_popup_showing_before = False
+home_suggest_popup_showing_after_first_app_snapshot = False
+home_suggest_popup_showing_after_uiautomator = False
+home_suggest_popup_showing_after_final_app_snapshot = False
+home_suggest_uiautomator_xml = ""
+home_suggest_uiautomator_node = None
+home_suggest_uiautomator_error = ""
+home_suggest_app_snapshot_error = ""
+home_suggest_node_candidates = []
 while time.monotonic() < home_suggest_deadline:
     home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
     home_suggest_fetched = re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) is not None
     home_suggest_rendered = re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log) is not None
     if home_suggest_fetched and home_suggest_rendered:
-        home_suggest_tree = ui_tree()
-        home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
-        home_suggest_node = next((node for node in home_suggest_tree.iter("node")
-            if node.attrib.get("clickable", "").casefold() == "true"
-            and node.attrib.get("enabled", "true").casefold() == "true"
-            and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
-            and "gợi ý tìm kiếm" in node.attrib.get("content-desc", "").casefold()
-            and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
-        if home_suggest_node is not None:
+        # Capture pixels before requesting either accessibility hierarchy. The
+        # screenshot is independent evidence of what was actually on screen.
+        if not home_suggest_screenshot_captured:
+            capture("71-google-suggestions-home.png")
+            home_suggest_screenshot_captured = True
+
+        # The app-owned navigation snapshot reports the live PopupWindow.isShowing
+        # flag as well as Activity/WebView focus and IME state. Render log markers
+        # alone are deliberately not treated as proof of a visible popup.
+        home_suggest_runtime_before = request_app_navigation_snapshot(timeout=3.0)
+        home_suggest_popup_showing_before = (
+            home_suggest_runtime_before.get("homeSuggestionsPopupShowing") is True
+        )
+        home_suggest_ime_focus = {
+            key: home_suggest_runtime_before.get(key)
+            for key in (
+                "homeSuggestionsPopupFocusable", "imeVisible", "imeAcceptingText",
+                "windowHasFocus", "webViewHasFocus", "webViewHasWindowFocus",
+                "windowCurrentFocusClass"
+            )
+        }
+
+        # The Debug snapshot explicitly traverses the tracked PopupWindow.contentView
+        # when isShowing. Its TextViews carry their real class/accessibility flags
+        # and bounds converted to screen coordinates by the native View collector.
+        try:
+            home_suggest_tree = application_ui_tree_snapshot(
+                reason="home-google-suggestions-popup-before-uiautomator",
+                timeout=8.0
+            )
+            home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
+        except Exception as error:
+            home_suggest_app_snapshot_error = repr(error)
+        home_suggest_runtime_after_first_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
+        home_suggest_popup_showing_after_first_app_snapshot = (
+            home_suggest_runtime_after_first_app_snapshot.get("homeSuggestionsPopupShowing") is True
+        )
+
+        # Compare with one independent UIAutomator hierarchy. This is diagnostic:
+        # a valid but incomplete active-window tree must not replace the app-owned
+        # PopupWindow tree, and a failed dump must not weaken the native-row checks.
+        try:
+            home_suggest_uiautomator_tree = uiautomator_snapshot(
+                "nqv-home-google-suggestions", attempts=1,
+                command_timeout=8.0, total_timeout=10.0
+            )
+            home_suggest_uiautomator_xml = ET.tostring(
+                home_suggest_uiautomator_tree, encoding="unicode"
+            )
+            home_suggest_uiautomator_node = next((node for node in home_suggest_uiautomator_tree.iter("node")
+                if node.attrib.get("clickable", "").casefold() == "true"
+                and node.attrib.get("enabled", "false").casefold() == "true"
+                and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
+                and node.attrib.get("content-desc", "").casefold().startswith("gợi ý tìm kiếm:")
+                and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+        except Exception as error:
+            home_suggest_uiautomator_error = repr(error)
+        home_suggest_runtime_after_uiautomator = request_app_navigation_snapshot(timeout=3.0)
+        home_suggest_popup_showing_after_uiautomator = (
+            home_suggest_runtime_after_uiautomator.get("homeSuggestionsPopupShowing") is True
+        )
+
+        # Take a fresh app-owned tree after UIAutomator and use its current row
+        # bounds for the physical tap below. All native row requirements remain
+        # mandatory: TextView, enabled, clickable, focusable, accessibility YES,
+        # matching label and a non-empty measured on-screen rectangle.
+        try:
+            home_suggest_tree = application_ui_tree_snapshot(
+                reason="home-google-suggestions-popup-final-live-row",
+                timeout=8.0
+            )
+            home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
+            home_suggest_node_candidates = []
+            for node in home_suggest_tree.iter("node"):
+                text_and_description = (
+                    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+                ).casefold()
+                if "youtube" in text_and_description and node.attrib.get(
+                    "content-desc", ""
+                ).casefold().startswith("gợi ý tìm kiếm:"):
+                    home_suggest_node_candidates.append({
+                        "source": node.attrib.get("source", ""),
+                        "class": node.attrib.get("class", ""),
+                        "text": node.attrib.get("text", ""),
+                        "contentDescription": node.attrib.get("content-desc", ""),
+                        "clickable": node.attrib.get("clickable", ""),
+                        "enabled": node.attrib.get("enabled", ""),
+                        "focusable": node.attrib.get("focusable", ""),
+                        "importantForAccessibility": node.attrib.get("important-for-accessibility", ""),
+                        "bounds": node.attrib.get("bounds", "")
+                    })
+            for node in home_suggest_tree.iter("node"):
+                bounds_values = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+                text_and_description = (
+                    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+                ).casefold()
+                if (
+                    node.attrib.get("source") == "native"
+                    and node.attrib.get("class") == "android.widget.TextView"
+                    and node.attrib.get("clickable", "").casefold() == "true"
+                    and node.attrib.get("enabled", "false").casefold() == "true"
+                    and node.attrib.get("focusable", "false").casefold() == "true"
+                    and node.attrib.get("important-for-accessibility") == "1"
+                    and "youtube" in text_and_description
+                    and node.attrib.get("content-desc", "").casefold().startswith("gợi ý tìm kiếm:")
+                    and len(bounds_values) == 4
+                    and bounds_values[2] > bounds_values[0]
+                    and bounds_values[3] > bounds_values[1]
+                ):
+                    home_suggest_node = node
+                    break
+            home_suggest_runtime_after_final_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
+            home_suggest_popup_showing_after_final_app_snapshot = (
+                home_suggest_runtime_after_final_app_snapshot.get("homeSuggestionsPopupShowing") is True
+            )
+        except Exception as error:
+            home_suggest_app_snapshot_error = (
+                home_suggest_app_snapshot_error + "; final snapshot: " + repr(error)
+            ).strip("; ")
+
+        if (
+            home_suggest_node is not None
+            and home_suggest_popup_showing_before
+            and home_suggest_popup_showing_after_first_app_snapshot
+            and home_suggest_popup_showing_after_uiautomator
+            and home_suggest_popup_showing_after_final_app_snapshot
+        ):
             break
     time.sleep(0.35)
-capture("71-google-suggestions-home.png")
 home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
 home_suggest_label = home_suggest_node.attrib.get("content-desc", "") if home_suggest_node is not None else ""
 home_suggest_label_match = re.fullmatch(r"Gợi ý tìm kiếm:\s*(.+)", home_suggest_label)
@@ -9426,29 +9559,59 @@ if (
     len(home_suggest_bounds) != 4 or not home_suggest_input_match
     or not home_suggest_fetched or not home_suggest_rendered
     or not home_suggest_expected_query
+    or not home_suggest_popup_showing_before
+    or not home_suggest_popup_showing_after_first_app_snapshot
+    or not home_suggest_popup_showing_after_uiautomator
+    or not home_suggest_popup_showing_after_final_app_snapshot
 ):
     failure_ui = ui_text(home_suggest_tree) if home_suggest_tree is not None else ui_text()
     (out / "71-google-suggestions-home-failed.txt").write_text(
         "Expected exact input read-back, a fetched+rendered response for queryLength=7, " +
-        "and one enabled clickable native suggestion button.\n" +
+        "a still-showing native PopupWindow, and one enabled/clickable/focusable native TextView row.\n" +
         "Input exact-readback:\n" + home_suggest_input_evidence +
         "\nfetch_seen=" + str(home_suggest_fetched) + " render_seen=" + str(home_suggest_rendered) +
-        "\nNative fetch/render log:\n" + home_suggest_log +
-        "\nVisible UI:\n" + failure_ui +
-        "\nAccessibility XML:\n" + home_suggest_xml,
+        "\nPopup runtime before snapshots:\n" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, indent=2) +
+        "\nPopup runtime after first app snapshot:\n" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, indent=2) +
+        "\nPopup runtime after UIAutomator:\n" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, indent=2) +
+        "\nPopup runtime after final app snapshot:\n" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, indent=2) +
+        "\nIME/focus state before snapshots:\n" + json.dumps(home_suggest_ime_focus, ensure_ascii=False, indent=2) +
+        "\nApp-owned snapshot error=" + home_suggest_app_snapshot_error +
+        "\nUIAutomator row found=" + str(home_suggest_uiautomator_node is not None) +
+        "\nUIAutomator snapshot error=" + home_suggest_uiautomator_error +
+        "\nUIAutomator XML:\n" + home_suggest_uiautomator_xml +
+        "\nNative matching-node diagnostics:\n" + json.dumps(home_suggest_node_candidates, ensure_ascii=False, indent=2) +
+        "\nVisible app-owned UI:\n" + failure_ui +
+        "\nApp-owned accessibility XML:\n" + home_suggest_xml,
         encoding="utf-8"
     )
     capture("71-google-suggestions-home-click-failed.png")
     raise AssertionError(
-        "Google home suggestion must be fetched/rendered for the exact one-shot query 'youtube', " +
-        "then exposed as an enabled clickable native button. input=" + str(bool(home_suggest_input_match)) +
+        "Google home suggestion must remain visible as a real native PopupWindow row and " +
+        "be fetched/rendered for the exact one-shot query 'youtube'. input=" +
+        str(bool(home_suggest_input_match)) +
         " fetch=" + str(home_suggest_fetched) + " render=" + str(home_suggest_rendered) +
-        " label=" + repr(home_suggest_label) + " log=" + home_suggest_log[-2500:] +
-        "; UI=" + failure_ui[-2500:]
+        " popupBefore=" + str(home_suggest_popup_showing_before) +
+        " popupAfterFirstAppSnapshot=" + str(home_suggest_popup_showing_after_first_app_snapshot) +
+        " popupAfterUiAutomator=" + str(home_suggest_popup_showing_after_uiautomator) +
+        " popupAfterFinalAppSnapshot=" + str(home_suggest_popup_showing_after_final_app_snapshot) +
+        " appRow=" + repr(home_suggest_node_candidates) +
+        " uiAutomatorRow=" + str(home_suggest_uiautomator_node is not None) +
+        " uiAutomatorError=" + home_suggest_uiautomator_error[-900:] +
+        " appSnapshotError=" + home_suggest_app_snapshot_error[-900:] +
+        " label=" + repr(home_suggest_label) + " log=" + home_suggest_log[-1800:] +
+        "; UI=" + failure_ui[-1800:]
     )
 (out / "71-google-suggestions-home.txt").write_text(
-    "PASS: exact focused input; live provider fetch+render; selected row=" +
-    home_suggest_label + "\n" + home_suggest_log,
+    "PASS: exact focused input; provider fetch+render; PopupWindow.isShowing=true before and after both snapshot sources; " +
+    "native TextView enabled/clickable/focusable/accessibility-important with measured screen bounds; " +
+    "selected row=" + home_suggest_label + "\n" +
+    "Popup runtime before=" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, sort_keys=True) +
+    "\nPopup runtime after first app snapshot=" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, sort_keys=True) +
+    "\nPopup runtime after UIAutomator=" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, sort_keys=True) +
+    "\nPopup runtime after final app snapshot=" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, sort_keys=True) +
+    "\nUIAutomator row found=" + str(home_suggest_uiautomator_node is not None) +
+    "\nUIAutomator error=" + home_suggest_uiautomator_error +
+    "\n" + home_suggest_log,
     encoding="utf-8"
 )
 adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
