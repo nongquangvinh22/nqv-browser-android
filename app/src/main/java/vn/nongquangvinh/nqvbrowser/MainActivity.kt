@@ -863,6 +863,13 @@ open class MainActivity : android.app.Activity() {
             if (!view.getGlobalVisibleRect(visibleRect) ||
                 visibleRect.width() <= 0 || visibleRect.height() <= 0
             ) return
+            // getGlobalVisibleRect() is relative to this View's own window root.
+            // PopupWindow content has a different root from the Activity, so its
+            // coordinates must be shifted by that root's real on-screen origin
+            // before the acceptance harness uses them for physical tap coordinates.
+            val windowRootOnScreen = IntArray(2)
+            view.rootView.getLocationOnScreen(windowRootOnScreen)
+            visibleRect.offset(windowRootOnScreen[0], windowRootOnScreen[1])
 
             val text = (view as? TextView)?.text?.toString()?.trim().orEmpty().take(220)
             val description = view.contentDescription?.toString()?.trim().orEmpty().take(220)
