@@ -8838,12 +8838,12 @@ if "Logo NQV Browser trong Giới thiệu" not in visible_text:
     raise AssertionError("New NQV logo was not exposed in the About dialog")
 capture("07-about-version.png")
 (out / "62-glass-about.png").write_bytes((out / "07-about-version.png").read_bytes())
-tap("Nguồn & giấy phép mã nguồn mở")
+tap("Nguồn & giấy phép bên thứ ba")
 license_text = ui_text()
 assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
 capture("84-open-source-licenses-fixed-dock.png")
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json"):
+for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
