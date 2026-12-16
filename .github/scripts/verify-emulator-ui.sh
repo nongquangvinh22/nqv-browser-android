@@ -1849,9 +1849,11 @@ def _validate_dispatch_receipt(
     if detail_pid is not None and receiver_pid is not None and detail_pid != receiver_pid:
         problems.append("receiver-detail-pid-mismatch")
     try:
+        # System.identityHashCode() is a signed Int and may legitimately be negative.
+        # Zero is reserved as invalid; do not reject negative but parseable identities.
         instance_id = int(fields.get("instance", ""))
-        if instance_id <= 0:
-            raise ValueError("non-positive instance")
+        if instance_id == 0:
+            raise ValueError("zero instance")
     except (TypeError, ValueError):
         instance_id = None
         problems.append("activity-instance-invalid:" + repr(fields.get("instance")))
@@ -1931,6 +1933,16 @@ def _test_snapshot_dispatch_receipt_contract():
         )
         if not result["accepted"] or result["instance"] != 1234 or result["pid"] != 5678:
             raise AssertionError("Valid " + label + " receipt was rejected: " + repr(result))
+    negative_instance_receipt = {
+        **valid_base,
+        "detail": "queued;activity=MainActivity;instance=-1234;pid=5678;process=vn.nongquangvinh.nqvbrowser",
+    }
+    negative_instance_result = _validate_dispatch_receipt(
+        negative_instance_receipt, 100, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    if not negative_instance_result["accepted"] or negative_instance_result["instance"] != -1234:
+        raise AssertionError("Valid signed Activity identity hash was rejected: " + repr(negative_instance_result))
 
     ui_tree_receipt = {**valid_base, "kind": "ui-tree", "detail": pipe_receipt["detail"]}
     ui_tree_validation = _validate_dispatch_receipt(
