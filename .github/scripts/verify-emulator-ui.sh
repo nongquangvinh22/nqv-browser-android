@@ -846,6 +846,10 @@ def adb(*args, check=True, timeout=45):
         )
     return last_output
 
+class BoundedAdbCommandTimeout(RuntimeError):
+    """An ADB command hit its explicit wall-clock limit; distinct from command failure."""
+
+
 def bounded_adb_command(args, timeout=4.0, check=True):
     """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
     remaining = check_acceptance_deadline("bounded-adb:" + " ".join(args[:4]))
@@ -857,7 +861,7 @@ def bounded_adb_command(args, timeout=4.0, check=True):
             stderr=subprocess.STDOUT, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(
+        raise BoundedAdbCommandTimeout(
             f"ADB command exceeded {timeout:.1f}s: {' '.join(args)}"
         ) from error
     if check and result.returncode != 0:
@@ -867,12 +871,130 @@ def bounded_adb_command(args, timeout=4.0, check=True):
         )
     return result.stdout
 
-def bounded_logcat_snapshot(tags, timeout=3.0):
-    """Read selected logcat tags without the generic ADB retry policy."""
-    return bounded_adb_command(
-        ["logcat", "-d", "-v", "time", "-s", *tags],
-        timeout=timeout
+def _bounded_logcat_read_with_retry(
+    read_once,
+    timeout,
+    operation,
+    deadline=None,
+    max_attempts=3,
+    backoff_seconds=(0.12, 0.24),
+):
+    """Retry only transient host-side logcat timeouts, bounded by caller and section deadlines."""
+    last_timeout = None
+    attempts_made = 0
+    for attempt in range(1, max_attempts + 1):
+        section_remaining = check_acceptance_deadline("logcat-snapshot:" + operation)
+        remaining = section_remaining
+        if deadline is not None:
+            remaining = min(remaining, deadline - time.monotonic())
+        if remaining <= 0:
+            break
+
+        attempts_made = attempt
+        try:
+            # Preserve the caller's per-attempt timeout. The retry budget is
+            # separate and is always clipped to the active section (and optional
+            # observation-loop) deadline.
+            return read_once(min(timeout, remaining))
+        except BoundedAdbCommandTimeout as error:
+            last_timeout = error
+            if attempt >= max_attempts:
+                break
+            section_remaining = check_acceptance_deadline("logcat-retry:" + operation)
+            remaining = section_remaining
+            if deadline is not None:
+                remaining = min(remaining, deadline - time.monotonic())
+            if remaining <= 0:
+                break
+            backoff = backoff_seconds[min(attempt - 1, len(backoff_seconds) - 1)] if backoff_seconds else 0.0
+            backoff = min(backoff, remaining)
+            print(
+                f"[acceptance][logcat-recovery] retry={attempt + 1}/{max_attempts} "
+                f"backoff={backoff:.2f}s operation={operation!r} "
+                f"reason=bounded-adb-timeout",
+                flush=True
+            )
+            if backoff > 0:
+                time.sleep(backoff)
+
+    if last_timeout is not None:
+        raise RuntimeError(
+            f"Logcat snapshot failed after {attempts_made} bounded attempt(s); "
+            f"no navigation evidence was accepted; operation={operation!r}; "
+            f"last_timeout={last_timeout}"
+        ) from last_timeout
+    raise TimeoutError(
+        f"Logcat snapshot observation deadline elapsed before a successful read; "
+        f"operation={operation!r}; attempts={attempts_made}"
     )
+
+
+def bounded_logcat_snapshot(tags, timeout=3.0, deadline=None):
+    """Read filtered logcat with bounded timeout-only retries; exhaustion remains a hard failure."""
+    args = ["logcat", "-d", "-v", "time", "-s", *tags]
+    operation = " ".join(args)
+    return _bounded_logcat_read_with_retry(
+        lambda attempt_timeout: bounded_adb_command(args, timeout=attempt_timeout),
+        timeout=timeout,
+        operation=operation,
+        deadline=deadline,
+    )
+
+
+def _test_bounded_logcat_retry_contract():
+    """Prove transient timeouts retry and exhausted reads never become an empty PASS."""
+    recovered_attempts = 0
+
+    def recover_after_one_timeout(_attempt_timeout):
+        nonlocal recovered_attempts
+        recovered_attempts += 1
+        if recovered_attempts == 1:
+            raise BoundedAdbCommandTimeout("synthetic transient timeout")
+        return "NAVIGATION_REQUESTED|url=https%3A%2F%2Ffixture.test"
+
+    recovered = _bounded_logcat_read_with_retry(
+        recover_after_one_timeout,
+        timeout=0.1,
+        operation="retry-contract-positive",
+        max_attempts=2,
+        backoff_seconds=(0.0,),
+    )
+    if recovered_attempts != 2 or "NAVIGATION_REQUESTED|" not in recovered:
+        raise AssertionError(
+            "Logcat retry positive fixture did not recover a real marker: "
+            f"attempts={recovered_attempts} result={recovered!r}"
+        )
+
+    exhausted_attempts = 0
+
+    def always_timeout(_attempt_timeout):
+        nonlocal exhausted_attempts
+        exhausted_attempts += 1
+        raise BoundedAdbCommandTimeout("synthetic persistent timeout")
+
+    try:
+        _bounded_logcat_read_with_retry(
+            always_timeout,
+            timeout=0.1,
+            operation="retry-contract-negative",
+            max_attempts=2,
+            backoff_seconds=(0.0,),
+        )
+    except RuntimeError as error:
+        if "no navigation evidence was accepted" not in str(error):
+            raise AssertionError(
+                "Logcat retry negative fixture failed for an unexpected reason: " + str(error)
+            ) from error
+    else:
+        raise AssertionError("Logcat retry accepted missing evidence after persistent timeouts")
+    if exhausted_attempts != 2:
+        raise AssertionError(
+            f"Logcat retry negative fixture expected 2 attempts, got {exhausted_attempts}"
+        )
+
+
+_test_bounded_logcat_retry_contract()
+print("[acceptance][logcat-recovery] PASS bounded retry positive/negative contract fixtures", flush=True)
 
 def youtube_player_log_snapshot(timeout=3.0):
     """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
@@ -4213,7 +4335,7 @@ def enter_url(url):
         first_log = ""
         first_keydown = first_form = first_submit = first_requested = False
         while time.monotonic() < first_deadline:
-            first_log = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=1.0)
+            first_log = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=1.0, deadline=first_deadline)
             first_keydown = ("HOME_SEARCH_ENTER_KEYDOWN|tabId=" + expected_tab_id + "|") in first_log
             first_form = ("HOME_SEARCH_FORM_SUBMIT_SEEN|tabId=" + expected_tab_id + "|") in first_log
             first_submit = any(
@@ -4322,7 +4444,9 @@ def enter_url(url):
     previous_download_set = set(previous_download_lines)
 
     while time.monotonic() < navigation_submit_deadline:
-        navigation_after_enter = bounded_logcat_snapshot(["NQV-Navigation:I"], timeout=3.0)
+        navigation_after_enter = bounded_logcat_snapshot(
+            ["NQV-Navigation:I"], timeout=3.0, deadline=navigation_submit_deadline
+        )
 
         submit_records = [
             (line, fields) for line, fields in _navigation_event_records(
