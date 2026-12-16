@@ -102,7 +102,7 @@ open class MainActivity : android.app.Activity() {
         fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): String {
             val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 android.app.Application.getProcessName()
-            } else packageName
+            } else context.packageName
             val pid = android.os.Process.myPid()
             if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
                 return "release-build|process=$processName|pid=$pid"
@@ -180,7 +180,7 @@ open class MainActivity : android.app.Activity() {
         fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): String {
             val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 android.app.Application.getProcessName()
-            } else packageName
+            } else context.packageName
             val pid = android.os.Process.myPid()
             if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
                 return "release-build|process=$processName|pid=$pid"
