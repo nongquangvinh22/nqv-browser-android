@@ -1951,7 +1951,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             file_failure_kind = "write-failed"
         elif "No such file" in file_state or "not found" in file_state.casefold():
             file_failure_kind = "missing-file-after-accepted-dispatch"
-        elif re.search(r"\\s0\\s+.*" + re.escape(filename) + r"$", file_state):
+        elif re.search(r"\s0\s+.*" + re.escape(filename) + r"$", file_state):
             file_failure_kind = "empty-file-after-accepted-dispatch"
         elif last_file_read:
             file_failure_kind = "invalid-or-incomplete-json-or-native-dom-missing"
@@ -4145,8 +4145,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 )
             if candidate.get("ready") is True:
                 detail = str((dispatch_receipt or {}).get("detail", ""))
-                expected_instance = re.search(r"(?:^|\\|)instance=(\\d+)(?:\\||$)", detail)
-                expected_pid = re.search(r"(?:^|\\|)pid=(\\d+)(?:\\||$)", detail)
+                expected_instance = re.search(r"(?:^|\|)instance=(\d+)(?:\||$)", detail)
+                expected_pid = re.search(r"(?:^|\|)pid=(\d+)(?:\||$)", detail)
                 if expected_instance is None or expected_pid is None:
                     raise RuntimeError(
                         "navigation-dispatch-receipt-missing-owner-identity: "
