@@ -7920,9 +7920,9 @@ open class MainActivity : android.app.Activity() {
     private fun dialogGlassBackground(radius: Float): GradientDrawable {
         // Keep modal text crisp while allowing the blurred/dimmed backdrop to read through.
         val colors = if (darkGlassEnabled) {
-            intArrayOf(Color.argb(226, 48, 62, 88), Color.argb(214, 25, 36, 57))
+            intArrayOf(Color.argb(218, 48, 62, 88), Color.argb(206, 25, 36, 57))
         } else {
-            intArrayOf(Color.argb(226, 255, 255, 255), Color.argb(214, 237, 245, 255))
+            intArrayOf(Color.argb(218, 255, 255, 255), Color.argb(206, 237, 245, 255))
         }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
