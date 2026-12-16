@@ -1641,15 +1641,27 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             "shell", "run-as", package, "ls", "-l", cache_path,
             timeout=1.5, check=False
         )
-        error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
-        write_error = adb(
-            "shell", "run-as", package, "cat", error_path,
-            timeout=1.5, check=False
-        )
+        write_failure = None
+        try:
+            parsed_error = json.loads(write_error)
+            if isinstance(parsed_error, dict) and parsed_error.get("requestId") == request_id:
+                write_failure = parsed_error
+        except Exception:
+            pass
+        if write_failure is not None:
+            file_failure_kind = "write-failed"
+        elif "No such file" in file_state or "not found" in file_state.casefold():
+            file_failure_kind = "missing-file-after-accepted-dispatch"
+        elif re.search(r"\s0\s+.*" + re.escape(filename) + r"$", file_state):
+            file_failure_kind = "empty-file-after-accepted-dispatch"
+        elif raw_json:
+            file_failure_kind = "invalid-or-native-webdom-incomplete"
+        else:
+            file_failure_kind = "activity-handler-did-not-publish"
         raise RuntimeError(
-            "uiautomator-app-snapshot-file-not-ready: "
+            "uiautomator-app-snapshot-" + file_failure_kind + ": "
             f"request={request_id}; nativeNodes={native_node_count}; webDomNodes={web_dom_node_count}; "
-            f"receipt={receipt!r}; fileState={file_state[-600:]!r}; "
+            f"writeFailure={write_failure!r}; receipt={receipt!r}; fileState={file_state[-600:]!r}; "
             f"lastRead={last_read_error}; payload={raw_json[-1200:]}; "
             f"writeError={write_error[-1000:]}; broadcast={broadcast_output[-700:]}; "
             f"owner={owner_line!r}"
