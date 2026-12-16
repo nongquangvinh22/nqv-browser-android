@@ -1820,14 +1820,21 @@ def _validate_dispatch_receipt(
         problems.append("nonce-mismatch:" + repr(receipt.get("requestId")))
     if receipt.get("kind") != expected_kind:
         problems.append("kind-mismatch:" + repr(receipt.get("kind")))
-    if receipt.get("outcome") != "queued":
-        problems.append("outcome-not-queued:" + repr(receipt.get("outcome")))
-    if receipt.get("queued") is not True:
-        problems.append("queued-flag-not-true:" + repr(receipt.get("queued")))
+    outcome = str(receipt.get("outcome", ""))
+    queued = outcome == "queued"
+    published = outcome == "published"
+    if not (queued or published):
+        problems.append("outcome-not-accepted:" + repr(outcome))
+    if receipt.get("accepted") is not True:
+        problems.append("accepted-flag-not-true:" + repr(receipt.get("accepted")))
+    if receipt.get("queued") is not queued:
+        problems.append("queued-flag-mismatch:" + repr(receipt.get("queued")))
+    if receipt.get("published") is not published:
+        problems.append("published-flag-mismatch:" + repr(receipt.get("published")))
 
     detail_status, fields = _parse_dispatch_detail(receipt.get("detail", ""))
-    if detail_status != "queued":
-        problems.append("detail-status-not-queued:" + repr(detail_status))
+    if detail_status != outcome:
+        problems.append("detail-status-mismatch:" + repr(detail_status) + "!=" + repr(outcome))
     if fields.get("activity") != expected_activity:
         problems.append("activity-owner-mismatch:" + repr(fields.get("activity")))
     if fields.get("process") != expected_process:
@@ -1872,7 +1879,40 @@ def _validate_dispatch_receipt(
         "receiverPid": receiver_pid,
         "instance": instance_id,
         "detailStatus": detail_status,
+        "queued": queued,
+        "published": published,
     }
+
+
+def _classify_snapshot_progress(progress, expected_request_id, payload=None, max_elapsed_ms=None):
+    """Classify the request lifecycle without guessing from a missing payload alone."""
+    if not isinstance(progress, dict):
+        return "progress-missing"
+    if progress.get("requestId") != expected_request_id:
+        return "published-mismatch"
+    state = str(progress.get("state", ""))
+    if state == "queued":
+        return "queued-not-started"
+    if state == "started":
+        return "started-not-finished"
+    if state == "write-failed":
+        return "write-failed"
+    if state == "activity-instance-changed":
+        return "activity-instance-changed"
+    if state != "published":
+        return "progress-state-unknown:" + state
+    if not isinstance(payload, dict) or payload.get("requestId") != expected_request_id:
+        return "published-mismatch"
+    try:
+        started_at = int(progress.get("startedAtElapsedRealtimeMs"))
+        finished_at = int(progress.get("finishedAtElapsedRealtimeMs"))
+    except (TypeError, ValueError):
+        return "published-mismatch"
+    if finished_at < started_at:
+        return "published-mismatch"
+    if max_elapsed_ms is not None and finished_at - started_at > max_elapsed_ms:
+        return "published-late"
+    return "published"
 
 
 def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity, expected_process, receipt_validation):
@@ -1914,7 +1954,9 @@ def _test_snapshot_dispatch_receipt_contract():
         "requestId": "fixture-1",
         "kind": "navigation",
         "outcome": "queued",
+        "accepted": True,
         "queued": True,
+        "published": False,
         "receiverProcess": "vn.nongquangvinh.nqvbrowser",
         "receiverPid": 5678,
     }
@@ -1933,6 +1975,45 @@ def _test_snapshot_dispatch_receipt_contract():
         )
         if not result["accepted"] or result["instance"] != 1234 or result["pid"] != 5678:
             raise AssertionError("Valid " + label + " receipt was rejected: " + repr(result))
+    published_receipt = {
+        **pipe_receipt,
+        "outcome": "published",
+        "detail": "published|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser|path=cache/nqv-navigation-fixture-1.json",
+        "queued": False,
+        "published": True,
+    }
+    published_result = _validate_dispatch_receipt(
+        published_receipt, 100, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    if not published_result["accepted"] or not published_result["published"] or published_result["queued"]:
+        raise AssertionError("Synchronous published receipt was rejected: " + repr(published_result))
+
+    progress_base = {
+        "requestId": "fixture-1",
+        "startedAtElapsedRealtimeMs": 100,
+        "finishedAtElapsedRealtimeMs": 120,
+    }
+    valid_payload = {"requestId": "fixture-1", "ready": True}
+    progress_cases = (
+        ("queued-not-started", {**progress_base, "state": "queued"}, None),
+        ("started-not-finished", {**progress_base, "state": "started", "finishedAtElapsedRealtimeMs": 0}, None),
+        ("write-failed", {**progress_base, "state": "write-failed"}, valid_payload),
+        ("published-mismatch", {**progress_base, "requestId": "other", "state": "published"}, valid_payload),
+        ("published-mismatch", {**progress_base, "state": "published"}, {"requestId": "other", "ready": True}),
+        ("published-late", {**progress_base, "state": "published", "finishedAtElapsedRealtimeMs": 1200}, valid_payload),
+        ("published", {**progress_base, "state": "published"}, valid_payload),
+    )
+    for expected_state, progress, payload in progress_cases:
+        observed_state = _classify_snapshot_progress(
+            progress, "fixture-1", payload, max_elapsed_ms=500
+        )
+        if observed_state != expected_state:
+            raise AssertionError(
+                "Snapshot progress fixture mismatch: expected=" + expected_state +
+                " observed=" + observed_state + " progress=" + repr(progress)
+            )
+
     negative_instance_receipt = {
         **valid_base,
         "detail": "queued;activity=MainActivity;instance=-1234;pid=5678;process=vn.nongquangvinh.nqvbrowser",
@@ -1992,8 +2073,8 @@ def _test_snapshot_dispatch_receipt_contract():
         if result["accepted"]:
             raise AssertionError("Invalid " + label + " receipt was accepted")
     print(
-        "[acceptance][dispatch-receipt-contract] PASS pipe/semicolon; rejects wrong owner, nonce, "
-        "not-resumed, resultCode, kind, process, PID and UI-tree metadata",
+        "[acceptance][dispatch-receipt-contract] PASS queued/published receipts and progress fixtures; " 
+        "distinguishes queued-not-started, started-not-finished, write-failed, published-mismatch and published-late",
         flush=True,
     )
 
