@@ -1632,6 +1632,29 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             f"progress={progress!r}; receipt={receipt!r}; owner={owner_line!r}"
         )
 
+    progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
+    progress_output = adb(
+        "shell", "run-as", package, "cat", progress_path,
+        timeout=1.2, check=False
+    )
+    try:
+        progress = json.loads(progress_output)
+    except Exception:
+        progress = None
+    progress_state = _classify_snapshot_progress(
+        progress, request_id, {"requestId": request_id}, max_elapsed_ms=int(timeout * 1000)
+    )
+    progress_problems = _validate_published_progress(
+        progress, request_id, "ui-tree", expected_activity, expected_process,
+        receipt_validation, int(timeout * 1000),
+    )
+    if progress_problems:
+        raise RuntimeError(
+            "uiautomator-ui-tree-" + progress_state + ": "
+            f"request={request_id}; progressProblems={progress_problems!r}; "
+            f"progress={progress!r}; receipt={receipt!r}; owner={owner_line!r}"
+        )
+
     raw_json = ""
     records = None
     native_node_count = 0
@@ -1680,8 +1703,10 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
                 write_failure = parsed_error
         except Exception:
             pass
-        if write_failure is not None:
+        if write_failure is not None or progress_state == "write-failed":
             file_failure_kind = "write-failed"
+        elif progress_state in ("queued-not-started", "started-not-finished", "published-mismatch", "published-late"):
+            file_failure_kind = progress_state
         elif "No such file" in file_state or "not found" in file_state.casefold():
             file_failure_kind = "missing-file-after-accepted-dispatch"
         elif re.search(r"\s0\s+.*" + re.escape(filename) + r"$", file_state):
@@ -1693,7 +1718,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         raise RuntimeError(
             "uiautomator-app-snapshot-" + file_failure_kind + ": "
             f"request={request_id}; nativeNodes={native_node_count}; webDomNodes={web_dom_node_count}; "
-            f"writeFailure={write_failure!r}; receipt={receipt!r}; fileState={file_state[-600:]!r}; "
+            f"writeFailure={write_failure!r}; progress={progress!r}; progressRead={progress_output[-800:]!r}; "
+            f"receipt={receipt!r}; fileState={file_state[-600:]!r}; "
             f"lastRead={last_read_error}; payload={raw_json[-1200:]}; "
             f"writeError={write_error[-1000:]}; broadcast={broadcast_output[-700:]}; "
             f"owner={owner_line!r}"
@@ -1784,6 +1810,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     adb(
         "shell", "run-as", package, "rm", "-f",
         cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
+        progress_path,
         timeout=1.0, check=False
     )
     return root
@@ -2406,8 +2433,9 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             "visual-ui-tree-" + file_failure_kind + ": "
             f"private={private_active}; require_web_dom={require_web_dom}; "
             f"request={request_id}; last_error={last_error}; fileState={file_state!r}; "
-            f"writeFailure={write_failure!r}; fileRead={last_file_read[-1600:]}; " +
-            f"dispatch={receipt!r}; receiptRead={receipt_output[-900:]}; owner={resumed!r}"
+            f"writeFailure={write_failure!r}; progress={progress!r}; progressRead={progress_output[-900:]!r}; " +
+            f"fileRead={last_file_read[-1600:]}; dispatch={receipt!r}; " +
+            f"receiptRead={receipt_output[-900:]}; owner={resumed!r}"
         )
 
     filename, announced_nodes, request_id, source, announced_native, announced_dom = ready
@@ -2537,7 +2565,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                     ("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
                      "rm", "-f", cache_path,
                      "cache/nqv-ui-tree-dispatch-" + request_id + ".json",
-                     "cache/nqv-ui-tree-meta-" + request_id + ".json"),
+                     "cache/nqv-ui-tree-meta-" + request_id + ".json",
+                     "cache/nqv-ui-tree-progress-" + request_id + ".json"),
                     0.40, "cleanup-cache-and-dispatch-receipt",
                 )
             except Exception as cleanup_error:
