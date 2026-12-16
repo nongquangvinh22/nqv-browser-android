@@ -67,6 +67,8 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         // Older test builds emitted ';' while current builds emit '|'.
         val outcomeStatus = outcome.substringBefore('|').substringBefore(';')
         val queued = outcomeStatus == "queued"
+        val published = outcomeStatus == "published"
+        val accepted = queued || published
         val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             android.app.Application.getProcessName()
         } else context.packageName
@@ -75,7 +77,9 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             .put("kind", kind)
             .put("outcome", outcomeStatus)
             .put("detail", outcome)
+            .put("accepted", accepted)
             .put("queued", queued)
+            .put("published", published)
             .put("receiverProcess", processName)
             .put("receiverPid", android.os.Process.myPid())
             .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
@@ -95,14 +99,14 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             receiptError = it.javaClass.simpleName + ":" + (it.message ?: "")
             Log.e(TAG, "DISPATCH_RECEIPT_WRITE_FAILED|id=$requestId|kind=$kind", it)
         }
-        setResultCode(if (queued && receiptError.isBlank()) 100 else 400)
+        setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)
         setResultData(
             if (receiptError.isBlank()) outcome
             else outcome + "|receipt-write-failed=" + receiptError
         )
         Log.i(
             TAG,
-            "DISPATCH_RECEIPT|id=$requestId|kind=$kind|queued=$queued|" +
+            "DISPATCH_RECEIPT|id=$requestId|kind=$kind|accepted=$accepted|queued=$queued|published=$published|" +
                 "process=$processName|pid=${android.os.Process.myPid()}|path=${file.name}|" +
                 "bytes=${file.length()}|outcome=$outcome|receiptError=$receiptError"
         )
