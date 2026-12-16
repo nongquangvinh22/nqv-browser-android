@@ -6084,7 +6084,10 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
+        // The menu lives in its own Dialog window, so give the full sheet its own
+        // QWEA material surface while preserving the real interactive row tree.
+        val menuGlassSurface = createDockPageGlassHost(sheet)
+        dialog.setContentView(menuGlassSurface); dialog.setCanceledOnTouchOutside(true); dialog.show()
         trackAcceptanceDialog(dialog, "menu") {
             // Compose with the single listener owned by trackAcceptanceDialog.
             // A second setOnDismissListener is overwritten and silently drops actions.
