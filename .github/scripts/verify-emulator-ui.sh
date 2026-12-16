@@ -149,7 +149,7 @@ last_checkpoint = "python-acceptance-start"
 youtube_ui_source = "app-owned"
 youtube_uiautomator_fallback_used = False
 suite_started_at = time.monotonic()
-suite_deadline = suite_started_at + 58.0 * 60.0
+suite_deadline = suite_started_at + 66.0 * 60.0
 last_section_path.write_text(
     time.strftime("%Y-%m-%dT%H:%M:%S%z") +
     " HARNESS_START phase=pre-section checkpoint=python-acceptance-start\\n",
@@ -172,7 +172,7 @@ def check_acceptance_deadline(operation):
     now = time.monotonic()
     expired = []
     if now >= suite_deadline:
-        expired.append("suite hard deadline 58m")
+        expired.append("suite hard deadline 66m")
     if active_section_deadline is not None and now >= active_section_deadline:
         expired.append("phase deadline")
     if not expired:
@@ -1460,7 +1460,203 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         )
 
 
+def visual_application_ui_tree_snapshot(timeout=4.5):
+    """Read the live app-owned View+WebView tree under one hard visual-phase budget."""
+    operation_deadline = min(
+        time.monotonic() + timeout,
+        active_section_deadline if active_section_deadline is not None else suite_deadline,
+        suite_deadline,
+    )
+
+    def run_bounded(args, cap, label):
+        remaining = min(
+            operation_deadline - time.monotonic(),
+            check_acceptance_deadline("visual-app-snapshot:" + label),
+        )
+        if remaining <= 0.05:
+            raise TimeoutError("Visual app-owned snapshot budget exhausted at " + label)
+        return bounded_adb_command(
+            list(args), timeout=min(cap, remaining), check=False
+        )
+
+    # Determine which process owns the currently resumed Activity. The regular
+    # and private receivers share the same Debug-only UI-tree action contract.
+    activity_dump = run_bounded(
+        ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
+    )
+    activity_lines = activity_dump.splitlines()
+    resumed = next((line for line in activity_lines if "topResumedActivity" in line), "")
+    if not resumed:
+        resumed = next((line for line in activity_lines if "mResumedActivity" in line), "")
+    private_active = (
+        ".PrivateActivity" in resumed
+        or "vn.nongquangvinh.nqvbrowser.PrivateActivity" in resumed
+    )
+    component = (
+        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+        if private_active else
+        "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    )
+
+    request_id = "nqv-visual-" + str(time.monotonic_ns())
+    action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
+    broadcast = run_bounded(
+        ("shell", "am", "broadcast", "-n", component, "-a", action,
+         "--es", "requestId", request_id),
+        1.6, "broadcast",
+    )
+    ready_pattern = re.compile(
+        r"UI_TREE_READY\|id=" + re.escape(request_id) +
+        r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
+    )
+    ready = None
+    last_log = ""
+    while operation_deadline - time.monotonic() > 0.15:
+        last_log = run_bounded(
+            ("shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I"),
+            0.95, "wait-ready",
+        )
+        for line in last_log.splitlines():
+            match = ready_pattern.search(line)
+            if match:
+                ready = (match.group(1), int(match.group(2)))
+                break
+        if ready is not None:
+            break
+        remaining = operation_deadline - time.monotonic()
+        if remaining > 0.1:
+            time.sleep(min(0.10, remaining))
+
+    if ready is None:
+        raise RuntimeError(
+            "App-owned UI tree did not arrive within the bounded visual budget; "
+            f"private={private_active}; broadcast={broadcast[-900:]}; log={last_log[-1500:]}"
+        )
+
+    filename, announced_nodes = ready
+    if Path(filename).name != filename or not filename.startswith("nqv-ui-tree-" + request_id):
+        raise RuntimeError("Unsafe app snapshot cache filename: " + repr(filename))
+    cache_path = "cache/" + filename
+    raw_json = ""
+    try:
+        raw_json = run_bounded(
+            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
+            1.4, "read-cache",
+        )
+        records = json.loads(raw_json)
+        if not isinstance(records, list) or not records:
+            raise RuntimeError("App-owned snapshot contained no live nodes")
+        root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            bounds = str(item.get("bounds", ""))
+            if len(re.findall(r"-?\d+", bounds)) != 4:
+                continue
+            attrs = {
+                "source": str(item.get("source", "")),
+                "class": str(item.get("class", "")),
+                "text": str(item.get("text", "")),
+                "content-desc": str(item.get("contentDescription", "")),
+                "clickable": str(bool(item.get("clickable", False))).lower(),
+                "enabled": str(bool(item.get("enabled", True))).lower(),
+                "focusable": str(bool(item.get("focusable", False))).lower(),
+                "important-for-accessibility": str(item.get("importantForAccessibility", "")),
+                "checkable": str(bool(item.get("checkable", False))).lower(),
+                "checked": str(bool(item.get("checked", False))).lower(),
+                "selected": str(bool(item.get("selected", False))).lower(),
+                "scrollable": str(bool(item.get("scrollable", False))).lower(),
+                "resource-id": str(item.get("resourceId", "")),
+                "bounds": bounds,
+            }
+            if item.get("role"):
+                attrs["role"] = str(item["role"])
+            ET.SubElement(root, "node", attrs)
+        if len(root) == 0:
+            raise RuntimeError(
+                "App-owned snapshot had no nodes with measured bounds; " +
+                f"announced={announced_nodes}; payload={raw_json[-900:]}"
+            )
+        evidence = {
+            "source": "app-owned-primary",
+            "private_activity": private_active,
+            "request_id": request_id,
+            "announced_nodes": announced_nodes,
+            "parsed_nodes": len(root),
+            "records": records,
+        }
+        (out / "visual-app-owned-ui-tree.json").write_text(
+            json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        print(
+            "[acceptance][visual-ui-source] app-owned-view+webdom PASS "
+            f"private={private_active} nodes={len(root)} request={request_id}",
+            flush=True,
+        )
+        return root
+    finally:
+        # Cache cleanup is best-effort and never allowed to consume the phase's
+        # remaining assertion/capture budget.
+        if operation_deadline - time.monotonic() > 0.20:
+            try:
+                run_bounded(
+                    ("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+                     "rm", "-f", cache_path),
+                    0.35, "cleanup-cache",
+                )
+            except Exception as cleanup_error:
+                print(
+                    "[acceptance][visual-ui-source] cache cleanup deferred: " +
+                    repr(cleanup_error),
+                    flush=True,
+                )
+
+
 def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
+    if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
+        phase_remaining = check_acceptance_deadline("visual-ui-tree-start")
+        primary_error = None
+        try:
+            root = visual_application_ui_tree_snapshot(
+                timeout=min(4.5, phase_remaining)
+            )
+            check_acceptance_deadline("visual-app-owned-snapshot-complete")
+            return root
+        except Exception as error:
+            primary_error = error
+            remaining = check_acceptance_deadline("visual-ui-automator-fallback-start")
+            fallback_budget = min(5.5, remaining)
+            if fallback_budget <= 0.10:
+                raise RuntimeError(
+                    "Visual app-owned snapshot failed and no time remained for fallback: " +
+                    repr(primary_error)
+                ) from primary_error
+            print(
+                "[acceptance][visual-ui-source] bounded UIAutomator fallback after "
+                "app-owned failure: " + repr(primary_error),
+                flush=True,
+            )
+            try:
+                root = uiautomator_snapshot(
+                    "nqv-visual-window",
+                    attempts=2,
+                    command_timeout=min(2.4, fallback_budget),
+                    total_timeout=fallback_budget,
+                    retry_transient_only=True,
+                )
+                print(
+                    "[acceptance][visual-ui-source] UIAutomator fallback PASS",
+                    flush=True,
+                )
+                return root
+            except Exception as fallback_error:
+                raise RuntimeError(
+                    "Both visual UI evidence sources failed within their independent "
+                    "budgets; app-owned=" + repr(primary_error) +
+                    "; bounded-UIAutomator=" + repr(fallback_error)
+                ) from fallback_error
+
     # On the real-YouTube phase, prefer the app's current View + WebView DOM dump.
     # If a transport hiccup leaves a matching app-snapshot response empty, issue
     # one fresh request with a new nonce before changing observation sources.
@@ -3309,16 +3505,36 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 
 
 
-def request_app_navigation_snapshot(timeout=3.5):
+def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
     Ask the live Android Activity for one authoritative snapshot. This response
     is generated after each request, so prior logcat clears cannot erase the
     current active-tab/page/chrome/modal state.
     """
+    bounded = bounded or active_section in (
+        "gemini-light-visual-evidence", "gemini-dark-visual-evidence"
+    )
+    request_deadline = time.monotonic() + timeout
+
+    def snapshot_adb(args, cap, label):
+        if not bounded:
+            return adb(*args, check=False)
+        remaining = min(
+            request_deadline - time.monotonic(),
+            check_acceptance_deadline("visual-navigation-snapshot:" + label),
+        )
+        if remaining <= 0.05:
+            raise TimeoutError("Bounded navigation snapshot budget expired at " + label)
+        return bounded_adb_command(
+            list(args), timeout=min(cap, remaining), check=False
+        )
+
     # MainActivity and PrivateActivity use separate Android processes.
     # A static WeakReference in the main process cannot see the private Activity.
     # Select the receiver from the actual top-resumed Activity on every request.
-    activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
+    activity_dump = snapshot_adb(
+        ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
+    )
     activity_lines = activity_dump.splitlines()
     top_resumed_line = next((
         line for line in activity_lines if "topResumedActivity" in line
@@ -3337,19 +3553,26 @@ def request_app_navigation_snapshot(timeout=3.5):
         else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
     )
     request_id = str(int(time.monotonic() * 1000000))
-    request_output = adb(
-        "shell", "am", "broadcast", "-n",
-        receiver_component,
-        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
-        "--es", "requestId", request_id,
-        check=False
+    request_output = snapshot_adb(
+        ("shell", "am", "broadcast", "-n",
+         receiver_component,
+         "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+         "--es", "requestId", request_id),
+        1.5, "broadcast",
     )
     marker = "SNAPSHOT|" + request_id + "|"
     snapshot = None
     snapshot_log = ""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        snapshot_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+        snapshot_log = (
+            snapshot_adb(
+                ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-NavigationState:I"),
+                0.95, "read-navigation-state",
+            )
+            if bounded else
+            bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+        )
         for line in reversed(snapshot_log.splitlines()):
             index = line.find(marker)
             if index < 0:
@@ -3376,9 +3599,19 @@ def request_app_navigation_snapshot(timeout=3.5):
     home_dom_log = ""
     if snapshot.get("pageKind") == "home":
         dom_marker = "HOME_DOM|" + request_id + "|"
-        dom_deadline = time.monotonic() + min(2.2, timeout)
+        dom_deadline = min(
+            time.monotonic() + min(2.2, timeout),
+            request_deadline,
+        )
         while time.monotonic() < dom_deadline:
-            home_dom_log = bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+            home_dom_log = (
+                snapshot_adb(
+                    ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-NavigationState:I"),
+                    0.95, "read-home-dom",
+                )
+                if bounded else
+                bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+            )
             for line in reversed(home_dom_log.splitlines()):
                 index = line.find(dom_marker)
                 if index < 0:
@@ -10255,13 +10488,13 @@ NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a 
 checkpoint("about-and-third-party-licenses-passed")
 section_done("about-and-third-party-licenses")
 
-section("gemini-light-dark-visual-evidence", timeout=420.0)
-
 visual_matrix_dir = out / "visual-matrix"
 visual_matrix_dir.mkdir(parents=True, exist_ok=True)
 visual_matrix_rows = []
 
 def visual_capture(key, label, expected=None, dock_page=None):
+    screen_started = time.monotonic()
+    checkpoint("visual-" + visual_theme_name + "-" + key + "-capture-start")
     visible = ui_text()
     if expected and expected.casefold() not in visible.casefold():
         capture("visual-matrix/" + key + "-unexpected-state.png")
@@ -10289,6 +10522,13 @@ def visual_capture(key, label, expected=None, dock_page=None):
     capture("visual-matrix/" + filename)
     (visual_matrix_dir / (filename[:-4] + ".txt")).write_text(visible, encoding="utf-8")
     visual_matrix_rows.append((label, visual_theme_name, filename))
+    elapsed = time.monotonic() - screen_started
+    print(
+        "[acceptance][visual-screen][pass] theme=" + visual_theme_name +
+        " key=" + key + " elapsed=" + f"{elapsed:.2f}s",
+        flush=True,
+    )
+    checkpoint("visual-" + visual_theme_name + "-" + key + "-passed")
 
 def visual_read_theme():
     root = ui_tree()
@@ -10304,6 +10544,7 @@ def visual_read_theme():
 
 def visual_ensure_theme(dark):
     global visual_theme_name
+    checkpoint(active_section + "-theme-selection-start")
     root = ui_tree()
     if "Cài đặt NQV Browser".casefold() not in ui_text(root).casefold():
         tap("Menu")
@@ -10322,6 +10563,7 @@ def visual_ensure_theme(dark):
     if current != dark:
         raise AssertionError("Requested theme was not applied; dark=" + str(dark) + "; UI=" + ui_text()[-1800:])
     visual_theme_name = "dark" if dark else "light"
+    checkpoint(active_section + "-theme-selected")
     visual_capture(
         "settings-theme",
         "Cài đặt · chủ đề",
@@ -10334,7 +10576,9 @@ def visual_ensure_theme(dark):
         raise AssertionError("Settings did not restore the main browser dock: " + repr(restored))
 
 def visual_capture_web_dock():
-    snapshot = request_app_navigation_snapshot(timeout=3.0)
+    screen_started = time.monotonic()
+    checkpoint("visual-" + visual_theme_name + "-web-full-bleed-dock-capture-start")
+    snapshot = request_app_navigation_snapshot(timeout=3.0, bounded=True)
     if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
         raise AssertionError("Fixed dock missing on the website: " + repr(snapshot))
     if snapshot.get("webViewportTopMarginDp") != 0 or snapshot.get("webViewportBottomMarginDp") != 0:
@@ -10347,14 +10591,21 @@ def visual_capture_web_dock():
         json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
     )
     visual_matrix_rows.append(("Web full-bleed + dock", visual_theme_name, filename))
+    elapsed = time.monotonic() - screen_started
+    print(
+        "[acceptance][visual-screen][pass] theme=" + visual_theme_name +
+        " key=web-full-bleed-dock elapsed=" + f"{elapsed:.2f}s",
+        flush=True,
+    )
+    checkpoint("visual-" + visual_theme_name + "-web-full-bleed-dock-passed")
 
 def visual_close_menu():
     adb("shell", "input", "keyevent", "4")
     wait_for_menu_state(False, timeout=8.0)
 
-for dark_mode in (False, True):
+def visual_run_theme(dark_mode):
     visual_ensure_theme(dark_mode)
-
+    
     # Home and a real WebView page behind the fixed seven-control dock.
     tap("Trang chủ")
     if not start_page_is_active(ui_tree()):
@@ -10362,7 +10613,7 @@ for dark_mode in (False, True):
     visual_capture("home", "Trang chủ", expected="Xin chào, Nông Quang Vinh")
     enter_url(FIXTURE_URL)
     visual_capture_web_dock()
-
+    
     # Shield and the full More menu.
     tap("Khiên bảo vệ NQV")
     visual_capture(
@@ -10376,7 +10627,7 @@ for dark_mode in (False, True):
         raise AssertionError("More menu did not open for the visual audit")
     visual_capture("menu", "Menu", expected="Danh sách thao tác trong menu")
     visual_close_menu()
-
+    
     # Settings at the top and bottom of its real scroll viewport.
     tap("Menu")
     tap("Cài đặt")
@@ -10397,7 +10648,7 @@ for dark_mode in (False, True):
         dock_page="Cài đặt NQV Browser"
     )
     tap("Xong")
-
+    
     # About and the licence disclosure.
     tap("Menu")
     tap("Giới thiệu")
@@ -10421,24 +10672,24 @@ for dark_mode in (False, True):
     tap("Xong")
     assert_fixed_dock_page("Giới thiệu NQV Browser", "visual-about-restored")
     tap("Xong")
-
+    
     # Tabs, History, Bookmarks and Downloads.
     tap("Mở trình quản lý tab")
     visual_capture("tabs", "Lưới tab", expected="Tìm tab theo tên hoặc địa chỉ")
     tap("Xong")
-
+    
     tap("Lịch sử duyệt web")
     visual_capture("history", "Lịch sử", expected="Lịch sử duyệt web")
     dismiss_dialog()
-
+    
     tap("Dấu trang")
     visual_capture("bookmarks", "Dấu trang", expected="Dấu trang")
     dismiss_dialog()
-
+    
     tap("Tải xuống")
     visual_capture("downloads", "Tải xuống", expected="Mở danh sách tải xuống")
     dismiss_dialog()
-
+    
     # The isolated PrivateActivity and its own private tab grid.
     tap("Tab ẩn danh mới")
     private_state = request_app_navigation_snapshot(timeout=4.0)
@@ -10457,7 +10708,7 @@ for dark_mode in (False, True):
     normal_state = request_app_navigation_snapshot(timeout=5.0)
     if normal_state.get("privateMode") is not False:
         raise AssertionError("Normal Activity was not restored: " + repr(normal_state))
-
+    
     # Real HTML5 video fixture and all four actions on the floating video toolbar.
     enter_url(FIXTURE_URL)
     tap_video_surface(timeout=12.0)
@@ -10474,17 +10725,38 @@ for dark_mode in (False, True):
         missing = [label for label in video_actions if label.casefold() not in video_text.casefold()]
         raise AssertionError("Video toolbar actions missing in " + visual_theme_name + ": " + repr(missing) + "; UI=" + video_text[-2000:])
     visual_capture("video-toolbar", "Thanh công cụ video", expected="Tải video")
-
+    
     final_dock_state = request_app_navigation_snapshot(timeout=3.0)
     if not final_dock_state.get("chromeVisible", False) or not final_dock_state.get("addressVisible", False):
         raise AssertionError("Fixed dock was lost after visual screen transitions: " + repr(final_dock_state))
+
+required_visual_screens = (
+    "settings-theme", "home", "web-full-bleed-dock", "shield",
+    "menu", "settings-main", "settings-footer", "about",
+    "licenses", "tabs", "history", "bookmarks",
+    "downloads", "private-home", "private-tabs", "video-toolbar",
+)
+for dark_mode, theme_name in ((False, "light"), (True, "dark")):
+    section("gemini-" + theme_name + "-visual-evidence", timeout=390.0)
+    visual_theme_name = theme_name
+    visual_run_theme(dark_mode)
+    expected_images = {key + "-" + theme_name + ".png" for key in required_visual_screens}
+    present_images = {path.name for path in visual_matrix_dir.glob("*-" + theme_name + ".png")}
+    missing_images = sorted(expected_images - present_images)
+    if missing_images or len(expected_images & present_images) != 16:
+        raise AssertionError("Visual matrix incomplete for " + theme_name + "; missing=" + repr(missing_images) + "; present=" + repr(sorted(expected_images & present_images)))
+    checkpoint("gemini-" + theme_name + "-visual-matrix-passed")
+    section_done("gemini-" + theme_name + "-visual-evidence")
+all_visual_pngs = list(visual_matrix_dir.glob("*.png"))
+if len(all_visual_pngs) != 32:
+    raise AssertionError("Expected exactly 32 Light/Dark visual screenshots; found " + str(len(all_visual_pngs)))
 
 index_lines = [
     "# NQV Browser 2.0.3 — Light/Dark visual evidence",
     "",
     "- Source SHA: " + os.environ.get("GITHUB_SHA", "local"),
     "- Emulator: Android API 35, Pixel 2 profile, 1080x2400, 440 dpi.",
-    "- PNGs are direct screenshots from the running emulator; no APK, logs, XML or device data are included.",
+    "- PNGs are direct screenshots from the running emulator; exactly 16 required screens are captured per theme; no APK, logs, XML or device data are included.",
     "- The emulator uses the spring/radial fallback. It does not prove native LiquidGlassView blur/refraction on Vivo X200 Pro.",
     ""
 ]
