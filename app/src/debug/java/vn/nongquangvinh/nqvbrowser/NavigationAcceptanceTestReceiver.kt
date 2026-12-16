@@ -18,18 +18,22 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             return
         }
         val requestId = intent.getStringExtra(EXTRA_REQUEST_ID).orEmpty()
-        if (requestId.isBlank() || requestId.length > 80) {
+        if (requestId.isBlank() || requestId.length > 80 ||
+            requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
+        ) {
             Log.w(TAG, "DEBUG_COMMAND_REJECTED invalidRequestId action=" + intent.action)
+            setResultCode(400)
+            setResultData("invalid-request-id")
             return
         }
         when (intent.action) {
             ACTION_NAVIGATION_SNAPSHOT -> {
-                val accepted = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
-                Log.i(TAG, "SNAPSHOT_REQUEST|requestId=" + requestId + "|accepted=" + accepted)
+                val outcome = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
+                publishDispatchReceipt(context, requestId, "navigation", outcome)
             }
             ACTION_UI_TREE_SNAPSHOT -> {
-                val accepted = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
-                Log.i(TAG, "UI_TREE_REQUEST|id=$requestId|accepted=$accepted")
+                val outcome = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
+                publishDispatchReceipt(context, requestId, "ui-tree", outcome)
             }
             ACTION_SET_ACCEPTANCE_INPUT -> {
                 val target = intent.getStringExtra(EXTRA_INPUT_TARGET).orEmpty()
@@ -51,6 +55,54 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
                 )
             }
         }
+    }
+
+    private fun publishDispatchReceipt(
+        context: Context,
+        requestId: String,
+        kind: String,
+        outcome: String
+    ) {
+        val queued = outcome.startsWith("queued|")
+        val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else context.packageName
+        val receipt = org.json.JSONObject()
+            .put("requestId", requestId)
+            .put("kind", kind)
+            .put("outcome", outcome.substringBefore('|'))
+            .put("detail", outcome)
+            .put("queued", queued)
+            .put("receiverProcess", processName)
+            .put("receiverPid", android.os.Process.myPid())
+            .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
+        val file = java.io.File(context.cacheDir, "nqv-$kind-dispatch-$requestId.json")
+        var receiptError = ""
+        runCatching {
+            val atomicFile = android.util.AtomicFile(file)
+            val output = atomicFile.startWrite()
+            try {
+                output.write(receipt.toString().toByteArray(Charsets.UTF_8))
+                atomicFile.finishWrite(output)
+            } catch (error: Throwable) {
+                atomicFile.failWrite(output)
+                throw error
+            }
+        }.onFailure {
+            receiptError = it.javaClass.simpleName + ":" + (it.message ?: "")
+            Log.e(TAG, "DISPATCH_RECEIPT_WRITE_FAILED|id=$requestId|kind=$kind", it)
+        }
+        setResultCode(if (queued && receiptError.isBlank()) 100 else 400)
+        setResultData(
+            if (receiptError.isBlank()) outcome
+            else outcome + "|receipt-write-failed=" + receiptError
+        )
+        Log.i(
+            TAG,
+            "DISPATCH_RECEIPT|id=$requestId|kind=$kind|queued=$queued|" +
+                "process=$processName|pid=${android.os.Process.myPid()}|path=${file.name}|" +
+                "bytes=${file.length()}|outcome=$outcome|receiptError=$receiptError"
+        )
     }
 
     companion object {
