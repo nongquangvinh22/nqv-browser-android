@@ -1560,6 +1560,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             f"activityDump={owner_dump[-1800:]}"
         )
 
+    expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
+    expected_process = package + (":private" if owner_kind == "private" else "")
     component = (
         package + "/.PrivateNavigationAcceptanceTestReceiver"
         if owner_kind == "private" else
@@ -1583,23 +1585,17 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     receipt = None
     try:
         candidate_receipt = json.loads(receipt_output)
-        if (
-            isinstance(candidate_receipt, dict)
-            and candidate_receipt.get("requestId") == request_id
-            and candidate_receipt.get("kind") == "ui-tree"
-        ):
+        if isinstance(candidate_receipt, dict):
             receipt = candidate_receipt
     except Exception:
         pass
+    receipt_validation = _validate_dispatch_receipt(
+        receipt, result_code, request_id, "ui-tree", expected_activity, expected_process
+    )
     receipt_status = str(receipt.get("outcome", "")) if receipt else ""
     receipt_detail = str(receipt.get("detail", "")) if receipt else ""
     receipt_queued = receipt.get("queued") is True if receipt else False
-    if (
-        result_code != 100
-        or receipt_status != "queued"
-        or not receipt_queued
-        or not receipt_detail.startswith("queued|")
-    ):
+    if not receipt_validation["accepted"]:
         delivery_kind = (
             _classify_debug_receiver_delivery(result_code, broadcast_output)
             if receipt is None else "receiver-receipt-rejected"
@@ -1609,7 +1605,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             f"delivery={delivery_kind}; "
             f"request={request_id}; receiver={component}; resultCode={result_code}; "
             f"status={receipt_status!r}; queued={receipt_queued}; detail={receipt_detail!r}; "
-            f"receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
+            f"validation={receipt_validation!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
             f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}"
         )
 
@@ -1649,6 +1645,11 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             "shell", "run-as", package, "ls", "-l", cache_path,
             timeout=1.5, check=False
         )
+        error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
+        write_error = adb(
+            "shell", "run-as", package, "cat", error_path,
+            timeout=1.5, check=False
+        )
         write_failure = None
         try:
             parsed_error = json.loads(write_error)
@@ -1673,6 +1674,28 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             f"lastRead={last_read_error}; payload={raw_json[-1200:]}; "
             f"writeError={write_error[-1000:]}; broadcast={broadcast_output[-700:]}; "
             f"owner={owner_line!r}"
+        )
+
+    metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
+    metadata_output = adb(
+        "shell", "run-as", package, "cat", metadata_path,
+        timeout=1.5, check=False
+    )
+    try:
+        metadata = json.loads(metadata_output)
+    except Exception as error:
+        raise RuntimeError(
+            "uiautomator-app-snapshot-metadata-invalid: "
+            f"request={request_id}; metadataRead={metadata_output[-900:]}; error={error!r}"
+        )
+    metadata_problems = _validate_ui_tree_metadata(
+        metadata, request_id, filename, expected_activity, expected_process, receipt_validation
+    )
+    if metadata_problems:
+        raise RuntimeError(
+            "uiautomator-app-snapshot-metadata-owner-mismatch: "
+            f"request={request_id}; problems={metadata_problems!r}; metadata={metadata!r}; "
+            f"receipt={receipt!r}; owner={owner_line!r}"
         )
 
     root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
@@ -1843,6 +1866,39 @@ def _validate_dispatch_receipt(
     }
 
 
+def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity, expected_process, receipt_validation):
+    problems = []
+    if not isinstance(metadata, dict):
+        return ["metadata-missing-or-invalid"]
+    if metadata.get("requestId") != request_id:
+        problems.append("metadata-nonce-mismatch")
+    if metadata.get("kind") != "ui-tree":
+        problems.append("metadata-kind-mismatch")
+    if metadata.get("treeFileName") != filename:
+        problems.append("metadata-tree-file-mismatch")
+    if metadata.get("activity") != expected_activity:
+        problems.append("metadata-activity-owner-mismatch")
+    if metadata.get("processName") != expected_process:
+        problems.append("metadata-process-mismatch")
+    if metadata.get("activityResumed") is not True:
+        problems.append("metadata-activity-not-resumed")
+    if metadata.get("activityForeground") is not True:
+        problems.append("metadata-activity-not-foreground")
+    try:
+        actual_instance = int(metadata.get("activityInstanceId"))
+    except (TypeError, ValueError):
+        actual_instance = None
+    try:
+        actual_pid = int(metadata.get("processId"))
+    except (TypeError, ValueError):
+        actual_pid = None
+    if actual_instance != receipt_validation.get("instance"):
+        problems.append("metadata-activity-instance-mismatch")
+    if actual_pid != receipt_validation.get("pid"):
+        problems.append("metadata-process-pid-mismatch")
+    return problems
+
+
 def _test_snapshot_dispatch_receipt_contract():
     """Positive and negative fixtures for navigation and UI-tree receipt validation."""
     valid_base = {
@@ -1869,6 +1925,37 @@ def _test_snapshot_dispatch_receipt_contract():
         if not result["accepted"] or result["instance"] != 1234 or result["pid"] != 5678:
             raise AssertionError("Valid " + label + " receipt was rejected: " + repr(result))
 
+    ui_tree_receipt = {**valid_base, "kind": "ui-tree", "detail": pipe_receipt["detail"]}
+    ui_tree_validation = _validate_dispatch_receipt(
+        ui_tree_receipt, 100, "fixture-1", "ui-tree", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    if not ui_tree_validation["accepted"]:
+        raise AssertionError("Valid UI-tree dispatch receipt was rejected")
+    valid_metadata = {
+        "requestId": "fixture-1",
+        "kind": "ui-tree",
+        "treeFileName": "nqv-ui-tree-fixture-1.json",
+        "activity": "MainActivity",
+        "activityInstanceId": 1234,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processId": 5678,
+        "processName": "vn.nongquangvinh.nqvbrowser",
+    }
+    metadata_problems = _validate_ui_tree_metadata(
+        valid_metadata, "fixture-1", "nqv-ui-tree-fixture-1.json",
+        "MainActivity", "vn.nongquangvinh.nqvbrowser", ui_tree_validation,
+    )
+    if metadata_problems:
+        raise AssertionError("Valid UI-tree metadata was rejected: " + repr(metadata_problems))
+    not_resumed_metadata = {**valid_metadata, "activityResumed": False}
+    if "metadata-activity-not-resumed" not in _validate_ui_tree_metadata(
+        not_resumed_metadata, "fixture-1", "nqv-ui-tree-fixture-1.json",
+        "MainActivity", "vn.nongquangvinh.nqvbrowser", ui_tree_validation,
+    ):
+        raise AssertionError("UI-tree not-resumed metadata was accepted")
+
     invalid_cases = (
         ("wrong-owner", pipe_receipt, 100, "fixture-1", "navigation", "PrivateActivity", "vn.nongquangvinh.nqvbrowser"),
         ("wrong-nonce", pipe_receipt, 100, "another-request", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
@@ -1887,7 +1974,7 @@ def _test_snapshot_dispatch_receipt_contract():
             raise AssertionError("Invalid " + label + " receipt was accepted")
     print(
         "[acceptance][dispatch-receipt-contract] PASS pipe/semicolon; rejects wrong owner, nonce, "
-        "not-resumed, resultCode, kind, process and PID",
+        "not-resumed, resultCode, kind, process, PID and UI-tree metadata",
         flush=True,
     )
 
