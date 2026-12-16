@@ -943,7 +943,7 @@ open class MainActivity : android.app.Activity() {
                 if (source == "native+webdom") {
                     android.util.Log.i(
                         "NQV-ViewSnapshot",
-                        "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount|source=native+webdom"
+                        "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom|nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount"
                     )
                 } else {
                     android.util.Log.i(
