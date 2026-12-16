@@ -6585,7 +6585,7 @@ open class MainActivity : android.app.Activity() {
                 edgeHighlightOpacity = 86f
                 edgeHighlightBorderWidth = 1.2f
                 enableSensorHighlight = false
-                enableAdaptiveTint = true
+                enableAdaptiveTint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 enableDynamicBackground = true
                 cornerRadius = dp(28).toFloat()
                 bevelWidth = dp(7).toFloat()
