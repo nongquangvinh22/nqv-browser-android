@@ -5198,14 +5198,171 @@ def safe_page_tap_point(root):
     )
 
 
+def _last_logcat_data_line(snapshot):
+    """Return the last real log record, excluding logcat's synthetic buffer header."""
+    records = [
+        line for line in str(snapshot or "").splitlines()
+        if line.strip() and not line.startswith("--------- beginning of ")
+    ]
+    return records[-1] if records else None
+
+
+def _touch_reveal_transition(snapshot, boundary_line, tap_x, tap_y):
+    """Find one fresh coordinate-bound touch -> reveal -> full-bleed -> chrome sequence."""
+    records = str(snapshot or "").splitlines()
+    if boundary_line is None:
+        post_boundary = records
+    else:
+        boundary_positions = [
+            index for index, line in enumerate(records) if line == boundary_line
+        ]
+        if not boundary_positions:
+            return {
+                "state": "boundary-evicted",
+                "boundary": boundary_line,
+                "observed": [],
+                "reason": "pre-tap log boundary rolled out of the bounded tail",
+            }
+        post_boundary = records[boundary_positions[-1] + 1:]
+
+    expected = (int(tap_x), int(tap_y))
+    touch_up_pattern = re.compile(
+        r"TOUCH_UP_OBSERVED source=activity-window x=(-?\d+) y=(-?\d+)"
+    )
+    touch_reveal_pattern = re.compile(
+        r"TOUCH_REVEAL source=top-edge x=(-?\d+) y=(-?\d+)"
+    )
+    observed = []
+    for up_index, line in enumerate(post_boundary):
+        up_match = touch_up_pattern.search(line)
+        if not up_match or (int(up_match.group(1)), int(up_match.group(2))) != expected:
+            continue
+        observed.append(("TOUCH_UP_OBSERVED", line))
+        for reveal_index in range(up_index + 1, len(post_boundary)):
+            reveal_line = post_boundary[reveal_index]
+            reveal_match = touch_reveal_pattern.search(reveal_line)
+            if not reveal_match or (int(reveal_match.group(1)), int(reveal_match.group(2))) != expected:
+                continue
+            observed.append(("TOUCH_REVEAL", reveal_line))
+            overlay_index = next((
+                index for index in range(reveal_index + 1, len(post_boundary))
+                if "FULL_BLEED_OVERLAY chromeVisible=true" in post_boundary[index]
+            ), None)
+            if overlay_index is None:
+                return {
+                    "state": "waiting-full-bleed-overlay",
+                    "boundary": boundary_line,
+                    "observed": observed,
+                    "postBoundaryLines": len(post_boundary),
+                }
+            observed.append(("FULL_BLEED_OVERLAY", post_boundary[overlay_index]))
+            shown_index = next((
+                index for index in range(overlay_index + 1, len(post_boundary))
+                if "CHROME_SHOWN" in post_boundary[index]
+            ), None)
+            if shown_index is None:
+                return {
+                    "state": "waiting-chrome-shown",
+                    "boundary": boundary_line,
+                    "observed": observed,
+                    "postBoundaryLines": len(post_boundary),
+                }
+            observed.append(("CHROME_SHOWN", post_boundary[shown_index]))
+            return {
+                "state": "complete",
+                "boundary": boundary_line,
+                "observed": observed,
+                "postBoundaryLines": len(post_boundary),
+            }
+        return {
+            "state": "waiting-touch-reveal",
+            "boundary": boundary_line,
+            "observed": observed,
+            "postBoundaryLines": len(post_boundary),
+        }
+    return {
+        "state": "waiting-touch-up",
+        "boundary": boundary_line,
+        "observed": observed,
+        "postBoundaryLines": len(post_boundary),
+    }
+
+
+def _test_touch_reveal_transition_contract():
+    """Regression fixtures for stale markers, delayed events and event ordering."""
+    stale = "\n".join((
+        "12-16 21:00:00.001 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75",
+        "12-16 21:00:00.002 D/NQV-BrowserChrome(1): TOUCH_REVEAL source=top-edge x=1015 y=75",
+        "12-16 21:00:00.003 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true",
+        "12-16 21:00:00.004 D/NQV-BrowserChrome(1): CHROME_SHOWN",
+        "12-16 21:00:01.000 D/NQV-BrowserChrome(1): PRE_TAP_BOUNDARY",
+    ))
+    boundary = _last_logcat_data_line(stale)
+    if not boundary or not boundary.endswith("PRE_TAP_BOUNDARY"):
+        raise AssertionError("Touch fixture did not identify the final pre-tap record")
+    if _touch_reveal_transition(stale, boundary, 1015, 75)["state"] != "waiting-touch-up":
+        raise AssertionError("Stale pre-tap touch markers were accepted")
+
+    post_up = stale + (
+        "\n12-16 21:00:02.001 D/NQV-BrowserChrome(1): "
+        "TOUCH_UP_OBSERVED source=activity-window x=1015 y=75"
+    )
+    state = _touch_reveal_transition(post_up, boundary, 1015, 75)
+    if state["state"] != "waiting-touch-reveal":
+        raise AssertionError("Delayed touch-up should wait for reveal: " + repr(state))
+
+    post_reveal = post_up + (
+        "\n12-16 21:00:02.002 D/NQV-BrowserChrome(1): "
+        "TOUCH_REVEAL source=top-edge x=1015 y=75"
+    )
+    state = _touch_reveal_transition(post_reveal, boundary, 1015, 75)
+    if state["state"] != "waiting-full-bleed-overlay":
+        raise AssertionError("Touch reveal should wait for full-bleed overlay: " + repr(state))
+
+    complete = post_reveal + (
+        "\n12-16 21:00:02.003 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true"
+        "\n12-16 21:00:02.004 D/NQV-BrowserChrome(1): CHROME_SHOWN"
+    )
+    state = _touch_reveal_transition(complete, boundary, 1015, 75)
+    if state["state"] != "complete":
+        raise AssertionError("Complete fresh touch sequence was not accepted: " + repr(state))
+
+    wrong_coordinate = complete.replace("x=1015 y=75", "x=1014 y=75")
+    state = _touch_reveal_transition(wrong_coordinate, boundary, 1015, 75)
+    if state["state"] != "waiting-touch-up":
+        raise AssertionError("Touch event at a different coordinate was accepted: " + repr(state))
+
+    wrong_order = (
+        stale + "\n12-16 21:00:03.001 D/NQV-BrowserChrome(1): CHROME_SHOWN"
+        "\n12-16 21:00:03.002 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75"
+        "\n12-16 21:00:03.003 D/NQV-BrowserChrome(1): TOUCH_REVEAL source=top-edge x=1015 y=75"
+        "\n12-16 21:00:03.004 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true"
+    )
+    if _touch_reveal_transition(wrong_order, boundary, 1015, 75)["state"] != "waiting-chrome-shown":
+        raise AssertionError("CHROME_SHOWN preceding the tap was incorrectly accepted")
+
+    if _touch_reveal_transition(complete, "boundary-that-was-evicted", 1015, 75)["state"] != "boundary-evicted":
+        raise AssertionError("Evicted log boundary must be an explicit non-pass state")
+    print(
+        "[acceptance][touch-reveal-contract] PASS stale/delayed/wrong-coordinate/order/boundary fixtures",
+        flush=True
+    )
+
+
+_test_touch_reveal_transition_contract()
+
+
 def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
-    """Exercise a real in-page tap and wait for the requested native chrome control."""
+    """Exercise a real page tap and correlate fresh log records after a bounded baseline."""
     root_before = ui_tree()
     x, y, bounds, wm_output, tap_geometry = safe_page_tap_point(root_before)
-    log_before = adb("shell", "logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-    observed_before = log_before.count("TOUCH_UP_OBSERVED source=activity-window")
-    reveal_before = log_before.count("TOUCH_REVEAL source=top-edge")
-    shown_before = log_before.count("CHROME_SHOWN")
+
+    # Baseline and all polls deliberately use the same bounded command. The old
+    # unbounded-baseline-vs-1000-line-tail count comparison caused false failures
+    # when the old log held more markers than a later truncated snapshot.
+    baseline_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
+    baseline_boundary = _last_logcat_data_line(baseline_log)
+    boundary_state = "present" if baseline_boundary is not None else "empty-before-tap"
     (out / (evidence_prefix + "-attempt.txt")).write_text(
         f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; " +
         f"densityDpi={tap_geometry['density_dpi']:g} " +
@@ -5213,37 +5370,46 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
         f"statusBarClearancePx={tap_geometry['status_bar_clearance_px']} " +
         f"revealLimitDp={tap_geometry['reveal_limit_dp']:g} " +
         f"safeY={tap_geometry['safe_y']}; " +
-        f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n",
+        f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n" +
+        f"logcatSource=bounded-main-tail maxLines=1000 boundaryState={boundary_state}\n" +
+        f"baselineBoundary={baseline_boundary!r}\n",
         encoding="utf-8"
     )
+    tap_started_at = time.monotonic()
     adb("shell", "input", "tap", str(x), str(y))
 
     final_log = ""
+    transition = {"state": "not-observed", "boundary": baseline_boundary, "observed": []}
     touch_reveal_deadline = time.monotonic() + 14.0
     while time.monotonic() < touch_reveal_deadline:
         final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
-        if (
-            final_log.count("TOUCH_UP_OBSERVED source=activity-window") > observed_before and
-            final_log.count("TOUCH_REVEAL source=top-edge") > reveal_before and
-            final_log.count("CHROME_SHOWN") > shown_before
-        ):
+        transition = _touch_reveal_transition(final_log, baseline_boundary, x, y)
+        if transition["state"] == "complete" or transition["state"] == "boundary-evicted":
             break
         time.sleep(min(0.25, max(0.0, touch_reveal_deadline - time.monotonic())))
     else:
+        transition["state"] = "deadline-expired:" + transition["state"]
+
+    if transition["state"] != "complete":
         capture(evidence_prefix + "-failed.png")
         failed_tree = ui_tree()
         (out / (evidence_prefix + "-failed.txt")).write_text(
             ui_text(failed_tree) + "\n\nTap=(%d,%d) WebView=%r\nwm size:\n%s" %
-            (x, y, bounds, wm_output) + "\n\nChrome log:\n" + final_log,
+            (x, y, bounds, wm_output) +
+            f"\n\nTapStartedMonotonic={tap_started_at:.6f}\n" +
+            f"Transition={json.dumps(transition, ensure_ascii=False, indent=2)}\n" +
+            f"BaselineBoundary={baseline_boundary!r}\n\nChrome log:\n" + final_log,
             encoding="utf-8"
         )
         raise AssertionError(
-            "Page tap did not complete TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> CHROME_SHOWN. " +
-            f"tap=({x},{y}) webview={bounds}; log=" + final_log[-3000:]
+            "Page tap did not complete a fresh TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> " +
+            "FULL_BLEED_OVERLAY -> CHROME_SHOWN sequence after the tap boundary; " +
+            f"state={transition['state']}; tap=({x},{y}) webview={bounds}; " +
+            "log=" + final_log[-3000:]
         )
 
-    # Do not count the transition log alone. Wait for the requested native
-    # control to return to accessibility after its visibility animation.
+    # Transition logs are necessary but not sufficient: wait for the requested
+    # native control to return to accessibility after its visibility animation.
     required_point = None
     last_tree = None
     for _ in range(35):
@@ -5266,7 +5432,8 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
     capture(evidence_prefix + ".png")
     (out / (evidence_prefix + ".txt")).write_text(
         f"PASS requiredControl={required_label!r} point=({x},{y}) webview={bounds} " +
-        f"restoredControl={required_point}\n" + final_log,
+        f"restoredControl={required_point}\n" +
+        f"touchTransition={json.dumps(transition, ensure_ascii=False)}\n" + final_log,
         encoding="utf-8"
     )
     return x, y, bounds, final_log
