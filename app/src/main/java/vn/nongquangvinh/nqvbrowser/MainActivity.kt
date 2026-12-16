@@ -529,7 +529,7 @@ open class MainActivity : android.app.Activity() {
         // Apply the same touch language to dialogs after their native controls exist.
         dialog.window?.decorView?.post {
             dialog.window?.decorView?.let {
-                NqvLiquidTouchStyler.install(it, nativeSurfaceLimit = 3)
+                NqvLiquidTouchStyler.install(it, nativeSurfaceLimit = 8)
             }
         }
         // Install one dismiss listener that composes acceptance bookkeeping with
@@ -1429,7 +1429,7 @@ open class MainActivity : android.app.Activity() {
         root.post {
             if (!isFinishing && !isDestroyed && root.isAttachedToWindow) {
                 installDockGlassLens()
-                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
+                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 10)
             }
         }
     }
@@ -3687,13 +3687,13 @@ open class MainActivity : android.app.Activity() {
                   style.textContent=
                     '#__nqv_video_tools{position:fixed;z-index:2147483646;display:flex;gap:3px;' +
                     'box-sizing:border-box;align-items:center;padding:3px;border-radius:26px;height:52px;gap:4px;' +
-                    'background:rgba(28,28,35,.60);border:1px solid rgba(255,255,255,.30);' +
+                    'background:rgba(25,34,52,.48);border:1px solid rgba(255,255,255,.34);' +
                     'border-top-color:rgba(255,255,255,.80);' +
                     'box-shadow:0 20px 40px -10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.30);' +
                     'backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
                     '#__nqv_video_tools button{position:relative;overflow:hidden;isolation:isolate;' +
-                    'border:1px solid rgba(255,255,255,.10);border-radius:18px;background:rgba(255,255,255,.13);' +
+                    'border:1px solid rgba(255,255,255,.18);border-radius:18px;background:rgba(255,255,255,.16);' +
                     'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:44px;min-width:44px;padding:0 7px;' +
                     'white-space:nowrap;touch-action:manipulation;transform:translateZ(0);' +
                     'transition:transform .4s cubic-bezier(.34,1.56,.64,1),background .18s ease,box-shadow .22s ease;}' +
@@ -5559,7 +5559,11 @@ open class MainActivity : android.app.Activity() {
             NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
         }
         dockGlassLens?.let { lens ->
-            lens.glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+            lens.glassTint = if (darkGlassEnabled) {
+                Color.argb(34, 37, 48, 70)
+            } else {
+                Color.argb(34, 255, 255, 255)
+            }
             lens.invalidate()
         }
         toolbarRoot.elevation = dp(20).toFloat()
@@ -5923,7 +5927,7 @@ open class MainActivity : android.app.Activity() {
             text = "×"; textSize = 27f; gravity = Gravity.CENTER; setTextColor(textSecondary)
             contentDescription = "Đóng menu"; isClickable = true; isFocusable = true
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
+                setColor(Color.argb(142, 255, 255, 255)); setStroke(dp(1), Color.argb(230, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -5950,7 +5954,7 @@ open class MainActivity : android.app.Activity() {
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(Color.argb(205, 255, 255, 255)); setStroke(dp(1), Color.argb(240, 255, 255, 255)); cornerRadius = dp(24).toFloat()
+                    setColor(Color.argb(138, 255, 255, 255)); setStroke(dp(1), Color.argb(226, 255, 255, 255)); cornerRadius = dp(24).toFloat()
                 }
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textPrimary)
@@ -6103,7 +6107,8 @@ open class MainActivity : android.app.Activity() {
             setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
             addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             attributes = attributes.apply {
-                dimAmount = 0.28f
+                // Stronger scrim on emulator where compositor blur is unavailable.
+                dimAmount = if (supportsNativeBackdropBlur()) 0.30f else 0.46f
                 y = dp(66)
             }
         }
@@ -6302,7 +6307,7 @@ open class MainActivity : android.app.Activity() {
                     setPadding(dp(12), dp(24), dp(12), dp(24))
                 }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
             }
-            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 2)
+            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 6)
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -6615,6 +6620,9 @@ open class MainActivity : android.app.Activity() {
         }
         surface.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         dockPageHost.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        // Dynamic Settings/About/licence surfaces are created after root setup.
+        // Apply the same touch-lens styling to their live controls on insertion.
+        NqvLiquidTouchStyler.install(content, nativeSurfaceLimit = 8)
         dockPageHost.visibility = View.VISIBLE
         browserChromeVisible = true
         toolbarRoot.visibility = View.VISIBLE
@@ -7779,11 +7787,21 @@ open class MainActivity : android.app.Activity() {
 
     private fun solidGlassSurface(radius: Float): GradientDrawable {
         val colors = if (darkGlassEnabled) {
-            intArrayOf(Color.rgb(30, 40, 59), Color.rgb(20, 29, 46))
+            intArrayOf(
+                Color.argb(198, 54, 68, 94),
+                Color.argb(168, 27, 39, 61)
+            )
         } else {
-            intArrayOf(Color.rgb(250, 252, 255), Color.rgb(235, 242, 251))
+            intArrayOf(
+                Color.argb(210, 255, 255, 255),
+                Color.argb(178, 234, 243, 255)
+            )
         }
-        val stroke = if (darkGlassEnabled) Color.rgb(92, 111, 145) else Color.rgb(210, 221, 237)
+        val stroke = if (darkGlassEnabled) {
+            Color.argb(225, 190, 207, 236)
+        } else {
+            Color.argb(230, 255, 255, 255)
+        }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
             setStroke(dp(1), stroke)
@@ -7794,20 +7812,20 @@ open class MainActivity : android.app.Activity() {
         // Two-stop alpha gradient: normal pills 45% -> 18%, bright cards 65% -> 32%.
         val colors = when {
             darkGlassEnabled && brighter -> intArrayOf(
-                Color.argb(166, 52, 61, 83),
-                Color.argb(82, 30, 39, 60)
+                Color.argb(148, 58, 72, 100),
+                Color.argb(64, 31, 42, 66)
             )
             darkGlassEnabled -> intArrayOf(
-                Color.argb(115, 34, 43, 65),
-                Color.argb(46, 21, 29, 48)
+                Color.argb(96, 36, 48, 73),
+                Color.argb(34, 22, 32, 53)
             )
             brighter -> intArrayOf(
-                Color.argb(166, 255, 255, 255),
-                Color.argb(82, 238, 244, 255)
+                Color.argb(148, 255, 255, 255),
+                Color.argb(64, 236, 244, 255)
             )
             else -> intArrayOf(
-                Color.argb(115, 248, 251, 255),
-                Color.argb(46, 224, 235, 248)
+                Color.argb(96, 248, 252, 255),
+                Color.argb(34, 225, 237, 252)
             )
         }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
@@ -7823,10 +7841,11 @@ open class MainActivity : android.app.Activity() {
      * Keep a small 5–8% backdrop contribution while preserving legible foreground text.
      */
     private fun dialogGlassBackground(radius: Float): GradientDrawable {
+        // Keep modal text crisp while allowing the blurred/dimmed backdrop to read through.
         val colors = if (darkGlassEnabled) {
-            intArrayOf(Color.argb(242, 46, 57, 78), Color.argb(234, 25, 34, 52))
+            intArrayOf(Color.argb(226, 48, 62, 88), Color.argb(214, 25, 36, 57))
         } else {
-            intArrayOf(Color.argb(242, 255, 255, 255), Color.argb(234, 239, 245, 255))
+            intArrayOf(Color.argb(226, 255, 255, 255), Color.argb(214, 237, 245, 255))
         }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
@@ -7860,7 +7879,7 @@ open class MainActivity : android.app.Activity() {
 
 
     private fun supportsNativeDockLens(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
         val model = Build.MODEL.lowercase(Locale.ROOT)
         val product = Build.PRODUCT.lowercase(Locale.ROOT)
@@ -7882,28 +7901,35 @@ open class MainActivity : android.app.Activity() {
         ) return
         val glass = runCatching {
             com.example.liquidglass.LiquidGlassView(this).apply {
-                // v2.0.11 classic pipeline exposes explicit blur radius and saturation.
-                // 0.625 of a 64dp capsule is approximately a 40dp backdrop blur.
-                useShaderPipeline = false
+                // API 33+ uses QWEA's SDF/AGSL lens; API 31/32 stays on
+                // the RenderEffect GPU path. Android 10/11 use the spring/rim fallback.
+                useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 useHardwareBlurWhenPossible = true
                 enableBackdropBlur = true
-                blurAmount = 0.625f
+                material = com.example.liquidglass.GlassMaterial.CLEAR
+                blurAmount = 0.58f
                 saturation = 180f
                 blurMethod = com.example.liquidglass.BlurMethod.SMART
                 enableChromaticAberration = false
-                enableChromaticDispersion = false
+                enableChromaticDispersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 enableEdgeHighlight = true
-                edgeHighlightOpacity = 88f
-                edgeHighlightBorderWidth = 1.25f
+                edgeHighlightOpacity = 92f
+                edgeHighlightBorderWidth = 1.35f
                 enableSensorHighlight = false
                 enableAdaptiveTint = false
                 cornerRadius = dp(BottomDockLayoutPolicy.RADIUS_DP).toFloat()
                 enablePressEffect = false
-                bevelWidth = dp(6).toFloat()
-                refractionHeight = dp(18).toFloat()
-                refractionFalloff = 1.9f
-                glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+                bevelWidth = dp(7).toFloat()
+                refractionHeight = dp(20).toFloat()
+                refractionFalloff = 1.75f
+                dispersionStrength = 0.016f
+                glassTint = if (darkGlassEnabled) {
+                    Color.argb(34, 37, 48, 70)
+                } else {
+                    Color.argb(34, 255, 255, 255)
+                }
                 downsampleScale = 2
+                globalDownsampleFactor = 0.68f
                 enableDynamicBackground = true
                 backdropSource = webContainer
                 isClickable = false
@@ -7935,7 +7961,9 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot.background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
         android.util.Log.i(
             "NQV-Glass",
-            "DOCK_LENS_READY|blurAmount=0.625|saturation=180|heightDp=${BottomDockLayoutPolicy.HEIGHT_DP}|source=webContainer"
+            "DOCK_LENS_READY|renderer=" +
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "QWEA_SDF_AGSL" else "QWEA_GPU_RENDEREFFECT") +
+                "|material=CLEAR|blurAmount=0.58|saturation=180|heightDp=${BottomDockLayoutPolicy.HEIGHT_DP}|source=webContainer"
         )
     }
 
