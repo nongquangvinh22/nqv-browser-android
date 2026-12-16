@@ -1596,7 +1596,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         )
         full_pattern = re.compile(
             r"UI_TREE_READY\|id=" + re.escape(request_id) +
-            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|nativeNodes=(\d+)\|webDomNodes=(\d+)\|source=native\+webdom"
+            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom\|nativeNodes=(\d+)\|webDomNodes=(\d+)"
         )
         broadcast = ""
         try:
