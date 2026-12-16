@@ -196,7 +196,7 @@ jobs:
               "def _validate_dispatch_result_data(",
               "def _validate_dispatch_delivery(",
               "def _run_navigation_broadcast_once(",
-              "published-without-sidecar fixture failed",
+              "Published-without-sidecar fixture failed",
               "broadcast-outcome-unknown",
               "elif result_code != 100",
               "visual-ui-snapshot-foreground-owner-unavailable",
