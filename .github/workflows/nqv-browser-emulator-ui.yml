@@ -31,7 +31,10 @@ jobs:
           dollar = chr(36)
           slash = chr(92)
           required = (
-              "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              "UI_TREE_NATIVE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nativeNodeCount}|source=native",
+              "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|nativeNodes=" + dollar + "{nativeNodeCount}|webDomNodes=" + dollar + "{webDomNodeCount}|source=native+webdom",
+              "persistSnapshot(source = \"native\", webDomNodeCount = 0)",
+              "android.util.AtomicFile(file)",
               '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
               'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
               'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
@@ -45,12 +48,22 @@ jobs:
           )
           missing = [item for item in required if item not in source]
           stale = [item for item in forbidden if item in source]
+          native_publish = source.find('persistSnapshot(source = "native", webDomNodeCount = 0)')
+          dom_evaluation = source.find("web.evaluateJavascript(script)")
+          if native_publish < 0 or dom_evaluation < 0 or native_publish >= dom_evaluation:
+              raise SystemExit("Native View tree is not persisted before the asynchronous WebView DOM callback")
           if missing or stale:
               raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
           private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
           if "ACTION_UI_TREE_SNAPSHOT ->" not in private_receiver or "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)" not in private_receiver:
               raise SystemExit("PrivateActivity Debug receiver does not expose the live app-owned UI snapshot")
-          print('PASS: Debug UI snapshot reports real filename/node count/bounds, includes PopupWindow rows, and is available in the isolated private process')
+          if "ACTION_UI_TREE_SNAPSHOT ->" not in main_receiver or "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)" not in main_receiver:
+              raise SystemExit("MainActivity Debug receiver does not expose the live app-owned UI snapshot")
+          if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' not in debug_manifest or 'android:process=":private"' not in debug_manifest:
+              raise SystemExit("Private UI snapshot receiver is not hosted in the isolated :private process")
+          print('PASS: app-owned snapshots publish native View nodes before WebView DOM enrichment, report source/counts truthfully, and route both Activity processes correctly')
           PY
 
       - name: Validate translation WebView JavaScript
