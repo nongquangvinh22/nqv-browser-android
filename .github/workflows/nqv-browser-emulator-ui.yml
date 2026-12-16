@@ -18,7 +18,7 @@ jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 80
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -47,7 +47,10 @@ jobs:
           stale = [item for item in forbidden if item in source]
           if missing or stale:
               raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
-          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          if "ACTION_UI_TREE_SNAPSHOT ->" not in private_receiver or "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)" not in private_receiver:
+              raise SystemExit("PrivateActivity Debug receiver does not expose the live app-owned UI snapshot")
+          print('PASS: Debug UI snapshot reports real filename/node count/bounds, includes PopupWindow rows, and is available in the isolated private process')
           PY
 
       - name: Validate translation WebView JavaScript
@@ -170,11 +173,11 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        # The last complete attempt reached this final section at 39m41s and
-        # exhausted the former 40-minute suite budget before it could run. Keep all
-        # assertions intact; allow 58m for the bounded acceptance suite, 60m for
-        # this emulator step, and 70m for build + artifact export and cleanup.
-        timeout-minutes: 60
+        # Emulator #725 measured the 16-screen Light matrix at about six minutes;
+        # the combined 420s Light+Dark budget then expired while switching into Dark.
+        # Keep every assertion and give each theme an independent 390s phase budget;
+        # the 66m suite budget includes both measured passes plus a bounded margin.
+        timeout-minutes: 70
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
