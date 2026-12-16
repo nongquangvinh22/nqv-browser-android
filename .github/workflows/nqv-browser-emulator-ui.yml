@@ -33,6 +33,10 @@ jobs:
           required = (
               "UI_TREE_NATIVE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=$nativeNodeCount|source=native",
               "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              'val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")',
+              "val atomicFile = android.util.AtomicFile(snapshotFile)",
+              'persistSnapshot(snapshot, "activity")',
+              'snapshot.put("homeDom", homeDomSnapshot)',
               "|nativeNodes=$nativeNodeCount",
               "|webDomNodes=$webDomNodeCount",
               "persistSnapshot(source = \"native\", webDomNodeCount = 0)",
@@ -54,11 +58,20 @@ jobs:
           dom_evaluation = source.find("web.evaluateJavascript(script)")
           if native_publish < 0 or dom_evaluation < 0 or native_publish >= dom_evaluation:
               raise SystemExit("Native View tree is not persisted before the asynchronous WebView DOM callback")
+
+          navigation_native_publish = source.find('persistSnapshot(snapshot, "activity")')
+          navigation_dom_evaluation = source.find("web.evaluateJavascript(homeDomScript)")
+          if navigation_native_publish < 0 or navigation_dom_evaluation < 0 or navigation_native_publish >= navigation_dom_evaluation:
+              raise SystemExit("AtomicFile navigation state must be published before the asynchronous home DOM callback")
           if missing or stale:
               raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
           private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
           main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
           debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
+          if "ACTION_NAVIGATION_SNAPSHOT ->" not in private_receiver or "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)" not in private_receiver:
+              raise SystemExit("PrivateActivity does not expose the nonce-bound AtomicFile navigation snapshot")
+          if "ACTION_NAVIGATION_SNAPSHOT ->" not in main_receiver or "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)" not in main_receiver:
+              raise SystemExit("MainActivity does not expose the nonce-bound AtomicFile navigation snapshot")
           if "ACTION_UI_TREE_SNAPSHOT ->" not in private_receiver or "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)" not in private_receiver:
               raise SystemExit("PrivateActivity Debug receiver does not expose the live app-owned UI snapshot")
           if "ACTION_UI_TREE_SNAPSHOT ->" not in main_receiver or "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)" not in main_receiver:
@@ -136,6 +149,22 @@ jobs:
                   "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
                   + repr(youtube_pattern_source)
               )
+
+          bounded_tail_contract = 'return ["logcat", "-d", "-b", "main", "-t", str(max_lines), "-v", "time", "-s", *tags]'
+          if bounded_tail_contract not in source:
+              raise SystemExit("Bounded logcat must pin the main buffer and cap returned lines")
+          for function_name in ("request_app_navigation_snapshot", "visual_application_ui_tree_snapshot"):
+              functions = [
+                  node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == function_name
+              ]
+              if len(functions) != 1:
+                  raise SystemExit("Expected exactly one " + function_name + " definition")
+              function_source = ast.get_source_segment(payload, functions[0]) or ""
+              if "logcat" in function_source:
+                  raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not logcat")
+          if "[acceptance][logcat-read]" not in source or "lines={result_lines} bytes={result_bytes}" not in source:
+              raise SystemExit("Bounded logcat retries must emit per-attempt timing and output-size evidence")
           print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
