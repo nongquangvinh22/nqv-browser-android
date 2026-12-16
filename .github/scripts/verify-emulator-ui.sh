@@ -1915,6 +1915,35 @@ def _classify_snapshot_progress(progress, expected_request_id, payload=None, max
     return "published"
 
 
+def _validate_published_progress(
+    progress, request_id, kind, expected_activity, expected_process,
+    receipt_validation, max_elapsed_ms,
+):
+    problems = []
+    state = _classify_snapshot_progress(
+        progress, request_id, {"requestId": request_id}, max_elapsed_ms
+    )
+    if state != "published":
+        problems.append("progress-state:" + state)
+    if not isinstance(progress, dict):
+        return problems + ["progress-missing"]
+    if progress.get("kind") != kind:
+        problems.append("progress-kind-mismatch")
+    if progress.get("activity") != expected_activity:
+        problems.append("progress-activity-mismatch")
+    if progress.get("processName") != expected_process:
+        problems.append("progress-process-mismatch")
+    if progress.get("activityInstanceId") != receipt_validation.get("instance"):
+        problems.append("progress-activity-instance-mismatch")
+    if progress.get("processId") != receipt_validation.get("pid"):
+        problems.append("progress-process-pid-mismatch")
+    if progress.get("activityResumed") is not True:
+        problems.append("progress-activity-not-resumed")
+    if progress.get("activityForeground") is not True:
+        problems.append("progress-activity-not-foreground")
+    return problems
+
+
 def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity, expected_process, receipt_validation):
     problems = []
     if not isinstance(metadata, dict):
@@ -1991,6 +2020,13 @@ def _test_snapshot_dispatch_receipt_contract():
 
     progress_base = {
         "requestId": "fixture-1",
+        "kind": "navigation",
+        "activity": "MainActivity",
+        "activityInstanceId": 1234,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processId": 5678,
+        "processName": "vn.nongquangvinh.nqvbrowser",
         "startedAtElapsedRealtimeMs": 100,
         "finishedAtElapsedRealtimeMs": 120,
     }
@@ -2013,6 +2049,20 @@ def _test_snapshot_dispatch_receipt_contract():
                 "Snapshot progress fixture mismatch: expected=" + expected_state +
                 " observed=" + observed_state + " progress=" + repr(progress)
             )
+
+    published_progress = {**progress_base, "state": "published"}
+    published_progress_problems = _validate_published_progress(
+        published_progress, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", published_result, 500,
+    )
+    if published_progress_problems:
+        raise AssertionError("Valid published progress was rejected: " + repr(published_progress_problems))
+    wrong_owner_progress = {**published_progress, "activityInstanceId": 9876}
+    if "progress-activity-instance-mismatch" not in _validate_published_progress(
+        wrong_owner_progress, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", published_result, 500,
+    ):
+        raise AssertionError("Wrong Activity instance progress was accepted")
 
     negative_instance_receipt = {
         **valid_base,
