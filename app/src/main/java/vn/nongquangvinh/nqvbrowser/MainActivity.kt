@@ -6100,7 +6100,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        applyGlassWindow(dialog)
+        applyGlassWindow(dialog, useWindowBackdropBlur = false)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
@@ -8038,12 +8038,16 @@ open class MainActivity : android.app.Activity() {
         )
     }
 
-    private fun applyGlassWindow(dialog: android.app.Dialog, dimAmount: Float = 0.30f) {
+    private fun applyGlassWindow(
+        dialog: android.app.Dialog,
+        dimAmount: Float = 0.30f,
+        useWindowBackdropBlur: Boolean = true
+    ) {
         dialog.window?.let { window ->
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             window.setDimAmount(dimAmount.coerceIn(0.0f, 0.70f))
-            val useNativeBlur = supportsNativeBackdropBlur()
+            val useNativeBlur = useWindowBackdropBlur && supportsNativeBackdropBlur()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
                     if (useNativeBlur) {
