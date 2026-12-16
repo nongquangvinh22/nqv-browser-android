@@ -94,6 +94,83 @@ open class MainActivity : android.app.Activity() {
         }
 
         /**
+         * Persist per-request lifecycle evidence independently from the payload
+         * AtomicFile. This differentiates a queued callback that never starts from
+         * a writer that started, failed, or finished.
+         */
+        private fun writeAcceptanceSnapshotProgress(
+            activity: MainActivity,
+            kind: String,
+            requestId: String,
+            state: String,
+            detail: String = ""
+        ): Boolean {
+            val progressFile = java.io.File(
+                activity.cacheDir,
+                "nqv-$kind-progress-$requestId.json"
+            )
+            val now = android.os.SystemClock.elapsedRealtime()
+            val previous = runCatching {
+                if (progressFile.isFile) JSONObject(progressFile.readText(Charsets.UTF_8)) else JSONObject()
+            }.getOrDefault(JSONObject())
+            val queuedAt = if (state == "queued") {
+                previous.optLong("queuedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
+            } else previous.optLong("queuedAtElapsedRealtimeMs")
+            val startedAt = if (state == "started") {
+                previous.optLong("startedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
+            } else previous.optLong("startedAtElapsedRealtimeMs")
+            val finishedAt = if (state in setOf("published", "write-failed", "activity-instance-changed")) {
+                now
+            } else previous.optLong("finishedAtElapsedRealtimeMs")
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val payload = JSONObject()
+                .put("requestId", requestId)
+                .put("kind", kind)
+                .put("state", state)
+                .put("detail", detail)
+                .put("activity", activity.javaClass.simpleName)
+                .put("activityInstanceId", System.identityHashCode(activity))
+                .put("activityResumed", navigationAcceptanceActivityResumed)
+                .put("activityForeground", !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed)
+                .put("processId", android.os.Process.myPid())
+                .put("processName", processName)
+                .put("cachePath", progressFile.name)
+                .put("queuedAtElapsedRealtimeMs", queuedAt)
+                .put("startedAtElapsedRealtimeMs", startedAt)
+                .put("finishedAtElapsedRealtimeMs", finishedAt)
+                .put("updatedAtElapsedRealtimeMs", now)
+            return runCatching {
+                val atomicFile = android.util.AtomicFile(progressFile)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(payload.toString().toByteArray(Charsets.UTF_8))
+                    atomicFile.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+                android.util.Log.i(
+                    if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot",
+                    "SNAPSHOT_PROGRESS|kind=$kind|requestId=$requestId|state=$state|" +
+                        "path=" + progressFile.name + "|bytes=" + progressFile.length() +
+                        "|pid=" + android.os.Process.myPid() +
+                        "|activity=" + activity.javaClass.simpleName
+                        + "|instance=" + System.identityHashCode(activity) + "|detail=$detail"
+                )
+                progressFile.isFile && progressFile.length() > 0L
+            }.getOrElse { error ->
+                android.util.Log.e(
+                    if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot",
+                    "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=$kind|requestId=$requestId|state=$state",
+                    error
+                )
+                false
+            }
+        }
+
+        /**
          * Ask the currently resumed browser Activity to report its live navigation
          * state. This is a Debug-only command channel: the acceptance runner never
          * reconstructs active-tab identity from old PAGE_STARTED/logcat entries.
@@ -121,28 +198,71 @@ open class MainActivity : android.app.Activity() {
             if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
                 return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
             }
-            val posted = activity.uiHandler.post {
+
+            fun ownerDetail(status: String) =
+                "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            fun executeSnapshot(): String {
                 if (activity.isFinishing || activity.isDestroyed ||
                     navigationAcceptanceActivity?.get() !== activity
                 ) {
-                    android.util.Log.w(
-                        "NQV-NavigationState",
-                        "SNAPSHOT_DISPATCH_DROPPED|requestId=$requestId|reason=activity-instance-changed|instance=$identity"
+                    writeAcceptanceSnapshotProgress(
+                        activity, "navigation", requestId, "activity-instance-changed",
+                        "Activity reference changed before snapshot generation"
                     )
-                } else {
-                    val written = activity.emitNavigationAcceptanceSnapshot(requestId)
-                    android.util.Log.i(
-                        "NQV-NavigationState",
-                        "SNAPSHOT_DISPATCH_EXECUTED|requestId=$requestId|written=$written|" +
-                            "activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
-                    )
+                    return ownerDetail("activity-instance-changed")
                 }
+                writeAcceptanceSnapshotProgress(activity, "navigation", requestId, "started")
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val written = runCatching {
+                    activity.emitNavigationAcceptanceSnapshot(requestId)
+                }.getOrElse { error ->
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_GENERATION_FAILED|requestId=$requestId|instance=$identity|pid=$pid",
+                        error
+                    )
+                    false
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                val state = if (written) "published" else "write-failed"
+                writeAcceptanceSnapshotProgress(
+                    activity, "navigation", requestId, state,
+                    "snapshot=nqv-navigation-$requestId.json; elapsedMs=$elapsed"
+                )
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_DISPATCH_EXECUTED|requestId=$requestId|state=$state|written=$written|" +
+                        "elapsedMs=$elapsed|activity=${activity.javaClass.simpleName}|" +
+                        "instance=$identity|pid=$pid|process=$processName"
+                )
+                return ownerDetail(state) + "|path=cache/nqv-navigation-$requestId.json|elapsedMs=$elapsed"
             }
-            return if (posted) {
-                "queued|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
-            } else {
-                "handler-rejected|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            // BroadcastReceiver.onReceive() runs on this process's main Looper.
+            // Execute inline there: posting again to the same Handler can strand
+            // the snapshot behind a busy WebView/UI queue after the receiver returns.
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                return executeSnapshot()
             }
+
+            writeAcceptanceSnapshotProgress(
+                activity, "navigation", requestId, "queued",
+                "request originated off the Activity main Looper"
+            )
+            val posted = activity.uiHandler.post {
+                val result = executeSnapshot()
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_ASYNC_COMPLETED|requestId=$requestId|result=$result"
+                )
+            }
+            if (posted) return ownerDetail("queued")
+            writeAcceptanceSnapshotProgress(
+                activity, "navigation", requestId, "write-failed",
+                "Activity main Handler rejected the snapshot Runnable"
+            )
+            return ownerDetail("handler-rejected")
         }
 
         /**
@@ -197,28 +317,81 @@ open class MainActivity : android.app.Activity() {
             if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
                 return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
             }
-            val posted = activity.uiHandler.post {
+
+            fun ownerDetail(status: String) =
+                "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            fun executeSnapshot(): String {
                 if (activity.isFinishing || activity.isDestroyed ||
                     navigationAcceptanceActivity?.get() !== activity
                 ) {
-                    android.util.Log.w(
-                        "NQV-ViewSnapshot",
-                        "UI_TREE_DISPATCH_DROPPED|id=$requestId|reason=activity-instance-changed|instance=$identity"
+                    writeAcceptanceSnapshotProgress(
+                        activity, "ui-tree", requestId, "activity-instance-changed",
+                        "Activity reference changed before UI-tree generation"
                     )
-                } else {
-                    activity.emitAcceptanceUiTreeSnapshot(requestId)
-                    android.util.Log.i(
-                        "NQV-ViewSnapshot",
-                        "UI_TREE_DISPATCH_EXECUTED|id=$requestId|activity=${activity.javaClass.simpleName}|" +
-                            "instance=$identity|pid=$pid"
-                    )
+                    return ownerDetail("activity-instance-changed")
                 }
+                writeAcceptanceSnapshotProgress(activity, "ui-tree", requestId, "started")
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val written = runCatching {
+                    activity.emitAcceptanceUiTreeSnapshot(requestId)
+                    val treeFile = java.io.File(activity.cacheDir, "nqv-ui-tree-$requestId.json")
+                    val metadataFile = java.io.File(activity.cacheDir, "nqv-ui-tree-meta-$requestId.json")
+                    val metadata = runCatching {
+                        if (metadataFile.isFile) JSONObject(metadataFile.readText(Charsets.UTF_8)) else null
+                    }.getOrNull()
+                    treeFile.isFile && treeFile.length() > 0L &&
+                        metadata?.optString("requestId") == requestId &&
+                        metadata.optString("kind") == "ui-tree" &&
+                        metadata.optString("treeFileName") == treeFile.name &&
+                        metadata.optString("activity") == activity.javaClass.simpleName &&
+                        metadata.optInt("activityInstanceId") == identity &&
+                        metadata.optInt("processId") == pid
+                }.getOrElse { error ->
+                    android.util.Log.e(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_GENERATION_FAILED|id=$requestId|instance=$identity|pid=$pid",
+                        error
+                    )
+                    false
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                val state = if (written) "published" else "write-failed"
+                writeAcceptanceSnapshotProgress(
+                    activity, "ui-tree", requestId, state,
+                    "tree=nqv-ui-tree-$requestId.json; metadata=nqv-ui-tree-meta-$requestId.json; elapsedMs=$elapsed"
+                )
+                android.util.Log.i(
+                    "NQV-ViewSnapshot",
+                    "UI_TREE_DISPATCH_EXECUTED|id=$requestId|state=$state|written=$written|" +
+                        "elapsedMs=$elapsed|activity=${activity.javaClass.simpleName}|" +
+                        "instance=$identity|pid=$pid|process=$processName"
+                )
+                return ownerDetail(state) + "|path=cache/nqv-ui-tree-$requestId.json|" +
+                    "metadata=cache/nqv-ui-tree-meta-$requestId.json|elapsedMs=$elapsed"
             }
-            return if (posted) {
-                "queued|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
-            } else {
-                "handler-rejected|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                return executeSnapshot()
             }
+
+            writeAcceptanceSnapshotProgress(
+                activity, "ui-tree", requestId, "queued",
+                "request originated off the Activity main Looper"
+            )
+            val posted = activity.uiHandler.post {
+                val result = executeSnapshot()
+                android.util.Log.i(
+                    "NQV-ViewSnapshot",
+                    "UI_TREE_ASYNC_COMPLETED|id=$requestId|result=$result"
+                )
+            }
+            if (posted) return ownerDetail("queued")
+            writeAcceptanceSnapshotProgress(
+                activity, "ui-tree", requestId, "write-failed",
+                "Activity main Handler rejected the UI-tree Runnable"
+            )
+            return ownerDetail("handler-rejected")
         }
 
     }
