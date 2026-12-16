@@ -3811,13 +3811,14 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     snapshot_log = ""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        snapshot_log = (
-            snapshot_adb(
-                ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-NavigationState:I"),
-                0.95, "read-navigation-state",
-            )
-            if bounded else
-            bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+        # Keep navigation-state snapshots on the same timeout-only retry path
+        # as URL submission and the other logcat observers. The previous visual
+        # branch called snapshot_adb() directly, bypassing PR #14's bounded
+        # 3-attempt retry/backoff policy when the emulator was under load.
+        snapshot_log = bounded_logcat_snapshot(
+            ["NQV-NavigationState:I"],
+            timeout=0.95 if bounded else 3.0,
+            deadline=request_deadline if bounded else None,
         )
         for line in reversed(snapshot_log.splitlines()):
             index = line.find(marker)
