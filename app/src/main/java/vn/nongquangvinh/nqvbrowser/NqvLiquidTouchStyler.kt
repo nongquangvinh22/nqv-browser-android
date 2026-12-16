@@ -82,6 +82,24 @@ internal object NqvLiquidTouchStyler {
         }
     }
 
+    fun updateGlassTheme(root: View?, dark: Boolean, excluded: View? = null) {
+        if (root == null) return
+        fun visit(view: View) {
+            if (view !== excluded && view is LiquidGlassView) {
+                view.glassTint = if (view is NqvQweaTouchContainer) {
+                    if (dark) Color.argb(28, 47, 62, 91) else Color.argb(28, 255, 255, 255)
+                } else {
+                    if (dark) Color.argb(26, 47, 62, 91) else Color.argb(22, 255, 255, 255)
+                }
+                view.invalidate()
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+        }
+        visit(root)
+    }
+
     private fun isEmulatorBuild(): Boolean {
         val fingerprint = Build.FINGERPRINT.lowercase()
         val model = Build.MODEL.lowercase()
@@ -301,7 +319,10 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         refractionHeight = dp(14f)
         refractionFalloff = 1.8f
         dispersionStrength = 0.018f
-        glassTint = Color.argb(28, 255, 255, 255)
+        glassTint = if (
+            context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
+                .getBoolean("dark_glass_enabled", false)
+        ) Color.argb(28, 47, 62, 91) else Color.argb(28, 255, 255, 255)
         globalDownsampleFactor = 0.62f
         isClickable = true
         isFocusable = true
