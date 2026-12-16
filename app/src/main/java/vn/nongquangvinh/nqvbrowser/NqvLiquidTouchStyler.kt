@@ -291,7 +291,7 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
         edgeHighlightOpacity = 88f
         edgeHighlightBorderWidth = 1.25f
         enableSensorHighlight = false
-        enableAdaptiveTint = true
+        enableAdaptiveTint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         enableDynamicBackground = true
         cornerRadius = dp(16f)
         enablePressEffect = true
