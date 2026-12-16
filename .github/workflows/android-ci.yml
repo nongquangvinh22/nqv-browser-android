@@ -120,6 +120,7 @@ jobs:
               're.split(r"[|;]"',
               "_validate_dispatch_receipt",
               "_classify_snapshot_progress",
+              "read_cache_json(cache_path,",
               "_validate_published_progress",
               "queued-not-started",
               "started-not-finished",
@@ -167,6 +168,8 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness does not classify missing dispatch/file states: " + repr(missing_harness))
+          if "read_snapshot_file(" in harness:
+              raise SystemExit("Harness still references a removed read_snapshot_file helper")
           print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
           PY
 
