@@ -156,8 +156,8 @@ open class MainActivity : android.app.Activity() {
                     "SNAPSHOT_PROGRESS|kind=$kind|requestId=$requestId|state=$state|" +
                         "path=" + progressFile.name + "|bytes=" + progressFile.length() +
                         "|pid=" + android.os.Process.myPid() +
-                        "|activity=" + activity.javaClass.simpleName
-                        + "|instance=" + System.identityHashCode(activity) + "|detail=$detail"
+                        "|activity=" + activity.javaClass.simpleName +
+                        "|instance=" + System.identityHashCode(activity) + "|detail=$detail"
                 )
                 progressFile.isFile && progressFile.length() > 0L
             }.getOrElse { error ->
