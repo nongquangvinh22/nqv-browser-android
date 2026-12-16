@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: nqv-browser-emulator-ui-${{ github.ref }}
@@ -236,3 +236,60 @@ jobs:
             screenshots/
           if-no-files-found: warn
           retention-days: 14
+
+      # Publish only PNGs on an isolated branch so the README renders a directly viewable gallery.
+      # APKs, logs, XML dumps and device data are deliberately excluded from this branch.
+      - name: Publish visual evidence gallery for direct browser review
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          pr_number="$(python3 -c 'import json,os; print(json.load(open(os.environ["GITHUB_EVENT_PATH"]))["number"])')"
+          evidence_branch="visual-evidence-pr-$pr_number-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          evidence_tmp="$RUNNER_TEMP/nqv-visual-evidence"
+          mkdir -p "$evidence_tmp/visual-matrix"
+          if [ -d screenshots/visual-matrix ]; then
+            find screenshots/visual-matrix -maxdepth 1 -type f -name '*.png' -exec cp {} "$evidence_tmp/visual-matrix/" \;
+          fi
+          if [ -f screenshots/visual-matrix/README.md ]; then
+            cp screenshots/visual-matrix/README.md "$evidence_tmp/visual-matrix/README.md"
+          fi
+          python3 - "$evidence_tmp/visual-matrix" "$GITHUB_SHA" <<'PY'
+          from pathlib import Path
+          import sys
+          folder = Path(sys.argv[1])
+          sha = sys.argv[2]
+          images = sorted(p.name for p in folder.glob("*.png"))
+          if not (folder / "README.md").exists():
+              lines = [
+                  "# NQV Browser 2.0.3 — Emulator visual evidence",
+                  "",
+                  "- Source SHA: " + sha,
+                  "- Only emulator PNG screenshots are published; no APK or logs.",
+                  "- Partial screenshots may be present when the acceptance run fails.",
+                  ""
+              ]
+              for name in images:
+                  lines.extend(["## " + name, "", "![" + name + "](./" + name + ")", ""])
+              (folder / "README.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan "$evidence_branch"
+          git rm -rf . >/dev/null 2>&1 || true
+          git clean -fdx -q
+          mkdir -p visual-matrix
+          cp -a "$evidence_tmp/visual-matrix/." visual-matrix/
+          cat > README.md <<'EOF'
+          # NQV Browser 2.0.3 — Direct visual evidence
+
+          This branch contains only PNG screenshots captured by the Android emulator acceptance workflow.
+          It intentionally excludes APKs, logs, XML dumps, and device data.
+          Open visual-matrix/README.md for the Light/Dark screenshot gallery.
+          EOF
+          git add README.md visual-matrix
+          git commit -m "docs: publish emulator visual evidence [skip ci]"
+          git push origin "HEAD:refs/heads/$evidence_branch"
+          gallery_url="https://github.com/$GITHUB_REPOSITORY/tree/$evidence_branch"
+          echo "Visual evidence gallery: $gallery_url" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Visual evidence gallery::$gallery_url"

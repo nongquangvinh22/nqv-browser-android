@@ -756,6 +756,7 @@ if parse_media_recovery_evidence(_media_recovery_negative_fixture)["monitor_webv
 def capture(name):
     check_acceptance_deadline("capture:" + name)
     target = out / name
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(adb_bytes("exec-out", "screencap", "-p", timeout=30))
     check_acceptance_deadline("capture-complete:" + name)
     if target.stat().st_size < 10000:
@@ -10253,6 +10254,236 @@ NOTE: The YouTube ad watchdog is a synthetic DOM self-test; it does not prove a 
 )
 checkpoint("about-and-third-party-licenses-passed")
 section_done("about-and-third-party-licenses")
+
+section("gemini-light-dark-visual-evidence", timeout=420.0)
+
+visual_matrix_dir = out / "visual-matrix"
+visual_matrix_dir.mkdir(parents=True, exist_ok=True)
+visual_matrix_rows = []
+
+def visual_capture(key, label, expected=None, dock_page=None):
+    visible = ui_text()
+    if expected and expected.casefold() not in visible.casefold():
+        capture("visual-matrix/" + key + "-unexpected-state.png")
+        raise AssertionError(
+            "Visual target " + label + " missing " + repr(expected) + ": " + visible[-2200:]
+        )
+    if dock_page:
+        assert_fixed_dock_page(dock_page, "visual-" + key)
+    filename = key + "-" + visual_theme_name + ".png"
+    capture("visual-matrix/" + filename)
+    (visual_matrix_dir / (filename[:-4] + ".txt")).write_text(visible, encoding="utf-8")
+    visual_matrix_rows.append((label, visual_theme_name, filename))
+
+def visual_read_theme():
+    root = ui_tree()
+    for node in root.iter("node"):
+        desc = node.attrib.get("content-desc", "").casefold()
+        if "chuyển đổi kính sáng và kính tối" in desc:
+            value = node.attrib.get("text", "").casefold()
+            if "kính tối" in value:
+                return True
+            if "kính sáng" in value:
+                return False
+    raise AssertionError("Cannot read the live Light/Dark switch state: " + ui_text(root)[-1800:])
+
+def visual_ensure_theme(dark):
+    global visual_theme_name
+    root = ui_tree()
+    if "Cài đặt NQV Browser".casefold() not in ui_text(root).casefold():
+        tap("Menu")
+        tap("Cài đặt")
+    scroll_until_visible(
+        "Chuyển đổi Kính Sáng và Kính Tối",
+        max_swipes=10,
+        exact_only=True,
+        scroll_container_description="Danh sách cài đặt NQV Browser"
+    )
+    current = visual_read_theme()
+    if current != dark:
+        tap("Chuyển đổi Kính Sáng và Kính Tối")
+        time.sleep(0.65)
+        current = visual_read_theme()
+    if current != dark:
+        raise AssertionError("Requested theme was not applied; dark=" + str(dark) + "; UI=" + ui_text()[-1800:])
+    visual_theme_name = "dark" if dark else "light"
+    visual_capture(
+        "settings-theme",
+        "Cài đặt · chủ đề",
+        expected="Cài đặt NQV Browser",
+        dock_page="Cài đặt NQV Browser"
+    )
+    tap("Xong")
+    restored = request_app_navigation_snapshot(timeout=3.0)
+    if restored.get("dockPageVisible", False) or not restored.get("chromeVisible", False):
+        raise AssertionError("Settings did not restore the main browser dock: " + repr(restored))
+
+def visual_capture_web_dock():
+    snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
+        raise AssertionError("Fixed dock missing on the website: " + repr(snapshot))
+    if snapshot.get("webViewportTopMarginDp") != 0 or snapshot.get("webViewportBottomMarginDp") != 0:
+        raise AssertionError("WebView is not full-bleed behind the dock: " + repr(snapshot))
+    if float(snapshot.get("webViewportPercent", 0)) < 98.0:
+        raise AssertionError("WebView viewport is below 98%: " + repr(snapshot))
+    filename = "web-full-bleed-dock-" + visual_theme_name + ".png"
+    capture("visual-matrix/" + filename)
+    (visual_matrix_dir / (filename[:-4] + ".json")).write_text(
+        json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    visual_matrix_rows.append(("Web full-bleed + dock", visual_theme_name, filename))
+
+def visual_close_menu():
+    adb("shell", "input", "keyevent", "4")
+    wait_for_menu_state(False, timeout=8.0)
+
+for dark_mode in (False, True):
+    visual_ensure_theme(dark_mode)
+
+    # Home and a real WebView page behind the fixed seven-control dock.
+    tap("Trang chủ")
+    if not start_page_is_active(ui_tree()):
+        raise AssertionError("Home did not become active for the visual audit: " + ui_text()[-1800:])
+    visual_capture("home", "Trang chủ", expected="Xin chào, Nông Quang Vinh")
+    enter_url(FIXTURE_URL)
+    visual_capture_web_dock()
+
+    # Shield and the full More menu.
+    tap("Khiên bảo vệ NQV")
+    visual_capture(
+        "shield", "Bảng khiên",
+        expected="Yêu cầu bị chặn",
+        dock_page="Khiên bảo vệ NQV"
+    )
+    tap("Xong")
+    tap("Menu")
+    if not menu_is_open(ui_tree()):
+        raise AssertionError("More menu did not open for the visual audit")
+    visual_capture("menu", "Menu", expected="Danh sách thao tác trong menu")
+    visual_close_menu()
+
+    # Settings at the top and bottom of its real scroll viewport.
+    tap("Menu")
+    tap("Cài đặt")
+    visual_capture(
+        "settings-main", "Cài đặt · đầu trang",
+        expected="Cài đặt NQV Browser",
+        dock_page="Cài đặt NQV Browser"
+    )
+    scroll_until_visible(
+        "© Nông Quang Vinh",
+        max_swipes=14,
+        exact_only=False,
+        scroll_container_description="Danh sách cài đặt NQV Browser"
+    )
+    visual_capture(
+        "settings-footer", "Cài đặt · cuối trang",
+        expected="© Nông Quang Vinh",
+        dock_page="Cài đặt NQV Browser"
+    )
+    tap("Xong")
+
+    # About and the licence disclosure.
+    tap("Menu")
+    tap("Giới thiệu")
+    visual_capture(
+        "about", "Giới thiệu",
+        expected="Phiên bản 2.0.3",
+        dock_page="Giới thiệu NQV Browser"
+    )
+    scroll_until_visible(
+        "Nguồn & giấy phép bên thứ ba",
+        max_swipes=8,
+        exact_only=True,
+        scroll_container_description="Thông tin Giới thiệu NQV Browser"
+    )
+    tap("Nguồn & giấy phép bên thứ ba")
+    visual_capture(
+        "licenses", "Giấy phép",
+        expected="NGOẠI LỆ GIẤY PHÉP",
+        dock_page="Nguồn & giấy phép"
+    )
+    tap("Xong")
+    assert_fixed_dock_page("Giới thiệu NQV Browser", "visual-about-restored")
+    tap("Xong")
+
+    # Tabs, History, Bookmarks and Downloads.
+    tap("Mở trình quản lý tab")
+    visual_capture("tabs", "Lưới tab", expected="Tìm tab theo tên hoặc địa chỉ")
+    tap("Xong")
+
+    tap("Lịch sử duyệt web")
+    visual_capture("history", "Lịch sử", expected="Lịch sử duyệt web")
+    dismiss_dialog()
+
+    tap("Dấu trang")
+    visual_capture("bookmarks", "Dấu trang", expected="Dấu trang")
+    dismiss_dialog()
+
+    tap("Tải xuống")
+    visual_capture("downloads", "Tải xuống", expected="Mở danh sách tải xuống")
+    dismiss_dialog()
+
+    # The isolated PrivateActivity and its own private tab grid.
+    tap("Tab ẩn danh mới")
+    private_state = request_app_navigation_snapshot(timeout=4.0)
+    if private_state.get("privateMode") is not True:
+        capture("visual-matrix/private-unexpected-state-" + visual_theme_name + ".png")
+        raise AssertionError("PrivateActivity was not active: " + repr(private_state))
+    visual_capture("private-home", "Riêng tư · Trang chủ")
+    tap("Mở trình quản lý tab")
+    private_grid_text = ui_text()
+    if "RIÊNG TƯ" not in private_grid_text.upper():
+        raise AssertionError("Private tab grid is missing its private marker: " + private_grid_text[-1800:])
+    visual_capture("private-tabs", "Riêng tư · Lưới tab", expected="Tìm tab theo tên hoặc địa chỉ")
+    tap("Xong")
+    tap("Menu")
+    tap("Chuyển sang tab thường")
+    normal_state = request_app_navigation_snapshot(timeout=5.0)
+    if normal_state.get("privateMode") is not False:
+        raise AssertionError("Normal Activity was not restored: " + repr(normal_state))
+
+    # Real HTML5 video fixture and all four actions on the floating video toolbar.
+    enter_url(FIXTURE_URL)
+    tap_video_surface(timeout=12.0)
+    video_deadline = time.monotonic() + 15.0
+    video_text = ""
+    video_actions = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")
+    while time.monotonic() < video_deadline:
+        video_text = ui_text()
+        if all(label.casefold() in video_text.casefold() for label in video_actions):
+            break
+        time.sleep(0.25)
+    if not all(label.casefold() in video_text.casefold() for label in video_actions):
+        capture("visual-matrix/video-toolbar-missing-" + visual_theme_name + ".png")
+        missing = [label for label in video_actions if label.casefold() not in video_text.casefold()]
+        raise AssertionError("Video toolbar actions missing in " + visual_theme_name + ": " + repr(missing) + "; UI=" + video_text[-2000:])
+    visual_capture("video-toolbar", "Thanh công cụ video", expected="Tải video")
+
+    final_dock_state = request_app_navigation_snapshot(timeout=3.0)
+    if not final_dock_state.get("chromeVisible", False) or not final_dock_state.get("addressVisible", False):
+        raise AssertionError("Fixed dock was lost after visual screen transitions: " + repr(final_dock_state))
+
+index_lines = [
+    "# NQV Browser 2.0.3 — Light/Dark visual evidence",
+    "",
+    "- Source SHA: " + os.environ.get("GITHUB_SHA", "local"),
+    "- Emulator: Android API 35, Pixel 2 profile, 1080x2400, 440 dpi.",
+    "- PNGs are direct screenshots from the running emulator; no APK, logs, XML or device data are included.",
+    "- The emulator uses the spring/radial fallback. It does not prove native LiquidGlassView blur/refraction on Vivo X200 Pro.",
+    ""
+]
+for label, mode, filename in visual_matrix_rows:
+    mode_label = "Kính Tối" if mode == "dark" else "Kính Sáng"
+    index_lines.extend(["## " + label + " · " + mode_label, "", "![" + label + " · " + mode + "](./" + filename + ")", ""])
+(visual_matrix_dir / "README.md").write_text("\n".join(index_lines), encoding="utf-8")
+(out / "acceptance-evidence-index.txt").write_text(
+    (out / "acceptance-evidence-index.txt").read_text(encoding="utf-8") +
+    "\n35 Light/Dark visual pairs: screenshots/visual-matrix/README.md plus PNGs for home, web + fixed dock, shield, menu, Settings main/footer, About, licences, tabs, history, bookmarks, downloads, private home/tabs and video toolbar.\n",
+    encoding="utf-8"
+)
+checkpoint("gemini-light-dark-visual-matrix-passed")
+section_done("gemini-light-dark-visual-evidence")
 PY
 
 adb shell wm size
