@@ -5886,7 +5886,7 @@ media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-Media
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
 )
-bridge_hook_pattern = re.compile(r"MEDIA_BRIDGE_HOOK_INSTALLED generation=(\\d+) result=true(?:\\s|$)")
+bridge_hook_pattern = re.compile(r"MEDIA_BRIDGE_HOOK_INSTALLED generation=(\d+) result=true(?:\s|$)")
 bridge_hook_fixture = "I/NQV-MediaPlayback: MEDIA_BRIDGE_HOOK_INSTALLED generation=2 result=true"
 bridge_hook_negative_fixture = "I/NQV-MediaPlayback: MEDIA_BRIDGE_HOOK_INSTALLED generation=2 result=false"
 if (
@@ -5898,7 +5898,7 @@ if not bridge_hook_pattern.search(media_log):
     capture("04-media-bridge-hook-missing.png")
     raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
 media_playing_event_pattern = re.compile(
-    r"MEDIA_PLAYING_EVENT generation=(\\d+) userInitiated=true serviceCommandAccepted=true(?:\\s|$)"
+    r"MEDIA_PLAYING_EVENT generation=(\d+) userInitiated=true serviceCommandAccepted=true(?:\s|$)"
 )
 media_playing_fixture = (
     "I/NQV-MediaPlayback: MEDIA_PLAYING_EVENT generation=2 userInitiated=true "
