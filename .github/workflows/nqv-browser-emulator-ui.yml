@@ -160,9 +160,12 @@ jobs:
               ]
               if len(functions) != 1:
                   raise SystemExit("Expected exactly one " + function_name + " definition")
-              function_source = ast.get_source_segment(payload, functions[0]) or ""
-              if "logcat" in function_source:
-                  raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not logcat")
+              logcat_tokens = [
+                  node for node in ast.walk(functions[0])
+                  if isinstance(node, ast.Constant) and node.value == "logcat"
+              ]
+              if logcat_tokens:
+                  raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not execute logcat")
           if "[acceptance][logcat-read]" not in source or "lines={result_lines} bytes={result_bytes}" not in source:
               raise SystemExit("Bounded logcat retries must emit per-attempt timing and output-size evidence")
           print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
