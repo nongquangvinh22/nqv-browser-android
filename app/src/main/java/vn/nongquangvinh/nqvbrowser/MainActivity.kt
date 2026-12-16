@@ -149,6 +149,23 @@ open class MainActivity : android.app.Activity() {
             }
             return true
         }
+        @JvmStatic
+        fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): Boolean {
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+                requestId.isBlank() || requestId.length > 80 ||
+                requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
+            ) return false
+            val activity = navigationAcceptanceActivity?.get() ?: return false
+            activity.uiHandler.post {
+                if (!activity.isFinishing && !activity.isDestroyed) {
+                    activity.emitAcceptanceUiTreeSnapshot(requestId)
+                } else {
+                    android.util.Log.w("NQV-ViewSnapshot", "UI_TREE_REJECTED|id=$requestId|reason=activity-not-resumed")
+                }
+            }
+            return true
+        }
+
     }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
@@ -162,15 +179,24 @@ open class MainActivity : android.app.Activity() {
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTab: BrowserTab? = null
     private val videoSurfaceBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
+    private val videoToolbarBoundsByTab = java.util.WeakHashMap<BrowserTab, VideoSurfaceBounds>()
     private var videoSurfaceTapDownTab: BrowserTab? = null
     private var videoSurfaceTapDownInside = false
+    private var videoToolbarTapDownInside = false
     private val acceptanceModalDialogs = LinkedHashMap<android.app.Dialog, String>()
+    private data class DialogAccessibilitySnapshot(
+        val webView: WebView,
+        val previousImportance: Int
+    )
+    private val dialogAccessibilitySnapshots =
+        java.util.WeakHashMap<android.app.Dialog, DialogAccessibilitySnapshot>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private val mediaHandler = Handler(Looper.getMainLooper())
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
+    private val mediaRecoveryGate = MediaRecoveryAttemptGate(maxAttempts = 2)
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
     private var activityInBackground = false
     private var isWebFullscreen = false
@@ -185,29 +211,68 @@ open class MainActivity : android.app.Activity() {
     private var pipPendingTabId: String? = null
     private var pageTranslationEngine: PageTranslationEngine? = null
     private var omniboxSuggestionsPopup: PopupWindow? = null
+    private var homeSuggestionsPopup: PopupWindow? = null
+    private var homeSuggestionGeneration = 0
     private var suggestionRunnable: Runnable? = null
     private var suggestionGeneration = 0
     private var videoToolbarGuideDialogShowing = false
+    // Keep the floating dock above gesture/navigation controls while the WebView stays edge-to-edge.
+    private var systemBottomInsetPx: Int = 0
 
     private lateinit var root: FrameLayout
     private lateinit var toolbarRoot: LinearLayout
     private lateinit var addressCard: LinearLayout
     private lateinit var webContainer: FrameLayout
+    private lateinit var dockPageHost: FrameLayout
+    private var dockPageTitle: String? = null
+    private data class DockPageEntry(val surface: View, val title: String, val label: CharSequence?)
+    private val dockPageStack = mutableListOf<DockPageEntry>()
     private lateinit var addressInput: EditText
     private lateinit var blockStatus: TextView
     private lateinit var tabsStatus: TextView
     private lateinit var tabsButton: View
     private lateinit var progressBar: ProgressBar
+    private lateinit var protectionPill: LinearLayout
+    private lateinit var protectionText: TextView
+    private lateinit var protectionCount: TextView
+    private lateinit var themeToggle: TextView
+    private lateinit var themeToggleHitTarget: FrameLayout
+    private lateinit var backButton: View
+    private lateinit var forwardButton: View
+    private lateinit var addressShield: View
+    private lateinit var reloadButton: View
+    private lateinit var menuButton: View
+    private var dockGlassLens: com.example.liquidglass.LiquidGlassView? = null
 
     private val accent = Color.rgb(8, 135, 81)
-    private val textPrimary = Color.rgb(32, 33, 36)
-    private val textSecondary = Color.rgb(95, 99, 104)
+    private var textPrimary = Color.rgb(32, 33, 36)
+    private var textSecondary = Color.rgb(95, 99, 104)
     private val baseDark = Color.rgb(248, 249, 250)
-    private val dividerColor = Color.rgb(218, 220, 224)
+    private var dividerColor = Color.rgb(218, 220, 224)
     private val browserVersion = "2.0.3"
     private val debugAcceptanceDownloadUrl =
         "https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
     private var browserChromeVisible = true
+    private var suppressChromeScrollCallbacks = false
+    private val compactToolbarBottomReservation get() = dp(64)
+    private val dynamicIslandWidthDp: Int
+        get() = DynamicIslandLayoutPolicy.normalizeWidth(
+            prefs.getInt("dynamic_island_width_dp", DynamicIslandLayoutPolicy.DEFAULT_WIDTH_DP)
+        )
+    private val dynamicIslandHeightDp: Int
+        get() = DynamicIslandLayoutPolicy.normalizeHeight(
+            prefs.getInt("dynamic_island_height_dp", DynamicIslandLayoutPolicy.DEFAULT_HEIGHT_DP)
+        )
+    private val protectionPillTopReservation: Int
+        get() {
+            val cutout = currentCenteredCameraCutout() ?: return dp(38)
+            val safeTop = maxOf(currentDisplayCutoutSafeTopPx(), cutout.bottom)
+            val islandHeight = dp(dynamicIslandHeightDp)
+            val islandTop = maxOf(0, (safeTop - islandHeight) / 2)
+            return maxOf(safeTop, islandTop + islandHeight) + dp(6)
+        }
+    private var darkGlassEnabled = false
+    private var readerModeEnabled = false
     private var pageTapDownX = Float.NaN
     private var pageTapDownY = Float.NaN
     private var pageTapDownInsideWeb = false
@@ -221,6 +286,20 @@ open class MainActivity : android.app.Activity() {
 
     private fun isPointInsideVideoSurface(tab: BrowserTab, rawX: Float, rawY: Float): Boolean {
         val bounds = videoSurfaceBoundsByTab[tab] ?: return false
+        val web = tab.webView
+        if (web.visibility != View.VISIBLE || !web.isShown || web.width <= 0 || web.height <= 0) {
+            return false
+        }
+        val location = IntArray(2)
+        web.getLocationOnScreen(location)
+        val x = (rawX - location[0]) / web.width.toFloat()
+        val y = (rawY - location[1]) / web.height.toFloat()
+        return x >= bounds.left && x <= bounds.right &&
+            y >= bounds.top && y <= bounds.bottom
+    }
+
+    private fun isPointInsideVideoToolbar(tab: BrowserTab, rawX: Float, rawY: Float): Boolean {
+        val bounds = videoToolbarBoundsByTab[tab] ?: return false
         val web = tab.webView
         if (web.visibility != View.VISIBLE || !web.isShown || web.width <= 0 || web.height <= 0) {
             return false
@@ -252,6 +331,9 @@ open class MainActivity : android.app.Activity() {
                     videoSurfaceTapDownInside = activeTab?.let {
                         isPointInsideVideoSurface(it, event.rawX, event.rawY)
                     } == true
+                    videoToolbarTapDownInside = activeTab?.let {
+                        isPointInsideVideoToolbar(it, event.rawX, event.rawY)
+                    } == true
                 }
                 MotionEvent.ACTION_UP -> {
                     val dx = if (pageTapDownX.isNaN()) Float.MAX_VALUE
@@ -259,7 +341,17 @@ open class MainActivity : android.app.Activity() {
                     val dy = if (pageTapDownY.isNaN()) Float.MAX_VALUE
                         else kotlin.math.abs(event.rawY - pageTapDownY)
                     val candidate = videoSurfaceTapDownTab
-                    if (videoSurfaceTapDownInside && candidate != null &&
+                    val toolbarHitRegion = candidate != null && candidate === activeTab &&
+                        videoToolbarTapDownInside && dx <= dp(12) && dy <= dp(12) &&
+                        isPointInsideVideoToolbar(candidate, event.rawX, event.rawY)
+                    if (toolbarHitRegion) {
+                        android.util.Log.i(
+                            "NQV-WebConsole",
+                            "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region|tabId=${candidate!!.id.take(8)}"
+                        )
+                    }
+                    if (pageTapDownInsideWeb && !toolbarHitRegion &&
+                        videoSurfaceTapDownInside && candidate != null &&
                         candidate === activeTab && dx <= dp(12) && dy <= dp(12) &&
                         isPointInsideVideoSurface(candidate, event.rawX, event.rawY)
                     ) {
@@ -285,10 +377,11 @@ open class MainActivity : android.app.Activity() {
                                 "insideWeb=$insideWebPage web=${location[0]},${location[1]}," +
                                 "${location[0] + webContainer.width},${location[1] + webContainer.height}"
                         )
-                        if (insideWebPage) {
+                        val topEdgeReveal = insideWebPage && y <= location[1] + dp(64)
+                        if (topEdgeReveal) {
                             android.util.Log.d(
                                 "NQV-BrowserChrome",
-                                "TOUCH_REVEAL source=activity-window x=$x y=$y"
+                                "TOUCH_REVEAL source=top-edge x=$x y=$y"
                             )
                             setBrowserFullscreen(false)
                         }
@@ -298,6 +391,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
+                    videoToolbarTapDownInside = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     pageTapDownX = Float.NaN
@@ -305,6 +399,7 @@ open class MainActivity : android.app.Activity() {
                     pageTapDownInsideWeb = false
                     videoSurfaceTapDownTab = null
                     videoSurfaceTapDownInside = false
+                    videoToolbarTapDownInside = false
                 }
             }
         }
@@ -339,10 +434,17 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
         }
-        window.statusBarColor = Color.WHITE
+        window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.WHITE
         window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
@@ -383,6 +485,39 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    /**
+     * A modal dialog owns interaction while it is visible. Keep the covered WebView
+     * out of the active accessibility traversal so UiAutomation does not attempt to
+     * serialize a live, media-heavy page behind the dialog. Restore its exact prior
+     * accessibility mode when the dialog closes.
+     */
+    private fun suspendUnderlyingWebViewAccessibility(dialog: android.app.Dialog) {
+        val web = activeTab?.webView ?: return
+        if (!web.isAttachedToWindow) return
+        val previous = web.importantForAccessibility
+        if (previous == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return
+        dialogAccessibilitySnapshots[dialog] = DialogAccessibilitySnapshot(web, previous)
+        web.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        android.util.Log.i(
+            "NQV-Dialog",
+            "UNDERLYING_WEBVIEW_ACCESSIBILITY_SUSPENDED|kind=${dialog.javaClass.simpleName}|tab=${activeTab?.id?.take(8)}"
+        )
+    }
+
+    private fun restoreUnderlyingWebViewAccessibility(dialog: android.app.Dialog) {
+        val snapshot = dialogAccessibilitySnapshots.remove(dialog) ?: return
+        val web = snapshot.webView
+        if (web.isAttachedToWindow &&
+            web.importantForAccessibility == View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        ) {
+            web.importantForAccessibility = snapshot.previousImportance
+            android.util.Log.i(
+                "NQV-Dialog",
+                "UNDERLYING_WEBVIEW_ACCESSIBILITY_RESTORED|tab=${activeTab?.id?.take(8)}"
+            )
+        }
+    }
+
     private fun trackAcceptanceDialog(
         dialog: android.app.Dialog,
         kind: String,
@@ -390,17 +525,28 @@ open class MainActivity : android.app.Activity() {
     ) {
         val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (shouldTrack) acceptanceModalDialogs[dialog] = kind
+        suspendUnderlyingWebViewAccessibility(dialog)
+        // Apply the same touch language to dialogs after their native controls exist.
+        dialog.window?.decorView?.post {
+            dialog.window?.decorView?.let {
+                NqvLiquidTouchStyler.install(it, nativeSurfaceLimit = 3)
+            }
+        }
         // Install one dismiss listener that composes acceptance bookkeeping with
         // the dialog owner's callback. A tracker must never silently replace an
         // app callback supplied by the caller.
         dialog.setOnDismissListener {
+            restoreUnderlyingWebViewAccessibility(dialog)
             if (shouldTrack) acceptanceModalDialogs.remove(dialog)
             runCatching { onDismiss?.invoke() }.onFailure { error ->
                 android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$kind", error)
             }
         }
         if (shouldTrack) {
-            dialog.setOnCancelListener { acceptanceModalDialogs.remove(dialog) }
+            dialog.setOnCancelListener {
+                restoreUnderlyingWebViewAccessibility(dialog)
+                acceptanceModalDialogs.remove(dialog)
+            }
         }
     }
 
@@ -454,10 +600,7 @@ open class MainActivity : android.app.Activity() {
                     if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
             }
             "home" -> {
-                val homeWebUrl = tab.webView.url.orEmpty()
-                val isHomeTab = isInternalStart(tab.url) || isInternalStart(homeWebUrl) ||
-                    (!tab.startPageHtml.isNullOrBlank() && homeWebUrl.contains("start.nqv.local"))
-                if (!isHomeTab) {
+                if (!isHomeSearchTab(tab)) {
                     report(false, false, "", "active-tab-is-not-home")
                     return
                 }
@@ -468,17 +611,23 @@ open class MainActivity : android.app.Activity() {
                         var input=document.getElementById('q');
                         if(!input) return JSON.stringify({ok:false,focused:false,value:'',reason:'home-input-not-found'});
                         var focusedBefore=document.activeElement===input;
-                        var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
-                        if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
-                        else input.value=$expectedJson;
-                        input.dispatchEvent(new Event('input',{bubbles:true}));
-                        input.dispatchEvent(new Event('change',{bubbles:true}));
+                        var alreadyExact=input.value===$expectedJson;
+                        if(!alreadyExact){
+                          var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
+                          if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
+                          else input.value=$expectedJson;
+                          input.dispatchEvent(new Event('input',{bubbles:true}));
+                          input.dispatchEvent(new Event('change',{bubbles:true}));
+                        }
                         return JSON.stringify({
                           ok:input.value===$expectedJson,
                           focused:focusedBefore && document.activeElement===input,
+                          documentHasFocus:document.hasFocus(),
+                          inputFocused:document.activeElement===input,
+                          alreadyExact:alreadyExact,
                           value:input.value,
                           length:input.value.length,
-                          reason:focusedBefore?'exact-dom-value-readback':'home-input-not-focused'
+                          reason:focusedBefore?(alreadyExact?'exact-dom-readback-unchanged':'exact-dom-value-readback'):'home-input-not-focused'
                         });
                       } catch(e) {
                         return JSON.stringify({ok:false,focused:false,value:'',reason:String(e)});
@@ -551,14 +700,37 @@ open class MainActivity : android.app.Activity() {
             addressCard.visibility == View.VISIBLE &&
             addressInput.visibility == View.VISIBLE &&
             addressRect.optBoolean("visible", false) &&
-            addressRect.optInt("width", 0) >= dp(120) &&
+            addressRect.optInt("width", 0) >= dp(BottomDockLayoutPolicy.MIN_ADDRESS_WIDTH_DP) &&
             addressRect.optInt("height", 0) >= dp(36)
 
+        val webContainerRect = rectSnapshot(webContainer)
+        val toolbarHeightPx = toolbarRoot.height
+        val webViewportHeightPx = webContainer.height
+        val appContentHeightPx = root.height
+        val viewportParams = webContainer.layoutParams as? FrameLayout.LayoutParams
+        val density = resources.displayMetrics.density.coerceAtLeast(0.1f)
+        val decorView = window.decorView
+        val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE)
+            as? InputMethodManager
+        val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        val imeAcceptingText = inputMethodManager?.isAcceptingText == true
+        val focusedViewName = window.currentFocus?.javaClass?.name.orEmpty()
+        val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
+        val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
         val snapshot = JSONObject()
             .put("requestId", requestId)
             .put("ready", true)
             .put("activity", javaClass.simpleName)
             .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+            .put("windowHasFocus", decorView.hasWindowFocus())
+            .put("webViewHasFocus", web.hasFocus())
+            .put("webViewHasWindowFocus", web.hasWindowFocus())
+            .put("windowCurrentFocusClass", focusedViewName)
+            .put("imeVisible", imeVisible)
+            .put("imeAcceptingText", imeAcceptingText)
+            .put("homeSuggestionsPopupShowing", suggestionsPopupShowing)
+            .put("homeSuggestionsPopupFocusable", suggestionsPopupFocusable)
             .put("privateMode", privateMode)
             .put("tabId", tab.id)
             .put("tabCount", tabs.size)
@@ -568,12 +740,51 @@ open class MainActivity : android.app.Activity() {
             .put("webViewTitle", tab.title)
             .put("webViewProgress", web.progress)
             .put("webViewVisible", web.isShown && web.visibility == View.VISIBLE)
+            .put("blockedRequestCount", tab.blockedCount)
+            .put("trackerBlockedCount", trackerBlockedCount(tab))
+            .put("adblockEnabled", prefs.getBoolean("adblock_enabled", true))
             .put("webViewBounds", rectSnapshot(web))
+            .put("webViewportBounds", webContainerRect)
+            .put("toolbarHeightPx", toolbarHeightPx)
+            .put("toolbarHeightDp", (toolbarHeightPx / density).toInt())
+            .put("webViewportHeightPx", webViewportHeightPx)
+            .put("webViewportHeightDp", (webViewportHeightPx / density).toInt())
+            .put("appContentHeightPx", appContentHeightPx)
+            .put("appContentHeightDp", (appContentHeightPx / density).toInt())
+            .put("webViewportPercent", if (appContentHeightPx > 0) {
+                (webViewportHeightPx * 100.0 / appContentHeightPx)
+            } else 0.0)
+            .put("webViewportTopMarginPx", viewportParams?.topMargin ?: 0)
+            .put("webViewportTopMarginDp", ((viewportParams?.topMargin ?: 0) / density).toInt())
+            .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
+            .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
+            .put("toolbarBounds", rectSnapshot(toolbarRoot))
+            .put("toolbarBottomMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
+            .put("toolbarLeftMarginDp", (toolbarRoot.left / density).toInt())
+            .put("toolbarRightMarginDp", ((root.width - toolbarRoot.right) / density).toInt())
+            .put("dockBackButtonBounds", rectSnapshot(backButton))
+            .put("dockForwardButtonBounds", rectSnapshot(forwardButton))
+            .put("dockShieldBounds", rectSnapshot(addressShield))
+            .put("dockAddressBounds", rectSnapshot(addressCard))
+            .put("dockReloadBounds", rectSnapshot(reloadButton))
+            .put("dockTabsBounds", rectSnapshot(tabsButton))
+            .put("dockMenuBounds", rectSnapshot(menuButton))
+            .put("protectionPillBounds", rectSnapshot(protectionPill))
+            .put("dynamicIslandWidthDp", dynamicIslandWidthDp)
+            .put("dynamicIslandHeightDp", dynamicIslandHeightDp)
+            .put("dynamicIslandHasCameraCutout", currentCenteredCameraCutout() != null)
             .put("chromeVisible", chromeVisible)
             .put("toolbarAlpha", toolbarRoot.alpha.toDouble())
             .put("toolbarTranslationY", toolbarRoot.translationY.toDouble())
             .put("addressVisible", addressVisible)
             .put("addressBounds", addressRect)
+            .put("dockPageVisible", ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown)
+            .put("dockPageTitle", dockPageTitle ?: "")
+            .put("dockPageBounds", if (::dockPageHost.isInitialized) rectSnapshot(dockPageHost) else JSONObject())
+            .put("dockPageHostClickable", ::dockPageHost.isInitialized && dockPageHost.isClickable)
+            .put("dockPageHostFocusable", ::dockPageHost.isInitialized && dockPageHost.isFocusable)
+            .put("dockPageHostParentIsRoot", ::dockPageHost.isInitialized && dockPageHost.parent === root)
+            .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
         android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
@@ -592,8 +803,13 @@ open class MainActivity : android.app.Activity() {
                     var style=window.getComputedStyle(q);
                     return JSON.stringify({
                       ready:true,documentUrl:location.href,
+                       inputValue:q.value||'',
+                       inputFocused:document.activeElement===q,
+                       documentHasFocus:document.hasFocus(),
+                       visibilityState:document.visibilityState||'',
                       left:r.left,top:r.top,width:r.width,height:r.height,
                       viewportWidth:window.innerWidth,viewportHeight:window.innerHeight,
+                       visualViewportHeight:window.visualViewport?window.visualViewport.height:window.innerHeight,
                       dpr:window.devicePixelRatio,scrollX:window.scrollX,scrollY:window.scrollY,
                       visible:!!(r.width>0 && r.height>0 && style.display!=='none' &&
                         style.visibility!=='hidden' && Number(style.opacity)>0),
@@ -628,30 +844,227 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    /**
+     * Debug-only fallback for API 35 emulator images where UiTestAutomationBridge
+     * temporarily reports a null root. Native nodes come from the live View tree;
+     * WebView nodes come from the currently rendered DOM, not a guessed fixture.
+     * The runner still enforces the same labels, visibility, enabled/clickable
+     * state, measured bounds and actual tap/navigation outcomes.
+     */
+    private fun emitAcceptanceUiTreeSnapshot(requestId: String) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+
+        val nodes = JSONArray()
+        fun addNativeNode(view: View) {
+            if (view.visibility != View.VISIBLE || !view.isShown) return
+            val visibleRect = android.graphics.Rect()
+            if (!view.getGlobalVisibleRect(visibleRect) ||
+                visibleRect.width() <= 0 || visibleRect.height() <= 0
+            ) return
+            // getGlobalVisibleRect() is relative to this View's own window root.
+            // PopupWindow content has a different root from the Activity, so its
+            // coordinates must be shifted by that root's real on-screen origin
+            // before the acceptance harness uses them for physical tap coordinates.
+            val windowRootOnScreen = IntArray(2)
+            view.rootView.getLocationOnScreen(windowRootOnScreen)
+            visibleRect.offset(windowRootOnScreen[0], windowRootOnScreen[1])
+
+            val text = (view as? TextView)?.text?.toString()?.trim().orEmpty().take(220)
+            val description = view.contentDescription?.toString()?.trim().orEmpty().take(220)
+            if (text.isNotBlank() || description.isNotBlank() ||
+                view.isClickable || view.isFocusable || view is EditText
+            ) {
+                val resourceName = if (view.id != View.NO_ID) {
+                    runCatching { resources.getResourceEntryName(view.id) }.getOrDefault("")
+                } else ""
+                val checkable = view as? android.widget.Checkable
+                nodes.put(JSONObject()
+                    .put("source", "native")
+                    .put("class", view.javaClass.name)
+                    .put("text", text)
+                    .put("contentDescription", description)
+                    .put("clickable", view.isClickable)
+                    .put("enabled", view.isEnabled)
+                    .put("focusable", view.isFocusable)
+                    .put("checkable", checkable != null)
+                    .put("checked", checkable?.isChecked ?: false)
+                    .put("selected", view.isSelected)
+                    .put("scrollable", view is android.widget.ScrollView ||
+                        view is android.widget.HorizontalScrollView)
+                    .put("importantForAccessibility", view.importantForAccessibility)
+                    .put("resourceId", resourceName)
+                    .put("bounds", "[${visibleRect.left},${visibleRect.top}][${visibleRect.right},${visibleRect.bottom}]")
+                )
+            }
+            if (view is ViewGroup && view !is WebView) {
+                for (index in 0 until view.childCount) addNativeNode(view.getChildAt(index))
+            }
+        }
+        addNativeNode(root)
+        // HTML5 fullscreen and the native mini-player are attached to window.decorView,
+        // outside the Activity content root above. Include only the two live, Activity-owned
+        // overlay references so their real accessibility nodes and measured bounds are visible.
+        fullscreenContainer?.let(::addNativeNode)
+        miniPlayer?.let(::addNativeNode)
+        // PopupWindow content lives in a separate Android window, not necessarily
+        // under the Activity root. Include its live views explicitly so the Debug
+        // fallback preserves measured, clickable suggestion rows when UIAutomator
+        // cannot obtain an active root window.
+        homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
+        omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)
+        // Dialog windows are independent Android roots, not descendants of the Activity root.
+        // Include the currently tracked, visible dialog decor views so app-owned snapshots
+        // can verify the real menu/settings/history surface after UIAutomator null-root events.
+        acceptanceModalDialogs.keys
+            .filter { it.isShowing }
+            .mapNotNull { it.window?.decorView }
+            .forEach(::addNativeNode)
+
+        val web = activeTab?.webView
+        val finishSnapshot: (JSONArray?) -> Unit = { domNodes ->
+            if (domNodes != null && web != null && activeTab?.webView === web) {
+                val location = IntArray(2)
+                web.getLocationOnScreen(location)
+                val scale = web.scale.coerceAtLeast(0.1f)
+                for (index in 0 until domNodes.length()) {
+                    val item = domNodes.optJSONObject(index) ?: continue
+                    val rect = item.optJSONObject("bounds") ?: continue
+                    val left = location[0] + (rect.optDouble("left") * scale).toInt()
+                    val top = location[1] + (rect.optDouble("top") * scale).toInt()
+                    val right = location[0] + (rect.optDouble("right") * scale).toInt()
+                    val bottom = location[1] + (rect.optDouble("bottom") * scale).toInt()
+                    if (right <= left || bottom <= top) continue
+                    nodes.put(JSONObject()
+                        .put("source", "web-dom")
+                        .put("class", "android.webkit.WebView." + item.optString("tag", "node"))
+                        .put("text", item.optString("text"))
+                        .put("contentDescription", item.optString("description"))
+                        .put("clickable", item.optBoolean("clickable"))
+                        .put("enabled", item.optBoolean("enabled", true))
+                        .put("focusable", item.optBoolean("focusable"))
+                        .put("checkable", item.optBoolean("checkable"))
+                        .put("checked", item.optBoolean("checked"))
+                        .put("selected", item.optBoolean("selected"))
+                        .put("scrollable", item.optBoolean("scrollable"))
+                        .put("importantForAccessibility", View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+                        .put("resourceId", item.optString("resourceId"))
+                        .put("role", item.optString("role"))
+                        .put("bounds", "[$left,$top][$right,$bottom]")
+                    )
+                }
+            }
+            runCatching {
+                val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
+                file.writeText(nodes.toString(), Charsets.UTF_8)
+                android.util.Log.i(
+                    "NQV-ViewSnapshot",
+                    "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom"
+                )
+            }.onFailure {
+                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId", it)
+            }
+        }
+
+        if (web == null) {
+            finishSnapshot(null)
+            return
+        }
+        val script = """
+            (function(){
+              try{
+                var output=[];
+                var selector='button,a,input,label,textarea,select,img[alt],[role],[aria-label],[contenteditable="true"],h1,h2,h3,h4,p';
+                Array.prototype.forEach.call(document.querySelectorAll(selector),function(el){
+                  if(output.length>=500)return;
+                  var r=el.getBoundingClientRect(),s=window.getComputedStyle(el);
+                  var left=Math.max(0,r.left),top=Math.max(0,r.top);
+                  var right=Math.min(window.innerWidth,r.right),bottom=Math.min(window.innerHeight,r.bottom);
+                  var visible=right>left&&bottom>top&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0;
+                  if(!visible)return;
+                  var tag=(el.tagName||'').toLowerCase();
+                  var text=(tag==='input'||tag==='textarea')?(el.value||''):(el.innerText||el.textContent||'');
+                  text=String(text).replace(/\s+/g,' ').trim().slice(0,220);
+                  var description=String(el.getAttribute('aria-label')||(tag==='img'?el.getAttribute('alt'):'')||el.title||'').trim().slice(0,220);
+                  var role=String(el.getAttribute('role')||tag);
+                  var labelTarget=tag==='label'&&!!(el.htmlFor&&document.getElementById(el.htmlFor));
+                  var clickable=/^(button|a|input|textarea|select)$/.test(tag)||role==='button'||labelTarget;
+                  if(!text&&!description&&!clickable)return;
+                  output.push({
+                    tag:tag,text:text,description:description,role:role,
+                    clickable:clickable,enabled:!(!!el.disabled||el.getAttribute('aria-disabled')==='true'),
+                    focusable:el.tabIndex>=0,checkable:/^(checkbox|radio)$/.test(el.type||''),
+                    checked:!!el.checked,selected:!!el.selected,
+                    scrollable:(s.overflowY==='auto'||s.overflowY==='scroll'),
+                    resourceId:String(el.id||'').slice(0,120),
+                    bounds:{left:left,top:top,right:right,bottom:bottom}
+                  });
+                });
+                return JSON.stringify(output);
+              }catch(error){return JSON.stringify({error:String(error)});}
+            })()
+        """.trimIndent()
+        web.evaluateJavascript(script) { raw ->
+            val decoded = runCatching {
+                val value = org.json.JSONTokener(raw ?: "null").nextValue()
+                if (value is String) value else null
+            }.getOrNull()
+            val parsed = runCatching { JSONArray(decoded ?: "[]") }.getOrNull()
+            if (parsed == null) {
+                android.util.Log.w("NQV-ViewSnapshot", "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|raw=${raw.orEmpty().take(400)}")
+                finishSnapshot(null)
+            } else {
+                finishSnapshot(parsed)
+            }
+        }
+    }
+
     private fun buildInterface() {
+        darkGlassEnabled = prefs.getBoolean("dark_glass_enabled", false)
         root = FrameLayout(this).apply {
-            setBackgroundColor(Color.rgb(238, 242, 239))
+            background = NqvMeshBackdropDrawable(darkGlassEnabled)
             clipChildren = false
             clipToPadding = false
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             root.setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars())
-                view.setPadding(dp(8), bars.top + dp(5), dp(8), bars.bottom + dp(5))
+                val topInset: Int
+                val bottomInset: Int
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars())
+                    topInset = bars.top
+                    bottomInset = bars.bottom
+                } else {
+                    @Suppress("DEPRECATION")
+                    run {
+                        topInset = insets.systemWindowInsetTop
+                        bottomInset = insets.systemWindowInsetBottom
+                    }
+                }
+                systemBottomInsetPx = bottomInset
+                val centeredCutout = centeredCutoutRect(insets.displayCutout)
+                // The browser page is edge-to-edge. System insets are applied
+                // to floating chrome, never as padding on the WebView's parent.
+                view.setPadding(0, 0, 0, 0)
+                view.post { applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0) }
                 insets
             }
         } else {
-            @Suppress("DEPRECATION")
-            root.setPadding(dp(8), dp(10), dp(8), dp(7))
+            root.setPadding(0, 0, 0, 0)
         }
         setContentView(root)
         root.requestApplyInsets()
 
         webContainer = FrameLayout(this).apply {
-            background = roundedBackground(Color.WHITE, Color.rgb(225, 231, 227), 24)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.rgb(12, 19, 35) else Color.WHITE,
+                if (darkGlassEnabled) Color.rgb(54, 65, 89) else Color.rgb(231, 236, 232),
+                12
+            )
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, dp(24).toFloat())
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
                 }
             }
             clipToOutline = true
@@ -661,8 +1074,30 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(1).toFloat()
         }
         root.addView(webContainer, FrameLayout.LayoutParams(-1, -1).apply {
-            // Reserve a real toolbar row: the WebView/home logo must never render underneath it.
-            setMargins(dp(2), dp(56), dp(2), dp(2))
+            // The always-visible protection island reserves only a small top lane.
+            // The floating bottom dock reserves space only while it is visible.
+            setMargins(0, 0, 0, 0)
+        })
+
+        // Real browser pages sit between WebView content and the always-visible dock.
+        dockPageHost = FrameLayout(this).apply {
+            visibility = View.GONE
+            // Dynamic page host, not a standalone button. The root LiquidTouchStyler
+            // is installed while this frame is empty; marking it clickable at that
+            // moment wraps it as an atomic touch target. That wrapper intercepts
+            // subsequent ScrollView gestures and child taps after Settings/About
+            // content is attached. Keep touch ownership with the real child views.
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            clipChildren = false
+            clipToPadding = false
+            elevation = dp(6).toFloat()
+            contentDescription = "NQV Browser · Màn hình phụ"
+            background = NqvMeshBackdropDrawable(darkGlassEnabled)
+        }
+        root.addView(dockPageHost, FrameLayout.LayoutParams(-1, -1).apply {
+            bottomMargin = dp(BottomDockLayoutPolicy.HEIGHT_DP + BottomDockLayoutPolicy.EDGE_DP + 8)
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -675,59 +1110,131 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = glassBackground(24f, true)
-            elevation = dp(10).toFloat()
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
+            elevation = dp(20).toFloat()
+            translationZ = dp(3).toFloat()
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(BottomDockLayoutPolicy.RADIUS_DP).toFloat())
+                }
+            }
+            clipToOutline = false
+            setPadding(0, 0, 0, 0)
             clipChildren = false
             clipToPadding = false
         }
-        toolbarRoot.addView(ImageView(this).apply {
-            setImageResource(R.drawable.nqv_logo)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "Logo NQV Browser"
+
+        fun makeDockButton(icon: Int, label: String, onClick: () -> Unit): FrameLayout =
+            FrameLayout(this).apply {
+                isClickable = true
+                isFocusable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                minimumWidth = dp(BottomDockLayoutPolicy.BUTTON_DP)
+                minimumHeight = dp(BottomDockLayoutPolicy.BUTTON_DP)
+                contentDescription = label
+                background = glassBackground(22f, false)
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icon)
+                    imageTintList = android.content.res.ColorStateList.valueOf(
+                        if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 65, 53)
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }, FrameLayout.LayoutParams(dp(BottomDockLayoutPolicy.ICON_DP), dp(BottomDockLayoutPolicy.ICON_DP), Gravity.CENTER))
+                setOnClickListener { onClick() }
+            }
+
+        backButton = makeDockButton(R.drawable.ic_menu_back, "Quay lại") {
+            if (!closeDockPage()) {
+                activeTab?.let { tab ->
+                    if (tab.webView.canGoBack()) {
+                        prepareForHistoryNavigation(tab)
+                        tab.webView.goBack()
+                    }
+                }
+            }
+        }
+        forwardButton = makeDockButton(R.drawable.ic_menu_forward, "Tiến tới") {
+            activeTab?.let { tab ->
+                if (tab.webView.canGoForward()) {
+                    prepareForHistoryNavigation(tab)
+                    tab.webView.goForward()
+                }
+            }
+        }
+        addressShield = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            setOnClickListener { createTab() }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            minimumWidth = dp(BottomDockLayoutPolicy.BUTTON_DP)
+            minimumHeight = dp(BottomDockLayoutPolicy.BUTTON_DP)
+            contentDescription = "Khiên bảo vệ NQV"
+            background = glassBackground(22f, false)
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.nqv_adblock_shield)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(52, 199, 89))
+            }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            addView(View(this@MainActivity).apply {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.rgb(52, 199, 89))
+                    setStroke(dp(1), Color.WHITE)
+                }
+            }, FrameLayout.LayoutParams(dp(8), dp(8), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(7); marginEnd = dp(7)
+            })
+            setOnClickListener { showProtectionPanel() }
+        }
+
+        fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48))
+        toolbarRoot.addView(backButton, dockButtonLayoutParams())
+        toolbarRoot.addView(forwardButton, dockButtonLayoutParams())
+        toolbarRoot.addView(addressShield, dockButtonLayoutParams())
 
         addressCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 22)
-            setPadding(dp(4), dp(2), dp(7), dp(2))
-            minimumHeight = dp(38)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.argb(130, 28, 34, 52) else Color.argb(225, 255, 255, 255),
+                Color.argb(215, 255, 255, 255),
+                24
+            )
+            setPadding(dp(3), 0, dp(3), 0)
+            minimumHeight = dp(40)
+            minimumWidth = dp(BottomDockLayoutPolicy.MIN_ADDRESS_WIDTH_DP)
         }
+
         blockStatus = TextView(this).apply {
             text = "0"
-            textSize = 10f
+            textSize = 9f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(Color.rgb(7, 126, 69))
             gravity = Gravity.CENTER
             includeFontPadding = false
-            setCompoundDrawablesWithIntrinsicBounds(R.drawable.nqv_adblock_shield, 0, 0, 0)
-            compoundDrawablePadding = dp(2)
             background = roundedBackground(Color.rgb(235, 247, 239), Color.rgb(210, 233, 217), 14)
-            setPadding(dp(3), 0, dp(3), 0)
-            minimumHeight = dp(38)
+            setPadding(dp(2), 0, dp(2), 0)
+            minimumHeight = dp(30)
             isClickable = true
             isFocusable = true
-            contentDescription = "Đã chặn 0 quảng cáo. Chạm để xem nhật ký chặn."
+            contentDescription = "Số yêu cầu bị chặn trên trang. Chạm để xem khiên NQV."
             setOnClickListener { showBlockedRequests() }
         }
-        addressCard.addView(blockStatus, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(4) })
+        // The address capsule contains only a single-line URL/search field.
         addressInput = EditText(this).apply {
-            hint = "Tìm kiếm hoặc nhập địa chỉ"
-            setHintTextColor(textSecondary)
-            setTextColor(Color.rgb(32, 33, 36))
+            hint = "Tìm kiếm / địa chỉ"
+            setHintTextColor(if (darkGlassEnabled) Color.rgb(184, 194, 214) else textSecondary)
+            setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
             textSize = 14f
             setSingleLine(true)
+            ellipsize = TextUtils.TruncateAt.END
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             background = null
-            setPadding(dp(2), 0, dp(2), 0)
+            setPadding(dp(8), 0, dp(8), 0)
             includeFontPadding = false
             setSelectAllOnFocus(true)
             contentDescription = "Thanh địa chỉ và tìm kiếm"
+            minimumWidth = dp(36)
             setOnEditorActionListener { _, actionId, event ->
                 val enter = event?.keyCode == KeyEvent.KEYCODE_ENTER
                 if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -735,9 +1242,6 @@ open class MainActivity : android.app.Activity() {
                     true
                 } else false
             }
-            // Some Android emulator keyboards deliver Enter as a hardware key event
-            // without an IME_ACTION_GO callback. Handle the key-up path as well.
-            // submitAddressFromOmnibox deduplicates the two possible callbacks.
             setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_ENTER && event?.action == KeyEvent.ACTION_UP) {
                     hideOmniboxSuggestions()
@@ -753,51 +1257,141 @@ open class MainActivity : android.app.Activity() {
                 override fun afterTextChanged(s: Editable?) = Unit
             })
         }
-        addressCard.addView(addressInput, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        val addressOverlay = FrameLayout(this).apply {
+            addView(addressInput, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.ADDRESS_HEIGHT_DP), Gravity.CENTER))
+        }
+        addressCard.background = glassBackground(21f, true)
+        addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(44)))
+        toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f))
+        reloadButton = makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
+            activeTab?.webView?.reload()
+        }
+        toolbarRoot.addView(reloadButton, dockButtonLayoutParams())
 
         tabsButton = FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(42)
-            background = glassBackground(16f, false)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            minimumHeight = dp(44)
+            background = glassBackground(18f, false)
             contentDescription = "Mở trình quản lý tab. Hiện có 1 tab."
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.nqv_nav_tabs)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
+                imageTintList = android.content.res.ColorStateList.valueOf(
+                    if (darkGlassEnabled) Color.WHITE else Color.rgb(48, 67, 55)
+                )
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(22), dp(24), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
             tabsStatus = TextView(this@MainActivity).apply {
                 text = "1"
-                textSize = 9f
+                textSize = 8f
                 gravity = Gravity.CENTER
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                setTextColor(Color.rgb(41, 60, 48))
+                setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
                 includeFontPadding = false
-                background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 8)
+                background = roundedBackground(
+                    if (darkGlassEnabled) Color.rgb(54, 64, 86) else Color.WHITE,
+                    Color.argb(210, 255, 255, 255),
+                    8
+                )
             }
-            addView(tabsStatus, FrameLayout.LayoutParams(dp(19), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            addView(tabsStatus, FrameLayout.LayoutParams(dp(18), dp(15), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = dp(1)
             })
             setOnClickListener { showTabsDialog() }
         }
-        toolbarRoot.addView(tabsButton, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(3) })
-        toolbarRoot.addView(FrameLayout(this).apply {
+        toolbarRoot.addView(tabsButton, dockButtonLayoutParams())
+        menuButton = makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
+            showMoreMenu(toolbarRoot)
+        }
+        toolbarRoot.addView(menuButton, dockButtonLayoutParams())
+
+        // The WebView remains edge-to-edge behind the fixed 64dp capsule.
+        // Page content receives an end-of-document inset; the app viewport stays full bleed.
+        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {
+            leftMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            rightMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            bottomMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+        })
+
+        protectionPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(Color.argb(238, 15, 18, 28))
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), Color.argb(100, 255, 255, 255))
+            }
+            elevation = dp(8).toFloat()
+            setPadding(dp(10), 0, dp(10), 0)
             isClickable = true
             isFocusable = true
-            minimumHeight = dp(42)
-            contentDescription = "Menu NQV Browser"
-            background = glassBackground(16f, false)
-            addView(ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.nqv_nav_menu)
-                imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(48, 67, 55))
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
-            setOnClickListener { showMoreMenu(toolbarRoot) }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)))
-        root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(52), Gravity.TOP).apply {
-            leftMargin = dp(2); rightMargin = dp(2); topMargin = dp(1)
-        })
+            contentDescription = "Khiên NQV Đang Hoạt Động"
+            setOnClickListener { showBlockedRequests() }
+        }
+        protectionText = TextView(this).apply {
+            text = "●  Khiên Bật"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            includeFontPadding = false
+        }
+        protectionCount = TextView(this).apply {
+            text = "0"
+            textSize = 10.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(Color.rgb(134, 239, 172))
+            includeFontPadding = false
+            setPadding(dp(5), 0, 0, 0)
+        }
+        protectionPill.addView(ImageView(this).apply {
+            setImageResource(R.drawable.nqv_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Logo NQV Browser"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { createTab() }
+        }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(5) })
+        protectionPill.addView(protectionText)
+        protectionPill.addView(protectionCount)
+        protectionPill.visibility = View.GONE // top Dynamic Island removed
+
+        themeToggle = TextView(this).apply {
+            text = if (darkGlassEnabled) "☀" else "☾"
+            textSize = 19f
+            gravity = Gravity.CENTER
+            setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
+            background = glassBackground(20f, true)
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        // Give accessibility and touch automation one full-size native target.
+        // The glyph's text bounds were smaller than the actual 38dp control and
+        // could resolve to a narrow hit region on edge-to-edge emulator layouts.
+        themeToggleHitTarget = FrameLayout(this).apply {
+            contentDescription = if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                android.util.Log.i("NQV-Theme", "TOGGLE_TAPPED darkBefore=$darkGlassEnabled")
+                toggleDarkGlassTheme()
+            }
+            addView(themeToggle, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+            elevation = dp(16).toFloat()
+        }
+        themeToggleHitTarget.visibility = View.GONE // theme control moved to Settings
+        applyDynamicIslandLayout()
+        // Apply the persisted palette before the first menu/sheet is created so
+        // Kính Tối never opens with the stale light-mode text palette.
+        applyNativeGlassTheme()
+        // Wait for attachment so isHardwareAccelerated reflects the real window renderer.
+        root.post {
+            if (!isFinishing && !isDestroyed && root.isAttachedToWindow) {
+                installDockGlassLens()
+                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
+            }
+        }
     }
 
 
@@ -821,10 +1415,57 @@ open class MainActivity : android.app.Activity() {
             prefs.getBoolean("background_playback_enabled", false)
         )
 
+    /**
+     * Public WebView bridge: WebView's reflection-based JS bridge must expose
+     * methods on a public class. Keep this class public (not an anonymous object).
+     */
+    inner class VideoToolbarPreferenceBridge(private val tabId: String) {
+        @android.webkit.JavascriptInterface
+        fun persistHidden(hidden: Boolean, pageOrigin: String): Boolean {
+            val uri = Uri.parse(pageOrigin)
+            val normalizedOrigin = buildString {
+                append(uri.scheme.orEmpty().lowercase(Locale.ROOT))
+                append("://")
+                append(uri.host.orEmpty().lowercase(Locale.ROOT))
+                if (uri.port != -1) append(":").append(uri.port)
+            }
+            if (normalizedOrigin == "://" || uri.path.orEmpty().isNotEmpty()) return false
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(normalizedOrigin.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            val key = "video_toolbar_hidden_${tabId}_$digest"
+            val committed = prefs.edit().putBoolean(key, hidden).commit()
+            val readBack = prefs.getBoolean(key, !hidden)
+            android.util.Log.i(
+                "NQV-VideoTools",
+                "NATIVE_PREF_WRITE|tab=${tabId.take(8)}|origin=$normalizedOrigin|hidden=$hidden|commit=$committed|readback=$readBack"
+            )
+            return committed && readBack == hidden
+        }
+    }
+
+    private fun videoToolbarPreferenceIdentity(tab: BrowserTab, pageUrl: String): Pair<String, String> {
+        val uri = Uri.parse(pageUrl)
+        val origin = buildString {
+            append(uri.scheme.orEmpty().lowercase(Locale.ROOT))
+            append("://")
+            append(uri.host.orEmpty().lowercase(Locale.ROOT))
+            if (uri.port != -1) append(":").append(uri.port)
+        }
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(origin.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return origin to "video_toolbar_hidden_${tab.id}_$digest"
+    }
+
     private fun createTab(initialUrl: String? = null) {
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
-        val webView = WebView(this)
+        val webView = NqvMediaWebView(this)
+        if (dockGlassLens != null) webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
+        // Register before the first navigation: Android injects JavaScript interfaces
+        // into a document at page creation, not retroactively into an already-loaded page.
+        webView.addJavascriptInterface(VideoToolbarPreferenceBridge(tab.id), "__nqvVideoToolbarNative")
         tabs.add(tab)
         webContainer.addView(webView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -964,17 +1605,20 @@ open class MainActivity : android.app.Activity() {
             web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
         }
 
-        // Only translate the overlay toolbar; WebView measured bounds and scroll range
-        // never change while scrolling, preventing the boundary jump.
+        // The WebView keeps its measured scroll range during each gesture. The top
+        // reservation changes only when chrome state changes; scrollY compensation
+        // preserves the same document line, avoiding a per-frame layout animation.
         web.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
-            if (fullscreenCustomView != null || miniPlayer != null) return@setOnScrollChangeListener
+            if (fullscreenCustomView != null || miniPlayer != null ||
+                suppressChromeScrollCallbacks
+            ) return@setOnScrollChangeListener
             val delta = scrollY - oldScrollY
             when {
                 scrollY <= dp(18) -> {
                     if (delta < -dp(7)) android.util.Log.d("NQV-BrowserChrome", "SCROLL_UP scrollY=$scrollY")
                     setBrowserFullscreen(false)
                 }
-                delta > dp(7) -> {
+                delta > dp(7) && scrollY > dp(18) -> {
                     android.util.Log.d("NQV-BrowserChrome", "SCROLL_DOWN scrollY=$scrollY delta=$delta")
                     setBrowserFullscreen(true)
                 }
@@ -1230,6 +1874,7 @@ open class MainActivity : android.app.Activity() {
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
                 normalizeYoutubeDesktopViewport(view, url)
+                if (!isInternalStart(url)) installBottomDockSafePadding(view)
                 installMediaPlaybackHooks(view)
                 installYoutubeLayoutFixes(view, url)
                 injectVideoToolbar(view)
@@ -1319,13 +1964,137 @@ open class MainActivity : android.app.Activity() {
                         failedHost == "youtube-nocookie.com" || failedHost.endsWith(".youtube-nocookie.com") ||
                         failedHost == "googlevideo.com" || failedHost.endsWith(".googlevideo.com")
                     ) {
+                        val requestReferer = request.requestHeaders.entries
+                            .firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+                        val requestResourceType = guessResourceType(request)
+                        val coreResourceAllowed = isYoutubeCoreResource(request, requestResourceType, tab.url)
                         android.util.Log.w(
                             "NQV-YouTube-WebView",
                             "RESOURCE_HTTP_ERROR url=${request.url} mainFrame=${request.isForMainFrame} " +
-                                "status=${errorResponse.statusCode} reason=${errorResponse.reasonPhrase}"
+                                "status=${errorResponse.statusCode} reason=${errorResponse.reasonPhrase} " +
+                                "type=$requestResourceType coreAllowed=$coreResourceAllowed " +
+                                "page=${Uri.encode(tab.url)} referer=${Uri.encode(requestReferer)}"
                         )
                     }
                 }
+            }
+            override fun onRenderProcessGone(
+                view: WebView,
+                detail: android.webkit.RenderProcessGoneDetail
+            ): Boolean {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val window = RendererRecoveryPolicy.recordCrash(
+                    tab.rendererCrashesInWindow,
+                    tab.rendererCrashWindowStartedAtElapsedMs,
+                    now
+                )
+                tab.rendererCrashesInWindow = window.count
+                tab.rendererCrashWindowStartedAtElapsedMs = window.startedAtElapsedMs
+                tab.totalRendererCrashes += 1
+                val crashedUrl = tab.url
+                val didCrash = detail.didCrash()
+                val rendererPriority = detail.rendererPriorityAtExit()
+                tab.lastRendererExitSummary =
+                    "didCrash=$didCrash rendererPriority=$rendererPriority url=$crashedUrl"
+                val wasMediaOwner = mediaPlaybackTab === tab
+                android.util.Log.e(
+                    "NQV-WebViewRenderer",
+                    "RENDERER_GONE|tabId=${tab.id}|total=${tab.totalRendererCrashes}|" +
+                        "crashesIn60s=${tab.rendererCrashesInWindow}|didCrash=$didCrash|" +
+                        "priority=$rendererPriority|mediaOwner=$wasMediaOwner|url=${Uri.encode(crashedUrl)}"
+                )
+
+                if (view !== tab.webView) {
+                    android.util.Log.w("NQV-WebViewRenderer", "STALE_RENDERER_CALLBACK_IGNORED")
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    runCatching { view.destroy() }
+                    return true
+                }
+
+                if (wasMediaOwner) {
+                    // A killed Chromium renderer also kills its decoder and HTMLMediaElement.
+                    // Do not fake a Playing state or loop play() without a new user gesture.
+                    mediaPlaybackTab = null
+                    mediaRecoveryGate.endSession(tab.id)
+                    mediaServiceActive = false
+                    MediaPlaybackService.stop(this@MainActivity)
+                    android.util.Log.w(
+                        "NQV-MediaPlayback",
+                        "RENDERER_LOST_MEDIA_DECODER_UNAVAILABLE|recovery=reload_page_user_gesture_required"
+                    )
+                }
+
+                val oldParams = view.layoutParams
+                val oldIndex = webContainer.indexOfChild(view)
+                (view.parent as? ViewGroup)?.removeView(view)
+                runCatching {
+                    view.stopLoading()
+                    view.destroy()
+                }.onFailure {
+                    android.util.Log.w("NQV-WebViewRenderer", "OLD_RENDERER_WEBVIEW_DESTROY_FAILED", it)
+                }
+
+                if (isFinishing || isDestroyed || tab !in tabs) return true
+
+                val replacement = NqvMediaWebView(this@MainActivity)
+                tab.webView = replacement
+                val safeParams = oldParams ?: FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                val insertionIndex = if (oldIndex >= 0) {
+                    oldIndex.coerceIn(0, webContainer.childCount)
+                } else {
+                    webContainer.childCount
+                }
+                webContainer.addView(replacement, insertionIndex, safeParams)
+                replacement.visibility = if (activeTab === tab) View.VISIBLE else View.GONE
+                tab.thumbnailDirty = true
+                tab.thumbnail?.let { bitmap -> runCatching { bitmap.recycle() } }
+                tab.thumbnail = null
+                configureWebView(tab)
+
+                if (RendererRecoveryPolicy.shouldAutoRecover(tab.rendererCrashesInWindow)) {
+                    val attempt = tab.rendererCrashesInWindow
+                    android.util.Log.w(
+                        "NQV-WebViewRenderer",
+                        "RENDERER_RECOVERY_SCHEDULED|attempt=$attempt|" +
+                            "delayMs=${RendererRecoveryPolicy.RETRY_DELAY_MS}|url=${Uri.encode(crashedUrl)}"
+                    )
+                    uiHandler.postDelayed({
+                        if (isFinishing || isDestroyed || tab !in tabs || tab.webView !== replacement) {
+                            android.util.Log.w(
+                                "NQV-WebViewRenderer",
+                                "RENDERER_RECOVERY_CANCELLED|attempt=$attempt|tabStillOwned=${tab in tabs}"
+                            )
+                            return@postDelayed
+                        }
+                        if (isInternalStart(crashedUrl)) {
+                            showStartPage(tab)
+                        } else {
+                            applyDesktopSiteForUrl(replacement, crashedUrl)
+                            replacement.loadUrl(crashedUrl)
+                        }
+                        android.util.Log.i(
+                            "NQV-WebViewRenderer",
+                            "RENDERER_RECOVERY_NAVIGATION_ISSUED|attempt=$attempt|url=${Uri.encode(crashedUrl)}"
+                        )
+                        if (wasMediaOwner && activeTab === tab) {
+                            showToast("Trình kết xuất video đã khởi động lại. Hãy chạm Phát để tiếp tục.")
+                        }
+                    }, RendererRecoveryPolicy.RETRY_DELAY_MS)
+                } else {
+                    android.util.Log.e(
+                        "NQV-WebViewRenderer",
+                        "RENDERER_RECOVERY_LIMIT_REACHED|max=${RendererRecoveryPolicy.MAX_RECOVERIES_PER_WINDOW}|fallback=home"
+                    )
+                    showStartPage(tab)
+                    if (activeTab === tab) {
+                        showToast("Trang gặp lỗi kết xuất liên tiếp. Đã dừng tự tải lại và chuyển về trang chủ.")
+                    }
+                }
+                if (activeTab === tab) updateHeader()
+                return true
             }
         }
         web.webChromeClient = object : WebChromeClient() {
@@ -1862,47 +2631,172 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun installMediaPlaybackHooks(web: WebView) {
-        // The document listener handles attached media; wrapping play() also catches
-        // detached Audio() objects. A unique console event reaches native WebChromeClient.
-        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return true;" +
-            "window.__nqvMediaBridgeInstalled=true;var p=HTMLMediaElement.prototype;var original=p.play;" +
-            "if(original&&!original.__nqvWrapped){var wrapped=function(){var media=this;var result=original.apply(media,arguments);" +
-            "var notify=function(){if(!media.paused&&!media.ended){try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}};" +
-            "if(result&&typeof result.then==='function'){result.then(notify).catch(function(){});}else{setTimeout(notify,0);}return result;};" +
-            "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
-            "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
-            "try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}},true);" +
-            "return true;})()"
+        // Every async event carries the generation at which its play() request started.
+        // Trusted media-surface gestures are explicit Play; passive callbacks are not.
+        val initialGeneration = MediaPlaybackService.currentPlaybackIntentGeneration()
+        val script = """
+            (function(initialGeneration){
+              var existing=Number(window.__nqvMediaIntentGeneration);
+              if(!Number.isSafeInteger(existing)||existing<0)existing=initialGeneration;
+              window.__nqvMediaIntentGeneration=Math.max(existing,initialGeneration);
+              if(window.__nqvMediaBridgeInstalled)return true;
+              window.__nqvMediaBridgeInstalled=true;
+              var prototype=HTMLMediaElement.prototype;
+              var originalPlay=prototype.play;
+              var records=new WeakMap();
+              var gestureGeneration=-1;
+              var gestureAt=0;
+              var currentGeneration=function(){
+                var value=Number(window.__nqvMediaIntentGeneration);
+                return Number.isSafeInteger(value)&&value>=0?value:initialGeneration;
+              };
+              var isMediaTarget=function(event){
+                var path=event&&typeof event.composedPath==='function'?event.composedPath():[event&&event.target];
+                return path.some(function(node){return node&&(node.tagName==='AUDIO'||node.tagName==='VIDEO');});
+              };
+              var rememberGesture=function(event){
+                if(!event||!event.isTrusted||!isMediaTarget(event))return;
+                gestureGeneration=currentGeneration();
+                gestureAt=Date.now();
+              };
+              ['pointerdown','touchstart','keydown','click'].forEach(function(name){
+                document.addEventListener(name,rememberGesture,true);
+              });
+              var freshGesture=function(){
+                var activated=false;
+                try{activated=!!(navigator.userActivation&&navigator.userActivation.isActive);}catch(ignore){}
+                return activated||(gestureGeneration===currentGeneration()&&Date.now()-gestureAt<=2500);
+              };
+              var emitPlaying=function(media,record){
+                if(!media.paused&&!media.ended){
+                  try{
+                    console.log('NQV_MEDIA_PLAYING|'+record.generation+'|'+
+                      (record.userInitiated?'1':'0')+'|'+encodeURIComponent(document.title)+'|'+
+                      encodeURIComponent(location.href));
+                  }catch(ignore){}
+                }
+              };
+              if(originalPlay&&!originalPlay.__nqvWrapped){
+                var wrappedPlay=function(){
+                  var media=this;
+                  var record={generation:currentGeneration(),userInitiated:freshGesture()};
+                  records.set(media,record);
+                  var result=originalPlay.apply(media,arguments);
+                  var notify=function(){emitPlaying(media,record);};
+                  if(result&&typeof result.then==='function')result.then(notify).catch(function(){});
+                  else setTimeout(notify,0);
+                  return result;
+                };
+                wrappedPlay.__nqvWrapped=true;
+                prototype.play=wrappedPlay;
+              }
+              document.addEventListener('playing',function(event){
+                var media=event.target;
+                if(!media||(media.tagName!=='AUDIO'&&media.tagName!=='VIDEO'))return;
+                var record=records.get(media);
+                if(freshGesture()){
+                  record={generation:currentGeneration(),userInitiated:true};
+                  records.set(media,record);
+                }
+                if(!record)record={generation:currentGeneration(),userInitiated:false};
+                emitPlaying(media,record);
+              },true);
+              var reportIdle=function(kind,delay,generation){
+                setTimeout(function(){
+                  var items=Array.from(document.querySelectorAll('audio,video'));
+                  var active=items.some(function(media){return !media.paused&&!media.ended&&media.readyState>0;});
+                  if(!active){
+                    try{
+                      console.log('NQV_MEDIA_'+kind+'|'+generation+'|'+
+                        encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));
+                    }catch(ignore){}
+                  }
+                },delay);
+              };
+              document.addEventListener('pause',function(event){
+                var media=event.target;
+                if(media&&(media.tagName==='AUDIO'||media.tagName==='VIDEO')){
+                  var record=records.get(media);
+                  reportIdle('PAUSED',650,record?record.generation:currentGeneration());
+                }
+              },true);
+              document.addEventListener('ended',function(event){
+                var media=event.target;
+                if(media&&(media.tagName==='AUDIO'||media.tagName==='VIDEO')){
+                  var record=records.get(media);
+                  reportIdle('ENDED',250,record?record.generation:currentGeneration());
+                }
+              },true);
+              return true;
+            })(__NQV_INITIAL_GENERATION__)
+        """.trimIndent().replace("__NQV_INITIAL_GENERATION__", initialGeneration.toString())
         web.evaluateJavascript(script) { result ->
-            android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_BRIDGE_HOOK_INSTALLED generation=$initialGeneration result=$result"
+            )
         }
     }
 
 
     private fun handleWebConsoleMessage(tab: BrowserTab, message: String) {
         when {
+            message.startsWith("NQV_HOME_LIQUID_TOUCH_DOWN|") ||
+                message.startsWith("NQV_VIDEO_TOUCH_DOWN|") -> {
+                if (::root.isInitialized && root.isAttachedToWindow) {
+                    root.performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                }
+            }
             message == "NQV_HOME_INCOGNITO" -> openPrivateMode()
+            message == "NQV_HOME_SUGGEST_HIDE" -> dismissHomeSuggestionsPopup()
             message.startsWith("NQV_HOME_SUGGEST|") -> {
                 val query = Uri.decode(message.substringAfter('|')).trim()
+                val generation = ++homeSuggestionGeneration
+                dismissHomeSuggestionsPopup(invalidateGeneration = false)
                 if (query.length >= 2 && query.length <= 120) {
                     fetchGoogleSuggestions(query) { suggestions ->
-                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
-                            android.util.Log.i("NQV-SearchSuggest", "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}")
-                            val json = JSONArray(suggestions).toString()
-                            val expectedQuery = JSONObject.quote(query)
-                            tab.webView.evaluateJavascript(
-                                "(function(){var i=document.getElementById('q');" +
-                                    "if(i && i.value.trim()===${expectedQuery} && window.__nqvRenderSuggestions) " +
-                                    "window.__nqvRenderSuggestions($json);})()",
-                                null
+                        if (generation == homeSuggestionGeneration &&
+                            tab in tabs && activeTab === tab && isHomeSearchTab(tab)
+                        ) {
+                            android.util.Log.i(
+                                "NQV-SearchSuggest",
+                                "HOME_SUGGESTIONS_FETCHED queryLength=${query.length} count=${suggestions.size}"
                             )
+                            showHomeSuggestionPopup(tab, query, suggestions, generation)
                         }
                     }
                 }
             }
             message == "NQV_HOME_BOOKMARKS" -> showBookmarks()
+            message == "NQV_HOME_EDIT_FAVORITES" -> showFavoriteEditor()
+            message.startsWith("NQV_HOME_SEARCH_FOCUS|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-Navigation", "HOME_SEARCH_FOCUS|tabId=${tab.id}|" + message.substringAfter('|'))
+                }
+            }
+            message.startsWith("NQV_HOME_SEARCH_BLUR|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-Navigation", "HOME_SEARCH_BLUR|tabId=${tab.id}|" + message.substringAfter('|'))
+                }
+            }
+            message.startsWith("NQV_HOME_SEARCH_ENTER_KEYDOWN|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_ENTER_KEYDOWN|tabId=${tab.id}|" + message.substringAfter('|')
+                    )
+                }
+            }
+            message.startsWith("NQV_HOME_SEARCH_SUBMIT|") -> {
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_FORM_SUBMIT_SEEN|tabId=${tab.id}|" + message.substringAfter('|')
+                    )
+                }
+            }
             message.startsWith("NQV_HOME_SEARCH|") -> {
-                if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                if (tab in tabs && activeTab === tab && isHomeSearchTab(tab)) {
                     val query = Uri.decode(message.substringAfter('|'))
                     val sourceTabId = tab.id
                     // console.log is delivered while Chromium is still dispatching the
@@ -1910,7 +2804,7 @@ open class MainActivity : android.app.Activity() {
                     // WebChromeClient.onConsoleMessage: enqueue the app navigation after
                     // preventDefault and the renderer's current event have unwound.
                     uiHandler.post {
-                        if (tab in tabs && activeTab === tab && isInternalStart(tab.url)) {
+                        if (tab in tabs && activeTab === tab && isHomeSearchTab(tab)) {
                             android.util.Log.i("NQV-Home", "SEARCH_SUBMITTED length=${query.length}")
                             if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                                 android.util.Log.i(
@@ -1927,36 +2821,94 @@ open class MainActivity : android.app.Activity() {
                         }
                     }
                 } else {
+                    android.util.Log.w(
+                        "NQV-Navigation",
+                        "HOME_SEARCH_SUBMISSION_IGNORED|inTabs=${tab in tabs}|" +
+                            "active=${activeTab === tab}|home=${isHomeSearchTab(tab)}|" +
+                            "tabUrl=${Uri.encode(tab.url)}|webViewUrl=${Uri.encode(tab.webView.url.orEmpty())}"
+                    )
                     android.util.Log.w("NQV-Home", "SEARCH_SUBMISSION_IGNORED inactive-or-non-home-tab")
+                }
+            }
+            message.startsWith("NQV_MEDIA_PAUSED|") -> {
+                val fields = message.split('|', limit = 4)
+                val intentGeneration = fields.getOrNull(1)?.toLongOrNull() ?: -1L
+                if (tab === mediaPlaybackTab && tab in tabs &&
+                    MediaPlaybackService.isCurrentPlaybackIntentGeneration(intentGeneration)
+                ) {
+                    android.util.Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_PAUSED tabId=${tab.id} generation=$intentGeneration active=${activeTab === tab}"
+                    )
+                    updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
+                    mediaServiceActive = MediaPlaybackService.noteWebMediaPaused(
+                        this, tab.title, tab.url, intentGeneration
+                    ) || mediaServiceActive
+                } else {
+                    android.util.Log.d(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_PAUSED_IGNORED_STALE tabId=${tab.id} eventGeneration=$intentGeneration " +
+                            "currentGeneration=${MediaPlaybackService.currentPlaybackIntentGeneration()}"
+                    )
+                }
+            }
+            message.startsWith("NQV_MEDIA_ENDED|") -> {
+                val fields = message.split('|', limit = 4)
+                val intentGeneration = fields.getOrNull(1)?.toLongOrNull() ?: -1L
+                if (tab === mediaPlaybackTab && tab in tabs &&
+                    MediaPlaybackService.isCurrentPlaybackIntentGeneration(intentGeneration)
+                ) {
+                    android.util.Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_ENDED tabId=${tab.id} generation=$intentGeneration url=${Uri.encode(tab.url)}"
+                    )
+                    updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
+                    mediaServiceActive = MediaPlaybackService.noteWebMediaEnded(this, intentGeneration)
+                } else {
+                    android.util.Log.d(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_ENDED_IGNORED_STALE tabId=${tab.id} eventGeneration=$intentGeneration " +
+                            "currentGeneration=${MediaPlaybackService.currentPlaybackIntentGeneration()}"
+                    )
                 }
             }
             message.startsWith("NQV_MEDIA_PLAYING|") -> {
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     recoveryProbeSuppressMediaBridge
                 ) {
-                    // Leave the page's actual audio/video element and audio focus alone.
-                    // The Debug test must force the periodic Activity monitor to recover
-                    // the missing FGS rather than allowing this bridge callback to do so.
                     android.util.Log.i(
                         "NQV-MediaPlayback",
                         "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED tabActive=" + (activeTab === tab)
                     )
                 } else {
-                    val fields = message.split('|', limit = 3)
-                    promoteWebMediaToForeground(
-                        tab,
-                        Uri.decode(fields.getOrElse(1) { "" }),
-                        Uri.decode(fields.getOrElse(2) { "" })
-                    )
+                    val fields = message.split('|', limit = 5)
+                    val intentGeneration = fields.getOrNull(1)?.toLongOrNull()
+                    val userInitiated = fields.getOrNull(2) == "1"
+                    if (intentGeneration == null) {
+                        android.util.Log.w(
+                            "NQV-MediaPlayback",
+                            "MEDIA_PLAYING_EVENT_IGNORED reason=missing-intent-generation"
+                        )
+                    } else {
+                        promoteWebMediaToForeground(
+                            tab,
+                            Uri.decode(fields.getOrElse(3) { "" }),
+                            Uri.decode(fields.getOrElse(4) { "" }),
+                            intentGeneration,
+                            userInitiated
+                        )
+                    }
                 }
             }
             message.startsWith("NQV_VIDEO_TOOLS_BOUNDS|") -> {
                 val payload = message.substringAfter('|').trim()
                 if (payload == "clear") {
                     videoSurfaceBoundsByTab.remove(tab)
+                    videoToolbarBoundsByTab.remove(tab)
                     if (videoSurfaceTapDownTab === tab) {
                         videoSurfaceTapDownTab = null
                         videoSurfaceTapDownInside = false
+                        videoToolbarTapDownInside = false
                     }
                 } else if (tab in tabs) {
                     val values = payload.split(',').map { it.trim().toFloatOrNull() }
@@ -1969,6 +2921,25 @@ open class MainActivity : android.app.Activity() {
                         )
                     } else {
                         videoSurfaceBoundsByTab.remove(tab)
+                    }
+                }
+            }
+            message.startsWith("NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|") -> {
+                val payload = message.substringAfter('|').trim()
+                if (payload == "clear") {
+                    videoToolbarBoundsByTab.remove(tab)
+                    if (videoSurfaceTapDownTab === tab) videoToolbarTapDownInside = false
+                } else if (tab in tabs) {
+                    val values = payload.split(',').map { it.trim().toFloatOrNull() }
+                    val bounds = values.mapNotNull { it }
+                    if (bounds.size == 4 && bounds.all { it.isFinite() && it in -4f..4f } &&
+                        bounds[2] > bounds[0] && bounds[3] > bounds[1]
+                    ) {
+                        videoToolbarBoundsByTab[tab] = VideoSurfaceBounds(
+                            bounds[0], bounds[1], bounds[2], bounds[3]
+                        )
+                    } else {
+                        videoToolbarBoundsByTab.remove(tab)
                     }
                 }
             }
@@ -1995,29 +2966,50 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun promoteWebMediaToForeground(tab: BrowserTab, title: String, url: String) {
+    private fun promoteWebMediaToForeground(
+        tab: BrowserTab,
+        title: String,
+        url: String,
+        intentGeneration: Long,
+        userInitiated: Boolean
+    ) {
         if (privateMode || !backgroundPlaybackEnabled() || tab !in tabs) {
-            android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_IGNORED")
+            android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_IGNORED reason=feature-or-tab")
+            return
+        }
+        val currentGeneration = MediaPlaybackService.currentPlaybackIntentGeneration()
+        if (intentGeneration != currentGeneration) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_PLAYING_EVENT_IGNORED reason=stale-generation eventGeneration=$intentGeneration " +
+                    "currentGeneration=$currentGeneration userInitiated=$userInitiated"
+            )
+            return
+        }
+        if (MediaPlaybackService.isPlaybackBlockedByUserIntent && !userInitiated) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_PLAYING_EVENT_IGNORED reason=explicit-user-intent-latch generation=$intentGeneration " +
+                    "userInitiated=$userInitiated"
+            )
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             tab.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
         MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaRecoveryGate.beginSession(tab.id)
         mediaPlaybackTab = tab
         val safeTitle = title.takeIf { it.isNotBlank() } ?: tab.title
         val safeUrl = url.takeIf { it.startsWith("http", true) } ?: tab.url
-        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
-            MediaPlaybackService.resumeFromPage(this, safeTitle, safeUrl)
-        } else {
-            MediaPlaybackService.start(this, safeTitle, safeUrl)
-        }
-        // Ask for notification permission on the first real media interaction.
-        // The foreground media service itself is started independently of this grant.
+        mediaServiceActive = MediaPlaybackService.resumeFromPage(
+            this, safeTitle, safeUrl, intentGeneration, userInitiated
+        )
         requestMediaNotificationPermissionIfNeeded()
         android.util.Log.i(
             "NQV-MediaPlayback",
-            "MEDIA_PLAYING_EVENT serviceCommandAccepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+            "MEDIA_PLAYING_EVENT generation=$intentGeneration userInitiated=$userInitiated " +
+                "serviceCommandAccepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
         )
     }
 
@@ -2029,17 +3021,10 @@ open class MainActivity : android.app.Activity() {
         prefs.edit().putBoolean("background_playback_enabled", true).apply()
         tabs.forEach { it.webView.settings.mediaPlaybackRequiresUserGesture = false }
         MediaPlaybackService.setActiveWebView(tab.webView)
+        mediaRecoveryGate.beginSession(tab.id)
         mediaPlaybackTab = tab
-        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
-            MediaPlaybackService.resumeFromPage(this, tab.title, tab.url)
-        } else {
-            MediaPlaybackService.start(this, tab.title, tab.url)
-        }
+        mediaServiceActive = MediaPlaybackService.requestExplicitPlay(this)
         requestMediaNotificationPermissionIfNeeded()
-        tab.webView.evaluateJavascript(
-            "(function(){var v=document.querySelector('video');if(v){v.muted=false;v.volume=1;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}return 'audio-mode-enabled';})()",
-            null
-        )
         showToast(if (mediaServiceActive) "Đã kích hoạt audio nền. Dùng thông báo để điều khiển." else "Không khởi động được dịch vụ phát nền.")
     }
 
@@ -2318,8 +3303,9 @@ open class MainActivity : android.app.Activity() {
 
                 val payload = JSONArray()
                 translated.forEach { payload.put(it) }
+                val showGoogleAttribution = !sourceLanguage.equals("vi", ignoreCase = true)
                 val applyScript = """
-                    (function(values){
+                    (function(values, showGoogleAttribution){
                       var nodes = window.__nqvTranslationNodes || [];
                       var applied = 0;
                       var failures = [];
@@ -2338,14 +3324,41 @@ open class MainActivity : android.app.Activity() {
                       }
                       var ok = applied === values.length && failures.length === 0;
                       window.__nqvPageTranslated = ok;
+                      var badgeId = '__nqv_google_translate_attribution';
+                      var badge = document.getElementById(badgeId);
+                      if (ok && showGoogleAttribution) {
+                        if (!badge) {
+                          badge = document.createElement('a');
+                          badge.id = badgeId;
+                          badge.href = 'https://translate.google.com/';
+                          badge.target = '_blank';
+                          badge.rel = 'noopener noreferrer';
+                          badge.setAttribute('role', 'note');
+                          badge.setAttribute('aria-label', 'Powered by Google Translate');
+                          badge.setAttribute('data-nqv-ignore-translation', 'true');
+                          badge.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;display:inline-flex;align-items:center;padding:7px 10px;border:1px solid rgba(95,99,104,.28);border-radius:8px;background:rgba(255,255,255,.97);color:#5f6368;font:500 12px/1.25 Roboto,Arial,sans-serif;letter-spacing:.1px;text-decoration:none;box-shadow:0 2px 8px rgba(60,64,67,.18);max-width:calc(100vw - 24px);';
+                          (document.body || document.documentElement).appendChild(badge);
+                        }
+                        badge.textContent = 'Powered by Google Translate';
+                      } else if (badge) {
+                        badge.remove();
+                        badge = null;
+                      }
+                      var attributionText = badge ? String(badge.textContent || '').trim() : '';
+                      var attributionHref = badge ? String(badge.href || '') : '';
+                      var attributionPresent = !!badge && attributionText === 'Powered by Google Translate' &&
+                        attributionHref.indexOf('https://translate.google.com/') === 0;
                       return {
                         ok: ok,
                         applied: applied,
                         expected: values.length,
                         currentNodeCount: nodes.length,
-                        failures: failures
+                        failures: failures,
+                        attributionPresent: attributionPresent,
+                        attributionText: attributionText,
+                        attributionHref: attributionHref
                       };
-                    })($payload)
+                    })($payload, $showGoogleAttribution)
                 """.trimIndent()
 
                 tab.webView.evaluateJavascript(applyScript) { applied ->
@@ -2355,9 +3368,16 @@ open class MainActivity : android.app.Activity() {
                     }.getOrNull()
                     val appliedCount = applyResult?.optInt("applied", -1) ?: -1
                     val expectedCount = applyResult?.optInt("expected", translated.size) ?: translated.size
+                    val attributionPresent = applyResult?.optBoolean("attributionPresent", false) == true
+                    val attributionOk = !showGoogleAttribution || (
+                        attributionPresent &&
+                        applyResult?.optString("attributionText") == "Powered by Google Translate" &&
+                        applyResult.optString("attributionHref").startsWith("https://translate.google.com/")
+                    )
                     val applyOk = applyResult?.optBoolean("ok", false) == true &&
                         appliedCount == translated.size &&
-                        expectedCount == translated.size
+                        expectedCount == translated.size &&
+                        attributionOk
 
                     android.util.Log.i(
                         "NQV-Translate",
@@ -2365,6 +3385,8 @@ open class MainActivity : android.app.Activity() {
                             " source=" + sourceLanguage +
                             " translated=" + translated.size +
                             " applied=" + appliedCount +
+                            " attributionRequired=" + showGoogleAttribution +
+                            " attributionPresent=" + attributionPresent +
                             " result=" + (applyResult?.toString() ?: (applied ?: "<null>"))
                     )
                     if (!applyOk) {
@@ -2381,9 +3403,11 @@ open class MainActivity : android.app.Activity() {
 
                     android.util.Log.i(
                         "NQV-Translate",
-                        "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount
+                        "TRANSLATION_APPLIED source=" + sourceLanguage + " nodes=" + appliedCount +
+                            " attributionRequired=" + showGoogleAttribution +
+                            " attributionPresent=" + attributionPresent
                     )
-                    showToast("Đã dịch nội dung trang sang tiếng Việt.")
+                    showToast("Đã dịch nội dung trang bằng Google Translate.")
                 }
             }
         }
@@ -2391,10 +3415,74 @@ open class MainActivity : android.app.Activity() {
 
     private fun restorePageTranslation(tab: BrowserTab) {
         if (tab !in tabs) return
-        tab.webView.evaluateJavascript(
-            "(function(){var n=window.__nqvTranslationNodes||[],o=window.__nqvTranslationOriginals||[];for(var i=0;i<Math.min(n.length,o.length);i++){try{n[i].nodeValue=o[i];}catch(e){}}window.__nqvPageTranslated=false;return n.length;})()",
-            null
-        )
+        val restoreScript = """
+            (function(){
+              try {
+                var nodes=window.__nqvTranslationNodes||[];
+                var originals=window.__nqvTranslationOriginals||[];
+                var expected=Math.min(nodes.length,originals.length);
+                var restored=0;
+                var failures=[];
+                var attribution=document.getElementById('__nqv_google_translate_attribution');
+                if(attribution) attribution.remove();
+                var attributionRemoved=!document.getElementById('__nqv_google_translate_attribution');
+                for(var i=0;i<expected;i++){
+                  var node=nodes[i];
+                  if(!node||!node.isConnected){
+                    failures.push('node_disconnected_'+i);
+                    continue;
+                  }
+                  try {
+                    node.nodeValue=originals[i];
+                    if(node.nodeValue===originals[i]) restored++;
+                    else failures.push('node_mismatch_'+i);
+                  } catch(e) {
+                    failures.push('node_'+i+':'+String(e&&e.message||e));
+                  }
+                }
+                window.__nqvPageTranslated=false;
+                return JSON.stringify({
+                  expected:expected,
+                  totalNodes:nodes.length,
+                  totalOriginals:originals.length,
+                  restored:restored,
+                  failureCount:failures.length,
+                  failures:failures,
+                  translatedFlag:window.__nqvPageTranslated===true,
+                  attributionRemoved:attributionRemoved,
+                  allOriginalsRestored:nodes.length===originals.length &&
+                    restored===nodes.length && failures.length===0 && attributionRemoved
+                });
+              } catch(e) {
+                return JSON.stringify({error:String(e),allOriginalsRestored:false});
+              }
+            })()
+        """.trimIndent()
+        tab.webView.evaluateJavascript(restoreScript) { rawResult ->
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return@evaluateJavascript
+            }
+            val result = runCatching {
+                val parsed = org.json.JSONTokener(rawResult ?: "null").nextValue()
+                when (parsed) {
+                    is String -> JSONObject(parsed)
+                    is JSONObject -> parsed
+                    else -> JSONObject()
+                }
+            }.getOrDefault(JSONObject())
+            android.util.Log.i(
+                "NQV-Translate",
+                "TRANSLATION_RESTORED expected=" + result.optInt("expected", -1) +
+                    " restored=" + result.optInt("restored", -1) +
+                    " allOriginalsRestored=" + result.optBoolean("allOriginalsRestored", false) +
+                    " translatedFlag=" + result.optBoolean("translatedFlag", true) +
+                    " failureCount=" + result.optInt("failureCount", -1) +
+                    " attributionRemoved=" + result.optBoolean("attributionRemoved", false) +
+                    " totalNodes=" + result.optInt("totalNodes", -1) +
+                    " totalOriginals=" + result.optInt("totalOriginals", -1) +
+                    " error=" + result.optString("error", "none")
+            )
+        }
     }
 
     private fun togglePageTranslation() {
@@ -2470,8 +3558,40 @@ open class MainActivity : android.app.Activity() {
     }
 
 
+
+    private fun installBottomDockSafePadding(web: WebView) {
+        val spacerHeight = BottomDockLayoutPolicy.PAGE_END_PADDING_DP
+        val script = """
+            (function(){
+              try{
+                if(!document.body)return 'body-not-ready';
+                var id='__nqv_browser_bottom_dock_spacer';
+                var existing=document.getElementById(id);
+                if(existing)existing.remove();
+                var spacer=document.createElement('div');
+                spacer.id=id;
+                spacer.setAttribute('aria-hidden','true');
+                spacer.style.cssText='display:block!important;flex:none!important;position:relative!important;' +
+                  'visibility:hidden!important;width:100%!important;height:${spacerHeight}px!important;' +
+                  'min-height:${spacerHeight}px!important;max-height:${spacerHeight}px!important;' +
+                  'margin:0!important;padding:0!important;border:0!important;pointer-events:none!important;';
+                document.body.appendChild(spacer);
+                document.documentElement.style.scrollPaddingBottom='${spacerHeight}px';
+                return 'installed';
+              }catch(error){return 'failed:'+String(error);}
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(script) { result ->
+            android.util.Log.d("NQV-BrowserChrome", "PAGE_END_SPACER|heightDp=$spacerHeight|result=$result")
+        }
+    }
+
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
+        val ownerTab = tabs.firstOrNull { it.webView === web }
+        val (origin, nativePreferenceKey) = ownerTab?.let {
+            videoToolbarPreferenceIdentity(it, web.url.orEmpty())
+        } ?: ("" to null)
         val videoToolsAcceptanceMode =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                 currentUri.host.equals("nqv-fixture.test", ignoreCase = true)
@@ -2485,6 +3605,26 @@ open class MainActivity : android.app.Activity() {
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") == "1"
         val videoToolsAutoHideDelayMs =
             if (videoToolsAcceptanceMode && !videoToolsAutoHideTestMode) 30_000 else 4_200
+        // Native state is authoritative across WebView reloads. Scope it to both
+        // the browser tab and the web origin so one site cannot affect another.
+        if (ownerTab != null && nativePreferenceKey != null) {
+            val freshResetRequested = freshVideoToolsAcceptanceReset
+            if (freshResetRequested) {
+                prefs.edit().putBoolean(nativePreferenceKey, false).commit()
+            }
+            val nativeHidden = prefs.getBoolean(nativePreferenceKey, false)
+            android.util.Log.i(
+                "NQV-VideoTools",
+                "NATIVE_PREF_READ|tab=${ownerTab.id.take(8)}|origin=${origin}|hidden=$nativeHidden|freshReset=$freshResetRequested|key=$nativePreferenceKey"
+            )
+        }
+        val nativeHiddenAtInjection = if (ownerTab != null && nativePreferenceKey != null)
+            prefs.getBoolean(nativePreferenceKey, false) else false
+        if (!prefs.getBoolean("video_toolbar_enabled", true)) {
+            android.util.Log.i("NQV-VideoTools", "TOOLBAR_DISABLED_BY_SETTINGS")
+            web.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+            return
+        }
         val script = """
             (function(){
               try{
@@ -2506,25 +3646,70 @@ open class MainActivity : android.app.Activity() {
                   var style=document.createElement('style');style.id=styleId;
                   style.textContent=
                     '#__nqv_video_tools{position:fixed;z-index:2147483646;display:flex;gap:3px;' +
-                    'align-items:center;padding:3px;border-radius:20px;background:rgba(12,18,15,.90);' +
-                    'border:1px solid rgba(255,255,255,.7);box-shadow:0 5px 20px rgba(0,0,0,.3);' +
-                    'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);' +
+                    'box-sizing:border-box;align-items:center;padding:3px;border-radius:26px;height:52px;gap:4px;' +
+                    'background:rgba(28,28,35,.60);border:1px solid rgba(255,255,255,.30);' +
+                    'border-top-color:rgba(255,255,255,.80);' +
+                    'box-shadow:0 20px 40px -10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.30);' +
+                    'backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
-                    '#__nqv_video_tools button{border:0;border-radius:18px;background:rgba(255,255,255,.13);' +
-                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:36px;min-width:36px;padding:0 7px;' +
-                    'white-space:nowrap;touch-action:manipulation;}' +
-                    '#__nqv_video_tools button:active{background:rgba(30,190,120,.85);}' +
-                    '#__nqv_video_tools .nqv-icon{font-size:13px;margin-right:2px;}';
+                    '#__nqv_video_tools button{position:relative;overflow:hidden;isolation:isolate;' +
+                    'border:1px solid rgba(255,255,255,.10);border-radius:18px;background:rgba(255,255,255,.13);' +
+                    'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:44px;min-width:44px;padding:0 7px;' +
+                    'white-space:nowrap;touch-action:manipulation;transform:translateZ(0);' +
+                    'transition:transform .4s cubic-bezier(.34,1.56,.64,1),background .18s ease,box-shadow .22s ease;}' +
+                    '#__nqv_video_tools button:before{content:"";position:absolute;z-index:0;inset:-12%;' +
+                    'pointer-events:none;opacity:0;border-radius:inherit;' +
+                    'background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),' +
+                    'rgba(255,255,255,.64),rgba(166,235,199,.26) 28%,transparent 66%);transition:opacity .16s ease;}' +
+                    '#__nqv_video_tools button.nqv-touching{transform:scale(1.055);background:rgba(255,255,255,.25);' +
+                    'box-shadow:0 4px 12px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.55);}' +
+                    '#__nqv_video_tools button.nqv-touching:before{opacity:1;}' +
+                    '#__nqv_video_tools .nqv-icon{position:relative;z-index:1;font-size:13px;margin-right:2px;}' +
+                    '@media(prefers-reduced-motion:reduce){#__nqv_video_tools button{transition:none;}}';
                   (document.head||document.documentElement).appendChild(style);
                 }
                 var bar=document.getElementById('__nqv_video_tools');
                 var userHidden=false,autoHidden=false,hideTimer=null;
+                var nativeHiddenAtInjection=${nativeHiddenAtInjection};
                 var videoToolsAcceptanceMode=${videoToolsAcceptanceMode};
                 var acceptanceNonce='${videoToolsAcceptanceNonce}';
                 var deferInitialAutoHide=${videoToolsAutoHideTestMode};
                 var videoToolsAutoHideDelayMs=${videoToolsAutoHideDelayMs};
+                // Acceptance reset is one-shot per probe nonce for this WebView session.
+                // The URL survives reloads, so checking the query parameter alone would
+                // erase a just-saved hidden preference on every subsequent load.
+                var freshVideoToolsTest=${freshVideoToolsAcceptanceReset} && (function(){
+                  try{
+                    var resetKey='__nqv_video_tools_fresh_reset_${videoToolsAcceptanceNonce}';
+                    if(sessionStorage.getItem(resetKey)==='1')return false;
+                    sessionStorage.setItem(resetKey,'1');
+                    return true;
+                  }catch(e){return false;}
+                })();
                 var positionRunning=false;
                 var nativeBoundsKey='';
+                var nativeToolbarBoundsKey='';
+                function clearNativeVideoToolbarBounds(){
+                  if(nativeToolbarBoundsKey!=='clear'){
+                    nativeToolbarBoundsKey='clear';
+                    console.log('NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|clear');
+                  }
+                }
+                function reportNativeVideoToolbarBounds(){
+                  var visible=bar&&bar.parentNode&&!bar.hidden&&bar.style.display!=='none';
+                  if(!visible){clearNativeVideoToolbarBounds();return;}
+                  var rect=bar.getBoundingClientRect();
+                  var width=Math.max(1,window.innerWidth||1),height=Math.max(1,window.innerHeight||1);
+                  if(rect.width<1||rect.height<1||rect.right<=0||rect.bottom<=0||rect.left>=width||rect.top>=height){
+                    clearNativeVideoToolbarBounds();return;
+                  }
+                  var key=[rect.left/width,rect.top/height,rect.right/width,rect.bottom/height]
+                    .map(function(value){return Number(value).toFixed(5);}).join(',');
+                  if(key!==nativeToolbarBoundsKey){
+                    nativeToolbarBoundsKey=key;
+                    console.log('NQV_VIDEO_TOOLS_TOOLBAR_BOUNDS|'+key);
+                  }
+                }
                 function reportNativeVideoBounds(rect){
                   var width=Math.max(1,window.innerWidth||1);
                   var height=Math.max(1,window.innerHeight||1);
@@ -2536,6 +3721,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function clearNativeVideoBounds(){
+                  clearNativeVideoToolbarBounds();
                   if(nativeBoundsKey!=='clear'){
                     nativeBoundsKey='clear';
                     console.log('NQV_VIDEO_TOOLS_BOUNDS|clear');
@@ -2544,12 +3730,58 @@ open class MainActivity : android.app.Activity() {
                 // The debug acceptance URL resets the preference BEFORE this
                 // native-injected script reads it. Resetting it later from page
                 // JavaScript is too late: this closure would keep stale userHidden.
-                var freshVideoToolsTest=${freshVideoToolsAcceptanceReset};
+                function readVideoToolsHiddenPreference(){
+                  var stored=false,cookieStored=false,sessionStored=false;
+                  try{stored=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  try{sessionStored=sessionStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  try{
+                    cookieStored=document.cookie.split(';').some(function(part){
+                      return part.trim()==='nqv_video_tools_hidden=1';
+                    });
+                  }catch(e){}
+                  // Native SharedPreferences is authoritative; reconcile all
+                  // Web storage copies (both hidden and visible) before toolbar attach.
+                  var nativeValue=nativeHiddenAtInjection?'1':'0';
+                  try{localStorage.setItem('nqv_video_tools_hidden',nativeValue);}catch(e){}
+                  try{sessionStorage.setItem('nqv_video_tools_hidden',nativeValue);}catch(e){}
+                  try{document.cookie='nqv_video_tools_hidden='+nativeValue+'; path=/; max-age=31536000; SameSite=Lax';}catch(e){}
+                  return nativeHiddenAtInjection;
+                }
+                function persistVideoToolsHiddenPreference(hidden){
+                  var value=hidden?'1':'0',localOk=false,sessionOk=false,cookieOk=false;
+                  try{
+                    localStorage.setItem('nqv_video_tools_hidden',value);
+                    localOk=localStorage.getItem('nqv_video_tools_hidden')===value;
+                  }catch(e){}
+                  // sessionStorage is a same-tab reload fallback. The acceptance
+                  // reset already proves this storage area is available in WebView;
+                  // unlike cookies it is not subject to cookie-policy rejection.
+                  try{
+                    sessionStorage.setItem('nqv_video_tools_hidden',value);
+                    sessionOk=sessionStorage.getItem('nqv_video_tools_hidden')===value;
+                  }catch(e){}
+                  try{
+                    document.cookie='nqv_video_tools_hidden='+value+'; path=/; max-age=31536000; SameSite=Lax';
+                    cookieOk=document.cookie.split(';').some(function(part){
+                      return part.trim()==='nqv_video_tools_hidden='+value;
+                    });
+                  }catch(e){}
+                  var nativeOk=false;
+                  try{
+                    if(window.__nqvVideoToolbarNative&&typeof window.__nqvVideoToolbarNative.persistHidden==='function'){
+                      nativeOk=window.__nqvVideoToolbarNative.persistHidden(!!hidden,location.protocol+'//'+location.host)===true;
+                      nativeHiddenAtInjection=!!hidden;
+                    }
+                  }catch(e){console.warn('NQV_VIDEO_TOOLS_NATIVE_PREFERENCE_ERROR '+String(e));}
+                  console.log('NQV_VIDEO_TOOLS_PREFERENCE_WRITE|hidden='+value+
+                    '|localStorage='+localOk+'|sessionStorage='+sessionOk+'|cookie='+cookieOk+'|native='+nativeOk);
+                  return localOk||sessionOk||cookieOk||nativeOk;
+                }
                 if(freshVideoToolsTest){
-                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  persistVideoToolsHiddenPreference(false);
                   console.log('NQV_VIDEO_TOOLS_FRESH_STATE');
                 }else{
-                  try{userHidden=localStorage.getItem('nqv_video_tools_hidden')==='1';}catch(e){}
+                  userHidden=readVideoToolsHiddenPreference();
                 }
                 function detachTools(reason){
                   if(!bar)return;
@@ -2568,6 +3800,7 @@ open class MainActivity : android.app.Activity() {
                     b.textContent='';
                   });
                   if(bar.parentNode)bar.parentNode.removeChild(bar);
+                  clearNativeVideoToolbarBounds();
                   if(wasVisible){
                     console.log('NQV_VIDEO_TOOLS_COLLAPSED|nonce='+acceptanceNonce+'|reason='+String(reason||'unknown')+'|connected=false|actions=cleared');
                   }
@@ -2599,10 +3832,13 @@ open class MainActivity : android.app.Activity() {
                   var rect=video.getBoundingClientRect();
                   if(rect.bottom<0||rect.top>innerHeight||rect.right<0||rect.left>innerWidth)return;
                   var width=bar.getBoundingClientRect().width||300;
-                  var left=Math.max(6,Math.min(innerWidth-width-6,rect.right-width-7));
-                  var top=Math.max(6,Math.min(innerHeight-44,rect.top+7));
+                  var height=bar.getBoundingClientRect().height||52;
+                  var left=Math.max(6,Math.min(innerWidth-width-6,(innerWidth-width)/2));
+                  var dockGap=${BottomDockLayoutPolicy.EDGE_DP + BottomDockLayoutPolicy.HEIGHT_DP + BottomDockLayoutPolicy.VIDEO_TOOLBAR_GAP_DP};
+                  var top=Math.max(6,Math.min(innerHeight-height-6,innerHeight-dockGap-height));
                   bar.style.left=left+'px';
                   bar.style.top=top+'px';
+                  reportNativeVideoToolbarBounds();
                 }
                 function scheduleAutoHide(){
                   if(hideTimer)clearTimeout(hideTimer);
@@ -2615,7 +3851,7 @@ open class MainActivity : android.app.Activity() {
                 function showTools(source,explicit){
                   if(userHidden && explicit!==true)return;
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
-                  try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                  persistVideoToolsHiddenPreference(false);
                   attachTools();
                   positionToolsOnVideo();
                   if(hideTimer)clearTimeout(hideTimer);
@@ -2658,7 +3894,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 function hideTools(){
                   userHidden=true;autoHidden=false;
-                  try{localStorage.setItem('nqv_video_tools_hidden','1');}catch(e){}
+                  persistVideoToolsHiddenPreference(true);
                   if(hideTimer)clearTimeout(hideTimer);
                   detachTools('user-collapse');
                 }
@@ -2672,6 +3908,24 @@ open class MainActivity : android.app.Activity() {
                     b.setAttribute('data-nqv-icon',icon);
                     var mark=document.createElement('span');mark.className='nqv-icon';mark.textContent=icon;
                     b.appendChild(mark);b.appendChild(document.createTextNode(label));
+                    var pressed=false;
+                    function updateTouchPoint(e){
+                      var r=b.getBoundingClientRect();
+                      b.style.setProperty('--nqv-touch-x',(e.clientX-r.left)+'px');
+                      b.style.setProperty('--nqv-touch-y',(e.clientY-r.top)+'px');
+                    }
+                    b.addEventListener('pointerdown',function(e){
+                      pressed=true;updateTouchPoint(e);b.classList.add('nqv-touching');
+                      console.log('NQV_VIDEO_TOUCH_DOWN|'+id);
+                    },{passive:true});
+                    b.addEventListener('pointermove',function(e){if(pressed)updateTouchPoint(e);},{passive:true});
+                    function releaseTouch(){
+                      if(!pressed)return;pressed=false;b.classList.remove('nqv-touching');
+                      console.log('NQV_VIDEO_TOUCH_RELEASE|'+id);
+                    }
+                    b.addEventListener('pointerup',releaseTouch,{passive:true});
+                    b.addEventListener('pointercancel',releaseTouch,{passive:true});
+                    b.addEventListener('lostpointercapture',releaseTouch,{passive:true});
                     b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();handler();},true);
                     bar.appendChild(b);
                   }
@@ -2775,7 +4029,17 @@ open class MainActivity : android.app.Activity() {
                     initSent=true;
                     if(videoToolsAcceptanceMode)console.log('NQV_VIDEO_TOOLS_INIT|nonce='+acceptanceNonce+'|persisted_hidden='+userHidden+'|video_found=true');
                   }
-                  if(userHidden||autoHidden){detachTools('persisted-hidden');return;}
+                  if(userHidden||autoHidden){
+                    detachTools('persisted-hidden');
+                    if(videoToolsAcceptanceMode&&userHidden){
+                      var hiddenNode=document.getElementById('__nqv_video_tools');
+                      var hiddenButtons=hiddenNode?hiddenNode.querySelectorAll('button').length:0;
+                      console.log('NQV_VIDEO_TOOLS_PERSISTED_HIDDEN_DOM|nonce='+acceptanceNonce+
+                        '|userHidden=true|connected='+(!!hiddenNode&&!!hiddenNode.isConnected)+
+                        '|buttons='+hiddenButtons);
+                    }
+                    return;
+                  }
                   attachTools();
                   if(!hideTimer&&!deferInitialAutoHide)scheduleAutoHide();
                   positionToolsOnVideo();
@@ -2791,7 +4055,7 @@ open class MainActivity : android.app.Activity() {
                     if(Object.prototype.hasOwnProperty.call(config,'deferInitialAutoHide'))deferInitialAutoHide=!!config.deferInitialAutoHide;
                     if(config.freshReset===true){
                       userHidden=false;autoHidden=false;
-                      try{localStorage.setItem('nqv_video_tools_hidden','0');}catch(e){}
+                      persistVideoToolsHiddenPreference(false);
                     }
                     position();
                   },
@@ -3305,108 +4569,235 @@ open class MainActivity : android.app.Activity() {
         val recentPreview = JSONObject.quote(if (previewBase64.isNotEmpty()) "data:image/jpeg;base64,$previewBase64" else "")
         val acceptanceDebug =
             (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val defaultFavorites = JSONArray().apply {
+            put("https://www.google.com")
+            put("https://www.youtube.com")
+            put("https://www.wikipedia.org")
+            put("https://vnexpress.net")
+        }
+        val favoriteUrls = runCatching {
+            val saved = JSONArray(prefs.getString("home_favorites", "[]"))
+            if (saved.length() == 4) saved else defaultFavorites
+        }.getOrDefault(defaultFavorites)
+        val favoritesJsonForScript = JSONObject.quote(favoriteUrls.toString())
+        val initialBlockedCount = tab.blockedCount
+        val initialTrackerCount = trackerBlockedCount(tab)
+        val initialShieldState = if (prefs.getBoolean("adblock_enabled", true)) "Khiên đang bật" else "Khiên đang tắt"
+        val themeName = if (darkGlassEnabled) "dark" else "light"
 
         val htmlTemplate = """
-            <!doctype html><html lang="vi"><head><meta charset="utf-8">
+            <!doctype html><html lang="vi" data-theme="__DARK_THEME__"><head><meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-            <meta name="color-scheme" content="light"><title>NQV Browser</title>
+            <meta name="color-scheme" content="light dark"><title>NQV Browser</title>
             <style>
+            :root{--ink:#20334a;--muted:#6d7c91;--glass:rgba(255,255,255,.65);--line:rgba(255,255,255,.80);
+              --shadow:0 20px 40px -10px rgba(0,0,0,.12),0 5px 16px rgba(40,63,111,.08),inset 0 1px 0 rgba(255,255,255,.80),inset 0 -1px 3px rgba(78,100,145,.12);
+              --accent:#16875d;--accent-soft:#dff5e9}
             *{box-sizing:border-box}
-            html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:#202b25}
-            body{background:#eef0f7;padding:22px 14px 30px}
-            .page{width:min(620px,100%);margin:0 auto}
-            .brand{display:flex;flex-direction:column;align-items:center;text-align:center;margin:10px 0 25px}
-            .logo{width:86px;height:86px;object-fit:contain;display:block;filter:drop-shadow(0 5px 12px #112b4028)}
-            .brand-name{font-size:26px;font-weight:750;letter-spacing:-.55px;color:#27372e;margin-top:8px}
-            .tagline{font-size:12px;color:#7b8781;margin-top:4px}
-            .search{display:flex;align-items:center;gap:10px;background:#fff;border:1px solid #e0e4eb;
-              border-radius:32px;padding:6px 8px 6px 18px;min-height:60px;
-              box-shadow:0 5px 18px #26374a12}
-            .search-field{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:44px;
-              text-decoration:none;cursor:text}
-            .search-icon{font-size:21px;color:#697a70;flex:0 0 auto}
-            input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#27352c;
-              font-size:15px;padding:9px 2px}
-            input::placeholder{color:#8a958f}
-            .search button{border:0;border-radius:25px;min-height:44px;padding:0 17px;background:#087f4b;
-              color:#fff;font-size:13px;font-weight:700}
-            .quick{display:flex;justify-content:center;gap:10px;margin:15px 0 23px}
-            .quick button{border:0;border-radius:28px;min-height:44px;padding:0 18px;
-              background:#dfe3f0;color:#303b50;font-size:13px;font-weight:650}
-            .section-head{display:flex;justify-content:space-between;align-items:center;margin:24px 3px 12px}
-            .section-head strong{font-size:12px;letter-spacing:.55px;color:#5c695f}
-            .section-head span{font-size:11px;color:#8a948e}
-            .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px 8px;
-              background:#fafaff;border:1px solid #fff;border-radius:26px;padding:18px 10px}
-            .shortcut{display:flex;flex-direction:column;align-items:center;gap:7px;color:#454f59;
-              text-decoration:none;font-size:11.5px;font-weight:550;min-width:0}
-            .bubble{width:54px;height:54px;border-radius:50%;background:#edf0f8;border:1px solid #e7eaf2;
-              display:flex;align-items:center;justify-content:center;font-size:21px;font-weight:800;
-              box-shadow:0 3px 10px #29334b12}
-            .bubble.blue{background:#e5efff;color:#2670db}
-            .bubble.red{background:#ffeded;color:#db3b3b}
-            .bubble.green{background:#e5f5eb;color:#11804c}
-            .bubble.dark{background:#e9ebef;color:#334052}
-            .shortcut span:last-child{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-            .continue{margin-top:23px;background:#fbfaff;border:1px solid #fff;border-radius:26px;padding:16px}
-            .recent{display:flex;gap:14px;align-items:center;border-radius:18px;background:#f0f1f9;
-              padding:10px;min-height:112px}
-            .recent img{width:112px;height:82px;border-radius:13px;object-fit:cover;background:#dfe5e3;flex:0 0 auto}
-            .recent .details{display:flex;flex-direction:column;min-width:0;gap:7px;flex:1}
-            .recent .title{font-size:15px;font-weight:700;color:#2e3b34;line-height:1.3;
-              display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-            .recent .url{font-size:11px;color:#7d8982;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-            .recent button{align-self:flex-start;border:0;border-radius:18px;background:#dce3fa;
-              color:#40558d;font-size:12px;font-weight:700;padding:9px 14px}
-            .empty-recent{display:none;color:#7e8b83;font-size:12px;padding:13px 7px}
-            .news{margin-top:22px;background:#fbfaff;border:1px solid #fff;border-radius:26px;padding:16px}
+            html,body{margin:0;min-height:100%;font-family:Roboto,Arial,sans-serif;color:var(--ink);background:#e8f2ff}
+            body{padding:12px 12px 108px;background:
+              radial-gradient(ellipse at 12% 7%,rgba(112,196,255,.50),transparent 42%),
+              radial-gradient(ellipse at 88% 22%,rgba(195,158,255,.43),transparent 38%),
+              radial-gradient(ellipse at 20% 76%,rgba(140,235,216,.42),transparent 43%),
+              radial-gradient(ellipse at 85% 85%,rgba(255,180,211,.35),transparent 38%),#eaf2ff}
+            .page{width:min(680px,100%);margin:0 auto;display:flex;flex-direction:column;gap:16px}
+            .glass{position:relative;isolation:isolate;overflow:hidden;background:var(--glass);
+              border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
+              border-radius:30px;box-shadow:var(--shadow);
+              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
+            .hero{padding:17px 18px 20px;min-height:202px}
+            .hero:before,.glass:after{content:"";position:absolute;pointer-events:none;inset:0;border-radius:inherit}
+            .glass:after{border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
+              box-shadow:inset 0 1px 0 rgba(255,255,255,.42),inset 0 -1px 3px rgba(65,92,138,.10)}
+            .hero:before{background:linear-gradient(135deg,rgba(255,255,255,.54),transparent 54%,rgba(255,255,255,.15));z-index:-1}
+            .hero-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+            .hero-brand{display:flex;align-items:center;gap:9px;min-width:0;font-size:11px;font-weight:750;letter-spacing:.5px;color:#405d79}
+            .hero-brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+            .logo{width:38px;height:38px;object-fit:contain;filter:drop-shadow(0 4px 10px rgba(16,48,88,.20))}
+            .date{font-size:10.5px;color:var(--muted);white-space:nowrap;background:rgba(255,255,255,.38);
+              border:1px solid rgba(255,255,255,.65);border-radius:18px;padding:7px 10px}
+            .hero-copy{padding:19px 2px 0}
+            .hero-copy .kicker{font-size:10px;letter-spacing:1.3px;text-transform:uppercase;color:#537997;font-weight:800}
+            .hero-copy h1{font-size:28px;line-height:1.08;margin:7px 0 3px;font-weight:700;letter-spacing:-.6px;color:#253c5c}
+            .hero-copy h2{font-size:15px;line-height:1.3;margin:0;font-weight:700;color:#39658a}
+            .hero-copy p{font-size:12px;line-height:1.55;color:#627890;margin:8px 0 0;max-width:460px}
+            .search{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 12px;min-height:54px}
+            .search-field{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:40px;text-decoration:none;cursor:text}
+            .search-icon{display:flex;align-items:center;justify-content:center;width:28px;height:28px;flex:0 0 auto;
+              border-radius:50%;background:rgba(30,156,107,.13);color:#16875d;font-size:19px}
+            input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#263e58;font-size:14px;padding:8px 2px}
+            input::placeholder{color:#8a9aae}
+            .search button{border:1px solid rgba(255,255,255,.74);border-radius:22px;min-height:40px;padding:0 16px;
+              background:linear-gradient(135deg,#159a69,#08744e);color:#fff;font-size:12px;font-weight:750;
+              box-shadow:0 5px 14px rgba(8,116,78,.20)}
+            .quick{display:flex;gap:9px;justify-content:center}
+            .quick button{border:1px solid rgba(255,255,255,.78);border-radius:19px;min-height:40px;padding:0 14px;
+              background:rgba(255,255,255,.36);color:#47627e;font-size:11.5px;font-weight:700}
+            .section{padding:15px 14px 14px}
+            .section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:0 2px 12px}
+            .section-head strong{font-size:11px;letter-spacing:.9px;color:#5e7892;font-weight:800}
+            .section-head span{font-size:10.5px;color:#8595a9}
+            .edit{border:1px solid rgba(255,255,255,.75);border-radius:18px;background:rgba(255,255,255,.40);
+              color:#477399;font-size:10.5px;font-weight:750;padding:7px 12px;min-height:32px}
+            .shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:11px}
+            .shortcut{display:flex;flex-direction:column;align-items:center;gap:6px;min-width:0;text-decoration:none;
+              color:#425d78;font-size:10.5px;font-weight:700}
+            .bubble{width:52px;height:52px;display:flex;align-items:center;justify-content:center;border-radius:19px;
+              border:1px solid rgba(255,255,255,.82);background:rgba(255,255,255,.48);
+              box-shadow:0 7px 18px rgba(55,83,130,.09);font-size:21px;font-weight:850}
+            .bubble.blue{color:#2478bc;background:rgba(183,224,255,.45)}
+            .bubble.red{color:#e45f75;background:rgba(255,207,218,.48)}
+            .bubble.green{color:#13895b;background:rgba(183,241,216,.55)}
+            .bubble.purple{color:#8361c4;background:rgba(221,203,255,.54)}
+            .shortcut span:last-child{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+            .privacy{padding:16px 15px}
+            .privacy-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+            .shield-state{font-size:10px;color:#12845a;font-weight:750;background:rgba(194,245,216,.48);
+              border:1px solid rgba(255,255,255,.78);border-radius:18px;padding:6px 10px}
+            .privacy-stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+            .privacy-stat{border:1px solid rgba(255,255,255,.76);border-radius:22px;background:rgba(255,255,255,.31);padding:12px}
+            .privacy-stat strong{display:block;font-size:26px;line-height:1;color:#16875d;font-weight:800}
+            .privacy-stat span{display:block;margin-top:6px;font-size:10.5px;line-height:1.35;color:#647d96}
+            .privacy-foot{font-size:10px;line-height:1.45;color:#8192a6;margin:10px 2px 0}
+            .suggestions{padding:15px}
             .news-list{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
-            .news-item{display:flex;flex-direction:column;gap:7px;min-height:88px;text-decoration:none;
-              border:1px solid #e8eaf1;border-radius:16px;background:#f2f3f9;padding:12px;color:#38463d}
-            .news-item b{font-size:12px}
-            .news-item span{font-size:10.5px;color:#77837c;line-height:1.35}
-            .note{text-align:center;color:#89948d;font-size:10.5px;margin:26px 0 4px}
+            .news-item{display:flex;flex-direction:column;justify-content:space-between;gap:8px;min-height:104px;
+              text-decoration:none;border:1px solid rgba(255,255,255,.80);border-radius:21px;
+              background:rgba(255,255,255,.37);padding:12px;color:#365776}
+            .news-item b{font-size:11.5px;line-height:1.3}
+            .news-item span{font-size:10px;color:#7589a0;line-height:1.4}
+            .news-icon{width:27px;height:27px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+              background:rgba(255,255,255,.55);font-size:14px;color:#3288b6}
+            .continue{padding:15px}
+            .recent{display:flex;gap:12px;align-items:center;border-radius:22px;background:rgba(255,255,255,.38);
+              border:1px solid rgba(255,255,255,.72);padding:10px;min-height:92px}
+            .recent img{width:84px;height:72px;border-radius:15px;object-fit:cover;background:#dfe8f1;flex:0 0 auto}
+            .recent .details{display:flex;flex-direction:column;min-width:0;gap:6px;flex:1}
+            .recent .title{font-size:13px;font-weight:750;color:#314b67;line-height:1.3;display:-webkit-box;
+              -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+            .recent .url{font-size:10px;color:#7d90a5;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+            .recent button{align-self:flex-start;border:1px solid rgba(255,255,255,.75);border-radius:18px;
+              background:rgba(255,255,255,.48);color:#257c64;font-size:10.5px;font-weight:750;padding:8px 12px}
+            .empty-recent{display:none;color:#7e8b83;font-size:11px;padding:12px 7px}
+            .note{text-align:center;color:#8194aa;font-size:10px;padding:2px 0 8px}
+            .nqv-touchable{position:relative;isolation:isolate;overflow:hidden;touch-action:manipulation;
+              transform:translateZ(0);transition:transform .4s cubic-bezier(.34,1.56,.64,1),box-shadow .22s ease,border-color .20s ease;
+              will-change:transform}
+            .nqv-touchable:before{content:"";position:absolute;z-index:0;inset:-14%;pointer-events:none;opacity:0;border-radius:inherit;
+              background:radial-gradient(circle at var(--nqv-touch-x,50%) var(--nqv-touch-y,50%),
+              rgba(255,255,255,.78),rgba(158,223,255,.30) 25%,transparent 65%);transition:opacity .16s ease}
+            .nqv-touchable.nqv-touching{transform:scale(.96);border-color:rgba(255,255,255,.97);
+              box-shadow:0 7px 18px rgba(38,78,132,.17),inset 0 1px 0 rgba(255,255,255,.85)}
+            .nqv-touchable.nqv-touching:before{opacity:1}
+            .nqv-touchable>*{position:relative;z-index:1}
+            html[data-theme="dark"] body{background:
+              radial-gradient(ellipse at 10% 5%,rgba(43,77,135,.52),transparent 44%),
+              radial-gradient(ellipse at 90% 23%,rgba(77,55,127,.44),transparent 40%),
+              radial-gradient(ellipse at 20% 82%,rgba(57,86,154,.20),transparent 44%),#0A0A0C;color:#f3f6ff}
+            html[data-theme="dark"] .glass{background:rgba(28,28,35,.60);border-color:rgba(255,255,255,.30);
+              border-top-color:rgba(255,255,255,.80);
+              box-shadow:0 20px 40px -10px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 3px rgba(0,0,0,.22);
+              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
+            html[data-theme="dark"] .hero-copy h1,html[data-theme="dark"] .hero-copy h2,
+            html[data-theme="dark"] .hero-brand,html[data-theme="dark"] .section-head strong,
+            html[data-theme="dark"] .shortcut,html[data-theme="dark"] .recent .title,
+            html[data-theme="dark"] .news-item,html[data-theme="dark"] .privacy-stat span{color:#eef3ff}
+            html[data-theme="dark"] .hero-copy p,html[data-theme="dark"] .date,
+            html[data-theme="dark"] .section-head span,html[data-theme="dark"] .recent .url,
+            html[data-theme="dark"] .news-item span,html[data-theme="dark"] .privacy-foot{color:#aebbd3}
+            html[data-theme="dark"] input{color:#f7f9ff}
+            html[data-theme="dark"] input::placeholder{color:#a5b2ca}
+            html[data-theme="dark"] .search{background:rgba(39,50,72,.72);border-color:rgba(255,255,255,.24)}
+            html[data-theme="dark"] .bubble,html[data-theme="dark"] .privacy-stat,
+            html[data-theme="dark"] .news-item,html[data-theme="dark"] .recent{background:rgba(24,34,55,.48);border-color:rgba(255,255,255,.18)}
+            html[data-theme="dark"] .shield-state{background:rgba(24,110,78,.35);border-color:rgba(255,255,255,.18);color:#9eebc4}
             @media(max-width:380px){
-              body{padding:16px 10px 25px}.logo{width:78px;height:78px}
-              .brand-name{font-size:24px}.bubble{width:49px;height:49px}
-              .recent img{width:92px;height:76px}.recent{gap:10px}
-              .recent .title{font-size:13px}.news-list{gap:6px}.news-item{padding:9px}
+              body{padding:9px 9px 18px}.page{gap:12px}.hero{padding:14px;min-height:184px}
+              .hero-copy h1{font-size:27px}.bubble{width:47px;height:47px;border-radius:17px}
+              .shortcuts{gap:9px 5px}.news-list{gap:6px}.news-item{padding:9px;min-height:96px}
             }
+            @media(prefers-reduced-motion:reduce){.nqv-touchable{transition:none}}
             </style></head><body><main class="page">
-            <header class="brand">
-              <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
-              <div class="brand-name">NQV Browser</div>
-              <div class="tagline">Lướt web gọn gàng · Riêng tư · Nhanh hơn</div>
-            </header>
+            <section class="hero glass">
+              <div class="hero-top">
+                <div class="hero-brand">
+                  <img class="logo" src="/nqv_logo.png" alt="Logo NQV Browser trang chủ">
+                  <span>KHÔNG GIAN KÍNH LỎNG</span>
+                </div>
+                <time class="date" id="today-date">Hôm nay</time>
+              </div>
+              <div class="hero-copy">
+                <div class="kicker">NQV BROWSER · RIÊNG TƯ LÀ ƯU TIÊN</div>
+                <h1>Xin chào, Nông Quang Vinh</h1>
+                <h2>Khám phá ngay</h2>
+                <p>Một không gian duyệt web trong trẻo, gọn gàng và được bảo vệ bởi Khiên NQV.</p>
+              </div>
+            </section>
 
-            <form class="search" id="search" role="search" aria-label="NQV Browser home search" style="position:relative">
+            <form class="search glass" id="search" role="search" aria-label="NQV Browser home search" style="position:relative">
               <label class="search-field" id="search-field" for="q" aria-label="NQV Browser home search field">
                 <span class="search-icon" aria-hidden="true">⌕</span>
                 <input id="q" type="search" role="searchbox" aria-label="Tìm kiếm hoặc nhập địa chỉ web" title="Tìm kiếm hoặc nhập địa chỉ web" autocomplete="off" placeholder="Tìm kiếm hoặc nhập địa chỉ web">
               </label>
-              <button type="submit">Tìm</button>
-              <div id="nqv-home-suggestions" role="listbox" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:#fff;border:1px solid #dce5df;border-radius:16px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
+              <button type="submit" aria-label="NQV Browser home search submit">Tìm</button>
+              <div id="nqv-home-suggestions" role="group" aria-label="Gợi ý Google" style="display:none;position:absolute;z-index:99;left:0;right:0;top:calc(100% + 6px);background:rgba(255,255,255,.96);border:1px solid rgba(255,255,255,.8);border-radius:18px;box-shadow:0 8px 24px rgba(0,0,0,.16);overflow:hidden;text-align:left"></div>
             </form>
-
             <div class="quick">
               <button id="incognito" type="button">◉  Tab ẩn danh</button>
               <button id="bookmarks" type="button">☆  Dấu trang</button>
             </div>
 
-            <div class="section-head"><strong>TRUY CẬP NHANH</strong><span>Trang web yêu thích</span></div>
-            <nav class="shortcuts">
-              <a class="shortcut" href="https://www.google.com"><span class="bubble blue">G</span><span>Google</span></a>
-              <a class="shortcut" href="https://www.youtube.com"><span class="bubble red">▶</span><span>YouTube</span></a>
-              <a class="shortcut" href="https://www.facebook.com"><span class="bubble blue">f</span><span>Facebook</span></a>
-              <a class="shortcut" href="https://www.tiktok.com"><span class="bubble dark">♪</span><span>TikTok</span></a>
-              <a class="shortcut" href="https://mail.google.com"><span class="bubble red">✉</span><span>Gmail</span></a>
-              <a class="shortcut" href="https://www.wikipedia.org"><span class="bubble dark">W</span><span>Wikipedia</span></a>
-              <a class="shortcut" href="https://www.bing.com"><span class="bubble green">B</span><span>Bing</span></a>
-              <a class="shortcut" href="https://vnexpress.net"><span class="bubble green">N</span><span>Tin tức</span></a>
-            </nav>
+            <section class="section glass">
+              <div class="section-head">
+                <strong>YÊU THÍCH</strong>
+                <button class="edit" id="edit-favorites" type="button">Sửa</button>
+              </div>
+              <nav class="shortcuts">
+                <a class="shortcut" data-favorite-index="0" href="https://www.google.com"><span class="bubble blue">G</span><span>Google</span></a>
+                <a class="shortcut" data-favorite-index="1" href="https://www.youtube.com"><span class="bubble red">▶</span><span>YouTube</span></a>
+                <a class="shortcut" data-favorite-index="2" href="https://www.wikipedia.org"><span class="bubble purple">W</span><span>Wikipedia</span></a>
+                <a class="shortcut" data-favorite-index="3" href="https://vnexpress.net"><span class="bubble green">N</span><span>Tin tức</span></a>
+              </nav>
+            </section>
 
-            <section class="continue" id="continue-card">
-              <div class="section-head" style="margin:0 2px 12px">
+            <section class="privacy glass" id="privacy-report">
+              <div class="section-head">
+                <strong>BÁO CÁO QUYỀN RIÊNG TƯ</strong>
+                <span class="shield-state" id="privacy-status">__ADBLOCK_ACTIVE__</span>
+              </div>
+              <div class="privacy-stats">
+                <div class="privacy-stat">
+                  <strong id="nqv-ads-blocked">__BLOCKED_COUNT__</strong>
+                  <span>Yêu cầu bị chặn trên trang</span>
+                </div>
+                <div class="privacy-stat">
+                  <strong id="nqv-trackers-blocked">__TRACKER_COUNT__</strong>
+                  <span>Tracker nhận diện trong nhật ký</span>
+                </div>
+              </div>
+              <div class="privacy-foot">Số liệu cập nhật từ bộ lọc NQV. Dung lượng và tốc độ chỉ hiển thị khi có số đo thực.</div>
+            </section>
+
+            <section class="suggestions glass">
+              <div class="section-head">
+                <strong>ĐỀ XUẤT HÔM NAY</strong>
+                <span>Khám phá điều mới</span>
+              </div>
+              <div class="news-list">
+                <a class="news-item" href="https://vnexpress.net">
+                  <span class="news-icon">✦</span><b>Tin tức Việt Nam</b><span>Thời sự · Công nghệ · Đời sống</span>
+                </a>
+                <a class="news-item" href="https://www.wikipedia.org">
+                  <span class="news-icon">⌘</span><b>Tri thức mở</b><span>Khám phá kiến thức và chủ đề mới</span>
+                </a>
+                <a class="news-item" href="https://developer.android.com">
+                  <span class="news-icon">◇</span><b>Thế giới Android</b><span>Ứng dụng · Thiết kế · Phát triển</span>
+                </a>
+              </div>
+            </section>
+
+            <section class="continue glass" id="continue-card">
+              <div class="section-head">
                 <strong>TIẾP TỤC DUYỆT</strong><span>Trang vừa mở</span>
               </div>
               <div class="recent">
@@ -3419,27 +4810,33 @@ open class MainActivity : android.app.Activity() {
               </div>
               <div class="empty-recent" id="empty-recent">Khi tạo tab mới, trang vừa duyệt sẽ xuất hiện ở đây.</div>
             </section>
-
-            <section class="news">
-              <div class="section-head" style="margin:0 2px 12px">
-                <strong>TIN TỨC</strong><span>Nguồn đọc nhanh</span>
-              </div>
-              <div class="news-list">
-                <a class="news-item" href="https://vnexpress.net">
-                  <b>VnExpress</b><span>Thời sự · Kinh doanh · Đời sống</span>
-                </a>
-                <a class="news-item" href="https://tuoitre.vn">
-                  <b>Tuổi Trẻ</b><span>Tin trong nước · Thế giới</span>
-                </a>
-                <a class="news-item" href="https://vietnamnet.vn">
-                  <b>VietnamNet</b><span>Công nghệ · Kinh tế · Xã hội</span>
-                </a>
-              </div>
-            </section>
             <footer class="note">© Nông Quang Vinh · NQV Browser</footer>
             </main>
             <script>
             (function(){
+              var today=document.getElementById('today-date');
+              if(today){
+                today.textContent=new Date().toLocaleDateString('vi-VN',{
+                  weekday:'long',day:'2-digit',month:'long',year:'numeric'
+                });
+              }
+              var initialFavorites=JSON.parse(__FAVORITES_JSON__);
+              document.querySelectorAll('[data-favorite-index]').forEach(function(item){
+                var index=Number(item.getAttribute('data-favorite-index'));
+                var candidate=initialFavorites[index];
+                if(typeof candidate==='string' && /^https:\/\//i.test(candidate)) item.href=candidate;
+              });
+              window.__nqvUpdatePrivacyStats=function(blocked,trackers,enabled){
+                var ads=document.getElementById('nqv-ads-blocked');
+                var tracker=document.getElementById('nqv-trackers-blocked');
+                var status=document.getElementById('privacy-status');
+                if(ads)ads.textContent=String(Math.max(0,Number(blocked)||0));
+                if(tracker)tracker.textContent=String(Math.max(0,Number(trackers)||0));
+                if(status)status.textContent=enabled?'Khiên đang bật':'Khiên đang tắt';
+              };
+              document.getElementById('edit-favorites').addEventListener('click',function(){
+                console.log('NQV_HOME_EDIT_FAVORITES');
+              });
               var searchInput=document.getElementById('q');
               var searchField=document.getElementById('search-field');
               var suggestionBox=document.getElementById('nqv-home-suggestions');
@@ -3447,24 +4844,50 @@ open class MainActivity : android.app.Activity() {
               window.__nqvRenderSuggestions=function(items){
                 if(!suggestionBox||!Array.isArray(items))return;
                 suggestionBox.textContent='';
-                items.slice(0,7).forEach(function(item){
-                  var row=document.createElement('div');
-                  row.setAttribute('role','option');
+                items.slice(0,7).forEach(function(item,index){
+                  var row=document.createElement('button');
+                  // Preserve the native button role so Android WebView exposes a
+                  // genuinely clickable accessibility node for each search result.
+                  row.type='button';
+                  row.setAttribute('aria-label','Gợi ý tìm kiếm: '+item);
+                  row.setAttribute('aria-posinset',String(index+1));
+                  row.setAttribute('aria-setsize',String(Math.min(items.length,7)));
+                  row.setAttribute('data-nqv-suggestion','true');
                   row.textContent='⌕  '+item;
-                  row.style.cssText='min-height:44px;display:flex;align-items:center;padding:0 14px;color:#202124;font:14px Roboto,Arial,sans-serif;border-bottom:1px solid #edf0ed;cursor:pointer';
+                  row.style.cssText='box-sizing:border-box;width:100%;min-height:48px;display:flex;align-items:center;padding:0 14px;color:#202124;background:transparent;font:14px Roboto,Arial,sans-serif;border:0;border-bottom:1px solid #edf0ed;cursor:pointer;text-align:left';
                   row.addEventListener('click',function(){
                     searchInput.value=item;suggestionBox.style.display='none';
+                    console.log('NQV_HOME_SUGGESTION_SELECTED|'+encodeURIComponent(item));
                     document.getElementById('search').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
                   });
                   suggestionBox.appendChild(row);
                 });
                 suggestionBox.style.display=items.length?'block':'none';
+                console.log('NQV_HOME_SUGGESTIONS_RENDERED|count='+suggestionBox.querySelectorAll('[data-nqv-suggestion=true]').length+'|visible='+(suggestionBox.getBoundingClientRect().height>0));
               };
               if(searchInput){
+                if($acceptanceDebug){
+                  searchInput.addEventListener('focus',function(){
+                    console.log('NQV_HOME_SEARCH_FOCUS|active='+(document.activeElement===searchInput));
+                  },true);
+                  searchInput.addEventListener('blur',function(){
+                    console.log('NQV_HOME_SEARCH_BLUR|active='+(document.activeElement===searchInput));
+                  },true);
+                  searchInput.addEventListener('keydown',function(event){
+                    if(event.key==='Enter'||event.keyCode===13){
+                      console.log('NQV_HOME_SEARCH_ENTER_KEYDOWN|trusted='+event.isTrusted+
+                        '|active='+(document.activeElement===searchInput));
+                    }
+                  },true);
+                }
                 searchInput.addEventListener('input',function(){
                   var q=searchInput.value.trim();
                   if(suggestionTimer)clearTimeout(suggestionTimer);
-                  if(q.length<2){if(suggestionBox)suggestionBox.style.display='none';return;}
+                  if(q.length<2){
+                    if(suggestionBox)suggestionBox.style.display='none';
+                    console.log('NQV_HOME_SUGGEST_HIDE');
+                    return;
+                  }
                   suggestionTimer=setTimeout(function(){
                     if(q!==lastSuggestion){lastSuggestion=q;console.log('NQV_HOME_SUGGEST|'+encodeURIComponent(q));}
                   },260);
@@ -3533,6 +4956,33 @@ open class MainActivity : android.app.Activity() {
               }
               document.getElementById('incognito').addEventListener('click',function(){console.log('NQV_HOME_INCOGNITO');});
               document.getElementById('bookmarks').addEventListener('click',function(){console.log('NQV_HOME_BOOKMARKS');});
+              // Delegate pointer optics to the home document. The glow follows the
+              // actual finger position; no frame loop, layout reads or WebView capture.
+              var touchSelector='.search button,.quick button,.shortcut,.recent button,.news-item';
+              var activeTouch=null;
+              function moveLiquidTouch(event,target){
+                var rect=target.getBoundingClientRect();
+                target.style.setProperty('--nqv-touch-x',(event.clientX-rect.left)+'px');
+                target.style.setProperty('--nqv-touch-y',(event.clientY-rect.top)+'px');
+              }
+              document.addEventListener('pointerdown',function(event){
+                var target=event.target&&event.target.closest?event.target.closest(touchSelector):null;
+                if(!target)return;
+                activeTouch=target;moveLiquidTouch(event,target);target.classList.add('nqv-touchable','nqv-touching');
+                console.log('NQV_HOME_LIQUID_TOUCH_DOWN|'+(target.id||target.className||target.tagName));
+              },{passive:true});
+              document.addEventListener('pointermove',function(event){
+                if(activeTouch)moveLiquidTouch(event,activeTouch);
+              },{passive:true});
+              function releaseHomeTouch(){
+                if(activeTouch)activeTouch.classList.remove('nqv-touching');
+                activeTouch=null;
+              }
+              document.addEventListener('pointerup',releaseHomeTouch,{passive:true});
+              document.addEventListener('pointercancel',releaseHomeTouch,{passive:true});
+              document.addEventListener('lostpointercapture',releaseHomeTouch,{passive:true});
+              document.querySelectorAll(touchSelector).forEach(function(el){el.classList.add('nqv-touchable');});
+              console.log('NQV_HOME_LIQUID_TOUCH_READY');
             })();
             </script></body></html>
         """.trimIndent()
@@ -3540,6 +4990,11 @@ open class MainActivity : android.app.Activity() {
             .replace("__CONTINUE_URL__", recentUrl)
             .replace("__CONTINUE_TITLE__", recentTitle)
             .replace("__CONTINUE_PREVIEW__", recentPreview)
+            .replace("__DARK_THEME__", themeName)
+            .replace("__FAVORITES_JSON__", favoritesJsonForScript)
+            .replace("__BLOCKED_COUNT__", initialBlockedCount.toString())
+            .replace("__TRACKER_COUNT__", initialTrackerCount.toString())
+            .replace("__ADBLOCK_ACTIVE__", initialShieldState)
         tab.startPageHtml = html
         android.util.Log.i(
             "NQV-StartPage",
@@ -3641,6 +5096,234 @@ open class MainActivity : android.app.Activity() {
         android.util.Log.i("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
     }
 
+    /**
+     * The home page is rendered inside WebView, but its suggestion rows must be
+     * exposed as real Android accessibility/click targets. Some Android System
+     * WebView versions flatten dynamically inserted DOM buttons into non-clickable
+     * accessibility text nodes. Render the fetched rows in a native PopupWindow,
+     * positioned from the live search-form DOM bounds, so touch, TalkBack and
+     * UiAutomator all operate on the same actual Android TextViews.
+     */
+    private fun dismissHomeSuggestionsPopup(invalidateGeneration: Boolean = true) {
+        if (invalidateGeneration) homeSuggestionGeneration++
+        val popup = homeSuggestionsPopup
+        homeSuggestionsPopup = null
+        popup?.setOnDismissListener(null)
+        popup?.dismiss()
+    }
+
+    private fun showHomeSuggestionPopup(
+        tab: BrowserTab,
+        query: String,
+        suggestions: List<String>,
+        generation: Int
+    ) {
+        if (suggestions.isEmpty() || generation != homeSuggestionGeneration ||
+            tab !in tabs || activeTab !== tab || !isHomeSearchTab(tab) ||
+            isFinishing || isDestroyed
+        ) {
+            dismissHomeSuggestionsPopup(invalidateGeneration = false)
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_RENDER_DISPATCHED result=render-dispatched-empty-or-stale"
+            )
+            return
+        }
+
+        val expectedQuery = JSONObject.quote(query)
+        val anchorScript = """
+            (function(){
+              var input=document.getElementById('q');
+              var form=document.getElementById('search');
+              if(!input||!form||input.value.trim()!==$expectedQuery)return null;
+              var rect=form.getBoundingClientRect();
+              var style=window.getComputedStyle(form);
+              var visible=rect.width>0&&rect.height>0&&style.display!=='none'&&
+                style.visibility!=='hidden'&&Number(style.opacity)>0;
+              if(!visible)return null;
+              return JSON.stringify({
+                query:input.value.trim(),
+                left:rect.left,top:rect.top,right:rect.right,bottom:rect.bottom,
+                visible:visible
+              });
+            })()
+        """.trimIndent()
+
+        tab.webView.evaluateJavascript(anchorScript) { raw ->
+            if (generation != homeSuggestionGeneration || tab !in tabs ||
+                activeTab !== tab || !isHomeSearchTab(tab) || isFinishing || isDestroyed
+            ) return@evaluateJavascript
+
+            val decoded = runCatching {
+                val parsed = org.json.JSONTokener(raw ?: "null").nextValue()
+                parsed as? String
+            }.getOrNull()
+            val geometry = decoded?.let { runCatching { JSONObject(it) }.getOrNull() }
+            val actualQuery = geometry?.optString("query").orEmpty()
+            val visible = geometry?.optBoolean("visible", false) == true
+            val leftCss = geometry?.optDouble("left", Double.NaN) ?: Double.NaN
+            val topCss = geometry?.optDouble("top", Double.NaN) ?: Double.NaN
+            val rightCss = geometry?.optDouble("right", Double.NaN) ?: Double.NaN
+            val bottomCss = geometry?.optDouble("bottom", Double.NaN) ?: Double.NaN
+            if (
+                actualQuery != query || !visible ||
+                !leftCss.isFinite() || !topCss.isFinite() ||
+                !rightCss.isFinite() || !bottomCss.isFinite() ||
+                rightCss <= leftCss || bottomCss <= topCss ||
+                root.width <= 0 || root.height <= 0
+            ) {
+                android.util.Log.w(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_ANCHOR_FAILED queryLength=${query.length} " +
+                        "actualQuery=${Uri.encode(actualQuery)} visible=$visible " +
+                        "rect=${leftCss},${topCss},${rightCss},${bottomCss}"
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=anchor-failed"
+                )
+                return@evaluateJavascript
+            }
+
+            val webLocation = IntArray(2)
+            val rootLocation = IntArray(2)
+            tab.webView.getLocationInWindow(webLocation)
+            root.getLocationInWindow(rootLocation)
+            val scale = tab.webView.scale.coerceAtLeast(0.1f)
+            val searchLeft = webLocation[0] - rootLocation[0] + (leftCss * scale).toInt()
+            val searchTop = webLocation[1] - rootLocation[1] + (topCss * scale).toInt()
+            val searchRight = webLocation[0] - rootLocation[0] + (rightCss * scale).toInt()
+            val searchBottom = webLocation[1] - rootLocation[1] + (bottomCss * scale).toInt()
+            val horizontalMargin = dp(12)
+            val maxWidth = (root.width - horizontalMargin * 2).coerceAtLeast(dp(220))
+            val popupWidth = (searchRight - searchLeft).coerceIn(dp(220), maxWidth)
+            val popupLeft = searchLeft.coerceIn(
+                horizontalMargin,
+                (root.width - horizontalMargin - popupWidth).coerceAtLeast(horizontalMargin)
+            )
+            val popupTop = searchBottom + dp(6)
+            // Reserve the fixed seven-control dock and gesture area; rows remain
+            // scrollable rather than being placed underneath the browser controls.
+            val availableHeight = root.height - popupTop - dp(96)
+            if (availableHeight < dp(56)) {
+                android.util.Log.w(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_ANCHOR_FAILED reason=insufficient-viewport " +
+                        "root=${root.width}x${root.height} top=$popupTop available=$availableHeight"
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=viewport-too-small"
+                )
+                return@evaluateJavascript
+            }
+
+            val rows = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                background = glassBackground(18f, true)
+            }
+            suggestions.take(7).forEachIndexed { index, suggestion ->
+                val row = TextView(this).apply {
+                    text = "⌕   $suggestion"
+                    contentDescription = "Gợi ý tìm kiếm: $suggestion"
+                    textSize = 14f
+                    setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
+                    gravity = Gravity.CENTER_VERTICAL
+                    minHeight = dp(48)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    isClickable = true
+                    isFocusable = true
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    background = android.graphics.drawable.RippleDrawable(
+                        android.content.res.ColorStateList.valueOf(
+                        Color.argb(34, Color.red(accent), Color.green(accent), Color.blue(accent))
+                    ),
+                        android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),
+                        null
+                    )
+                    setOnClickListener {
+                        if (generation != homeSuggestionGeneration ||
+                            tab !in tabs || activeTab !== tab || !isInternalStart(tab.url)
+                        ) {
+                            dismissHomeSuggestionsPopup()
+                            return@setOnClickListener
+                        }
+                        dismissHomeSuggestionsPopup()
+                        android.util.Log.i(
+                            "NQV-SearchSuggest",
+                            "HOME_SUGGESTION_SELECTED index=$index query=${Uri.encode(suggestion)}"
+                        )
+                        navigate(suggestion)
+                    }
+                }
+                rows.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
+                if (index < suggestions.take(7).lastIndex) {
+                    rows.addView(View(this).apply {
+                        setBackgroundColor(if (darkGlassEnabled) Color.argb(34, 255, 255, 255)
+                            else Color.rgb(237, 240, 237))
+                    }, LinearLayout.LayoutParams(-1, dp(1)))
+                }
+            }
+
+            val scroll = android.widget.ScrollView(this).apply {
+                isFillViewport = false
+                isVerticalScrollBarEnabled = false
+                clipToPadding = false
+                addView(rows, android.view.ViewGroup.LayoutParams(-1, -2))
+            }
+            val desiredHeight = dp(8) + dp(49) * suggestions.take(7).size
+            val popupHeight = desiredHeight.coerceAtMost(availableHeight)
+            // Keep touchable suggestion rows from taking Android window/input focus away
+            // from the WebView form. The focused search input must continue receiving Enter.
+            val popup = PopupWindow(scroll, popupWidth, popupHeight, false).apply {
+                elevation = dp(14).toFloat()
+                isTouchable = true
+                isOutsideTouchable = true
+                setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+                setOnDismissListener {
+                    if (homeSuggestionsPopup === this) homeSuggestionsPopup = null
+                }
+            }
+            dismissHomeSuggestionsPopup(invalidateGeneration = false)
+            homeSuggestionsPopup = popup
+            runCatching {
+                popup.showAtLocation(root, Gravity.TOP or Gravity.START, popupLeft, popupTop)
+            }.onFailure { error ->
+                if (homeSuggestionsPopup === popup) homeSuggestionsPopup = null
+                android.util.Log.e(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_POPUP_SHOW_FAILED queryLength=${query.length}",
+                    error
+                )
+                android.util.Log.i(
+                    "NQV-SearchSuggest",
+                    "HOME_SUGGESTIONS_RENDER_DISPATCHED result=popup-show-failed"
+                )
+                return@evaluateJavascript
+            }
+
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_NATIVE_SHOWN queryLength=${query.length} count=${suggestions.take(7).size} " +
+                    "bounds=$popupLeft,$popupTop,${popupLeft + popupWidth},${popupTop + popupHeight}"
+            )
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                android.util.Log.i(
+                    "NQV-Navigation",
+                    "HOME_SUGGESTION_POPUP_SHOWN|tabId=${tab.id}|focusable=${popup.isFocusable}"
+                )
+            }
+            android.util.Log.i(
+                "NQV-SearchSuggest",
+                "HOME_SUGGESTIONS_RENDER_DISPATCHED result=render-dispatched-native-accessibility"
+            )
+        }
+    }
+
     private fun submitAddressFromOmnibox(rawInput: String) {
         val value = rawInput.trim()
         hideOmniboxSuggestions()
@@ -3688,6 +5371,8 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun navigate(input: String) {
+        dismissHomeSuggestionsPopup()
+        while (dockPageIsVisible()) closeDockPage()
         val value = input.trim()
         if (value.isEmpty()) {
             addressInput.clearFocus()
@@ -3749,7 +5434,358 @@ open class MainActivity : android.app.Activity() {
         tabsStatus.text = tabs.size.toString()
         tabsStatus.contentDescription = "Hiện có ${tabs.size} tab."
         tabsButton.contentDescription = "Mở trình quản lý tab. Hiện có ${tabs.size} tab."
-        addressCard.visibility = if (activeTab?.let { isInternalStart(it.url) } == true) View.GONE else View.VISIBLE
+        val onStartPage = activeTab?.let { isInternalStart(it.url) } == true
+        addressInput.hint = if (onStartPage) "Tìm kiếm hoặc nhập" else "Tìm kiếm hoặc nhập địa chỉ web"
+        val canBack = activeTab?.webView?.canGoBack() == true
+        val canForward = activeTab?.webView?.canGoForward() == true
+        backButton.isEnabled = canBack
+        backButton.alpha = if (canBack) 1f else 0.38f
+        forwardButton.isEnabled = canForward
+        forwardButton.alpha = if (canForward) 1f else 0.38f
+        val trackerCount = trackerBlockedCount(activeTab)
+        val enabledText = if (enabled) "Khiên Bật" else "Khiên Tắt"
+        protectionText.text = "●  $enabledText"
+        protectionText.setTextColor(if (enabled) Color.WHITE else Color.rgb(255, 205, 170))
+        protectionCount.text = count.toString()
+        protectionPill.contentDescription =
+            "Khiên NQV $enabledText. Đã chặn $count yêu cầu; nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
+        // The relocated bottom-dock shield is the single native ad-block entry point.
+        // Publish the live per-tab count in its accessibility node so UI automation and
+        // assistive technology read the same source of truth as the protection panel.
+        addressShield.contentDescription =
+            "Khiên bảo vệ NQV. $enabledText. Đã chặn $count yêu cầu; " +
+                "nhận diện $trackerCount yêu cầu theo dõi. Chạm để xem nhật ký chặn."
+        (addressShield as? ViewGroup)?.getChildAt(1)?.background =
+            android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(if (enabled) Color.rgb(52, 199, 89) else Color.rgb(142, 147, 156))
+                setStroke(dp(1), Color.WHITE)
+            }
+        blockStatus.contentDescription =
+            "Đã chặn $count yêu cầu trên trang này. Nhận diện $trackerCount yêu cầu theo dõi."
+        activeTab?.takeIf { isInternalStart(it.url) }?.webView?.evaluateJavascript(
+            "window.__nqvUpdatePrivacyStats && window.__nqvUpdatePrivacyStats($count,$trackerCount," +
+                (if (enabled) "true" else "false") + ")",
+            null
+        )
+    }
+
+    private fun trackerBlockedCount(tab: BrowserTab?): Int {
+        if (tab == null) return 0
+        val blockedSnapshot = synchronized(tab) { tab.blockedRequests.toList() }
+        return PrivacyStats.trackerCount(blockedSnapshot)
+    }
+
+    private fun toggleDarkGlassTheme() {
+        val previous = darkGlassEnabled
+        darkGlassEnabled = !previous
+        prefs.edit().putBoolean("dark_glass_enabled", darkGlassEnabled).apply()
+        android.util.Log.i(
+            "NQV-Theme",
+            "TOGGLE_STATE_CHANGED previous=$previous current=$darkGlassEnabled"
+        )
+        applyNativeGlassTheme()
+        if (::themeToggleHitTarget.isInitialized) {
+            themeToggleHitTarget.contentDescription =
+                if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+            themeToggleHitTarget.isClickable = true
+            themeToggleHitTarget.isFocusable = true
+            themeToggleHitTarget.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            themeToggleHitTarget.invalidate()
+            themeToggleHitTarget.refreshDrawableState()
+            themeToggleHitTarget.announceForAccessibility(themeToggleHitTarget.contentDescription)
+        }
+        activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
+        android.util.Log.i(
+            "NQV-Theme",
+            "TOGGLE_APPLIED dark=$darkGlassEnabled label=${themeToggleHitTarget.contentDescription}"
+        )
+        showToast(if (darkGlassEnabled) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
+    }
+
+    private fun applyNativeGlassTheme() {
+        if (!::root.isInitialized) return
+        val navy = Color.rgb(10, 16, 31)
+        val light = Color.rgb(228, 238, 247)
+        textPrimary = if (darkGlassEnabled) Color.rgb(245, 247, 255) else Color.rgb(32, 33, 36)
+        textSecondary = if (darkGlassEnabled) Color.rgb(190, 199, 217) else Color.rgb(95, 99, 104)
+        dividerColor = if (darkGlassEnabled) Color.argb(90, 220, 230, 255) else Color.rgb(218, 220, 224)
+        root.background = NqvMeshBackdropDrawable(darkGlassEnabled)
+        if (::dockPageHost.isInitialized) dockPageHost.background = NqvMeshBackdropDrawable(darkGlassEnabled)
+        webContainer.setBackgroundColor(if (darkGlassEnabled) navy else Color.WHITE)
+        toolbarRoot.background = if (dockGlassLens != null) {
+            android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        } else {
+            NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
+        }
+        dockGlassLens?.let { lens ->
+            lens.glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+            lens.invalidate()
+        }
+        toolbarRoot.elevation = dp(20).toFloat()
+        toolbarRoot.translationZ = dp(3).toFloat()
+        addressCard.background = glassBackground(21f, true)
+        refreshDockIconTints()
+        addressInput.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(32, 33, 36))
+        addressInput.setHintTextColor(if (darkGlassEnabled) Color.rgb(190, 199, 217) else textSecondary)
+        tabsStatus.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(41, 60, 48))
+        tabsStatus.background = roundedBackground(
+            if (darkGlassEnabled) Color.rgb(50, 59, 79) else Color.WHITE,
+            Color.argb(215, 255, 255, 255), 8
+        )
+        blockStatus.setTextColor(if (darkGlassEnabled) Color.rgb(167, 243, 190) else Color.rgb(7, 139, 76))
+        (addressShield as? ViewGroup)?.let { group ->
+            (group.getChildAt(0) as? ImageView)?.imageTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(40, 190, 115))
+        }
+        themeToggle.text = if (darkGlassEnabled) "☀" else "☾"
+        themeToggle.setTextColor(if (darkGlassEnabled) Color.WHITE else Color.rgb(65, 77, 111))
+        themeToggleHitTarget.contentDescription =
+            if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = if (darkGlassEnabled) navy else light
+        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        val appearanceFlags = if (darkGlassEnabled) 0 else
+            (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
+        window.decorView.systemUiVisibility = layoutFlags or appearanceFlags
+        applyDynamicIslandLayout()
+        updateHeader()
+    }
+
+
+    private fun refreshDockIconTints() {
+        if (!::toolbarRoot.isInitialized) return
+        val tint = android.content.res.ColorStateList.valueOf(
+            if (darkGlassEnabled) Color.WHITE else Color.rgb(45, 55, 74)
+        )
+        fun visit(view: View) {
+            if (view is ImageView) view.imageTintList = tint
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) visit(view.getChildAt(index))
+            }
+        }
+        visit(toolbarRoot)
+        (addressShield as? ViewGroup)?.getChildAt(0)?.let { icon ->
+            (icon as? ImageView)?.imageTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(52, 199, 89))
+        }
+    }
+
+    private fun showProtectionPanel() {
+        val tab = activeTab
+        val totalBlocked = tab?.blockedCount ?: 0
+        val trackers = trackerBlockedCount(tab)
+        val enabled = prefs.getBoolean("adblock_enabled", true)
+        val recent = tab?.let {
+            synchronized(it) { it.blockedRequests.toList().asReversed().take(8) }
+        }.orEmpty()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(28f, true)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        panel.addView(TextView(this).apply {
+            text = if (enabled) "●  Khiên NQV Đang Hoạt Động" else "○  Khiên NQV Đang Tắt"
+            textSize = 17f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            includeFontPadding = false
+        })
+        panel.addView(TextView(this).apply {
+            text = tab?.url?.takeIf { it.startsWith("http") }?.let { safeHost(it) }
+                ?: "Trang chủ NQV Browser"
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+        val stats = GridLayout(this).apply {
+            columnCount = 2
+            useDefaultMargins = false
+        }
+        fun statCard(title: String, value: String, detail: String) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = glassBackground(20f, true)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+            }
+            card.addView(TextView(this).apply {
+                text = value
+                textSize = 26f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(accent)
+                includeFontPadding = false
+            })
+            card.addView(TextView(this).apply {
+                text = title
+                textSize = 12.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+                setPadding(0, dp(4), 0, 0)
+            })
+            card.addView(TextView(this).apply {
+                text = detail
+                textSize = 10.5f
+                setTextColor(textSecondary)
+                setPadding(0, dp(3), 0, 0)
+            })
+            stats.addView(card, GridLayout.LayoutParams().apply {
+                width = 0
+                height = GridLayout.LayoutParams.WRAP_CONTENT
+                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                setMargins(dp(4), dp(4), dp(4), dp(4))
+            })
+        }
+        statCard("Yêu cầu bị chặn", totalBlocked.toString(), "Bộ đếm thật từ WebView / AdBlock engine")
+        statCard("Tracker nhận diện", trackers.toString(), "Trong nhật ký yêu cầu bị chặn còn lưu")
+        panel.addView(stats, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Tiết kiệm dữ liệu"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            setPadding(dp(2), dp(10), dp(2), dp(3))
+        })
+        panel.addView(TextView(this).apply {
+            text = "NQV đã ngăn $totalBlocked yêu cầu tải trên trang này. WebView hiện không cung cấp đủ Content-Length của các phản hồi bị hủy để tính byte tiết kiệm chính xác, nên ứng dụng không tự ước lượng MB."
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        panel.addView(TextView(this).apply {
+            text = "Tốc độ tải"
+            textSize = 13.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            setPadding(dp(2), dp(10), dp(2), dp(3))
+        })
+        panel.addView(TextView(this).apply {
+            text = "Đã loại bỏ $totalBlocked yêu cầu khớp bộ lọc. Thời gian tải thực tế phụ thuộc trang web và kết nối; chưa có phép đo đối chứng để công bố phần trăm tăng tốc."
+            textSize = 11.5f
+            setTextColor(textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+        if (recent.isNotEmpty()) {
+            panel.addView(TextView(this).apply {
+                text = "Yêu cầu gần đây bị chặn"
+                textSize = 13.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textPrimary)
+                setPadding(dp(2), dp(12), dp(2), dp(6))
+            })
+            recent.forEach { item ->
+                val recentCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = glassBackground(14f, false)
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
+                    contentDescription = "Yêu cầu bị chặn: ${item.host.ifBlank { item.url }}, loại ${item.resourceType}"
+                }
+                recentCard.addView(TextView(this).apply {
+                    text = item.host.ifBlank { item.url } + "  ·  " + item.resourceType
+                    textSize = 11f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(textSecondary)
+                })
+                recentCard.addView(TextView(this).apply {
+                    val stamp = SimpleDateFormat("HH:mm:ss · dd/MM", Locale.getDefault())
+                        .format(Date(item.blockedAt))
+                    text = "Thời điểm: $stamp"
+                    textSize = 10f
+                    setTextColor(textSecondary)
+                    setPadding(0, dp(3), 0, 0)
+                })
+                panel.addView(recentCard, LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(4)
+                })
+            }
+        }
+        val adBlockSwitch = Switch(this).apply {
+            text = "Chặn quảng cáo và theo dõi"
+            contentDescription = "Bật hoặc tắt chặn quảng cáo và theo dõi"
+            setTextColor(textPrimary)
+            textSize = 14f
+            isChecked = enabled
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
+                updateHeader()
+                activeTab?.webView?.reload()
+                showToast(if (checked) "Đã bật Khiên NQV." else "Đã tắt Khiên NQV.")
+            }
+        }
+        panel.addView(adBlockSwitch, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) })
+        panel.addView(actionText("Mở nhật ký yêu cầu bị chặn", false).apply {
+            setOnClickListener { showBlockedRequests() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(7) })
+        val scroll = ScrollView(this).apply { isFillViewport = true; clipToPadding = false }
+        scroll.addView(panel)
+        showDockPage("Khiên bảo vệ NQV", scroll, "NQV Browser · Bảng điều khiển bảo vệ")
+    }
+
+    private fun showFavoriteEditor() {
+        val defaults = listOf(
+            "https://www.google.com",
+            "https://www.youtube.com",
+            "https://www.wikipedia.org",
+            "https://vnexpress.net"
+        )
+        val stored = runCatching { JSONArray(prefs.getString("home_favorites", "[]")) }.getOrNull()
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(22f, true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val fields = defaults.indices.map { index ->
+            val value = stored?.optString(index)?.takeIf { it.startsWith("http") } ?: defaults[index]
+            val field = EditText(this).apply {
+                setSingleLine(true)
+                textSize = 13f
+                setText(value)
+                contentDescription = "Địa chỉ yêu thích " + (index + 1)
+                hint = "https://"
+                setPadding(dp(10), 0, dp(10), 0)
+                background = roundedBackground(
+                    if (darkGlassEnabled) Color.rgb(37, 45, 64) else Color.WHITE,
+                    Color.argb(180, 255, 255, 255), 14
+                )
+                setTextColor(if (darkGlassEnabled) Color.WHITE else textPrimary)
+            }
+            panel.addView(field, LinearLayout.LayoutParams(-1, dp(48)).apply {
+                bottomMargin = dp(7)
+            })
+            field
+        }
+        showGlassDialog(AlertDialog.Builder(this)
+            .setTitle("Sửa mục yêu thích")
+            .setMessage("Nhập tối đa bốn địa chỉ HTTPS.")
+            .setView(panel)
+            .setNegativeButton("Hủy", null)
+            .setPositiveButton("Lưu") { _, _ ->
+                val values = JSONArray()
+                fields.forEach { field ->
+                    val value = field.text?.toString()?.trim().orEmpty()
+                    values.put(value.takeIf { it.startsWith("https://", true) } ?: "")
+                }
+                prefs.edit().putString("home_favorites", values.toString()).apply()
+                activeTab?.let { showStartPage(it) }
+            })
+    }
+
+    private fun toggleReaderMode() {
+        val tab = activeTab ?: return
+        val script = """
+            (function(){
+              var id='nqv-reader-mode-style',old=document.getElementById(id);
+              if(old){old.remove();return 'Tắt chế độ đọc';}
+              var style=document.createElement('style');style.id=id;
+              style.textContent='html{background:#f7f4ed!important}body{max-width:760px!important;margin:0 auto!important;padding:28px 20px 40px!important;background:#fffdf8!important;color:#24231f!important;font-family:Georgia,serif!important;font-size:18px!important;line-height:1.72!important}img,video,iframe{max-width:100%!important;height:auto!important}header,footer,nav,aside,[role=navigation],[role=banner]{opacity:.35}';
+              document.head.appendChild(style);return 'Bật chế độ đọc';
+            })()
+        """.trimIndent()
+        tab.webView.evaluateJavascript(script) { result ->
+            val enabled = result?.contains("Bật chế độ đọc") == true
+            showToast(if (enabled) "Đã bật chế độ đọc." else "Đã tắt chế độ đọc.")
+        }
     }
 
     private fun toggleAdBlock() {
@@ -3824,19 +5860,23 @@ open class MainActivity : android.app.Activity() {
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(28f, true)
+            background = solidGlassSurface(28f)
             setPadding(dp(14), dp(8), dp(14), dp(10))
             clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "Menu NQV Browser"
         }
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         titles.addView(TextView(this).apply {
             text = "NQV Browser"; textSize = 17f; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(textPrimary); includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
         titles.addView(TextView(this).apply {
             text = "Công cụ và cài đặt"; textSize = 11.5f; setTextColor(textSecondary); includeFontPadding = false
             setPadding(0, dp(3), 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         })
         header.addView(titles, LinearLayout.LayoutParams(0, dp(48), 1f))
         header.addView(TextView(this).apply {
@@ -3846,20 +5886,20 @@ open class MainActivity : android.app.Activity() {
                 setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
-        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
         sheet.addView(header, LinearLayout.LayoutParams(-1, dp(50)))
 
         val quick = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, dp(5), 0, dp(7))
         }
-        // Dismiss the sheet before presenting another dialog or navigating. Opening
-        // Settings synchronously from the same click could race WindowManager's
-        // removal of the menu window on slower Android/OriginOS builds.
+        // Run the selected action only after Android confirms the menu window has
+        // actually been dismissed. A fixed 180ms delay can race WindowManager on
+        // slower devices: Settings then appears over the still-visible translucent
+        // menu, causing text bleed and occasionally a null UiAutomation root.
+        var actionAfterMenuDismiss: (() -> Unit)? = null
         fun dismissThenRun(action: () -> Unit) {
+            actionAfterMenuDismiss = action
             dialog.dismiss()
-            uiHandler.postDelayed({
-                if (!isFinishing && !isDestroyed) action()
-            }, 180L)
         }
         fun quickAction(icon: Int, label: String, action: () -> Unit) {
             val cell = LinearLayout(this).apply {
@@ -3878,7 +5918,7 @@ open class MainActivity : android.app.Activity() {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 }, FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
             }
-            cell.addView(circle, LinearLayout.LayoutParams(dp(44), dp(44)))
+            cell.addView(circle, LinearLayout.LayoutParams(dp(48), dp(48)))
             cell.addView(TextView(this@MainActivity).apply {
                 text = label; textSize = 10.5f; gravity = Gravity.CENTER; maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END; setTextColor(textSecondary); includeFontPadding = false
@@ -3908,8 +5948,14 @@ open class MainActivity : android.app.Activity() {
         sheet.addView(quick)
 
         val scroll = ScrollView(this).apply {
-            isFillViewport = false; clipToPadding = false; overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFillViewport = false
+            isSmoothScrollingEnabled = false
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             contentDescription = "Danh sách thao tác trong menu"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
@@ -3940,13 +5986,14 @@ open class MainActivity : android.app.Activity() {
             }
             row.addView(ImageView(this).apply {
                 setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)
-                scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Biểu tượng menu: $label"
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginEnd = dp(17) })
             row.addView(TextView(this).apply {
-                text = label; contentDescription = label
+                text = label
                 textSize = 14.5f; setTextColor(textPrimary); gravity = Gravity.CENTER_VERTICAL
                 includeFontPadding = false; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(0, -1, 1f))
             content.addView(row, LinearLayout.LayoutParams(-1, dp(52)))
         }
@@ -3961,17 +6008,22 @@ open class MainActivity : android.app.Activity() {
         }
         if (privateMode) action(R.drawable.ic_menu_close, "Đóng phiên ẩn danh", "Đóng phiên ẩn danh") { closePrivateSession() }
 
+        divider("CÀI ĐẶT VÀ THÔNG TIN"); section("CÀI ĐẶT VÀ THÔNG TIN")
+        action(R.drawable.ic_menu_settings, "Cài đặt NQV", "Cài đặt") { showSettings() }
+
         divider("LỊCH SỬ VÀ TỆP"); section("LỊCH SỬ VÀ TỆP")
         action(R.drawable.ic_menu_history, "Lịch sử duyệt web", "Lịch sử duyệt web") { showHistory() }
         action(R.drawable.ic_menu_bookmark, "Dấu trang", "Dấu trang") { showBookmarks() }
         action(R.drawable.ic_menu_download, "Tải xuống", "Tải xuống") { showDownloads() }
-        action(R.drawable.ic_menu_bookmark_add, "Lưu hoặc bỏ dấu trang", "Lưu hoặc bỏ dấu trang") { toggleBookmark() }
+        action(R.drawable.ic_menu_bookmark_add, "Thêm dấu trang", "Thêm dấu trang. Thêm hoặc bỏ dấu trang cho trang hiện tại") { toggleBookmark() }
 
         divider("CÔNG CỤ TRANG"); section("CÔNG CỤ TRANG")
         action(R.drawable.nqv_nav_home, "Trang chủ", "Trang chủ") { createTab() }
-        action(R.drawable.ic_menu_share, "Chia sẻ trang", "Chia sẻ trang") { shareCurrentPage() }
+        action(R.drawable.ic_menu_find, "Chế độ đọc", "Bật hoặc tắt chế độ đọc") { toggleReaderMode() }
+        action(R.drawable.ic_menu_share, "Chia sẻ liên kết", "Chia sẻ liên kết trang hiện tại") { shareCurrentPage() }
         action(R.drawable.ic_menu_find, "Tìm trong trang", "Tìm trong trang") { findInPage() }
-        val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch trang" else "Dịch trang sang tiếng Việt"
+        action(R.drawable.ic_menu_refresh, "Tải lại trang", "Tải lại trang hiện tại") { activeTab?.webView?.reload() }
+        val translationLabel = if (prefs.getBoolean("translate_to_vietnamese", false)) "Tắt dịch bằng Google Translate" else "Dịch bằng Google Translate"
         action(R.drawable.ic_menu_translate, translationLabel, translationLabel) { togglePageTranslation() }
         action(R.drawable.ic_menu_extension, "Cửa hàng tiện ích", "Cửa hàng tiện ích") { showExtensionStore() }
         val desktopLabel = if (prefs.getBoolean("desktop_site", false)) "Tắt trang web cho máy tính" else "Yêu cầu trang web cho máy tính"
@@ -3979,22 +6031,51 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_home_add, "Thêm vào màn hình chính", "Thêm vào màn hình chính") { pinCurrentPage() }
 
         divider("NQV BROWSER"); section("NQV BROWSER")
-        action(R.drawable.ic_menu_settings, "Cài đặt", "Cài đặt") { showSettings() }
-        action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
-        val adLabel = if (prefs.getBoolean("adblock_enabled", true)) "Tắt chặn quảng cáo" else "Bật chặn quảng cáo"
+        val protectionEnabled = prefs.getBoolean("adblock_enabled", true)
+        val adLabel = if (protectionEnabled) "Chặn quảng cáo Đang bật" else "Chặn quảng cáo Đang tắt"
+        val trackerLabel = if (protectionEnabled) "Chặn theo dõi Đang bật" else "Chặn theo dõi Đang tắt"
         action(R.drawable.ic_menu_shield, adLabel, adLabel) { toggleAdBlock() }
+        action(R.drawable.ic_menu_shield, trackerLabel, trackerLabel) { toggleAdBlock() }
+        action(R.drawable.ic_menu_info, "Giới thiệu", "Giới thiệu") { showAbout() }
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
-        trackAcceptanceDialog(dialog, "menu")
+        trackAcceptanceDialog(dialog, "menu") {
+            // Compose with the single listener owned by trackAcceptanceDialog.
+            // A second setOnDismissListener is overwritten and silently drops actions.
+            val pending = actionAfterMenuDismiss
+            actionAfterMenuDismiss = null
+            if (pending != null) {
+                android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
+                uiHandler.post {
+                    if (!isFinishing && !isDestroyed) pending()
+                }
+            }
+        }
         applyGlassWindow(dialog)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            decorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            decorView.contentDescription = "Menu NQV Browser"
+            decorView.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
             setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
             addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            attributes = attributes.apply { dimAmount = 0.28f }
+            attributes = attributes.apply {
+                dimAmount = 0.28f
+                y = dp(66)
+            }
+        }
+        dialog.window?.decorView?.post {
+            sheet.alpha = 0f
+            sheet.translationY = dp(12).toFloat()
+            sheet.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(400L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
+                .start()
         }
     }
 
@@ -4012,7 +6093,10 @@ open class MainActivity : android.app.Activity() {
             textSize = 14f
             setTextColor(textPrimary)
             setHintTextColor(textSecondary)
-            background = roundedBackground(Color.WHITE, Color.rgb(221, 229, 224), 14)
+            background = roundedBackground(
+                if (darkGlassEnabled) Color.rgb(36, 44, 64) else Color.WHITE,
+                Color.argb(200, 255, 255, 255), 14
+            )
             setPadding(dp(14), 0, dp(14), 0)
             contentDescription = "Tìm tab"
             minimumHeight = dp(50)
@@ -4050,9 +6134,15 @@ open class MainActivity : android.app.Activity() {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = roundedBackground(
-                        if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE,
-                        if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226),
-                        15
+                        if (darkGlassEnabled) {
+                            if (tab === activeTab) Color.rgb(36, 76, 66) else Color.rgb(35, 44, 65)
+                        } else {
+                            if (tab === activeTab) Color.rgb(237, 248, 241) else Color.WHITE
+                        },
+                        if (darkGlassEnabled) Color.argb(170, 255, 255, 255) else {
+                            if (tab === activeTab) Color.rgb(147, 206, 166) else Color.rgb(224, 231, 226)
+                        },
+                        18
                     )
                     elevation = dp(2).toFloat()
                     setPadding(dp(11), dp(11), dp(11), dp(10))
@@ -4084,7 +6174,7 @@ open class MainActivity : android.app.Activity() {
                     maxLines = 2
                     ellipsize = TextUtils.TruncateAt.END
                     typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                    setTextColor(Color.rgb(38, 54, 44))
+                    setTextColor(if (darkGlassEnabled) Color.rgb(245, 248, 255) else Color.rgb(38, 54, 44))
                     includeFontPadding = false
                 }
                 titleRow.addView(title, LinearLayout.LayoutParams(0, dp(40), 1f))
@@ -4097,7 +6187,7 @@ open class MainActivity : android.app.Activity() {
                     }
                     textSize = 10f
                     letterSpacing = 0.035f
-                    setTextColor(if (tab.privateMode) accent else Color.rgb(91, 112, 98))
+                    setTextColor(if (tab.privateMode) Color.rgb(60, 205, 145) else textSecondary)
                     setPadding(0, dp(7), 0, dp(4))
                 }
                 val url = TextView(this).apply {
@@ -4132,11 +6222,18 @@ open class MainActivity : android.app.Activity() {
                 card.addView(titleRow)
                 val preview = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBackground(Color.rgb(242, 246, 243), Color.rgb(226, 233, 228), 12)
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: android.graphics.Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(12).toFloat())
+                        }
+                    }
+                    clipToOutline = true
                     setImageBitmap(tab.thumbnail)
                     if (tab.thumbnail == null) {
                         setImageResource(R.drawable.ic_tab_favicon)
                         scaleType = ImageView.ScaleType.CENTER_INSIDE
-                        setBackgroundColor(Color.rgb(241, 245, 242))
+                        setBackgroundColor(if (darkGlassEnabled) Color.rgb(25, 35, 54) else Color.rgb(241, 245, 242))
                     }
                     contentDescription = if (tab.thumbnail != null) "Ảnh xem trước tab $displayTitle" else "Chưa có ảnh xem trước tab $displayTitle"
                 }
@@ -4165,6 +6262,7 @@ open class MainActivity : android.app.Activity() {
                     setPadding(dp(12), dp(24), dp(12), dp(24))
                 }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
             }
+            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 2)
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -4177,8 +6275,8 @@ open class MainActivity : android.app.Activity() {
         dialog = AlertDialog.Builder(this)
             .setTitle("Tab đã mở · ${tabs.size}")
             .setView(panel)
-            .setPositiveButton("＋ Tab mới") { _, _ -> createTab() }
-            .setNegativeButton("Đóng", null)
+            .setPositiveButton("＋ Thẻ mới") { _, _ -> createTab() }
+            .setNegativeButton("Xong", null)
             .create()
         dialog.show()
         trackAcceptanceDialog(dialog, "tabs")
@@ -4192,6 +6290,7 @@ open class MainActivity : android.app.Activity() {
         if (!tabs.remove(tab)) return
         if (mediaPlaybackTab === tab) {
             mediaPlaybackTab = null
+            mediaRecoveryGate.endSession(tab.id)
             mediaServiceActive = false
             MediaPlaybackService.stop(this)
         }
@@ -4414,13 +6513,129 @@ open class MainActivity : android.app.Activity() {
             .setNegativeButton("Đóng", null))
     }
 
+    private fun dockPageIsVisible(): Boolean =
+        ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE
+
+    private fun showDockPage(title: String, content: View, accessibilityLabel: String) {
+        if (!::dockPageHost.isInitialized || !::toolbarRoot.isInitialized) return
+        if (!browserChromeVisible) setBrowserFullscreen(false)
+        if (dockPageIsVisible() && dockPageTitle != title) {
+            val existingSurface = dockPageHost.getChildAt(0)
+            if (existingSurface != null) {
+                dockPageStack.add(DockPageEntry(existingSurface, dockPageTitle.orEmpty(), dockPageHost.contentDescription))
+            }
+        }
+        dockPageTitle = title
+        dockPageHost.removeAllViews()
+        dockPageHost.background = NqvMeshBackdropDrawable(darkGlassEnabled)
+        dockPageHost.contentDescription = accessibilityLabel
+        dockPageHost.setPadding(dp(14), maxOf(statusBarHeightPx + dp(8), dp(24)), dp(14), dp(9))
+
+        val surface = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = solidGlassSurface(28f)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = accessibilityLabel
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(54)
+        }
+        header.addView(TextView(this).apply {
+            text = title
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(textPrimary)
+            includeFontPadding = false
+            gravity = Gravity.CENTER_VERTICAL
+            contentDescription = title
+        }, LinearLayout.LayoutParams(0, dp(54), 1f))
+        header.addView(TextView(this).apply {
+            text = "×"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            setTextColor(textSecondary)
+            background = glassBackground(22f, false)
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            contentDescription = "Xong"
+            isClickable = true
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setOnClickListener { closeDockPage() }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
+        surface.addView(header, LinearLayout.LayoutParams(-1, dp(54)))
+        (content as? ScrollView)?.apply {
+            isFillViewport = true
+            isSmoothScrollingEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        }
+        surface.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        dockPageHost.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        dockPageHost.visibility = View.VISIBLE
+        browserChromeVisible = true
+        toolbarRoot.visibility = View.VISIBLE
+        toolbarRoot.alpha = 1f
+        toolbarRoot.translationY = 0f
+        dockGlassLens?.let {
+            it.visibility = View.VISIBLE
+            it.alpha = 1f
+            it.translationY = 0f
+        }
+        toolbarRoot.bringToFront()
+        android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_SHOWN|title=${Uri.encode(title)}")
+        root.invalidate()
+    }
+
+    private fun closeDockPage(): Boolean {
+        if (!dockPageIsVisible()) return false
+        dockPageHost.removeAllViews()
+        if (dockPageStack.isNotEmpty()) {
+            val previous = dockPageStack.removeAt(dockPageStack.lastIndex)
+            dockPageTitle = previous.title
+            dockPageHost.contentDescription = previous.label
+            dockPageHost.addView(previous.surface, FrameLayout.LayoutParams(-1, -1))
+            dockPageHost.visibility = View.VISIBLE
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "DOCK_PAGE_RESTORED|title=" + Uri.encode(previous.title) + "|stackDepth=" + dockPageStack.size
+            )
+        } else {
+            dockPageHost.visibility = View.GONE
+            dockPageTitle = null
+            android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_CLOSED")
+        }
+        addressInput.clearFocus()
+        root.invalidate()
+        return true
+    }
+
     private fun showSettings() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(28f, true)
-            setPadding(dp(14), dp(14), dp(14), dp(12))
+            background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "NQV Browser · Nội dung cài đặt"
+        }
+        fun addSection(label: String) {
+            panel.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                letterSpacing = 0.055f
+                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                setTextColor(textSecondary)
+                includeFontPadding = false
+                setPadding(dp(3), dp(10), dp(3), dp(4))
+            }, LinearLayout.LayoutParams(-1, dp(30)).apply { topMargin = dp(5) })
         }
         fun addSwitchCard(toggle: Switch, height: Int) {
+            toggle.maxLines = 2
+            toggle.includeFontPadding = false
+            toggle.setLineSpacing(dp(1).toFloat(), 1.0f)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL
                 background = glassBackground(18f, false)
@@ -4429,40 +6644,10 @@ open class MainActivity : android.app.Activity() {
             }
             panel.addView(card, LinearLayout.LayoutParams(-1, dp(height)).apply { topMargin = dp(7) })
         }
-        val engineLabel = TextView(this).apply {
-            text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
-            textSize = 12f
-            setTextColor(textSecondary)
-            setTypeface(null, Typeface.BOLD)
-        }
-        panel.addView(engineLabel)
-        val currentEngine = prefs.getString("search_engine", "Google") ?: "Google"
-        val engineButton = actionText("$currentEngine  ·  Thay đổi", false).apply {
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            setPadding(dp(13), 0, dp(13), 0)
-            setOnClickListener { chooseSearchEngine() }
-        }
-        panel.addView(engineButton, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
-        ).apply { topMargin = dp(8); bottomMargin = dp(9) })
-
-        val adSwitch = Switch(this).apply {
-            text = "Chặn quảng cáo và theo dõi"
-            setTextColor(textPrimary)
-            textSize = 15f
-            minHeight = dp(48)
-            isChecked = prefs.getBoolean("adblock_enabled", true)
-            setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("adblock_enabled", checked).apply()
-                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
-                updateHeader()
-                activeTab?.webView?.reload()
-            }
-        }
-        addSwitchCard(adSwitch, 60)
-
+        addSection("PHÁT NỀN VÀ ĐA PHƯƠNG TIỆN")
         val backgroundSwitch = Switch(this).apply {
             text = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
+            contentDescription = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
@@ -4485,8 +6670,83 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        addSwitchCard(backgroundSwitch, 68)
+        addSwitchCard(backgroundSwitch, 76)
+        panel.addView(actionText("Chẩn đoán phát nền · Service / MediaSession / OriginOS", false).apply {
+            setOnClickListener { showMediaPlaybackDiagnostics() }
+        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
 
+
+        addSection("GIAO DIỆN")
+        val themeSwitch = Switch(this).apply {
+            text = if (darkGlassEnabled) "Kính Tối" else "Kính Sáng"
+            contentDescription = "Chuyển đổi Kính Sáng và Kính Tối"
+            setTextColor(textPrimary); textSize = 14f; minHeight = dp(48)
+            isChecked = darkGlassEnabled
+            setOnCheckedChangeListener { _, checked ->
+                if (darkGlassEnabled != checked) {
+                    darkGlassEnabled = checked
+                    prefs.edit().putBoolean("dark_glass_enabled", checked).apply()
+                    applyNativeGlassTheme()
+                    activeTab?.takeIf { isInternalStart(it.url) }?.let { showStartPage(it) }
+                    if (dockPageIsVisible()) uiHandler.post { showSettings() }
+                    showToast(if (checked) "Đã bật Kính Tối." else "Đã bật Kính Sáng.")
+                }
+            }
+        }
+        addSwitchCard(themeSwitch, 60)
+        val videoToolbarSwitch = Switch(this).apply {
+            text = "Thanh công cụ video: Tải video / Nghe nền / Ghim video / Phim ảnh"
+            contentDescription = "Bật hoặc tắt thanh công cụ video"
+            setTextColor(textPrimary); textSize = 14f; minHeight = dp(52)
+            isChecked = prefs.getBoolean("video_toolbar_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("video_toolbar_enabled", checked).apply()
+                tabs.forEach { tab ->
+                    if (checked) injectVideoToolbar(tab.webView)
+                    else tab.webView.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+                }
+                showToast(if (checked) "Đã bật thanh công cụ video." else "Đã tắt thanh công cụ video.")
+            }
+        }
+        addSwitchCard(videoToolbarSwitch, 76)
+        addSection("TÌM KIẾM")
+        val engineLabel = TextView(this).apply {
+            text = "CÔNG CỤ TÌM KIẾM MẶC ĐỊNH"
+            textSize = 12f
+            setTextColor(textSecondary)
+            setTypeface(null, Typeface.BOLD)
+        }
+        panel.addView(engineLabel)
+        val currentEngine = prefs.getString("search_engine", "Google") ?: "Google"
+        val engineButton = actionText("$currentEngine  ·  Thay đổi", false).apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            setPadding(dp(13), 0, dp(13), 0)
+            setOnClickListener { chooseSearchEngine() }
+        }
+        panel.addView(engineButton, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+        ).apply { topMargin = dp(8); bottomMargin = dp(9) })
+
+        addSection("BẢO VỆ VÀ QUẢN LÝ QUẢNG CÁO")
+        val adSwitch = Switch(this).apply {
+            text = "Chặn quảng cáo và theo dõi"
+            setTextColor(textPrimary)
+            textSize = 15f
+            minHeight = dp(48)
+            isChecked = prefs.getBoolean("adblock_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
+                updateHeader()
+                activeTab?.webView?.reload()
+            }
+        }
+        addSwitchCard(adSwitch, 60)
+
+
+        // Top Dynamic Island controls removed; page remains unobstructed.
+
+        addSection("TRẢI NGHIỆM TRANG")
         val desktopSwitch = Switch(this).apply {
             text = "Luôn yêu cầu trang web cho máy tính"
             setTextColor(textPrimary)
@@ -4508,7 +6768,7 @@ open class MainActivity : android.app.Activity() {
         addSwitchCard(desktopSwitch, 64)
 
         val translationSwitch = Switch(this).apply {
-            text = "Dịch trang sang tiếng Việt"
+            text = "Dịch bằng Google Translate"
             setTextColor(textPrimary)
             textSize = 14f
             minHeight = dp(52)
@@ -4517,15 +6777,12 @@ open class MainActivity : android.app.Activity() {
                 prefs.edit().putBoolean("translate_to_vietnamese", checked).apply()
                 if (checked) activeTab?.let { applyPageTranslation(it) }
                 else activeTab?.let { restorePageTranslation(it) }
-                showToast(if (checked) "Đang dịch trang bằng mô hình trên thiết bị." else "Đã khôi phục văn bản gốc.")
+                showToast(if (checked) "Đang dịch bằng Google Translate trên thiết bị." else "Đã khôi phục văn bản gốc.")
             }
         }
         addSwitchCard(translationSwitch, 60)
 
-        panel.addView(actionText("Chẩn đoán phát nền · Service / MediaSession / OriginOS", false).apply {
-            setOnClickListener { showMediaPlaybackDiagnostics() }
-        }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
-
+        addSection("CÔNG CỤ VÀ TIỆN ÍCH")
         panel.addView(actionText("Cửa hàng tiện ích · Userscript cho Android", false).apply {
             setOnClickListener { showExtensionStore() }
         }, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(7) })
@@ -4544,16 +6801,23 @@ open class MainActivity : android.app.Activity() {
         }
         addSwitchCard(youtubeSkipSwitch, 60)
 
+        addSection("TRẠNG THÁI BỘ LỌC")
+        val adblockResourceDisclosure =
+            "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\nTài nguyên scriptlet/redirect · GPL-3.0\nDanh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\nSố quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
+                "Engine adblock-rust · MPL-2.0\\n" +
+                    adblockResourceDisclosure + "\\n" +
+                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
+                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\n" +
-                    "Tài nguyên cosmetic/scriptlet/redirect · GPL-3.0\n" +
-                    "Bộ lọc: EasyList, EasyPrivacy, uBlock Origin, AdGuard\n" +
-                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\n" +
-                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\n" +
-                    "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\n" +
+                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\\n" +
+                    adblockResourceDisclosure + "\\n" +
+                    "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
+                    "Bộ lọc: 1Hosts Lite · MPL-2.0\\n" +
+                    "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
+                    "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
+                    "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
                     "Tự cập nhật hằng ngày khi có mạng; cache dùng được ngoại tuyến."
             }
             textSize = 12.5f
@@ -4568,6 +6832,10 @@ open class MainActivity : android.app.Activity() {
         }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
         ).apply { topMargin = dp(7) })
+        addSection("GIẤY PHÉP VÀ THÔNG TIN")
+        panel.addView(actionText("Nguồn & giấy phép bên thứ ba", false).apply {
+            setOnClickListener { showThirdPartyLicenses() }
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(7) })
         panel.addView(TextView(this).apply {
             text = "Phiên bản $browserVersion  ·  Android 10 trở lên\n© Nông Quang Vinh"
             textSize = 12f
@@ -4575,14 +6843,26 @@ open class MainActivity : android.app.Activity() {
             setPadding(dp(3), dp(14), dp(3), dp(2))
         })
 
+        // Give the large Settings surface an explicit accessibility pane/root.
+        // On Android 15's UiTestAutomationBridge, a long, scrollable translucent
+        // AlertDialog could otherwise intermittently return a null active root
+        // even while the Activity window remained focused and responsive.
+        panel.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        panel.contentDescription = "NQV Browser · Nội dung cài đặt"
         val scroll = ScrollView(this).apply {
             isFillViewport = false
+            isSmoothScrollingEnabled = false
+            contentDescription = "Danh sách cài đặt NQV Browser"
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             addView(panel)
         }
-        showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Cài đặt NQV Browser")
-            .setView(scroll)
-            .setPositiveButton("Xong", null))
+        // Keep title, scrollable preferences, and the dismiss action inside one
+        // opaque glass surface. AlertDialog's native title/footer are separate windows
+        // regions and allowed the page title and toolbar to bleed through around them.
+        scroll.isFillViewport = true
+        showDockPage("Cài đặt NQV Browser", scroll, "NQV Browser · Nội dung cài đặt")
     }
 
     private fun showMediaPlaybackDiagnostics() {
@@ -4601,14 +6881,20 @@ open class MainActivity : android.app.Activity() {
             appendLine("Cài đặt Phát nền: " + if (backgroundPlaybackEnabled()) "BẬT" else "TẮT")
             appendLine("Service foreground: " + if (MediaPlaybackService.isForegroundActive()) "ĐANG CHẠY" else "KHÔNG CHẠY")
             appendLine("MediaSession: " + MediaPlaybackService.sessionDiagnostic())
+            appendLine("Trang tự tạm dừng/kết thúc: " + if (MediaPlaybackService.isPausedByPage) "Có" else "Không")
             appendLine("Thông báo media đang hiện: " + if (MediaPlaybackService.isNotificationVisible(this@MainActivity)) "Có" else "Không")
             appendLine("WebView renderer object: " + if (Build.VERSION.SDK_INT >= 29 && activeTab?.webView?.webViewRenderProcess != null) "Có" else "Không/không quan sát được")
+            val rendererTab = mediaPlaybackTab ?: activeTab
+            appendLine("Renderer đã kết thúc: tổng=" + (rendererTab?.totalRendererCrashes ?: 0) +
+                ", trong 60 giây=" + (rendererTab?.rendererCrashesInWindow ?: 0))
+            appendLine("Lần renderer gần nhất: " + (rendererTab?.lastRendererExitSummary ?: "Chưa ghi nhận"))
             appendLine("Wake lock: " + MediaPlaybackService.wakeLockDiagnostic())
             appendLine("Thông báo được phép: " + if (notifications.areNotificationsEnabled()) "Có" else "Không")
             appendLine("Tiết kiệm pin: " + if (power.isPowerSaveMode) "ĐANG BẬT" else "Tắt")
             appendLine("Không tối ưu pin: " + if (Build.VERSION.SDK_INT >= 23 && power.isIgnoringBatteryOptimizations(packageName)) "Được miễn" else "Chưa được miễn")
             appendLine("WebView owner: " + if (mediaPlaybackTab != null) "Đã gán" else "Chưa gán")
             appendLine("Audio focus: Chromium/WebView quản lý; API công khai không cho biết owner hiện tại. NQV không gửi yêu cầu focus thứ hai.")
+            appendLine("AudioPlaybackCallback (thụ động): " + MediaPlaybackService.audioPlaybackDiagnostic())
             appendLine("Sự kiện gần nhất: " + (savedDiagnostics.getString("last_event", null) ?: MediaPlaybackService.lastDiagnosticEvent()))
             appendLine("Lý do dừng gần nhất: " + (savedDiagnostics.getString("last_stop_reason", null) ?: MediaPlaybackService.lastStopReason()))
             appendLine("Trạng thái lần ghi cuối: service=" + savedDiagnostics.getBoolean("service_foreground", false) +
@@ -4619,91 +6905,178 @@ open class MainActivity : android.app.Activity() {
             appendLine()
             append("Trên Vivo/OriginOS: vào Thông tin ứng dụng → Pin, cho phép chạy nền/khởi động tự động nếu hệ thống cung cấp. Tên mục có thể khác theo phiên bản OriginOS. Chẩn đoán này không thể xác nhận firmware có giữ tiến trình sau khi khóa màn hình; cần thử trên Vivo thật.")
         }
-        showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Chẩn đoán phát nền")
-            .setMessage(text)
-            .setPositiveButton("Mở cài đặt ứng dụng") { _, _ ->
+        val diagnosticPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = glassBackground(20f, true)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        diagnosticPanel.addView(TextView(this).apply {
+            this.text = text
+            textSize = 12.5f
+            setTextColor(textPrimary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            contentDescription = "Nội dung chẩn đoán phát nền"
+        }, LinearLayout.LayoutParams(-1, -2))
+        diagnosticPanel.addView(actionText("Mở cài đặt ứng dụng", false).apply {
+            setOnClickListener {
                 runCatching {
                     startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                         Uri.parse("package:$packageName")))
                 }
             }
-            .setNegativeButton("Đóng", null))
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        val diagnosticScroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(diagnosticPanel)
+        }
+        showDockPage("Chẩn đoán phát nền", diagnosticScroll, "NQV Browser · Chẩn đoán phát nền")
     }
 
     private fun showThirdPartyLicenses() {
         val message = """
-            THƯ VIỆN / TÀI NGUYÊN ĐANG DÙNG
+            THƯ VIỆN / PHỤ THUỘC ĐANG DÙNG
+
+            QWEA0 Liquid-Glass-Android v2.0.11
+            MIT · View-native AGSL lens trên Android 13+; phản ứng điểm chạm và highlight theo cảm biến.
+            https://github.com/QWEA0/Liquid-Glass-Android
+            LICENSES/QWEA0-Liquid-Glass-Android-MIT.txt
+
+            AndroidX DynamicAnimation 1.0.0
+            Apache-2.0 · SpringAnimation cho fallback Android 10–12 và các nút không cần GPU lens.
+            https://developer.android.com/jetpack/androidx/releases/dynamicanimation
+            LICENSES/Apache-2.0.txt
 
             Brave adblock-rust Kotlin/JNI wrapper
-            MPL-2.0
-            https://github.com/mlm-games/adblock-rs-kt-wrapper
+            MPL-2.0 · https://github.com/mlm-games/adblock-rs-kt-wrapper
 
-            adblock/resources.json (tài nguyên upstream đi kèm wrapper)
-            GPL-3.0 — được khai báo riêng, không phải mã NQV tự viết.
-            LICENSES/GPL-3.0.txt
+            1Hosts Lite
+            MPL-2.0 · danh sách mạng cân bằng cho ads/tracker, tải từ publisher.
+            https://github.com/badmojr/1Hosts
 
-            NGUỒN ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
+            Resource catalog adblock/resources.json
+            Dữ liệu [] do NQV tự tạo; thay thế resource asset của AAR và được CI kiểm tra trong APK.
+            Bộ lọc mạng và cosmetic CSS tiếp tục dùng; resource-dependent +js(...) / redirect cần tài nguyên không được đóng gói.
 
-            AndroidX Media3 · Apache-2.0
-            https://github.com/androidx/media
+            NGOẠI LỆ GIẤY PHÉP — THÀNH PHẦN ĐỘC QUYỀN (KHÔNG PHẢI FOSS)
 
-            SiLu Browser · Apache-2.0
-            https://github.com/siluyla/silu.browser
+            Google ML Kit Translate 17.0.3 + Language ID 17.0.6
+            SDK độc quyền của Google, theo Google SDK License Agreement và ML Kit Terms of Service. Không được phân loại là MIT/BSD/Apache/MPL/ISC hay mã nguồn mở.
+            NQV chủ động công bố đây là ngoại lệ runtime độc quyền. Khi hai dependency này còn trong APK, không được quảng bá bản APK là 100% phần mềm tự do/mã nguồn mở.
+            MODEL, GIẤY PHÉP VÀ QUYỀN RIÊNG TƯ
+            Model dịch được tải theo yêu cầu; lần đầu cần Internet và dung lượng lưu trữ. Văn bản trang và nội dung bản dịch được xử lý trên thiết bị, không gửi lên máy chủ Google để thực hiện việc dịch.
+            Theo công bố dữ liệu Android của Google, ML Kit vẫn thu thập và gửi qua HTTPS dữ liệu chẩn đoán/analytics: thông tin thiết bị (nhà sản xuất, model, phiên bản/build Android và bộ tăng tốc ML sẵn có); thông tin ứng dụng (package name, phiên bản); device/per-installation identifiers; hiệu năng/độ trễ; cấu hình API; kích thước đầu vào/đầu ra; phiên bản tính năng; loại sự kiện và mã lỗi.
+            Riêng Language ID thu thập ngôn ngữ được nhận diện. Translate thu thập ngôn ngữ nguồn/đích đã cấu hình và dùng Firebase Remote Config/Firebase Installations cho chẩn đoán cấu hình từ xa. Google nêu dữ liệu thu thập được mã hóa khi truyền và không chia sẻ với bên thứ ba. Đây là telemetry, không phải gửi toàn bộ nội dung trang lên Google để dịch.
+            Google Translate attribution: nút được ghi “Dịch bằng Google Translate”; sau khi dịch thành công, trang hiển thị nhãn “Powered by Google Translate” có liên kết tới https://translate.google.com/ ngay trên WebView.
+            Hướng dẫn attribution: https://developers.google.com/ml-kit/language/translation/translation-terms
+            Thông tin dữ liệu: https://developers.google.com/ml-kit/android-data-disclosure
+            Google Translate: https://translate.google.com/
+            Điều khoản SDK: https://developer.android.com/studio/terms
+            Điều khoản ML Kit: https://developers.google.com/ml-kit/terms
 
-            SimpleMediaPlayer · Apache-2.0
-            https://github.com/RcuDev/SimpleMediaPlayer
+            TUYÊN BỐ DỊCH TỰ ĐỘNG
+            Bản dịch máy có thể không chính xác. NQV không bảo đảm độ chính xác, độ tin cậy hoặc tính phù hợp của bản dịch. Khi có khác biệt, hãy đối chiếu nội dung gốc.
+            THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE. GOOGLE DISCLAIMS ALL WARRANTIES RELATED TO THE TRANSLATIONS, EXPRESS OR IMPLIED, INCLUDING ANY WARRANTIES OF ACCURACY, RELIABILITY, AND ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
-            Solipsism Browser · MPL-2.0
-            https://github.com/Kenneth-Cho-InfoSec/Solipsism
+            NGUỒN THAM KHẢO ĐÃ ĐÁNH GIÁ — KHÔNG SAO CHÉP MÃ
+
+            Prismal · MIT · tham khảo spring physics / radial glow, không đóng gói.
+            https://github.com/styropyr0/Prismal
+
+            BlurView của Dimezis · Apache-2.0 · đánh giá, không đóng gói.
+            https://github.com/Dimezis/BlurView
+
+            Material Components for Android · Apache-2.0 · tham khảo View component, không đóng gói.
+            https://github.com/material-components/material-components-android
+
+            Material Symbols · Apache-2.0 · tham khảo biểu tượng, không đóng gói.
+            https://github.com/google/material-design-icons
+
+            Lucide · ISC · tham khảo bộ biểu tượng, không đóng gói.
+            https://github.com/lucide-icons/lucide
+
+            Phosphor · MIT · tham khảo bộ biểu tượng, không đóng gói.
+            https://github.com/phosphor-icons/core
+
+            CSS Liquid Glass reference · MIT · chỉ tham khảo kỹ thuật; CSS trang chủ do NQV tự viết.
+            https://github.com/nikdelvin/liquid-glass
 
             Google Suggest được gọi qua HTTPS khi người dùng nhập; không đóng gói mã nguồn Google.
-            Các bộ lọc EasyList/uBlock Origin/AdGuard được tải từ nhà phát hành và tuân theo điều khoản riêng.
+            1Hosts Lite · MPL-2.0 · https://github.com/badmojr/1Hosts
+            Chỉ dùng subscription có giấy phép phù hợp chính sách dự án. Không đưa mã nguồn hoặc tài nguyên GPL vào APK.
 
             © Nông Quang Vinh
         """.trimIndent()
-        showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Nguồn & giấy phép mã nguồn mở")
-            .setMessage(message)
-            .setPositiveButton("Đóng", null))
+        val licensePanel = TextView(this).apply {
+            text = message
+            textSize = 12.5f
+            setTextColor(textPrimary)
+            setLineSpacing(dp(3).toFloat(), 1f)
+            background = glassBackground(20f, true)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            contentDescription = "Nguồn và giấy phép bên thứ ba, gồm ngoại lệ độc quyền"
+        }
+        val licenseScroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(licensePanel)
+        }
+        showDockPage("Nguồn & giấy phép", licenseScroll, "NQV Browser · Nguồn và giấy phép")
     }
 
     private fun showAbout() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(8), dp(20), dp(8))
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+            contentDescription = "NQV Browser · Thông tin ứng dụng"
         }
         panel.addView(ImageView(this).apply {
             setImageResource(R.drawable.nqv_logo)
             scaleType = ImageView.ScaleType.FIT_CENTER
             contentDescription = "Logo NQV Browser trong Giới thiệu"
-        }, LinearLayout.LayoutParams(dp(104), dp(104)).apply {
-            bottomMargin = dp(10)
-        })
+        }, LinearLayout.LayoutParams(dp(112), dp(112)).apply { bottomMargin = dp(12) })
         panel.addView(TextView(this).apply {
-            text = "Trình duyệt web tiếng Việt, ưu tiên trải nghiệm rõ ràng và quyền riêng tư."
-            textSize = 14f
+            text = "NQV Browser"
+            textSize = 23f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             setTextColor(textPrimary)
             gravity = Gravity.CENTER
-            setLineSpacing(dp(3).toFloat(), 1.0f)
         }, LinearLayout.LayoutParams(-1, -2))
         panel.addView(TextView(this).apply {
-            text = "Phiên bản $browserVersion\nYêu cầu Android 10 trở lên\n\n© Nông Quang Vinh"
+            text = "Trình duyệt web tiếng Việt, ưu tiên quyền riêng tư. Tính năng dịch trang dùng Google ML Kit trên thiết bị và gắn nhãn Powered by Google Translate khi có bản dịch."
+            textSize = 14f
+            setTextColor(textSecondary)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+            setPadding(0, dp(7), 0, dp(4))
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = "Phiên bản $browserVersion\nYêu cầu Android 10 trở lên"
             textSize = 13.5f
             setTextColor(textSecondary)
             gravity = Gravity.CENTER
             setLineSpacing(dp(3).toFloat(), 1.0f)
-            setPadding(0, dp(12), 0, dp(2))
+            setPadding(0, dp(12), 0, dp(4))
         }, LinearLayout.LayoutParams(-1, -2))
-        panel.addView(actionText("Nguồn & giấy phép mã nguồn mở", false).apply {
+        panel.addView(TextView(this).apply {
+            text = "© Nông Quang Vinh"
+            textSize = 14f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(12))
+            contentDescription = "© Nông Quang Vinh"
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(actionText("Nguồn & giấy phép bên thứ ba", false).apply {
+            contentDescription = "Nguồn & giấy phép bên thứ ba"
             setOnClickListener { showThirdPartyLicenses() }
         }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         panel.background = glassBackground(24f, true)
-        showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Giới thiệu NQV Browser")
-            .setView(panel)
-            .setPositiveButton("Đóng", null))
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            contentDescription = "Thông tin Giới thiệu NQV Browser"
+            addView(panel)
+        }
+        showDockPage("Giới thiệu NQV Browser", scroll, "NQV Browser · Giới thiệu")
     }
 
     private fun chooseSearchEngine() {
@@ -5364,12 +7737,144 @@ open class MainActivity : android.app.Activity() {
         isFocusable = true
     }
 
-    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable = GradientDrawable().apply {
-        // Frosted-glass surface: translucent fill, bright hairline and soft elevation
-        // are applied by the owning control while preserving readable dark text.
-        setColor(if (brighter) Color.argb(210, 255, 255, 255) else Color.argb(190, 235, 244, 238))
-        cornerRadius = dp((radius + 2f).toInt()).toFloat()
-        setStroke(dp(1), Color.argb(235, 255, 255, 255))
+    private fun solidGlassSurface(radius: Float): GradientDrawable {
+        val colors = if (darkGlassEnabled) {
+            intArrayOf(Color.rgb(30, 40, 59), Color.rgb(20, 29, 46))
+        } else {
+            intArrayOf(Color.rgb(250, 252, 255), Color.rgb(235, 242, 251))
+        }
+        val stroke = if (darkGlassEnabled) Color.rgb(92, 111, 145) else Color.rgb(210, 221, 237)
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun glassBackground(radius: Float, brighter: Boolean): GradientDrawable {
+        // Two-stop alpha gradient: normal pills 45% -> 18%, bright cards 65% -> 32%.
+        val colors = when {
+            darkGlassEnabled && brighter -> intArrayOf(
+                Color.argb(166, 52, 61, 83),
+                Color.argb(82, 30, 39, 60)
+            )
+            darkGlassEnabled -> intArrayOf(
+                Color.argb(115, 34, 43, 65),
+                Color.argb(46, 21, 29, 48)
+            )
+            brighter -> intArrayOf(
+                Color.argb(166, 255, 255, 255),
+                Color.argb(82, 238, 244, 255)
+            )
+            else -> intArrayOf(
+                Color.argb(115, 248, 251, 255),
+                Color.argb(46, 224, 235, 248)
+            )
+        }
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), Color.argb(192, 255, 255, 255))
+        }
+    }
+
+    private fun supportsNativeBackdropBlur(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
+        val model = Build.MODEL.lowercase(Locale.ROOT)
+        val product = Build.PRODUCT.lowercase(Locale.ROOT)
+        val hardware = Build.HARDWARE.lowercase(Locale.ROOT)
+        val emulator = fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator") ||
+            model.contains("emulator") ||
+            model.contains("sdk_gphone") ||
+            product.contains("sdk_gphone") ||
+            hardware == "goldfish" || hardware == "ranchu"
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        return !emulator &&
+            !activityManager.isLowRamDevice &&
+            !powerManager.isPowerSaveMode &&
+            window.decorView.isHardwareAccelerated
+    }
+
+
+    private fun supportsNativeDockLens(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
+        val model = Build.MODEL.lowercase(Locale.ROOT)
+        val product = Build.PRODUCT.lowercase(Locale.ROOT)
+        val hardware = Build.HARDWARE.lowercase(Locale.ROOT)
+        val emulator = fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator") || model.contains("emulator") ||
+            model.contains("sdk_gphone") || product.contains("sdk_gphone") ||
+            hardware == "goldfish" || hardware == "ranchu"
+        val hasNativeAbi = Build.SUPPORTED_ABIS.any { it == "arm64-v8a" || it == "armeabi-v7a" }
+        val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        return !emulator && hasNativeAbi && !activityManager.isLowRamDevice &&
+            !powerManager.isPowerSaveMode && window.decorView.isHardwareAccelerated
+    }
+
+    private fun installDockGlassLens() {
+        if (dockGlassLens != null || !supportsNativeDockLens() ||
+            !::toolbarRoot.isInitialized || !::webContainer.isInitialized
+        ) return
+        val glass = runCatching {
+            com.example.liquidglass.LiquidGlassView(this).apply {
+                // v2.0.11 classic pipeline exposes explicit blur radius and saturation.
+                // 0.625 of a 64dp capsule is approximately a 40dp backdrop blur.
+                useShaderPipeline = false
+                useHardwareBlurWhenPossible = true
+                enableBackdropBlur = true
+                blurAmount = 0.625f
+                saturation = 180f
+                blurMethod = com.example.liquidglass.BlurMethod.SMART
+                enableChromaticAberration = false
+                enableChromaticDispersion = false
+                enableEdgeHighlight = true
+                edgeHighlightOpacity = 88f
+                edgeHighlightBorderWidth = 1.25f
+                enableSensorHighlight = false
+                enableAdaptiveTint = false
+                cornerRadius = dp(BottomDockLayoutPolicy.RADIUS_DP).toFloat()
+                enablePressEffect = false
+                bevelWidth = dp(6).toFloat()
+                refractionHeight = dp(18).toFloat()
+                refractionFalloff = 1.9f
+                glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+                downsampleScale = 2
+                enableDynamicBackground = true
+                backdropSource = webContainer
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                setBackgroundColor(Color.TRANSPARENT)
+            }
+        }.getOrElse { error ->
+            android.util.Log.w("NQV-Glass", "DOCK_LENS_FALLBACK|reason=construct-failed", error)
+            return
+        }
+        // QWEA0 v2.0.11 requires the viewport WebView to own the hardware cache;
+        // backdropSource is its bounded parent FrameLayout, not the WebView itself.
+        tabs.forEach { it.webView.setLayerType(View.LAYER_TYPE_HARDWARE, null) }
+        val dockParams = (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)
+            ?.let { FrameLayout.LayoutParams(it) }
+            ?: FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {
+                leftMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+                rightMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+                bottomMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            }
+        glass.elevation = dp(19).toFloat()
+        glass.alpha = toolbarRoot.alpha
+        glass.translationY = toolbarRoot.translationY
+        glass.visibility = toolbarRoot.visibility
+        val index = root.indexOfChild(toolbarRoot).coerceAtLeast(0)
+        root.addView(glass, index, dockParams)
+        dockGlassLens = glass
+        toolbarRoot.background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        android.util.Log.i(
+            "NQV-Glass",
+            "DOCK_LENS_READY|blurAmount=0.625|saturation=180|heightDp=${BottomDockLayoutPolicy.HEIGHT_DP}|source=webContainer"
+        )
     }
 
     private fun applyGlassWindow(dialog: android.app.Dialog) {
@@ -5377,15 +7882,33 @@ open class MainActivity : android.app.Activity() {
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             window.setDimAmount(0.30f)
+            val useNativeBlur = supportsNativeBackdropBlur()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
-                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                    window.setBackgroundBlurRadius(dp(26))
-                    val attributes = window.attributes
-                    attributes.blurBehindRadius = dp(22)
-                    window.attributes = attributes
+                    if (useNativeBlur) {
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                        window.setBackgroundBlurRadius(dp(28))
+                        val attributes = window.attributes
+                        attributes.blurBehindRadius = dp(28)
+                        window.attributes = attributes
+                    } else {
+                        // The emulator's software/virtual compositor can spend >1s per
+                        // frame resolving a full-window blur. Preserve the glass tint and
+                        // border there; capable physical devices retain the 28dp blur.
+                        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+                        window.setBackgroundBlurRadius(0)
+                        val attributes = window.attributes
+                        attributes.blurBehindRadius = 0
+                        window.attributes = attributes
+                    }
+                }.onFailure {
+                    android.util.Log.w("NQV-Glass", "BACKDROP_BLUR_CONFIGURATION_FAILED", it)
                 }
             }
+            android.util.Log.i(
+                "NQV-Glass",
+                "BACKDROP_BLUR|enabled=$useNativeBlur|radiusDp=" + if (useNativeBlur) 28 else 0
+            )
         }
     }
 
@@ -5399,6 +7922,15 @@ open class MainActivity : android.app.Activity() {
         applyGlassWindow(dialog)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        dialog.window?.decorView?.post {
+            val content = dialog.window?.decorView?.findViewById<ViewGroup>(android.R.id.content)?.getChildAt(0)
+            content?.let { surface ->
+                surface.alpha = 0f
+                surface.translationY = dp(12).toFloat()
+                surface.animate().alpha(1f).translationY(0f).setDuration(400L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)).start()
+            }
+        }
         listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { which ->
             dialog.getButton(which)?.let { button ->
                 button.minHeight = dp(48)
@@ -5462,7 +7994,7 @@ open class MainActivity : android.app.Activity() {
                     UserScriptStore.remove(this@MainActivity, item.id)
                     showExtensionStore()
                 }
-            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
             panel.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
         showGlassDialog(AlertDialog.Builder(this)
@@ -5501,10 +8033,70 @@ open class MainActivity : android.app.Activity() {
 
     private fun isInternalStart(url: String): Boolean = url.startsWith("https://start.nqv.local")
 
+    /**
+     * Resolve the actual home page from both the tab model and its WebView.
+     * PrivateActivity may retain about:blank in BrowserTab.url while the
+     * generated home document is already loaded at start.nqv.local.
+     */
+    private fun isHomeSearchTab(tab: BrowserTab): Boolean {
+        val webViewUrl = tab.webView.url.orEmpty()
+        return isInternalStart(tab.url) || isInternalStart(webViewUrl) ||
+            (!tab.startPageHtml.isNullOrBlank() && webViewUrl.contains("start.nqv.local"))
+    }
+
     private fun safeHost(url: String): String = runCatching { Uri.parse(url).host ?: "NQV Browser" }.getOrDefault("NQV Browser")
 
     private fun showToast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private val statusBarHeightPx: Int
+        get() {
+            val id = resources.getIdentifier("status_bar_height", "dimen", "android")
+            return if (id > 0) resources.getDimensionPixelSize(id) else dp(24)
+        }
+
+    private fun currentCenteredCameraCutout(): android.graphics.Rect? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        return centeredCutoutRect(window.decorView.rootWindowInsets?.displayCutout)
+    }
+
+    private fun currentDisplayCutoutSafeTopPx(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0
+        return window.decorView.rootWindowInsets?.displayCutout?.safeInsetTop ?: 0
+    }
+
+    private fun centeredCutoutRect(cutout: android.view.DisplayCutout?): android.graphics.Rect? {
+        cutout ?: return null
+        val centerX = resources.displayMetrics.widthPixels / 2
+        val tolerance = dp(110)
+        return cutout.boundingRects
+            .filter { it.width() > 0 && it.height() > 0 }
+            .minByOrNull { kotlin.math.abs(it.centerX() - centerX) }
+            ?.takeIf { kotlin.math.abs(it.centerX() - centerX) <= tolerance }
+    }
+
+    private fun applyDynamicIslandLayout(
+        cutout: android.graphics.Rect? = currentCenteredCameraCutout(),
+        safeTopPx: Int = currentDisplayCutoutSafeTopPx()
+    ) {
+        // Compatibility hook only. No top overlay is attached.
+        if (!::toolbarRoot.isInitialized) return
+        (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+            val margin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            if (params.bottomMargin != margin) {
+                params.bottomMargin = margin
+                toolbarRoot.layoutParams = params
+            }
+        }
+        if (::protectionPill.isInitialized) protectionPill.visibility = View.GONE
+        if (::themeToggleHitTarget.isInitialized) themeToggleHitTarget.visibility = View.GONE
+        dockGlassLens?.let { lens ->
+            (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+                lens.layoutParams = FrameLayout.LayoutParams(params)
+            }
+            lens.visibility = toolbarRoot.visibility
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
@@ -5609,11 +8201,55 @@ open class MainActivity : android.app.Activity() {
     }
 
 
+    private fun updateWebViewportForChrome(shouldShowChrome: Boolean) {
+        if (!::webContainer.isInitialized || fullscreenCustomView != null || miniPlayer != null) return
+        val params = webContainer.layoutParams as? FrameLayout.LayoutParams ?: return
+        // Dock and Dynamic Island animate as overlays; WebView bounds stay full-bleed.
+        if (params.topMargin != 0 || params.bottomMargin != 0) {
+            params.topMargin = 0
+            params.bottomMargin = 0
+            webContainer.layoutParams = params
+        }
+        android.util.Log.d(
+            "NQV-BrowserChrome",
+            "FULL_BLEED_OVERLAY chromeVisible=$shouldShowChrome topMarginPx=" + params.topMargin +
+                " bottomMarginPx=" + params.bottomMargin + " webHeightPx=" + webContainer.height
+        )
+    }
+
     private fun setBrowserFullscreen(fullscreen: Boolean) {
         val shouldShowChrome = !fullscreen
-        if (browserChromeVisible == shouldShowChrome || !::toolbarRoot.isInitialized) return
+        if (!::toolbarRoot.isInitialized) return
+
+        val stateChanged = browserChromeVisible != shouldShowChrome
+        val hideDistance = (toolbarRoot.height.coerceAtLeast(dp(56)) + dp(8)).toFloat()
+        // An obsolete animation end-action must never strand an INVISIBLE dock
+        // while the logical state already says CHROME_SHOWN.
+        val viewNeedsRepair = if (shouldShowChrome) {
+            toolbarRoot.visibility != View.VISIBLE ||
+                kotlin.math.abs(toolbarRoot.translationY) > 1f ||
+                toolbarRoot.alpha < 0.98f
+        } else {
+            toolbarRoot.visibility == View.VISIBLE &&
+                kotlin.math.abs(toolbarRoot.translationY - hideDistance) > 1f
+        }
+        if (!stateChanged && !viewNeedsRepair) return
+
         browserChromeVisible = shouldShowChrome
-        android.util.Log.d("NQV-BrowserChrome", if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN")
+        updateWebViewportForChrome(shouldShowChrome)
+        if (stateChanged) {
+            android.util.Log.d(
+                "NQV-BrowserChrome",
+                if (shouldShowChrome) "CHROME_SHOWN" else "CHROME_HIDDEN"
+            )
+        } else {
+            android.util.Log.w(
+                "NQV-BrowserChrome",
+                "CHROME_VIEW_STATE_REPAIRED|shown=$shouldShowChrome|" +
+                    "visibility=${toolbarRoot.visibility}|translationY=${toolbarRoot.translationY}|" +
+                    "alpha=${toolbarRoot.alpha}"
+            )
+        }
         toolbarRoot.animate().cancel()
         toolbarRoot.isClickable = shouldShowChrome
         toolbarRoot.importantForAccessibility = if (shouldShowChrome) {
@@ -5622,33 +8258,36 @@ open class MainActivity : android.app.Activity() {
             View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         if (shouldShowChrome) {
-            // A hidden toolbar is INVISIBLE, so restore it before its entrance
-            // animation. INVISIBLE preserves the measured height/layout slot and
-            // therefore does not resize or reflow the WebView during scrolling.
             toolbarRoot.visibility = View.VISIBLE
             toolbarRoot.animate()
                 .translationY(0f)
                 .alpha(1f)
-                .setDuration(170L)
+                .setDuration(400L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
                 .start()
+            dockGlassLens?.let { lens ->
+                lens.visibility = View.VISIBLE
+                lens.animate().cancel()
+                lens.animate().translationY(0f).alpha(1f).setDuration(400L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f)).start()
+            }
         } else {
-            val distance = -(toolbarRoot.height.coerceAtLeast(dp(58)) + dp(8)).toFloat()
             toolbarRoot.animate()
-                .translationY(distance)
+                .translationY(hideDistance)
                 .alpha(0.06f)
-                .setDuration(170L)
+                .setDuration(400L)
+                .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
                 .withEndAction {
-                    // Translation/alpha alone can leave off-screen children in
-                    // UIAutomator/accessibility snapshots. Hide the whole native
-                    // toolbar only after the slide-out finishes; keeping INVISIBLE
-                    // rather than GONE preserves its measured layout dimensions.
-                    if (!browserChromeVisible) {
-                        toolbarRoot.visibility = View.INVISIBLE
-                    }
+                    if (!browserChromeVisible) toolbarRoot.visibility = View.INVISIBLE
                 }
                 .start()
+            dockGlassLens?.let { lens ->
+                lens.animate().cancel()
+                lens.animate().translationY(hideDistance).alpha(0.06f).setDuration(400L)
+                    .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
+                    .withEndAction { if (!browserChromeVisible) lens.visibility = View.INVISIBLE }.start()
+            }
         }
-        // No root remeasure, no WebView LayoutParams mutation during a scroll.
     }
 
     private fun showBlockedRequests() {
@@ -5661,6 +8300,22 @@ open class MainActivity : android.app.Activity() {
         }
         val scroll = ScrollView(this)
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val adToggle = Switch(this).apply {
+            text = "Bật chặn quảng cáo và theo dõi"
+            setTextColor(textPrimary); textSize = 14f
+            isChecked = prefs.getBoolean("adblock_enabled", true)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("adblock_enabled", checked).apply()
+                NativeAdBlockManager.setEnabled(this@MainActivity, checked)
+                updateHeader(); activeTab?.webView?.reload()
+            }
+        }
+        panel.addView(adToggle, LinearLayout.LayoutParams(-1, dp(52)))
+        panel.addView(TextView(this).apply {
+            text = "Đã chặn " + tab.blockedCount + " yêu cầu trên trang này · " + trackerBlockedCount(tab) + " yêu cầu theo dõi được nhận diện."
+            textSize = 12f; setTextColor(textSecondary)
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+        })
         scroll.addView(list)
         if (records.isEmpty()) {
             list.addView(TextView(this).apply {
@@ -5714,54 +8369,153 @@ open class MainActivity : android.app.Activity() {
             }
         }
         panel.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(420)
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ))
-        showGlassDialog(AlertDialog.Builder(this)
-            .setTitle("Đã chặn ${records.size} yêu cầu")
-            .setView(panel)
-            .setNeutralButton("Xóa nhật ký") { _, _ ->
+        panel.addView(actionText("Xóa nhật ký", false).apply {
+            setOnClickListener {
                 synchronized(tab) {
                     tab.blockedRequests.clear()
                     tab.blockedCount = 0
                 }
                 updateHeader()
+                showBlockedRequests()
             }
-            .setPositiveButton("Đóng", null))
+        }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+        showDockPage("Nhật ký chặn", panel, "NQV Browser · Nhật ký yêu cầu bị chặn")
+    }
+
+    private fun updateBackgroundPlaybackVisibilityRetention(
+        tab: BrowserTab,
+        mediaPlaying: Boolean,
+        forceBackground: Boolean = activityInBackground
+    ) {
+        val retain = BackgroundPlaybackVisibilityPolicy.shouldRetain(
+            featureEnabled = backgroundPlaybackEnabled(),
+            privateMode = privateMode || tab.privateMode,
+            activityInBackground = forceBackground,
+            serviceForeground = MediaPlaybackService.isForegroundActive(),
+            mediaPlaying = mediaPlaying,
+            playbackPaused = MediaPlaybackService.isPlaybackBlockedByUserIntent || MediaPlaybackService.isPausedByPage
+        )
+        (tab.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
+            retain,
+            "activity-background=$forceBackground media-playing=$mediaPlaying service=${MediaPlaybackService.isForegroundActive()}"
+        )
+    }
+
+    private val mediaMonitorGate = MediaMonitorGenerationGate()
+
+    /** At most two unexpected FGS restarts for one continuous media-owner session. */
+    private fun attemptMediaServiceRecovery(tab: BrowserTab, reason: String): Boolean {
+        if (MediaPlaybackService.isPlaybackBlockedByUserIntent) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "RECOVERY_SUPPRESSED_BY_USER_INTENT generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} reason=$reason"
+            )
+            return false
+        }
+        val decision = mediaRecoveryGate.acquire(tab.id)
+        if (!decision.allowed) {
+            if (decision.firstLimitRejection) {
+                android.util.Log.e(
+                    "NQV-MediaPlayback",
+                    "RECOVERY_LIMIT_REACHED|owner=${tab.id}|attempts=${decision.attemptsUsed}|" +
+                        "max=${decision.maxAttempts}|reason=$reason"
+                )
+            }
+            return false
+        }
+        android.util.Log.w(
+            "NQV-MediaPlayback",
+            "RECOVERY_ATTEMPT|owner=${tab.id}|attempt=${decision.attemptNumber}/${decision.maxAttempts}|" +
+                "reason=$reason|foregroundBefore=${MediaPlaybackService.isForegroundActive()}|" +
+                "localActive=$mediaServiceActive|activityInBackground=$activityInBackground"
+        )
+        MediaPlaybackService.setActiveWebView(tab.webView)
+        val accepted = runCatching {
+            MediaPlaybackService.start(this, tab.title, tab.url)
+        }.onFailure {
+            android.util.Log.e(
+                "NQV-MediaPlayback",
+                "RECOVERY_START_EXCEPTION|owner=${tab.id}|attempt=${decision.attemptNumber}|" +
+                    "reason=$reason|exception=${it.javaClass.simpleName}|message=${it.message}",
+                it
+            )
+        }.getOrDefault(false)
+        val foreground = MediaPlaybackService.isForegroundActive()
+        android.util.Log.i(
+            "NQV-MediaPlayback",
+            "RECOVERY_RESULT|owner=${tab.id}|attempt=${decision.attemptNumber}/${decision.maxAttempts}|" +
+                "accepted=$accepted|foreground=$foreground|reason=$reason|" +
+                "result=${if (accepted && foreground) "foreground-confirmed" else "not-foreground"}"
+        )
+        return accepted && foreground
+    }
+
+    private fun scheduleMediaMonitor(monitor: Runnable, generation: Long, delayMs: Long) {
+        if (mediaMonitorGate.isCurrent(generation) && !isFinishing && !isDestroyed) {
+            mediaHandler.postDelayed(monitor, delayMs)
+        }
+    }
+
+    private fun stopMediaMonitor() {
+        mediaMonitorGate.invalidate()
+        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        mediaMonitor = null
     }
 
     private fun startMediaMonitor(tab: BrowserTab) {
+        // removeCallbacks() cannot cancel an evaluateJavascript callback already in flight.
+        // A generation token must guard both the Runnable and every async WebView callback,
+        // otherwise an old cycle can schedule itself again after this monitor is replaced.
         mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
-        val monitor = object : Runnable {
+        val generation = mediaMonitorGate.begin()
+        lateinit var monitor: Runnable
+        monitor = object : Runnable {
             override fun run() {
-                if (isFinishing || isDestroyed || activeTab == null) return
+                if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) return
+                if (activeTab == null) {
+                    stopMediaMonitor()
+                    return
+                }
 
-                val backgroundEnabled = backgroundPlaybackEnabled()
-                if (privateMode || !backgroundEnabled) {
+                if (privateMode || !backgroundPlaybackEnabled()) {
                     if (mediaPlaybackTab != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         mediaPlaybackTab?.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                     }
                     if (mediaServiceActive) MediaPlaybackService.stop(this@MainActivity)
                     mediaServiceActive = false
+                    mediaPlaybackTab?.let {
+                        updateBackgroundPlaybackVisibilityRetention(it, false)
+                        mediaRecoveryGate.endSession(it.id)
+                    }
                     mediaPlaybackTab = null
-                    mediaHandler.postDelayed(this, 1500L)
+                    // No background polling is needed while the feature is disabled.
+                    mediaMonitor = null
+                    mediaMonitorGate.invalidate()
                     return
                 }
 
-                // Inspect both the previously playing tab and the current tab. The service
-                // continues to control whichever WebView currently owns audible media.
                 val candidates = listOfNotNull(mediaPlaybackTab, activeTab)
                     .distinct()
                     .filter { it.url.startsWith("http") && it in tabs }
                     .take(2)
 
                 fun inspect(index: Int) {
-                    if (isFinishing || isDestroyed) return
+                    if (!mediaMonitorGate.isCurrent(generation) || isFinishing || isDestroyed) return
                     if (index >= candidates.size) {
                         if (mediaPlaybackTab == null && mediaServiceActive) {
                             MediaPlaybackService.stop(this@MainActivity)
                             mediaServiceActive = false
                         }
-                        mediaHandler.postDelayed(this, 2000L)
+                        // Poll more frequently when an owner exists; otherwise the HTML
+                        // "playing" bridge promotes the service immediately, with polling
+                        // retained as a slower recovery fallback.
+                        scheduleMediaMonitor(
+                            monitor,
+                            generation,
+                            if (mediaPlaybackTab != null) 1_500L else 2_500L
+                        )
                         return
                     }
 
@@ -5769,13 +8523,37 @@ open class MainActivity : android.app.Activity() {
                     candidate.webView.evaluateJavascript(
                         "(function(){return Array.from(document.querySelectorAll('audio,video')).some(function(m){return !m.paused&&!m.ended&&m.readyState>0;});})()"
                     ) { result ->
-                        if (isFinishing || isDestroyed) return@evaluateJavascript
-                        android.util.Log.d(
-                            "NQV-MediaPlayback",
-                            "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
-                        )
-                        if (result == "true") {
+                        // A callback from a removed monitor must never continue the scan
+                        // or enqueue another delayed cycle.
+                        if (!mediaMonitorGate.isCurrent(generation) || this@MainActivity.isFinishing || this@MainActivity.isDestroyed()) {
+                            return@evaluateJavascript
+                        }
+                        if (candidate !in tabs) {
+                            inspect(index + 1)
+                            return@evaluateJavascript
+                        }
+
+                        if (result == "true" || mediaPlaybackTab === candidate) {
+                            android.util.Log.d(
+                                "NQV-MediaPlayback",
+                                "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
+                            )
+                        }
+                        if (result == "true" &&
+                            (MediaPlaybackService.isPlaybackBlockedByUserIntent ||
+                                MediaPlaybackService.isPausedByPage)
+                        ) {
+                            updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_MONITOR_PLAYING_IGNORED reason=user-intent-or-page-pause " +
+                                    "generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} " +
+                                    "userBlocked=${MediaPlaybackService.isPlaybackBlockedByUserIntent} " +
+                                    "pagePaused=${MediaPlaybackService.isPausedByPage}"
+                            )
+                        } else if (result == "true") {
                             val ownerChanged = mediaPlaybackTab !== candidate
+                            if (ownerChanged) mediaRecoveryGate.beginSession(candidate.id)
                             val foregroundAlive = MediaPlaybackService.isForegroundActive()
                             mediaPlaybackTab = candidate
                             mediaNoPlaybackChecks = 0
@@ -5784,16 +8562,19 @@ open class MainActivity : android.app.Activity() {
                             }
                             MediaPlaybackService.setActiveWebView(candidate.webView)
                             when {
-                                // The local Activity flag can outlive the Service process. Always
-                                // consult the Service's actual foreground state before declaring
-                                // playback protected; restart if Android/OriginOS reclaimed it.
-                                !foregroundAlive -> {
-                                    android.util.Log.w(
+                                !foregroundAlive && ownerChanged -> {
+                                    android.util.Log.i(
                                         "NQV-MediaPlayback",
-                                        "FGS_RECOVERY_REQUIRED ownerChanged=$ownerChanged localActive=$mediaServiceActive"
+                                        "FGS_START_NEW_MEDIA_SESSION owner=${candidate.id} reason=owner-changed"
                                     )
                                     mediaServiceActive = MediaPlaybackService.start(
                                         this@MainActivity, candidate.title, candidate.url
+                                    )
+                                }
+                                !foregroundAlive -> {
+                                    mediaServiceActive = attemptMediaServiceRecovery(
+                                        candidate,
+                                        reason = "monitor-found-playing-media-but-service-not-foreground"
                                     )
                                 }
                                 ownerChanged || !mediaServiceActive -> {
@@ -5803,32 +8584,35 @@ open class MainActivity : android.app.Activity() {
                                 }
                                 else -> mediaServiceActive = true
                             }
+                            updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = true)
                             android.util.Log.i(
                                 "NQV-MediaPlayback",
                                 "MEDIA_OWNER_VERIFIED serviceCommandAccepted=$mediaServiceActive " +
                                     "foreground=${MediaPlaybackService.isForegroundActive()} ownerChanged=$ownerChanged"
                             )
                         } else if (mediaPlaybackTab === candidate) {
-                            if (MediaPlaybackService.isPausedByUser) {
-                                // A notification Pause is an explicit user choice. Keep the
-                                // service, WebView and notification alive until Play or Stop.
-                                android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                            if (MediaPlaybackService.isPlaybackBlockedByUserIntent || MediaPlaybackService.isPausedByPage) {
+                                updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
+                                android.util.Log.d(
+                                    "NQV-MediaPlayback",
+                                    "USER_INTENT_OWNER_RETAINED generation=" +
+                                        MediaPlaybackService.currentPlaybackIntentGeneration()
+                                )
                             } else if (activityInBackground) {
-                                // Some WebView builds briefly expose paused=true during screen-off
-                                // transitions. Do not tear down the active FGS/renderer because of
-                                // that transient sample; re-evaluate after the Activity resumes.
                                 mediaNoPlaybackChecks = 0
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                     candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                 }
                                 MediaPlaybackService.setActiveWebView(candidate.webView)
                                 if (!MediaPlaybackService.isForegroundActive()) {
-                                    mediaServiceActive = MediaPlaybackService.start(
-                                        this@MainActivity, candidate.title, candidate.url
+                                    mediaServiceActive = attemptMediaServiceRecovery(
+                                        candidate,
+                                        reason = "background-owner-retained-but-service-not-foreground"
                                     )
                                 } else {
                                     mediaServiceActive = true
                                 }
+                                updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = true)
                                 android.util.Log.w(
                                     "NQV-MediaPlayback",
                                     "BACKGROUND_MEDIA_OWNER_RETAINED probe=$result serviceActive=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
@@ -5840,7 +8624,9 @@ open class MainActivity : android.app.Activity() {
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                         candidate.webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
                                     }
+                                    updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
                                     mediaPlaybackTab = null
+                                    mediaRecoveryGate.endSession(candidate.id)
                                     mediaNoPlaybackChecks = 0
                                 }
                             }
@@ -5870,7 +8656,10 @@ open class MainActivity : android.app.Activity() {
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         super.onResume()
-        tabs.forEach { runCatching { it.webView.onResume() } }
+        tabs.forEach {
+            (it.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, "activity-resumed")
+            runCatching { it.webView.onResume() }
+        }
         activeTab?.let { startMediaMonitor(it) }
     }
 
@@ -5882,7 +8671,10 @@ open class MainActivity : android.app.Activity() {
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
         // Promote an already-detected playback owner before the Activity leaves foreground.
         mediaPlaybackTab?.let { owner ->
-            if (backgroundPlaybackEnabled() && !privateMode) {
+            if (backgroundPlaybackEnabled() && !privateMode &&
+                !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+                !MediaPlaybackService.isPausedByPage
+            ) {
                 MediaPlaybackService.setActiveWebView(owner.webView)
                 val serviceAlive = MediaPlaybackService.isForegroundActive()
                 if (!mediaServiceActive || !serviceAlive) {
@@ -5893,12 +8685,25 @@ open class MainActivity : android.app.Activity() {
                             "NQV-MediaPlayback",
                             "FGS_RECOVERY_ON_ACTIVITY_PAUSE localActive=$mediaServiceActive"
                         )
-                        MediaPlaybackService.start(this, owner.title, owner.url)
+                        attemptMediaServiceRecovery(
+                            owner,
+                            reason = "activity-onPause-found-owner-but-service-not-foreground"
+                        )
                     }
                 }
+                updateBackgroundPlaybackVisibilityRetention(owner, mediaPlaying = true)
                 android.util.Log.i(
                     "NQV-MediaPlayback",
                     "BACKGROUND_FGS_HANDOFF accepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                )
+            } else if (MediaPlaybackService.isPlaybackBlockedByUserIntent ||
+                MediaPlaybackService.isPausedByPage
+            ) {
+                updateBackgroundPlaybackVisibilityRetention(owner, mediaPlaying = false)
+                android.util.Log.i(
+                    "NQV-MediaPlayback",
+                    "BACKGROUND_FGS_HANDOFF_SUPPRESSED generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} " +
+                        "userIntentBlocked=${MediaPlaybackService.isPlaybackBlockedByUserIntent} pagePaused=${MediaPlaybackService.isPausedByPage}"
                 )
             }
         }
@@ -5922,6 +8727,7 @@ open class MainActivity : android.app.Activity() {
             closeVideoFullscreen()
             return
         }
+        if (closeDockPage()) return
         val tab = activeTab
         val web = tab?.webView
         if (web?.canGoBack() == true) {
@@ -5962,13 +8768,22 @@ open class MainActivity : android.app.Activity() {
         acceptanceModalDialogs.clear()
         pageTranslationEngine?.close()
         pageTranslationEngine = null
-        mediaMonitor?.let { mediaHandler.removeCallbacks(it) }
+        stopMediaMonitor()
         val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
-            backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
+            backgroundPlaybackEnabled() && !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+            !MediaPlaybackService.isPausedByPage) mediaPlaybackTab?.webView else null
         if (retainedPlaybackWebView == null) {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
             else MediaPlaybackService.setActiveWebView(null)
         } else {
+            mediaPlaybackTab?.let {
+                updateBackgroundPlaybackVisibilityRetention(
+                    it,
+                    mediaPlaying = !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+                        !MediaPlaybackService.isPausedByPage,
+                    forceBackground = true
+                )
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 retainedPlaybackWebView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
             }
@@ -6017,4 +8832,105 @@ open class MainActivity : android.app.Activity() {
         tabs.clear()
         super.onDestroy()
     }
+}
+
+/** Mesh gradient behind the internal start page and translucent browser chrome. */
+private class NqvMeshBackdropDrawable(private val dark: Boolean) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val boundsRect = android.graphics.RectF()
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        boundsRect.set(bounds)
+        if (boundsRect.isEmpty) return
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.LinearGradient(
+            0f, boundsRect.top, boundsRect.width(), boundsRect.bottom,
+            if (dark) intArrayOf(Color.rgb(10, 10, 12), Color.rgb(15, 15, 23))
+            else intArrayOf(Color.rgb(242, 244, 248), Color.rgb(224, 231, 255)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRect(boundsRect, paint)
+        paint.shader = null
+        val radius = maxOf(boundsRect.width(), boundsRect.height()) * 0.68f
+        val blobs = if (dark) listOf(
+            Triple(boundsRect.width() * 0.12f, boundsRect.height() * 0.13f, Color.rgb(40, 74, 148)),
+            Triple(boundsRect.width() * 0.88f, boundsRect.height() * 0.28f, Color.rgb(85, 53, 145)),
+            Triple(boundsRect.width() * 0.26f, boundsRect.height() * 0.84f, Color.rgb(35, 66, 112))
+        ) else listOf(
+            Triple(boundsRect.width() * 0.12f, boundsRect.height() * 0.10f, Color.rgb(147, 205, 255)),
+            Triple(boundsRect.width() * 0.88f, boundsRect.height() * 0.22f, Color.rgb(205, 180, 255)),
+            Triple(boundsRect.width() * 0.23f, boundsRect.height() * 0.84f, Color.rgb(173, 235, 220))
+        )
+        blobs.forEachIndexed { index, blob ->
+            val alpha = if (dark) 78 - index * 10 else 92 - index * 12
+            paint.shader = android.graphics.RadialGradient(
+                blob.first, blob.second, radius,
+                intArrayOf(Color.argb(alpha, Color.red(blob.third), Color.green(blob.third), Color.blue(blob.third)), Color.TRANSPARENT),
+                floatArrayOf(0f, 1f), android.graphics.Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(boundsRect, paint)
+        }
+        paint.shader = null
+    }
+
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+    @Deprecated("Drawable opacity is intentionally opaque")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.OPAQUE
+}
+
+/** Layered translucent capsule with a bright upper specular rim and a softer inner bevel. */
+private class NqvDockGlassDrawable(
+    private val density: Float,
+    private val dark: Boolean
+) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rect = android.graphics.RectF()
+    private val edge = android.graphics.Path()
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        rect.set(bounds)
+        if (rect.isEmpty) return
+        val radius = 32f * density
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.shader = android.graphics.LinearGradient(
+            rect.left, rect.top, rect.left, rect.bottom,
+            if (dark) intArrayOf(Color.argb(153, 28, 28, 35), Color.argb(140, 22, 22, 30))
+            else intArrayOf(Color.argb(166, 255, 255, 255), Color.argb(135, 236, 241, 252)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(rect, radius, radius, paint)
+        paint.shader = null
+
+        val inner = android.graphics.RectF(rect).apply { inset(0.75f * density, 0.75f * density) }
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = maxOf(0.7f, density)
+        paint.color = if (dark) Color.argb(38, 255, 255, 255) else Color.argb(77, 255, 255, 255)
+        canvas.drawRoundRect(inner, radius - density, radius - density, paint)
+
+        edge.reset()
+        edge.moveTo(rect.left + radius, rect.top + 0.75f * density)
+        edge.quadTo(rect.left + 0.25f * density, rect.top + 0.75f * density, rect.left + 0.75f * density, rect.top + radius)
+        edge.moveTo(rect.right - radius, rect.top + 0.75f * density)
+        edge.quadTo(rect.right - 0.25f * density, rect.top + 0.75f * density, rect.right - 0.75f * density, rect.top + radius)
+        paint.strokeWidth = 1.1f * density
+        paint.shader = android.graphics.LinearGradient(
+            rect.left, rect.top, rect.right, rect.top,
+            intArrayOf(Color.argb(204, 255, 255, 255), Color.argb(128, 255, 255, 255), Color.argb(204, 255, 255, 255)),
+            null, android.graphics.Shader.TileMode.CLAMP
+        )
+        canvas.drawPath(edge, paint)
+        paint.shader = null
+
+        val bevel = android.graphics.RectF(rect).apply { inset(1.6f * density, 1.6f * density) }
+        paint.strokeWidth = 0.55f * density
+        paint.color = if (dark) Color.argb(24, 255, 255, 255) else Color.argb(45, 255, 255, 255)
+        canvas.drawRoundRect(bevel, radius - 1.5f * density, radius - 1.5f * density, paint)
+        paint.style = android.graphics.Paint.Style.FILL
+    }
+
+    override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+    @Deprecated("Drawable opacity is intentionally translucent")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
 }

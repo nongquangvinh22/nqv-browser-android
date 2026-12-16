@@ -18,10 +18,37 @@ jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 70
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+
+      - name: Validate live Debug UI snapshot contract
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          dollar = chr(36)
+          slash = chr(92)
+          required = (
+              "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
+              'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'DOCK_PAGE_SHOWN|title=' + dollar + '{Uri.encode(title)}',
+          )
+          forbidden = (
+              'file=' + slash + dollar + '{file.name}',
+              'nodes=' + slash + dollar + '{nodes.length()}',
+              slash + dollar + '{visibleRect.left}',
+              'DOCK_PAGE_SHOWN|title=' + slash + dollar + '{Uri.encode(title)}',
+          )
+          missing = [item for item in required if item not in source]
+          stale = [item for item in forbidden if item in source]
+          if missing or stale:
+              raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
+          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          PY
 
       - name: Validate translation WebView JavaScript
         uses: actions/setup-node@v4
@@ -35,6 +62,7 @@ jobs:
           bash -n .github/scripts/verify-emulator-ui.sh
           python3 - <<'PY'
           import ast
+          import re
           from pathlib import Path
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
@@ -61,7 +89,36 @@ jobs:
           )
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
-          print("PASS: emulator shell syntax, embedded Python AST, and required sys import")
+
+          youtube_pattern_nodes = [
+              node.value.args[0]
+              for node in ast.walk(tree)
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "youtube_embed_http_403_pattern"
+                      for target in node.targets)
+              and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute)
+              and node.value.func.attr == "compile"
+              and node.value.args
+          ]
+          if len(youtube_pattern_nodes) != 1:
+              raise SystemExit(
+                  "Expected exactly one embedded YouTube HTTP 403 regex, found "
+                  + str(len(youtube_pattern_nodes))
+              )
+          youtube_pattern_source = ast.literal_eval(youtube_pattern_nodes[0])
+          youtube_pattern = re.compile(youtube_pattern_source)
+          youtube_probe = (
+              "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
+              "mainFrame=false status=403"
+          )
+          youtube_match = youtube_pattern.search(youtube_probe)
+          if youtube_match is None or youtube_match.group(1) != "youtubei/v1/next":
+              raise SystemExit(
+                  "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
+                  + repr(youtube_pattern_source)
+              )
+          print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
       - name: Set up Java 21
@@ -113,12 +170,11 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        # The complete 34-section acceptance suite includes on-device translation,
-        # background-service recovery, and screenshot evidence. The 25-minute cap
-        # previously truncated the suite before its final sections. Individual
-        # waits are now monotonic-deadline bounded; this is the full-suite budget,
-        # not a substitute for fixing a stalled assertion.
-        timeout-minutes: 40
+        # The last complete attempt reached this final section at 39m41s and
+        # exhausted the former 40-minute suite budget before it could run. Keep all
+        # assertions intact; allow 58m for the bounded acceptance suite, 60m for
+        # this emulator step, and 70m for build + artifact export and cleanup.
+        timeout-minutes: 60
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -145,6 +201,23 @@ jobs:
             test -c /dev/kvm
             "$ANDROID_HOME/emulator/emulator" -accel-check
           script: bash .github/scripts/verify-emulator-ui.sh
+      - name: Export emulator acceptance failure state
+        if: always()
+        shell: bash
+        run: |
+          echo "===== last-section.txt ====="
+          if [ -f screenshots/last-section.txt ]; then
+            cat screenshots/last-section.txt
+          else
+            echo "last-section.txt was not created by the Python acceptance harness."
+          fi
+          echo "===== acceptance failure summary ====="
+          if [ -f screenshots/acceptance-failure-summary.txt ]; then
+            cat screenshots/acceptance-failure-summary.txt
+          fi
+          echo "===== newest screenshots and evidence ====="
+          ls -lt screenshots/ 2>&1 | head -100 || true
+
       - name: Prepare APK artifact
         if: always()
         run: |

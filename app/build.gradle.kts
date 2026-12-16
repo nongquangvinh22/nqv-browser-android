@@ -50,7 +50,13 @@ dependencies {
     // Brave adblock-rust 0.13.x via the MPL-2.0 Kotlin/JNI wrapper.
     implementation("io.github.mlm-games:adblock:0.1.3")
     implementation("androidx.work:work-runtime:2.12.0")
-    // On-device page translation; language identification is bundled, translation models download on demand.
+    // QWEA0 MIT Liquid Glass: classic backdrop blur on API 24+; optional AGSL touch lens on API 33+.
+    implementation("com.github.QWEA0:liquidglass:v2.0.11")
+    // Lightweight spring physics for Android 10-12 and controls with native drag gestures.
+    implementation("androidx.dynamicanimation:dynamicanimation:1.0.0")
+    // EXPLICIT PROPRIETARY EXCEPTION: Google ML Kit SDKs are not open-source dependencies.
+    // See THIRD_PARTY_NOTICES.md and the in-app "Nguồn & giấy phép bên thứ ba" disclosure.
+    // Keep only while accepting that the APK is not 100% FOSS; models download on demand and run on-device.
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.mlkit:language-id:17.0.6")
     testImplementation("junit:junit:4.13.2")

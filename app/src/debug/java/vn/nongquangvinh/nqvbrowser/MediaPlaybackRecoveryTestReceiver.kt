@@ -38,6 +38,20 @@ class MediaPlaybackRecoveryTestReceiver : BroadcastReceiver() {
                 val released = MainActivity.setRecoveryProbeMediaBridgeSuppressed(context, false)
                 Log.i(TAG, "RECOVERY_TEST_BRIDGE_RELEASED accepted=$released")
             }
+            ACTION_RECOVERY_TEST_PAUSE -> {
+                Log.i(TAG, "RECOVERY_TEST_PAUSE_BROADCAST_RECEIVED")
+                val result = runCatching {
+                    context.startService(
+                        Intent(context, MediaPlaybackService::class.java)
+                            .setAction(MediaPlaybackService.ACTION_PAUSE)
+                    )
+                }
+                val accepted = result.getOrNull() != null
+                if (result.isFailure) {
+                    Log.e(TAG, "RECOVERY_TEST_PAUSE_ACTION_FAILED", result.exceptionOrNull())
+                }
+                Log.i(TAG, "RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=$accepted")
+            }
         }
     }
 
@@ -46,6 +60,8 @@ class MediaPlaybackRecoveryTestReceiver : BroadcastReceiver() {
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_STOP"
         const val ACTION_RECOVERY_TEST_RELEASE_BRIDGE =
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_RELEASE_BRIDGE"
+        const val ACTION_RECOVERY_TEST_PAUSE =
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_PAUSE"
         private const val TAG = "NQV-MediaPlayback"
     }
 }

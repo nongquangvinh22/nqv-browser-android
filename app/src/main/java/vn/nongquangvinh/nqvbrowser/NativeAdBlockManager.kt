@@ -17,22 +17,35 @@ import java.io.ByteArrayInputStream
 import java.nio.charset.Charset
 import java.net.HttpURLConnection
 import java.net.URL
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
-/** Brave adblock-rust JNI engine, including the wrapper's full cosmetic/scriptlet/redirect resources. */
+/** Brave adblock-rust JNI engine. Uses network filters and CSS selectors without bundling the upstream GPL scriptlet/redirect resource pack. */
 object NativeAdBlockManager {
     private const val TAG = "NQV-AdblockRust"
     private const val PREFS = "nqv_browser"
     private const val KEY_LAST_UPDATE = "adblock_rust_last_update"
     private const val CACHE_DIR = "nqv-adblock-rust"
 
-    private data class Source(val id: String, val title: String, val url: String, val required: Boolean)
+    private data class Source(
+        val id: String,
+        val title: String,
+        val url: String,
+        val license: String,
+        val required: Boolean
+    )
 
+    // One permissively licensed, balanced network subscription. GPL-3.0 and
+    // GPL/CC-BY-SA subscriptions are deliberately excluded from this build.
     private val sources = listOf(
-        Source("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt", true),
-        Source("easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt", true),
-        Source("ubo-filters", "uBlock Origin · Filters", "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt", true),
-        Source("adguard-base", "AdGuard Base", "https://filters.adtidy.org/extension/chromium/filters/2.txt", true)
+        Source(
+            id = "1hosts-lite",
+            title = "1Hosts (Lite)",
+            url = "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/adblock.txt",
+            license = "MPL-2.0",
+            required = true
+        )
     )
 
     // A minimal built-in network list remains active before the online subscriptions
@@ -59,7 +72,8 @@ object NativeAdBlockManager {
         "nqv-fixture.test##.nqv-acceptance-cosmetic-test"
     )
 
-    private val lock = Any()
+    private val initLock = Any()
+    private val engineGate = ReentrantReadWriteLock()
     private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NQV-Adblock-Refresh").apply { isDaemon = true }
     }
@@ -71,9 +85,10 @@ object NativeAdBlockManager {
 
     fun initialize(context: Context) {
         if (engine != null) return
-        synchronized(lock) {
+        synchronized(initLock) {
             if (engine != null) return
             runCatching {
+                removeDisallowedLegacyCaches(context.applicationContext)
                 val created = AdblockEngine.create()
                 val cached = readCachedLists(context.applicationContext)
                 val initialRules = (builtInRules + cached).joinToString("\n")
@@ -153,7 +168,9 @@ object NativeAdBlockManager {
     /** Used by the debug emulator workflow to exercise a real EasyList rule through Rust. */
     fun checkUrl(context: Context, url: String, sourceUrl: String, requestType: String): BlockDecision {
         initialize(context.applicationContext)
-        synchronized(lock) {
+        val readLock = engineGate.readLock()
+        readLock.lock()
+        try {
             val current = engine ?: return allowDecision()
             if (!ready) return allowDecision()
             return runCatching { current.checkNetworkRequest(url, sourceUrl, requestType) }
@@ -161,16 +178,22 @@ object NativeAdBlockManager {
                     Log.w(TAG, "Không thể kiểm tra request $url", it)
                     allowDecision()
                 }
+        } finally {
+            readLock.unlock()
         }
     }
 
     fun cosmeticResources(context: Context, pageUrl: String): CosmeticResources? {
         initialize(context.applicationContext)
-        synchronized(lock) {
+        val readLock = engineGate.readLock()
+        readLock.lock()
+        try {
             if (!ready) return null
             return runCatching { engine?.cosmeticResources(pageUrl) }
                 .onFailure { Log.w(TAG, "Không thể tạo cosmetic rules cho $pageUrl", it) }
                 .getOrNull()
+        } finally {
+            readLock.unlock()
         }
     }
 
@@ -178,9 +201,19 @@ object NativeAdBlockManager {
         return runCatching {
             val json = context.assets.open("adblock/resources.json")
                 .bufferedReader(Charsets.UTF_8).use { it.readText() }
-            target.loadResources(json)
+            // This path is shadowed by the project-owned [] asset in app/src/main/assets.
+            // The published AAR's bundled resources.json contains GPL-3.0 scriptlet assets;
+            // refuse to load it if Gradle ever stops applying the app-over-library overlay.
+            check(json.trim() == "[]") {
+                "Refusing non-project adblock resource payload; expected the approved empty Resource array."
+            }
+            val loaded = target.loadResources(json)
+            if (loaded) {
+                Log.i(TAG, "RESOURCE_CATALOG_LOADED projectOwned=true resources=0 upstreamGplPayload=false")
+            }
+            loaded
         }.onFailure {
-            Log.e(TAG, "Không đọc được adblock/resources.json", it)
+            Log.e(TAG, "Không nạp được resource catalog dự án adblock-rust", it)
         }.getOrDefault(false)
     }
 
@@ -310,13 +343,17 @@ object NativeAdBlockManager {
             return false
         }
 
-        synchronized(lock) {
+        val writeLock = engineGate.writeLock()
+        writeLock.lock()
+        try {
             val previous = engine
             engine = next
             ready = true
             cachedRuleCount = countRules(combined)
             loadedListCount = combinedById.size
             previous?.takeIf { it !== next }?.close()
+        } finally {
+            writeLock.unlock()
         }
 
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -331,16 +368,48 @@ object NativeAdBlockManager {
             connection.instanceFollowRedirects = true
             connection.connectTimeout = 20_000
             connection.readTimeout = 45_000
-            connection.setRequestProperty("User-Agent", "NQV Browser/1.3.0 (Android; adblock-rust)")
+            connection.setRequestProperty("User-Agent", "NQV Browser/2.0.3 (Android; adblock-rust)")
             connection.setRequestProperty("Accept", "text/plain,*/*;q=0.8")
             if (connection.responseCode != HttpURLConnection.HTTP_OK) {
                 error("HTTP ${connection.responseCode} for $url")
             }
-            val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            require(text.length > 100) { "Filter list unexpectedly short: $url" }
+            val declaredBytes = connection.contentLengthLong
+            require(declaredBytes < 0L || declaredBytes <= MAX_FILTER_LIST_BYTES) {
+                "Filter list exceeds the configured size limit: $declaredBytes bytes"
+            }
+            val output = ByteArrayOutputStream()
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(8 * 1024)
+                var total = 0
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    require(total <= MAX_FILTER_LIST_BYTES) {
+                        "Filter list exceeded $MAX_FILTER_LIST_BYTES bytes while downloading"
+                    }
+                    output.write(buffer, 0, count)
+                }
+            }
+            val text = output.toString(Charsets.UTF_8.name())
+            validateFilterList(text, url)
             return text
         } finally {
             connection.disconnect()
+        }
+    }
+
+    private fun validateFilterList(text: String, source: String) {
+        FilterSubscriptionValidator.validate1HostsLite(text, source)
+    }
+
+    private fun removeDisallowedLegacyCaches(context: Context) {
+        val folder = File(context.filesDir, CACHE_DIR)
+        listOf("easylist.txt", "easyprivacy.txt", "ubo-filters.txt", "adguard-base.txt").forEach { name ->
+            val legacy = File(folder, name)
+            if (legacy.exists() && legacy.delete()) {
+                Log.i(TAG, "LEGACY_FILTER_CACHE_REMOVED source=$name reason=license-policy-migration")
+            }
         }
     }
 
@@ -365,4 +434,6 @@ object NativeAdBlockManager {
     }
 
     private fun allowDecision() = BlockDecision(false, false, null, null, false)
+
+    private const val MAX_FILTER_LIST_BYTES = 6 * 1024 * 1024
 }

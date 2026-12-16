@@ -23,6 +23,33 @@ jobs:
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
+      - name: Validate live Debug UI snapshot contract
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          dollar = chr(36)
+          slash = chr(92)
+          required = (
+              "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
+              'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
+              'DOCK_PAGE_SHOWN|title=' + dollar + '{Uri.encode(title)}',
+          )
+          forbidden = (
+              'file=' + slash + dollar + '{file.name}',
+              'nodes=' + slash + dollar + '{nodes.length()}',
+              slash + dollar + '{visibleRect.left}',
+              'DOCK_PAGE_SHOWN|title=' + slash + dollar + '{Uri.encode(title)}',
+          )
+          missing = [item for item in required if item not in source]
+          stale = [item for item in forbidden if item in source]
+          if missing or stale:
+              raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
+          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          PY
+
       - name: Validate translation WebView JavaScript
         uses: actions/setup-node@v4
         with:
@@ -35,6 +62,7 @@ jobs:
           bash -n .github/scripts/verify-emulator-ui.sh
           python3 - <<'PY'
           import ast
+          import re
           from pathlib import Path
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
@@ -61,7 +89,36 @@ jobs:
           )
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
-          print("PASS: emulator shell syntax, embedded Python AST, and required sys import")
+
+          youtube_pattern_nodes = [
+              node.value.args[0]
+              for node in ast.walk(tree)
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "youtube_embed_http_403_pattern"
+                      for target in node.targets)
+              and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute)
+              and node.value.func.attr == "compile"
+              and node.value.args
+          ]
+          if len(youtube_pattern_nodes) != 1:
+              raise SystemExit(
+                  "Expected exactly one embedded YouTube HTTP 403 regex, found "
+                  + str(len(youtube_pattern_nodes))
+              )
+          youtube_pattern_source = ast.literal_eval(youtube_pattern_nodes[0])
+          youtube_pattern = re.compile(youtube_pattern_source)
+          youtube_probe = (
+              "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
+              "mainFrame=false status=403"
+          )
+          youtube_match = youtube_pattern.search(youtube_probe)
+          if youtube_match is None or youtube_match.group(1) != "youtubei/v1/next":
+              raise SystemExit(
+                  "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
+                  + repr(youtube_pattern_source)
+              )
+          print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
       - name: Cài Java 21
@@ -98,6 +155,54 @@ jobs:
           test -s "$APK"
           sha256sum "$APK"
           ls -lh "$APK"
+
+      - name: Verify bundled adblock resources contain no upstream GPL payload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          apk = Path("app/build/outputs/apk/debug/app-debug.apk")
+          with ZipFile(apk) as archive:
+              asset = archive.read("assets/adblock/resources.json")
+              if asset != b"[]":
+                  raise SystemExit(
+                      "APK must contain the NQV-owned empty adblock Resource array; "
+                      f"found {len(asset)} bytes instead."
+                  )
+              names = set(archive.namelist())
+              forbidden = [
+                  name for name in names
+                  if name.endswith("LICENSES/GPL-3.0.txt")
+                  or name.endswith("AdblockAndroid-LICENSE.txt")
+              ]
+              if forbidden:
+                  raise SystemExit("Unexpected unapproved license payloads in APK: " + repr(forbidden))
+          print("PASS: APK ships only the NQV-owned empty adblock resource catalog; no GPL/legacy LGPL notice asset.")
+          PY
+
+      # Keep these checks aligned with the exact in-app disclosure copy. This guards
+      # the pinned proprietary SDK exception, telemetry categories and Google Translate attribution.
+      - name: Verify proprietary Google ML Kit exception is disclosed
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fq 'com.google.mlkit:translate:17.0.3' app/build.gradle.kts
+          grep -Fq 'com.google.mlkit:language-id:17.0.6' app/build.gradle.kts
+          grep -Fq 'Google ML Kit Translate 17.0.3' THIRD_PARTY_NOTICES.md
+          grep -Fq 'not 100% free/open-source software' THIRD_PARTY_NOTICES.md
+          grep -Fq 'NGOẠI LỆ GIẤY PHÉP' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'KHÔNG PHẢI FOSS' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'device/per-installation identifiers' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'performance/latency metrics' THIRD_PARTY_NOTICES.md
+          grep -Fq 'Google ML Kit SDKs are not open-source dependencies.' app/build.gradle.kts
+          grep -Fq 'device/per-installation identifiers' THIRD_PARTY_NOTICES.md
+          grep -Fq 'Dịch bằng Google Translate' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'Powered by Google Translate' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE.' app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt
+          grep -Fq 'translation-terms' THIRD_PARTY_NOTICES.md
+          echo "PASS: proprietary ML Kit exception, data disclosures, Google Translate attribution, and disclaimer are present in the UI and notices."
 
       - name: Lưu APK cài đặt được
         uses: actions/upload-artifact@v4
