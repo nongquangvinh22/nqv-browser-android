@@ -1684,9 +1684,15 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     try:
         metadata = json.loads(metadata_output)
     except Exception as error:
+        metadata_error_output = adb(
+            "shell", "run-as", package, "cat",
+            "cache/nqv-ui-tree-error-" + request_id + ".json",
+            timeout=1.0, check=False
+        )
         raise RuntimeError(
             "uiautomator-app-snapshot-metadata-invalid: "
-            f"request={request_id}; metadataRead={metadata_output[-900:]}; error={error!r}"
+            f"request={request_id}; metadataRead={metadata_output[-900:]}; "
+            f"writeFailure={metadata_error_output[-900:]}; error={error!r}"
         )
     metadata_problems = _validate_ui_tree_metadata(
         metadata, request_id, filename, expected_activity, expected_process, receipt_validation
@@ -1733,6 +1739,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         "reason": reason,
         "request_id": request_id,
         "dispatch": receipt,
+        "owner_metadata": metadata,
         "owner": owner_line,
         "announced_nodes": len(records),
         "native_nodes": native_node_count,
@@ -2261,9 +2268,15 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         try:
             metadata = json.loads(metadata_output)
         except Exception as error:
+            metadata_error_output = run_bounded(
+                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat",
+                 "cache/nqv-ui-tree-error-" + request_id + ".json"),
+                0.85, "read-ui-tree-metadata-write-error",
+            )
             raise RuntimeError(
                 "visual-ui-tree-metadata-invalid: "
-                f"request={request_id}; metadataRead={metadata_output[-900:]}; error={error!r}"
+                f"request={request_id}; metadataRead={metadata_output[-900:]}; "
+                f"writeFailure={metadata_error_output[-900:]}; error={error!r}"
             )
         metadata_problems = _validate_ui_tree_metadata(
             metadata, request_id, filename, expected_activity, expected_process, receipt_validation
@@ -2306,6 +2319,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             "source": source,
             "private_activity": private_active,
             "request_id": request_id,
+            "dispatch_receipt": receipt,
+            "owner_metadata": metadata,
             "announced_nodes": announced_nodes,
             "native_nodes": len(native_records),
             "web_dom_nodes": len(web_dom_records),
@@ -4367,6 +4382,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "queued": dispatch_queued,
             "detail": dispatch_outcome,
             "receipt": dispatch_receipt,
+            "validation": dispatch_validation,
             "broadcast": request_output[-900:],
             "receiptRead": dispatch_output[-600:],
         })
