@@ -1681,22 +1681,16 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
     action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
 
     ready = None
-    last_log = ""
+    last_file_read = ""
     last_error = ""
+    broadcast = ""
     for attempt in range(1, 3):
         remaining = operation_deadline - time.monotonic()
         if remaining <= 0.15:
             break
         request_id = "nqv-visual-" + str(time.monotonic_ns())
-        native_pattern = re.compile(
-            r"UI_TREE_NATIVE_READY\|id=" + re.escape(request_id) +
-            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native"
-        )
-        full_pattern = re.compile(
-            r"UI_TREE_READY\|id=" + re.escape(request_id) +
-            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom\|nativeNodes=(\d+)\|webDomNodes=(\d+)"
-        )
-        broadcast = ""
+        filename = "nqv-ui-tree-" + request_id + ".json"
+        cache_path = "cache/" + filename
         try:
             broadcast = run_bounded(
                 ("shell", "am", "broadcast", "-n", component, "-a", action,
@@ -1707,12 +1701,10 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             last_error = repr(error)
             print(
                 "[acceptance][visual-ui-source] app-owned broadcast timeout "
-                f"attempt={attempt}/2; still observing this request nonce before retry",
+                f"attempt={attempt}/2; still observing only the file for nonce={request_id}",
                 flush=True,
             )
 
-        native_ready = None
-        full_ready = None
         first_native_at = None
         observe_deadline = min(
             operation_deadline,
@@ -1723,57 +1715,61 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             if remaining <= 0.05:
                 break
             try:
-                last_log = run_bounded(
-                    ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-ViewSnapshot:I"),
-                    1.25, "wait-snapshot-attempt-" + str(attempt),
+                last_file_read = run_bounded(
+                    ("shell", "run-as", "vn.nongquangvinh22.nqvbrowser", "cat", cache_path),
+                    1.5, "read-nonce-ui-tree-attempt-" + str(attempt),
                 )
+                records_probe = json.loads(last_file_read)
             except BoundedAdbCommandTimeout as error:
                 last_error = repr(error)
                 time.sleep(min(0.10, max(0.0, observe_deadline - time.monotonic())))
                 continue
+            except Exception as error:
+                last_error = repr(error)
+                time.sleep(min(0.10, max(0.0, observe_deadline - time.monotonic())))
+                continue
 
-            for line in last_log.splitlines():
-                match = full_pattern.search(line)
-                if match:
-                    full_ready = (
-                        match.group(1), int(match.group(2)),
-                        int(match.group(3)), int(match.group(4)),
+            if isinstance(records_probe, list):
+                native_probe = [
+                    item for item in records_probe
+                    if isinstance(item, dict) and item.get("source") == "native"
+                ]
+                web_probe = [
+                    item for item in records_probe
+                    if isinstance(item, dict) and item.get("source") == "web-dom"
+                ]
+                if native_probe and web_probe:
+                    ready = (
+                        filename, len(records_probe), request_id,
+                        "native+webdom", len(native_probe), len(web_probe),
                     )
                     break
-                match = native_pattern.search(line)
-                if match:
-                    native_ready = (match.group(1), int(match.group(2)))
+                if native_probe:
                     if first_native_at is None:
                         first_native_at = time.monotonic()
-            if full_ready is not None:
-                ready = (
-                    full_ready[0], full_ready[1], request_id,
-                    "native+webdom", full_ready[2], full_ready[3],
-                )
-                break
-            if native_ready is not None and not require_web_dom:
-                # Give a fast DOM callback a short chance to enrich the native
-                # tree. Do not block native menu/button taps on a slow WebView.
-                if first_native_at is not None and time.monotonic() - first_native_at >= 0.45:
-                    ready = (
-                        native_ready[0], native_ready[1], request_id,
-                        "native", native_ready[1], 0,
-                    )
-                    break
+                    if (
+                        not require_web_dom
+                        and time.monotonic() - first_native_at >= 0.45
+                    ):
+                        ready = (
+                            filename, len(records_probe), request_id,
+                            "native", len(native_probe), 0,
+                        )
+                        break
             time.sleep(min(0.10, max(0.0, observe_deadline - time.monotonic())))
 
         if ready is not None:
             break
-
-        if native_ready is not None and require_web_dom:
+        if first_native_at is not None and require_web_dom:
             last_error = (
-                "native View tree was ready but the matching WebView DOM enrichment "
-                f"did not complete; nativeNodes={native_ready[1]}; request={request_id}"
+                "native View tree was ready but matching WebView DOM records were absent; "
+                f"request={request_id}; cache={cache_path}"
             )
         elif not last_error:
             last_error = (
-                "neither native nor combined UI_TREE marker arrived; " +
-                f"broadcast={broadcast[-700:]}; log={last_log[-1200:]}"
+                "nonce-specific app-owned UI file did not contain valid native nodes; "
+                f"request={request_id}; broadcast={broadcast[-700:]}; "
+                f"fileRead={last_file_read[-1200:]}"
             )
         print(
             "[acceptance][visual-ui-source] snapshot not complete "
@@ -1785,7 +1781,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         raise RuntimeError(
             "No valid app-owned UI snapshot after two bounded fresh-nonce attempts; "
             f"private={private_active}; require_web_dom={require_web_dom}; "
-            f"last_error={last_error}; log={last_log[-1600:]}"
+            f"last_error={last_error}; fileRead={last_file_read[-1600:]}"
         )
 
     filename, announced_nodes, request_id, source, announced_native, announced_dom = ready
