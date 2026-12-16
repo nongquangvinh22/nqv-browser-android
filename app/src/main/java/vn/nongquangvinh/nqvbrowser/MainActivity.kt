@@ -922,7 +922,10 @@ open class MainActivity : android.app.Activity() {
             .mapNotNull { it.window?.decorView }
             .forEach(::addNativeNode)
 
-        val web = activeTab?.webView
+        // Capture the tab identity once so a delayed WebView DOM callback
+        // cannot append nodes from a later tab into this request's native snapshot.
+        val tab = activeTab
+        val web = tab?.webView
         val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
         val nativeNodeCount = nodes.length()
 
