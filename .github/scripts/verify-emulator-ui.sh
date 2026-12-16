@@ -1591,8 +1591,15 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             receipt = candidate_receipt
     except Exception:
         pass
-    outcome = str(receipt.get("outcome", "")) if receipt else ""
-    if result_code != 100 or not outcome.startswith("queued|"):
+    receipt_status = str(receipt.get("outcome", "")) if receipt else ""
+    receipt_detail = str(receipt.get("detail", "")) if receipt else ""
+    receipt_queued = receipt.get("queued") is True if receipt else False
+    if (
+        result_code != 100
+        or receipt_status != "queued"
+        or not receipt_queued
+        or not receipt_detail.startswith("queued|")
+    ):
         delivery_kind = (
             _classify_debug_receiver_delivery(result_code, broadcast_output)
             if receipt is None else "receiver-receipt-rejected"
@@ -1601,7 +1608,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             "uiautomator-app-snapshot-dispatch-rejected: "
             f"delivery={delivery_kind}; "
             f"request={request_id}; receiver={component}; resultCode={result_code}; "
-            f"outcome={outcome!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
+            f"status={receipt_status!r}; queued={receipt_queued}; detail={receipt_detail!r}; "
+            f"receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
             f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}"
         )
 
@@ -1840,16 +1848,23 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             last_error = "dispatch receipt unavailable: " + repr(receipt_error)
         result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast)
         result_code = int(result_match.group(1)) if result_match else None
-        dispatch_outcome = str(receipt.get("outcome", "")) if receipt else ""
-        if result_code != 100 or not dispatch_outcome.startswith("queued|"):
+        dispatch_status = str(receipt.get("outcome", "")) if receipt else ""
+        dispatch_outcome = str(receipt.get("detail", "")) if receipt else ""
+        dispatch_queued = receipt.get("queued") is True if receipt else False
+        if (
+            result_code != 100
+            or dispatch_status != "queued"
+            or not dispatch_queued
+            or not dispatch_outcome.startswith("queued|")
+        ):
             delivery_kind = (
                 _classify_debug_receiver_delivery(result_code, broadcast)
                 if receipt is None else "receiver-receipt-rejected"
             )
             last_error = (
                 "snapshot-dispatch-rejected: " +
-                f"delivery={delivery_kind}; " +
-                f"resultCode={result_code}; outcome={dispatch_outcome!r}; "
+                f"delivery={delivery_kind}; status={dispatch_status!r}; queued={dispatch_queued}; " +
+                f"resultCode={result_code}; detail={dispatch_outcome!r}; "
                 f"receipt={receipt!r}; receiptRead={receipt_output[-700:]}; " +
                 f"broadcast={broadcast[-700:]}; owner={resumed!r}"
             )
@@ -1860,8 +1875,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             if (
                 attempt < 2
                 and (
-                    dispatch_outcome.startswith("activity-reference-missing")
-                    or dispatch_outcome.startswith("activity-not-resumed")
+                    dispatch_status in ("activity-reference-missing", "activity-not-resumed")
                 )
             ):
                 time.sleep(min(0.18, max(0.0, operation_deadline - time.monotonic())))
@@ -4048,6 +4062,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     request_output = ""
     dispatch_output = ""
     dispatch_receipt = None
+    dispatch_status = ""
+    dispatch_queued = False
     dispatch_outcome = ""
     dispatch_attempts = []
     dispatch_deadline = request_deadline
@@ -4082,29 +4098,42 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             and candidate_receipt.get("kind") == "navigation"
         ):
             dispatch_receipt = candidate_receipt
-            dispatch_outcome = str(candidate_receipt.get("outcome", ""))
+            dispatch_status = str(candidate_receipt.get("outcome", ""))
+            dispatch_queued = candidate_receipt.get("queued") is True
+            dispatch_outcome = str(candidate_receipt.get("detail", ""))
         elif result_code == 100:
             data_match = re.search(
                 r"Broadcast completed: result=-?\d+, data=(.*?)(?:, extras:|$)",
                 request_output
             )
-            dispatch_outcome = data_match.group(1).strip() if data_match else "queued-without-readable-receipt"
+            dispatch_status = "queued-without-readable-receipt"
+            dispatch_outcome = data_match.group(1).strip() if data_match else ""
+            dispatch_queued = False
         else:
-            dispatch_outcome = _classify_debug_receiver_delivery(result_code, request_output)
+            dispatch_status = _classify_debug_receiver_delivery(result_code, request_output)
+            dispatch_outcome = dispatch_status
+            dispatch_queued = False
         dispatch_attempts.append({
             "attempt": dispatch_attempt,
             "requestId": request_id,
             "resultCode": result_code,
-            "outcome": dispatch_outcome,
+            "status": dispatch_status,
+            "queued": dispatch_queued,
+            "detail": dispatch_outcome,
             "receipt": dispatch_receipt,
             "broadcast": request_output[-900:],
             "receiptRead": dispatch_output[-600:],
         })
-        if result_code == 100 and dispatch_outcome.startswith("queued|"):
+        if (
+            result_code == 100
+            and dispatch_status == "queued"
+            and dispatch_queued
+            and dispatch_outcome.startswith("queued|")
+        ):
             break
-        lifecycle_refusal = (
-            dispatch_outcome.startswith("activity-reference-missing")
-            or dispatch_outcome.startswith("activity-not-resumed")
+        lifecycle_refusal = dispatch_status in (
+            "activity-reference-missing",
+            "activity-not-resumed",
         )
         if lifecycle_refusal and dispatch_attempt < 4:
             # Re-read the real Activity owner before the next request; do not spin
@@ -4119,7 +4148,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             continue
         raise RuntimeError(
             "navigation-dispatch-rejected: receiver did not queue the request on a resumed Activity; "
-            f"owner={owner_kind}:{owner_line}; outcome={dispatch_outcome}; "
+            f"owner={owner_kind}:{owner_line}; status={dispatch_status}; "
+            f"queued={dispatch_queued}; detail={dispatch_outcome}; "
             f"resultCode={result_code}; attempts={dispatch_attempts!r}; "
             f"activityDump={activity_dump[-1600:]}"
         )
