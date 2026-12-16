@@ -1045,7 +1045,10 @@ def resumed_browser_activity_component():
         return None, "Could not inspect resumed Activity: " + repr(error)
 
 
-def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0):
+def uiautomator_snapshot(
+    remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0,
+    retry_transient_only=False
+):
     """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
     Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
     mistaken for the current screen. Retries are bounded by both this operation and the
@@ -1060,7 +1063,10 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
     # Never hard-code MainActivity here: doing so can switch away from PrivateActivity
     # and make the following privacy/cookie checks run against the normal profile.
     # No UI assertion is skipped.
-    backoffs = (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+    backoffs = (
+        (0.5, 1.0, 1.5) if retry_transient_only
+        else (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
+    )
     last_error = "no snapshot attempt completed"
     bridge_recovery_attempted = False
     stale_worker_recovery_attempted = False
@@ -1126,6 +1132,27 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
                 f"error={last_error[-1200:]}",
                 flush=True
             )
+            if retry_transient_only:
+                lower_error = last_error.lower()
+                retryable_observation_error = (
+                    "null root node returned by uitestautomationbridge" in lower_error
+                    or (
+                        "pull rc=1" in lower_error
+                        and (
+                            "no such file or directory" in lower_error
+                            or "failed to stat remote object" in lower_error
+                        )
+                    )
+                    or any(marker in lower_error for marker in ADB_TRANSIENT_ERRORS)
+                    or isinstance(error, subprocess.TimeoutExpired)
+                )
+                if not retryable_observation_error:
+                    print(
+                        "[acceptance][uiautomator-recovery] stop: error is not a known "
+                        "transient observation/transport failure",
+                        flush=True
+                    )
+                    break
             if (
                 not stale_worker_recovery_attempted and
                 isinstance(error, subprocess.TimeoutExpired) and
@@ -1134,7 +1161,8 @@ def uiautomator_snapshot(remote_prefix, attempts=4, command_timeout=6.0, total_t
                 stale_worker_recovery_attempted = True
                 restart_stale_uiautomator_worker()
             if (
-                not bridge_recovery_attempted and attempt >= 2 and
+                not bridge_recovery_attempted and
+                attempt >= (1 if retry_transient_only else 2) and
                 "null root node returned by UiTestAutomationBridge" in last_error
             ):
                 bridge_recovery_attempted = True
@@ -1311,11 +1339,11 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
 
 def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
     # On the real-YouTube phase, prefer the app's current View + WebView DOM dump.
-    # Run all existing semantic selectors, measured-bounds checks and real input
-    # assertions against that live tree; it is the same fallback source already
-    # accepted by the general harness, simply promoted before UIAutomator recovery.
-    # If it is unavailable, switch once to a single bounded UIAutomator attempt.
-    # Never repeat the 10-attempt/null-root recovery loop inside this phase.
+    # If a transport hiccup leaves a matching app-snapshot response empty, issue
+    # one fresh request with a new nonce before changing observation sources.
+    # Only then use one bounded UIAutomator recovery (three attempts, and only for
+    # null-root/missing-pull/ADB transport failures) inside the section deadline.
+    # Existing semantic selectors, measured bounds and real input assertions stay intact.
     global youtube_ui_source, youtube_uiautomator_fallback_used
     if active_section == "youtube-embed-and-helper":
         if youtube_ui_source == "app-owned":
@@ -1333,36 +1361,83 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
                 )
                 return root
             except Exception as app_error:
+                app_error_detail = repr(app_error)
+                app_error_text = str(app_error)
+                empty_or_missing_snapshot_file = (
+                    "App snapshot JSON invalid" in app_error_text
+                    and "JSONDecodeError" in app_error_text
+                    and (
+                        app_error_text.rstrip().endswith("payload=")
+                        or "No such file or directory" in app_error_text
+                        or "failed to stat remote object" in app_error_text
+                    )
+                )
+                if empty_or_missing_snapshot_file:
+                    remaining = check_acceptance_deadline(
+                        "youtube-app-owned-fresh-nonce-recovery"
+                    )
+                    print(
+                        "[acceptance][youtube-ui-source] empty/missing app snapshot file; "
+                        "requesting one fresh nonce after transport recovery",
+                        flush=True
+                    )
+                    try:
+                        root = application_ui_tree_snapshot(
+                            reason="youtube-phase-fresh-nonce-after-empty-snapshot",
+                            timeout=min(6.0, remaining)
+                        )
+                        check_acceptance_deadline(
+                            "youtube-app-owned-fresh-nonce-recovery-complete"
+                        )
+                        print(
+                            "[acceptance][youtube-ui-source] app-owned-view+webdom "
+                            "PASS after fresh-nonce recovery "
+                            f"nodes={len(root)}",
+                            flush=True
+                        )
+                        return root
+                    except Exception as retry_error:
+                        app_error_detail += (
+                            "; one fresh-nonce app snapshot retry failed: " +
+                            repr(retry_error)
+                        )
+                        print(
+                            "[acceptance][youtube-ui-source] fresh-nonce app snapshot "
+                            "retry did not recover: " + repr(retry_error),
+                            flush=True
+                        )
                 if youtube_uiautomator_fallback_used:
                     raise RuntimeError(
                         "YouTube app-owned UI snapshot failed after the one allowed "
-                        "UIAutomator fallback was already consumed: " + repr(app_error)
+                        "source transition to UIAutomator: " + app_error_detail
                     ) from app_error
                 youtube_uiautomator_fallback_used = True
-                youtube_ui_source = "uiautomator-single"
+                youtube_ui_source = "uiautomator-bounded"
                 print(
                     "[acceptance][youtube-ui-source] app-owned snapshot unavailable; "
-                    "switching once to UIAutomator single-attempt fallback: " +
-                    repr(app_error),
+                    "switching once to bounded UIAutomator observation fallback: " +
+                    app_error_detail,
                     flush=True
                 )
-        if youtube_ui_source == "uiautomator-single":
+        if youtube_ui_source == "uiautomator-bounded":
             remaining = check_acceptance_deadline("youtube-uiautomator-fallback")
             try:
                 root = uiautomator_snapshot(
-                    "nqv-youtube-window", attempts=1,
-                    command_timeout=min(14.0, remaining),
-                    total_timeout=min(16.0, remaining)
+                    "nqv-youtube-window", attempts=3,
+                    command_timeout=min(6.0, remaining),
+                    total_timeout=min(12.0, remaining),
+                    retry_transient_only=True
                 )
                 print(
-                    "[acceptance][youtube-ui-source] UIAutomator single-attempt fallback PASS",
+                    "[acceptance][youtube-ui-source] UIAutomator bounded transient-recovery "
+                    "fallback PASS",
                     flush=True
                 )
                 return root
             except Exception as fallback_error:
                 raise RuntimeError(
-                    "YouTube UI evidence unavailable from app-owned snapshot and the "
-                    "single bounded UIAutomator fallback; repeated recovery is disabled. " +
+                    "YouTube UI evidence unavailable after the bounded app-owned "
+                    "fresh-nonce and UIAutomator transient-observation recovery: " +
                     repr(fallback_error)
                 ) from fallback_error
 
