@@ -2102,6 +2102,28 @@ def _test_snapshot_dispatch_receipt_contract():
     if not negative_instance_result["accepted"] or negative_instance_result["instance"] != -1234:
         raise AssertionError("Valid signed Activity identity hash was rejected: " + repr(negative_instance_result))
 
+    ui_tree_published_receipt = {
+        **published_receipt,
+        "kind": "ui-tree",
+        "detail": "published|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser|path=cache/nqv-ui-tree-fixture-1.json",
+    }
+    ui_tree_published_result = _validate_dispatch_receipt(
+        ui_tree_published_receipt, 100, "fixture-1", "ui-tree", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    if not ui_tree_published_result["accepted"] or not ui_tree_published_result["published"]:
+        raise AssertionError("Published UI-tree receipt was rejected: " + repr(ui_tree_published_result))
+    ui_tree_progress = {
+        **progress_base,
+        "kind": "ui-tree",
+        "state": "published",
+    }
+    if _validate_published_progress(
+        ui_tree_progress, "fixture-1", "ui-tree", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", ui_tree_published_result, 500,
+    ):
+        raise AssertionError("Valid published UI-tree progress was rejected")
+
     ui_tree_receipt = {**valid_base, "kind": "ui-tree", "detail": pipe_receipt["detail"]}
     ui_tree_validation = _validate_dispatch_receipt(
         ui_tree_receipt, 100, "fixture-1", "ui-tree", "MainActivity",
@@ -4639,22 +4661,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             return None
 
     def progress_owner_problems(value):
-        problems = []
-        if not isinstance(value, dict):
-            return ["progress-missing-or-invalid"]
-        if value.get("requestId") != request_id:
-            problems.append("progress-nonce-mismatch")
-        if value.get("kind") != "navigation":
-            problems.append("progress-kind-mismatch")
-        if value.get("activity") != expected_activity:
-            problems.append("progress-activity-mismatch")
-        if value.get("processName") != expected_process:
-            problems.append("progress-process-mismatch")
-        if value.get("activityInstanceId") != dispatch_validation.get("instance"):
-            problems.append("progress-activity-instance-mismatch")
-        if value.get("processId") != dispatch_validation.get("pid"):
-            problems.append("progress-process-pid-mismatch")
-        return problems
+        return _validate_published_progress(
+            value, request_id, "navigation", expected_activity, expected_process,
+            dispatch_validation, int(timeout * 1000),
+        )
 
     # A synchronous main-Looper receiver returns "published" only after the
     # payload AtomicFile and progress AtomicFile have both completed. Read it once.
@@ -4739,6 +4749,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             raise RuntimeError(
                 "navigation-snapshot-activity-not-foreground: request=" + request_id +
                 "; payload=" + repr(snapshot)
+            )
+        if progress is None and dispatch_validation.get("published"):
+            raise RuntimeError(
+                "navigation-progress-missing: receiver returned published but its nonce-bound " +
+                "progress AtomicFile could not be read; request=" + request_id +
+                "; progressReadError=" + repr(progress_read_error) +
+                "; receipt=" + repr(dispatch_receipt)
             )
         if progress is not None:
             if progress_problems:
