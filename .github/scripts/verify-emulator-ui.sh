@@ -1529,33 +1529,86 @@ def uiautomator_snapshot(
 
 
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
-    """Read Debug app's live native View tree and WebView DOM after UIAutomator fails.
-    This is not a mock: every node's text, description, bounds, clickable and enabled
-    state are taken from the current screen. Existing selectors and real tap checks
-    continue to run against this measured hierarchy.
-    """
+    """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
+    deadline = time.monotonic() + timeout
+    package = "vn.nongquangvinh.nqvbrowser"
+    owner_dump = ""
+    owner_line = ""
+    owner_kind = None
+    owner_observations = []
+    while time.monotonic() < deadline:
+        owner_dump = adb(
+            "shell", "dumpsys", "activity", "activities",
+            timeout=2.0, check=False
+        )
+        activity_lines = owner_dump.splitlines()
+        owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
+        if not owner_line:
+            owner_line = next((line for line in activity_lines if "mResumedActivity" in line), "")
+        if ".PrivateActivity" in owner_line or package + ".PrivateActivity" in owner_line:
+            owner_kind = "private"
+            break
+        if ".MainActivity" in owner_line or package + ".MainActivity" in owner_line:
+            owner_kind = "normal"
+            break
+        owner_observations.append(owner_line or "no-resumed-Activity")
+        time.sleep(min(0.12, max(0.0, deadline - time.monotonic())))
+    if owner_kind is None:
+        raise RuntimeError(
+            "uiautomator-app-snapshot-foreground-owner-unavailable: "
+            f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
+            f"activityDump={owner_dump[-1800:]}"
+        )
+
+    component = (
+        package + "/.PrivateNavigationAcceptanceTestReceiver"
+        if owner_kind == "private" else
+        package + "/.NavigationAcceptanceTestReceiver"
+    )
     request_id = "nqv-view-" + str(time.monotonic_ns())
-    component = "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+    filename = "nqv-ui-tree-" + request_id + ".json"
+    cache_path = "cache/" + filename
+    receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
     broadcast_output = adb(
         "shell", "am", "broadcast", "-n", component,
-        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT",
-        "--es", "requestId", request_id, timeout=8, check=False
+        "-a", package + ".action.DEBUG_UI_TREE_SNAPSHOT",
+        "--es", "requestId", request_id, timeout=3.0, check=False
     )
-    deadline = time.monotonic() + timeout
-    file_name = "nqv-ui-tree-" + request_id + ".json"
-    if Path(file_name).name != file_name:
-        raise RuntimeError("Unsafe generated app snapshot cache name: " + repr(file_name))
-    cache_path = "cache/" + file_name
+    result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
+    result_code = int(result_match.group(1)) if result_match else None
+    receipt_output = adb(
+        "shell", "run-as", package, "cat", receipt_path,
+        timeout=1.5, check=False
+    )
+    receipt = None
+    try:
+        candidate_receipt = json.loads(receipt_output)
+        if (
+            isinstance(candidate_receipt, dict)
+            and candidate_receipt.get("requestId") == request_id
+            and candidate_receipt.get("kind") == "ui-tree"
+        ):
+            receipt = candidate_receipt
+    except Exception:
+        pass
+    outcome = str(receipt.get("outcome", "")) if receipt else ""
+    if result_code != 100 or not outcome.startswith("queued|"):
+        raise RuntimeError(
+            "uiautomator-app-snapshot-dispatch-rejected: "
+            f"request={request_id}; receiver={component}; resultCode={result_code}; "
+            f"outcome={outcome!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
+            f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}"
+        )
+
     raw_json = ""
     records = None
-    announced_nodes = 0
     native_node_count = 0
     web_dom_node_count = 0
     last_read_error = ""
     while time.monotonic() < deadline:
         try:
             raw_json = adb(
-                "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path,
+                "shell", "run-as", package, "cat", cache_path,
                 timeout=2.0, check=False
             )
             candidate = json.loads(raw_json)
@@ -1573,76 +1626,84 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             ]
             if native_records and web_dom_records:
                 records = candidate
-                announced_nodes = len(candidate)
                 native_node_count = len(native_records)
                 web_dom_node_count = len(web_dom_records)
                 break
-        time.sleep(min(0.18, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(0.12, max(0.0, deadline - time.monotonic())))
+
     if records is None:
+        file_state = adb(
+            "shell", "run-as", package, "ls", "-l", cache_path,
+            timeout=1.5, check=False
+        )
+        error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
+        write_error = adb(
+            "shell", "run-as", package, "cat", error_path,
+            timeout=1.5, check=False
+        )
         raise RuntimeError(
-            "Debug app-owned UI tree did not publish native plus live WebView DOM records "
-            "for the current nonce before the snapshot deadline; "
+            "uiautomator-app-snapshot-file-not-ready: "
             f"request={request_id}; nativeNodes={native_node_count}; webDomNodes={web_dom_node_count}; "
-            f"broadcast={broadcast_output[-900:]}; lastRead={last_read_error}; payload={raw_json[-1200:]}"
-        )
-    try:
-        if not isinstance(records, list) or not records:
-            raise RuntimeError("App snapshot contained no live UI nodes: " + repr(type(records)))
-        root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
-        for item in records:
-            if not isinstance(item, dict):
-                continue
-            bounds = str(item.get("bounds", ""))
-            if len(re.findall(r"-?\d+", bounds)) != 4:
-                continue
-            attrs = {
-                "source": str(item.get("source", "")),
-                "class": str(item.get("class", "")),
-                "text": str(item.get("text", "")),
-                "content-desc": str(item.get("contentDescription", "")),
-                "clickable": str(bool(item.get("clickable", False))).lower(),
-                "enabled": str(bool(item.get("enabled", True))).lower(),
-                "focusable": str(bool(item.get("focusable", False))).lower(),
-                "important-for-accessibility": str(item.get("importantForAccessibility", "")),
-                "checkable": str(bool(item.get("checkable", False))).lower(),
-                "checked": str(bool(item.get("checked", False))).lower(),
-                "selected": str(bool(item.get("selected", False))).lower(),
-                "scrollable": str(bool(item.get("scrollable", False))).lower(),
-                "resource-id": str(item.get("resourceId", "")),
-                "bounds": bounds,
-            }
-            if item.get("role"):
-                attrs["role"] = str(item["role"])
-            ET.SubElement(root, "node", attrs)
-        if len(root) == 0:
-            raise RuntimeError(
-                "App snapshot has no nodes with measured visible bounds; announced=" +
-                str(announced_nodes) + "; payload=" + raw_json[-1200:]
-            )
-        evidence = {
-            "reason": reason,
-            "request_id": request_id,
-            "announced_nodes": announced_nodes,
-            "parsed_nodes": len(root),
-            "records": records,
-        }
-        (out / "uiautomator-app-view-fallback.json").write_text(
-            json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8"
-        )
-        print(
-            "[acceptance][uiautomator-fallback] live-app-view+webdom " +
-            "reason=" + repr(reason) + " nodes=" + str(len(root)) +
-            " request=" + request_id,
-            flush=True
-        )
-        return root
-    finally:
-        adb(
-            "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "rm", "-f", cache_path,
-            timeout=5, check=False
+            f"receipt={receipt!r}; fileState={file_state[-600:]!r}; "
+            f"lastRead={last_read_error}; payload={raw_json[-1200:]}; "
+            f"writeError={write_error[-1000:]}; broadcast={broadcast_output[-700:]}; "
+            f"owner={owner_line!r}"
         )
 
+    root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        bounds = str(item.get("bounds", ""))
+        if len(re.findall(r"-?\d+", bounds)) != 4:
+            continue
+        attrs = {
+            "source": str(item.get("source", "")),
+            "class": str(item.get("class", "")),
+            "text": str(item.get("text", "")),
+            "content-desc": str(item.get("contentDescription", "")),
+            "clickable": str(bool(item.get("clickable", False))).lower(),
+            "enabled": str(bool(item.get("enabled", True))).lower(),
+            "focusable": str(bool(item.get("focusable", False))).lower(),
+            "important-for-accessibility": str(item.get("importantForAccessibility", "")),
+            "checkable": str(bool(item.get("checkable", False))).lower(),
+            "checked": str(bool(item.get("checked", False))).lower(),
+            "selected": str(bool(item.get("selected", False))).lower(),
+            "scrollable": str(bool(item.get("scrollable", False))).lower(),
+            "resource-id": str(item.get("resourceId", "")),
+            "bounds": bounds,
+        }
+        if item.get("role"):
+            attrs["role"] = str(item["role"])
+        ET.SubElement(root, "node", attrs)
+    if len(root) == 0:
+        raise RuntimeError(
+            "uiautomator-app-snapshot-had-no-measured-bounds: "
+            f"request={request_id}; records={len(records)}; payload={raw_json[-1200:]}"
+        )
+    evidence = {
+        "reason": reason,
+        "request_id": request_id,
+        "dispatch": receipt,
+        "owner": owner_line,
+        "announced_nodes": len(records),
+        "native_nodes": native_node_count,
+        "web_dom_nodes": web_dom_node_count,
+        "parsed_nodes": len(root),
+        "records": records,
+    }
+    (out / "uiautomator-app-view-fallback.json").write_text(
+        json.dumps(evidence, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8"
+    )
+    print(
+        "[acceptance][uiautomator-fallback] live-app-view+webdom " +
+        "reason=" + repr(reason) + " nodes=" + str(len(root)) +
+        " nativeNodes=" + str(native_node_count) + " webDomNodes=" + str(web_dom_node_count) +
+        " request=" + request_id,
+        flush=True
+    )
+    return root
 
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
     """Read the current app-owned native tree first; optionally require its live WebView DOM enrichment."""
