@@ -6604,8 +6604,14 @@ open class MainActivity : android.app.Activity() {
                 isClickable = false
                 isFocusable = false
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                clipChildren = false
+                clipChildren = true
                 clipToPadding = false
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(28).toFloat())
+                    }
+                }
                 setBackgroundColor(Color.TRANSPARENT)
             }
         }.getOrElse { error ->
