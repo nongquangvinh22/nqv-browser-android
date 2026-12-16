@@ -100,9 +100,12 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             Log.e(TAG, "DISPATCH_RECEIPT_WRITE_FAILED|id=$requestId|kind=$kind", it)
         }
         setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)
+        // The ordered response is nonce-bound too, for the case where a later
+        // run-as read cannot see the AtomicFile sidecar.
+        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind
         setResultData(
-            if (receiptError.isBlank()) outcome
-            else outcome + "|receipt-write-failed=" + receiptError
+            if (receiptError.isBlank()) resultDetail
+            else resultDetail + "|receipt-write-failed=" + receiptError
         )
         Log.i(
             TAG,

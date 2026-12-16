@@ -1016,6 +1016,13 @@ def bounded_adb_command(args, timeout=4.0, check=True):
         )
     return result.stdout
 
+
+def _run_navigation_broadcast_once(args, timeout, runner=None):
+    """A broadcast has side effects: dispatch once; never hide transport retries."""
+    execute = runner or bounded_adb_command
+    return execute(list(args), timeout=timeout, check=False)
+
+
 def _bounded_logcat_read_with_retry(
     read_once,
     timeout,
@@ -1829,6 +1836,89 @@ def _parse_dispatch_detail(detail):
     return status, fields
 
 
+def _parse_broadcast_result(output):
+    """Extract the ordered-broadcast result and safely unquote Android's data string."""
+    line = next(
+        (item.strip() for item in str(output or "").splitlines()
+         if "Broadcast completed: result=" in item),
+        "",
+    )
+    if not line:
+        return None, ""
+    match = re.search(
+        r"Broadcast completed: result=(-?[0-9]+)(?:, data=(.*?))?(?:, extras:.*)?$",
+        line,
+    )
+    if not match:
+        return None, ""
+    try:
+        result_code = int(match.group(1))
+    except (TypeError, ValueError):
+        return None, ""
+    detail = (match.group(2) or "").strip()
+    if detail.startswith('"') and detail.endswith('"'):
+        try:
+            detail = json.loads(detail)
+        except (TypeError, ValueError):
+            detail = detail[1:-1].replace(r'\"', '"')
+    return result_code, str(detail or "")
+
+
+def _validate_dispatch_result_data(
+    result_code, result_detail, expected_request_id, expected_kind,
+    expected_activity, expected_process,
+):
+    """Validate ordered result data when its nonce-bound AtomicFile sidecar is absent."""
+    status, fields = _parse_dispatch_detail(result_detail)
+    synthetic_receipt = {
+        "requestId": fields.get("requestId"),
+        "kind": fields.get("kind"),
+        "outcome": status,
+        "accepted": status in ("queued", "published"),
+        "queued": status == "queued",
+        "published": status == "published",
+        "receiverProcess": fields.get("process"),
+        "receiverPid": fields.get("pid"),
+        "detail": result_detail,
+    }
+    validation = _validate_dispatch_receipt(
+        synthetic_receipt, result_code, expected_request_id, expected_kind,
+        expected_activity, expected_process,
+    )
+    validation["source"] = "ordered-broadcast-result"
+    validation["detail"] = result_detail
+    return validation
+
+
+def _validate_dispatch_delivery(
+    receipt, result_code, expected_request_id, expected_kind,
+    expected_activity, expected_process, broadcast_output="",
+    allow_missing_result_code=False,
+):
+    """Prefer sidecar; result data is fallback only when sidecar is absent."""
+    parsed_code, result_detail = _parse_broadcast_result(broadcast_output)
+    effective_code = result_code if result_code is not None else parsed_code
+    if receipt is not None:
+        validation = _validate_dispatch_receipt(
+            receipt, effective_code, expected_request_id, expected_kind,
+            expected_activity, expected_process,
+            allow_missing_result_code=allow_missing_result_code and effective_code is None,
+        )
+        validation["source"] = "atomic-file"
+        return validation
+    if result_code is not None and parsed_code is not None and result_code != parsed_code:
+        return {
+            "accepted": False,
+            "problems": ["broadcast-result-code-conflict"],
+            "fields": {},
+            "source": "ordered-broadcast-result",
+        }
+    return _validate_dispatch_result_data(
+        effective_code, result_detail, expected_request_id, expected_kind,
+        expected_activity, expected_process,
+    )
+
+
 def _validate_dispatch_receipt(
     receipt,
     result_code,
@@ -1836,10 +1926,14 @@ def _validate_dispatch_receipt(
     expected_kind,
     expected_activity,
     expected_process,
+    allow_missing_result_code=False,
 ):
     """Reject mismatched owner/nonce/kind/process, but accept both | and ; field separators."""
     problems = []
-    if result_code != 100:
+    if result_code is None:
+        if not allow_missing_result_code:
+            problems.append("result-code-missing")
+    elif result_code != 100:
         problems.append("result-code-not-100:" + repr(result_code))
     if not isinstance(receipt, dict):
         return {"accepted": False, "problems": problems + ["receipt-missing"], "fields": {}}
@@ -2044,6 +2138,63 @@ def _test_snapshot_dispatch_receipt_contract():
     )
     if not published_result["accepted"] or not published_result["published"] or published_result["queued"]:
         raise AssertionError("Synchronous published receipt was rejected: " + repr(published_result))
+
+    # Published result data can prove dispatch when the sidecar read is empty,
+    # but only with the exact nonce, operation kind, and owner identity.
+    published_result_detail = (
+        "published|activity=MainActivity|instance=1234|pid=5678|"
+        "process=vn.nongquangvinh.nqvbrowser|path=cache/nqv-navigation-fixture-1.json|"
+        "requestId=fixture-1|kind=navigation"
+    )
+    published_result_output = 'Broadcast completed: result=100, data="' + published_result_detail + '"'
+    without_sidecar = _validate_dispatch_delivery(
+        None, 100, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", published_result_output,
+    )
+    if not without_sidecar["accepted"] or without_sidecar.get("source") != "ordered-broadcast-result":
+        raise AssertionError("Published-without-sidecar fixture failed: " + repr(without_sidecar))
+
+    # A nonce-matched sidecar can be read after the broadcast command times out.
+    late_sidecar = _validate_dispatch_delivery(
+        published_receipt, None, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", "", allow_missing_result_code=True,
+    )
+    if not late_sidecar["accepted"] or late_sidecar.get("source") != "atomic-file":
+        raise AssertionError("Late sidecar fixture failed: " + repr(late_sidecar))
+
+    mismatched_sidecar = {**published_receipt, "requestId": "stale-fixture"}
+    mismatch_result = _validate_dispatch_delivery(
+        mismatched_sidecar, 100, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", published_result_output,
+    )
+    if mismatch_result["accepted"] or not any("nonce-mismatch" in item for item in mismatch_result["problems"]):
+        raise AssertionError("Mismatched sidecar fell back to result data: " + repr(mismatch_result))
+
+    not_resumed_detail = (
+        "activity-not-resumed|activity=MainActivity|instance=1234|pid=5678|"
+        "process=vn.nongquangvinh.nqvbrowser|requestId=fixture-1|kind=navigation"
+    )
+    not_resumed_output = 'Broadcast completed: result=400, data="' + not_resumed_detail + '"'
+    not_resumed_result = _validate_dispatch_delivery(
+        None, 400, "fixture-1", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", not_resumed_output,
+    )
+    if not_resumed_result["accepted"]:
+        raise AssertionError("Not-resumed Activity result data was accepted")
+
+    duplicate_calls = []
+    def simulated_broadcast_timeout(args, timeout, check):
+        duplicate_calls.append((tuple(args), timeout, check))
+        raise BoundedAdbCommandTimeout("synthetic timeout after dispatch")
+    try:
+        _run_navigation_broadcast_once(
+            ["shell", "am", "broadcast", "--es", "requestId", "fixture-1"],
+            0.1, runner=simulated_broadcast_timeout,
+        )
+    except BoundedAdbCommandTimeout:
+        pass
+    if len(duplicate_calls) != 1:
+        raise AssertionError("Timed-out side-effecting broadcast was replayed: " + repr(duplicate_calls))
 
     progress_base = {
         "requestId": "fixture-1",
@@ -4472,8 +4623,8 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
     Request a live snapshot only from the actually resumed MainActivity/PrivateActivity.
-    The receiver publishes a nonce-bound dispatch receipt before the Activity callback
-    is queued; the Activity then publishes its own state through AtomicFile.
+    The receiver publishes a nonce-bound AtomicFile receipt and echoes the same nonce
+    and owner identity in the ordered result; the Activity publishes its state separately.
     """
     bounded = bounded or active_section in (
         "gemini-light-visual-evidence", "gemini-dark-visual-evidence"
@@ -4553,45 +4704,75 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         if time.monotonic() >= dispatch_deadline:
             break
         request_id = base_request_id + "-a" + str(dispatch_attempt)
-        request_output = snapshot_adb(
-            ("shell", "am", "broadcast", "-n",
-             receiver_component,
-             "-a", package + ".action.DEBUG_NAVIGATION_SNAPSHOT",
-             "--es", "requestId", request_id),
-            1.5, "broadcast-attempt-" + str(dispatch_attempt),
+        broadcast_timeout = None
+        broadcast_args = (
+            "shell", "am", "broadcast", "-n",
+            receiver_component,
+            "-a", package + ".action.DEBUG_NAVIGATION_SNAPSHOT",
+            "--es", "requestId", request_id,
         )
-        result_match = re.search(r"Broadcast completed: result=(-?\d+)", request_output)
-        result_code = int(result_match.group(1)) if result_match else None
+        try:
+            # Broadcast mutates app state. Do not route it through adb()'s generic
+            # retry loop: a transport timeout does not mean the request was undelivered.
+            broadcast_budget = max(0.05, min(1.5, dispatch_deadline - time.monotonic()))
+            request_output = _run_navigation_broadcast_once(
+                broadcast_args, timeout=broadcast_budget,
+            )
+        except BoundedAdbCommandTimeout as error:
+            request_output = ""
+            broadcast_timeout = repr(error)
+
+        result_code, _broadcast_detail = _parse_broadcast_result(request_output)
         receipt_path = "cache/nqv-navigation-dispatch-" + request_id + ".json"
+        dispatch_output = ""
+        receipt_read_error = ""
         try:
             dispatch_output = snapshot_adb(
                 ("shell", "run-as", package, "cat", receipt_path),
                 0.85, "read-dispatch-receipt-" + str(dispatch_attempt),
             )
-            candidate_receipt = json.loads(dispatch_output)
-        except Exception:
+            raw_receipt = dispatch_output.strip()
+            if not raw_receipt:
+                candidate_receipt = None
+            else:
+                try:
+                    candidate_receipt = json.loads(raw_receipt)
+                    if not isinstance(candidate_receipt, dict):
+                        candidate_receipt = {"_invalidReceipt": repr(candidate_receipt)}
+                except Exception as parse_error:
+                    if "no such file" in raw_receipt.casefold() or "not found" in raw_receipt.casefold():
+                        candidate_receipt = None
+                    else:
+                        candidate_receipt = {
+                            "_invalidReceiptRaw": raw_receipt[-500:],
+                            "_parseError": repr(parse_error),
+                        }
+        except Exception as error:
             candidate_receipt = None
-        dispatch_validation = _validate_dispatch_receipt(
+            receipt_read_error = repr(error)
+
+        dispatch_validation = _validate_dispatch_delivery(
             candidate_receipt, result_code, request_id, "navigation",
-            expected_activity, expected_process,
+            expected_activity, expected_process, request_output,
+            allow_missing_result_code=broadcast_timeout is not None,
         )
         if isinstance(candidate_receipt, dict):
-            dispatch_receipt = candidate_receipt
-            dispatch_status = str(candidate_receipt.get("outcome", ""))
+            dispatch_receipt = candidate_receipt if "requestId" in candidate_receipt else None
+            dispatch_status = str(candidate_receipt.get("outcome", "invalid-sidecar"))
             dispatch_queued = candidate_receipt.get("queued") is True
             dispatch_outcome = str(candidate_receipt.get("detail", ""))
-        elif result_code == 100:
-            data_match = re.search(
-                r"Broadcast completed: result=-?\d+, data=(.*?)(?:, extras:|$)",
-                request_output
-            )
-            dispatch_status = "queued-without-readable-receipt"
-            dispatch_outcome = data_match.group(1).strip() if data_match else ""
-            dispatch_queued = False
         else:
-            dispatch_status = _classify_debug_receiver_delivery(result_code, request_output)
-            dispatch_outcome = dispatch_status
-            dispatch_queued = False
+            _parsed_code, parsed_detail = _parse_broadcast_result(request_output)
+            detail_status, _detail_fields = _parse_dispatch_detail(parsed_detail)
+            if detail_status in ("queued", "published", "activity-not-resumed"):
+                dispatch_status = detail_status
+            elif broadcast_timeout is not None:
+                dispatch_status = "broadcast-outcome-unknown"
+            else:
+                dispatch_status = _classify_debug_receiver_delivery(result_code, request_output)
+            dispatch_outcome = parsed_detail or dispatch_status
+            dispatch_queued = detail_status == "queued" and dispatch_validation["accepted"]
+            dispatch_receipt = None
         dispatch_attempts.append({
             "attempt": dispatch_attempt,
             "requestId": request_id,
@@ -4600,12 +4781,22 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "queued": dispatch_queued,
             "detail": dispatch_outcome,
             "receipt": dispatch_receipt,
+            "receiptSource": dispatch_validation.get("source"),
+            "receiptReadError": receipt_read_error,
+            "broadcastTimeout": broadcast_timeout,
             "validation": dispatch_validation,
             "broadcast": request_output[-900:],
             "receiptRead": dispatch_output[-600:],
         })
         if dispatch_validation["accepted"]:
+            dispatch_receipt = candidate_receipt if isinstance(candidate_receipt, dict) else None
             break
+        if broadcast_timeout is not None:
+            raise RuntimeError(
+                "navigation-broadcast-outcome-unknown: side-effecting broadcast was sent once "
+                "and was not replayed; no nonce-bound receipt became readable; "
+                f"request={request_id}; timeout={broadcast_timeout}; attempts={dispatch_attempts!r}"
+            )
         lifecycle_refusal = dispatch_status in (
             "activity-reference-missing",
             "activity-not-resumed",
