@@ -1593,8 +1593,13 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         pass
     outcome = str(receipt.get("outcome", "")) if receipt else ""
     if result_code != 100 or not outcome.startswith("queued|"):
+        delivery_kind = (
+            _classify_debug_receiver_delivery(result_code, broadcast_output)
+            if receipt is None else "receiver-receipt-rejected"
+        )
         raise RuntimeError(
             "uiautomator-app-snapshot-dispatch-rejected: "
+            f"delivery={delivery_kind}; "
             f"request={request_id}; receiver={component}; resultCode={result_code}; "
             f"outcome={outcome!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
             f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}"
@@ -1710,6 +1715,27 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     )
     return root
 
+def _classify_debug_receiver_delivery(result_code, broadcast_output):
+    """Never treat Android's default result=0 as proof that an explicit receiver ran."""
+    output = str(broadcast_output or "").casefold()
+    not_registered_markers = (
+        "no receiver found",
+        "receiver not found",
+        "unable to resolve receiver",
+        "unable to resolve intent",
+        "activity class does not exist",
+        "component not found",
+        "unknown component",
+    )
+    if any(marker in output for marker in not_registered_markers):
+        return "receiver-not-registered"
+    if result_code is None:
+        return "broadcast-command-failed"
+    if result_code != 100:
+        return "receiver-did-not-acknowledge"
+    return "receiver-acknowledged-without-valid-receipt"
+
+
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
     """Read the current app-owned native tree first; optionally require its live WebView DOM enrichment."""
     operation_deadline = min(
@@ -1804,8 +1830,13 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         result_code = int(result_match.group(1)) if result_match else None
         dispatch_outcome = str(receipt.get("outcome", "")) if receipt else ""
         if result_code != 100 or not dispatch_outcome.startswith("queued|"):
+            delivery_kind = (
+                _classify_debug_receiver_delivery(result_code, broadcast)
+                if receipt is None else "receiver-receipt-rejected"
+            )
             last_error = (
                 "snapshot-dispatch-rejected: " +
+                f"delivery={delivery_kind}; " +
                 f"resultCode={result_code}; outcome={dispatch_outcome!r}; "
                 f"receipt={receipt!r}; receiptRead={receipt_output[-700:]}; " +
                 f"broadcast={broadcast[-700:]}; owner={resumed!r}"
@@ -1900,10 +1931,37 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         )
 
     if ready is None:
+        file_state = run_bounded(
+            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "ls", "-l", cache_path),
+            0.85, "inspect-visual-ui-tree-file",
+        )
+        error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
+        write_error = run_bounded(
+            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", error_path),
+            0.85, "inspect-visual-ui-tree-write-error",
+        )
+        write_failure = None
+        try:
+            parsed_error = json.loads(write_error)
+            if isinstance(parsed_error, dict) and parsed_error.get("requestId") == request_id:
+                write_failure = parsed_error
+        except Exception:
+            pass
+        if write_failure is not None:
+            file_failure_kind = "write-failed"
+        elif "No such file" in file_state or "not found" in file_state.casefold():
+            file_failure_kind = "missing-file-after-accepted-dispatch"
+        elif re.search(r"\\s0\\s+.*" + re.escape(filename) + r"$", file_state):
+            file_failure_kind = "empty-file-after-accepted-dispatch"
+        elif last_file_read:
+            file_failure_kind = "invalid-or-incomplete-json-or-native-dom-missing"
+        else:
+            file_failure_kind = "activity-handler-did-not-publish"
         raise RuntimeError(
-            "No valid app-owned UI snapshot after two bounded fresh-nonce attempts; "
+            "visual-ui-tree-" + file_failure_kind + ": "
             f"private={private_active}; require_web_dom={require_web_dom}; "
-            f"last_error={last_error}; fileRead={last_file_read[-1600:]}; " +
+            f"request={request_id}; last_error={last_error}; fileState={file_state!r}; "
+            f"writeFailure={write_failure!r}; fileRead={last_file_read[-1600:]}; " +
             f"dispatch={receipt!r}; receiptRead={receipt_output[-900:]}; owner={resumed!r}"
         )
 
@@ -4020,7 +4078,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
             dispatch_outcome = data_match.group(1).strip() if data_match else "queued-without-readable-receipt"
         else:
-            dispatch_outcome = "receiver-not-acknowledged"
+            dispatch_outcome = _classify_debug_receiver_delivery(result_code, request_output)
         dispatch_attempts.append({
             "attempt": dispatch_attempt,
             "requestId": request_id,
@@ -4086,6 +4144,28 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "; path=" + cache_path + "; payload=" + snapshot_output[-1000:]
                 )
             if candidate.get("ready") is True:
+                detail = str((dispatch_receipt or {}).get("detail", ""))
+                expected_instance = re.search(r"(?:^|\\|)instance=(\\d+)(?:\\||$)", detail)
+                expected_pid = re.search(r"(?:^|\\|)pid=(\\d+)(?:\\||$)", detail)
+                if expected_instance is None or expected_pid is None:
+                    raise RuntimeError(
+                        "navigation-dispatch-receipt-missing-owner-identity: "
+                        f"request={request_id}; receipt={dispatch_receipt!r}"
+                    )
+                actual_instance = candidate.get("activityInstanceId")
+                actual_pid = candidate.get("processId")
+                if str(actual_instance) != expected_instance.group(1):
+                    raise RuntimeError(
+                        "navigation-activity-instance-mismatch: "
+                        f"request={request_id}; receiverInstance={expected_instance.group(1)}; "
+                        f"snapshotInstance={actual_instance!r}; receipt={dispatch_receipt!r}"
+                    )
+                if str(actual_pid) != expected_pid.group(1):
+                    raise RuntimeError(
+                        "navigation-process-mismatch: "
+                        f"request={request_id}; receiverPid={expected_pid.group(1)}; "
+                        f"snapshotPid={actual_pid!r}; receipt={dispatch_receipt!r}"
+                    )
                 snapshot = candidate
                 break
             raise RuntimeError(
