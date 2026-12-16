@@ -298,7 +298,12 @@ class MediaPlaybackService : Service() {
                 sessionActiveSnapshot = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
-                foregroundActive = false
+                // Keep the process-level ownership signal true until onDestroy().
+                // The Activity monitor polls every ~1.5s; clearing this before stopSelf()
+                // lets it restart the component while Android is still processing the stop,
+                // cancelling the destruction we need to observe and recover from.
+                // onDestroy() snapshots foregroundActive, then resets it and releases the
+                // retained WebView owner atomically with the real component teardown.
                 stopSelf()
                 return START_NOT_STICKY
             }
