@@ -108,7 +108,7 @@ adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 sleep 7
 # Preserve the one-time startup migration event before later acceptance probes
 # deliberately clear logcat to isolate thumbnail/video/player events.
-adb logcat -d -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
+adb logcat -d -b main -t 1000 -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 python3 - <<'PY'
@@ -1542,47 +1542,50 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         "--es", "requestId", request_id, timeout=8, check=False
     )
     deadline = time.monotonic() + timeout
-    ready = None
-    log_output = ""
-    ready_pattern = re.compile(
-        r"UI_TREE_READY\|id=" + re.escape(request_id) +
-        r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
-    )
-    while time.monotonic() < deadline:
-        log_output = adb(
-            "shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I",
-            check=False, timeout=4
-        )
-        for line in log_output.splitlines():
-            match = ready_pattern.search(line)
-            if match:
-                ready = (match.group(1), int(match.group(2)))
-                break
-        if ready:
-            break
-        time.sleep(0.25)
-    if ready is None:
-        raise RuntimeError(
-            "Debug view/DOM snapshot not ready before deadline; broadcast=" +
-            broadcast_output[-900:] + "; log=" + log_output[-1600:]
-        )
-
-    file_name, announced_nodes = ready
-    if Path(file_name).name != file_name or not file_name.startswith("nqv-ui-tree-" + request_id):
-        raise RuntimeError("Unsafe app snapshot cache file name: " + repr(file_name))
+    file_name = "nqv-ui-tree-" + request_id + ".json"
+    if Path(file_name).name != file_name:
+        raise RuntimeError("Unsafe generated app snapshot cache name: " + repr(file_name))
     cache_path = "cache/" + file_name
     raw_json = ""
-    try:
-        raw_json = adb(
-            "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path,
-            timeout=8, check=False
-        )
+    records = None
+    announced_nodes = 0
+    native_node_count = 0
+    web_dom_node_count = 0
+    last_read_error = ""
+    while time.monotonic() < deadline:
         try:
-            records = json.loads(raw_json)
+            raw_json = adb(
+                "shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path,
+                timeout=2.0, check=False
+            )
+            candidate = json.loads(raw_json)
         except Exception as error:
-            raise RuntimeError(
-                "App snapshot JSON invalid: " + repr(error) + "; payload=" + raw_json[-1200:]
-            ) from error
+            last_read_error = repr(error)
+            candidate = None
+        if isinstance(candidate, list):
+            native_records = [
+                item for item in candidate
+                if isinstance(item, dict) and item.get("source") == "native"
+            ]
+            web_dom_records = [
+                item for item in candidate
+                if isinstance(item, dict) and item.get("source") == "web-dom"
+            ]
+            if native_records and web_dom_records:
+                records = candidate
+                announced_nodes = len(candidate)
+                native_node_count = len(native_records)
+                web_dom_node_count = len(web_dom_records)
+                break
+        time.sleep(min(0.18, max(0.0, deadline - time.monotonic())))
+    if records is None:
+        raise RuntimeError(
+            "Debug app-owned UI tree did not publish native plus live WebView DOM records "
+            "for the current nonce before the snapshot deadline; "
+            f"request={request_id}; nativeNodes={native_node_count}; webDomNodes={web_dom_node_count}; "
+            f"broadcast={broadcast_output[-900:]}; lastRead={last_read_error}; payload={raw_json[-1200:]}"
+        )
+    try:
         if not isinstance(records, list) or not records:
             raise RuntimeError("App snapshot contained no live UI nodes: " + repr(type(records)))
         root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
