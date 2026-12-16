@@ -8395,7 +8395,7 @@ open class MainActivity : android.app.Activity() {
             activityInBackground = forceBackground,
             serviceForeground = MediaPlaybackService.isForegroundActive(),
             mediaPlaying = mediaPlaying,
-            playbackPaused = MediaPlaybackService.isPausedByUser || MediaPlaybackService.isPausedByPage
+            playbackPaused = MediaPlaybackService.isPlaybackBlockedByUserIntent || MediaPlaybackService.isPausedByPage
         )
         (tab.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
             retain,
@@ -8591,9 +8591,13 @@ open class MainActivity : android.app.Activity() {
                                     "foreground=${MediaPlaybackService.isForegroundActive()} ownerChanged=$ownerChanged"
                             )
                         } else if (mediaPlaybackTab === candidate) {
-                            if (MediaPlaybackService.isPausedByUser || MediaPlaybackService.isPausedByPage) {
+                            if (MediaPlaybackService.isPlaybackBlockedByUserIntent || MediaPlaybackService.isPausedByPage) {
                                 updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
-                                android.util.Log.d("NQV-MediaPlayback", "USER_PAUSED_OWNER_RETAINED")
+                                android.util.Log.d(
+                                    "NQV-MediaPlayback",
+                                    "USER_INTENT_OWNER_RETAINED generation=" +
+                                        MediaPlaybackService.currentPlaybackIntentGeneration()
+                                )
                             } else if (activityInBackground) {
                                 mediaNoPlaybackChecks = 0
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

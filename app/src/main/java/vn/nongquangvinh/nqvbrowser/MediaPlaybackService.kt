@@ -470,7 +470,6 @@ class MediaPlaybackService : Service() {
                 )
             }
         }
-        }
         return START_STICKY
     }
 
