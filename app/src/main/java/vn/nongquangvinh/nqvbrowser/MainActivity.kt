@@ -6570,7 +6570,6 @@ open class MainActivity : android.app.Activity() {
     private fun createDockPageGlassHost(surface: View): View {
         if (!supportsNativeBackdropBlur()) return surface
 
-        val previousBackground = surface.background
         val glass = runCatching {
             com.example.liquidglass.LiquidGlassView(this).apply {
                 useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
