@@ -76,10 +76,10 @@ jobs:
           debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
           for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
               for contract in (
+                  "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
+                  "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
                   "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
                   "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
-                  "activity-reference-missing",
-                  "activity-not-resumed",
                   "setResultCode(if (queued && receiptError.isBlank()) 100 else 400)",
                   "android.util.AtomicFile(file)",
               ):
@@ -95,7 +95,7 @@ jobs:
           harness_contract = (
               "foreground-owner-unavailable",
               "navigation-dispatch-rejected",
-              "navigation-snapshot-write-failed",
+              "failure_kind = \"write-failed\"",
               "read-dispatch-receipt",
               "resultCode == 100",
               "visual-ui-snapshot-foreground-owner-unavailable",
