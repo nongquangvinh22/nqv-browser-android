@@ -4912,7 +4912,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         try:
             snapshot_adb(
                 ("shell", "run-as", package, "rm", "-f",
-                 cache_path, "cache/nqv-navigation-dispatch-" + request_id + ".json"),
+                 cache_path, "cache/nqv-navigation-dispatch-" + request_id + ".json",
+                 progress_path),
                 0.45, "cleanup-navigation-snapshot",
             )
         except Exception as cleanup_error:
