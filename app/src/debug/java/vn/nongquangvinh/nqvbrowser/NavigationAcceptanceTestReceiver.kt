@@ -63,14 +63,17 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         kind: String,
         outcome: String
     ) {
-        val queued = outcome.startsWith("queued|")
+        // Keep the status token independent from the identity key/value payload.
+        // Older test builds emitted ';' while current builds emit '|'.
+        val outcomeStatus = outcome.substringBefore('|').substringBefore(';')
+        val queued = outcomeStatus == "queued"
         val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             android.app.Application.getProcessName()
         } else context.packageName
         val receipt = org.json.JSONObject()
             .put("requestId", requestId)
             .put("kind", kind)
-            .put("outcome", outcome.substringBefore('|'))
+            .put("outcome", outcomeStatus)
             .put("detail", outcome)
             .put("queued", queued)
             .put("receiverProcess", processName)
