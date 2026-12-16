@@ -1460,8 +1460,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         )
 
 
-def visual_application_ui_tree_snapshot(timeout=12.0):
-    """Prefer the live app View+WebView tree; retry one transient slow broadcast with a fresh nonce."""
+def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
+    """Read the current app-owned native tree first; optionally require its live WebView DOM enrichment."""
     operation_deadline = min(
         time.monotonic() + timeout,
         active_section_deadline if active_section_deadline is not None else suite_deadline,
@@ -1479,8 +1479,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
             list(args), timeout=min(cap, remaining), check=False
         )
 
-    # Resolve the foreground process once. MainActivity and PrivateActivity have
-    # separate process-local Activity references and their own Debug receivers.
+    # MainActivity and PrivateActivity run in different processes. Resolve the
+    # foreground owner for every request and invoke its process-local receiver.
     activity_dump = run_bounded(
         ("shell", "dumpsys", "activity", "activities"), 2.0, "activity-owner"
     )
@@ -1502,17 +1502,18 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
     ready = None
     last_log = ""
     last_error = ""
-    # API 35's ADB bridge had a measured one-off >1.6s broadcast delay after
-    # many successful app-owned snapshots. Allow one separately bounded fresh
-    # nonce retry; never accept a stale snapshot belonging to another request.
     for attempt in range(1, 3):
         remaining = operation_deadline - time.monotonic()
         if remaining <= 0.15:
             break
         request_id = "nqv-visual-" + str(time.monotonic_ns())
-        ready_pattern = re.compile(
+        native_pattern = re.compile(
+            r"UI_TREE_NATIVE_READY\|id=" + re.escape(request_id) +
+            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native"
+        )
+        full_pattern = re.compile(
             r"UI_TREE_READY\|id=" + re.escape(request_id) +
-            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
+            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|nativeNodes=(\d+)\|webDomNodes=(\d+)\|source=native\+webdom"
         )
         broadcast = ""
         try:
@@ -1525,68 +1526,128 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
             last_error = repr(error)
             print(
                 "[acceptance][visual-ui-source] app-owned broadcast timeout "
-                f"attempt={attempt}/2; checking for a late matching response before retry",
+                f"attempt={attempt}/2; still observing this request nonce before retry",
                 flush=True,
             )
 
-        ready_deadline = min(operation_deadline, time.monotonic() + 2.6)
-        while ready is None and time.monotonic() < ready_deadline:
-            remaining = ready_deadline - time.monotonic()
+        native_ready = None
+        full_ready = None
+        first_native_at = None
+        observe_deadline = min(
+            operation_deadline,
+            time.monotonic() + (3.2 if require_web_dom else 1.0),
+        )
+        while time.monotonic() < observe_deadline:
+            remaining = observe_deadline - time.monotonic()
             if remaining <= 0.05:
                 break
             try:
                 last_log = run_bounded(
-                    ("shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I"),
-                    1.25, "wait-ready-attempt-" + str(attempt),
+                    ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-ViewSnapshot:I"),
+                    1.25, "wait-snapshot-attempt-" + str(attempt),
                 )
             except BoundedAdbCommandTimeout as error:
                 last_error = repr(error)
-                time.sleep(min(0.12, max(0.0, ready_deadline - time.monotonic())))
+                time.sleep(min(0.10, max(0.0, observe_deadline - time.monotonic())))
                 continue
+
             for line in last_log.splitlines():
-                match = ready_pattern.search(line)
+                match = full_pattern.search(line)
                 if match:
-                    ready = (match.group(1), int(match.group(2)), request_id)
+                    full_ready = (
+                        match.group(1), int(match.group(2)),
+                        int(match.group(3)), int(match.group(4)),
+                    )
                     break
-            if ready is None:
-                time.sleep(min(0.12, max(0.0, ready_deadline - time.monotonic())))
+                match = native_pattern.search(line)
+                if match:
+                    native_ready = (match.group(1), int(match.group(2)))
+                    if first_native_at is None:
+                        first_native_at = time.monotonic()
+            if full_ready is not None:
+                ready = (
+                    full_ready[0], full_ready[1], request_id,
+                    "native+webdom", full_ready[2], full_ready[3],
+                )
+                break
+            if native_ready is not None and not require_web_dom:
+                # Give a fast DOM callback a short chance to enrich the native
+                # tree. Do not block native menu/button taps on a slow WebView.
+                if first_native_at is not None and time.monotonic() - first_native_at >= 0.45:
+                    ready = (
+                        native_ready[0], native_ready[1], request_id,
+                        "native", native_ready[1], 0,
+                    )
+                    break
+            time.sleep(min(0.10, max(0.0, observe_deadline - time.monotonic())))
 
         if ready is not None:
             break
 
-        if not last_error:
+        if native_ready is not None and require_web_dom:
             last_error = (
-                "matching UI_TREE_READY was not observed; broadcast=" +
-                broadcast[-700:] + "; log=" + last_log[-1200:]
+                "native View tree was ready but the matching WebView DOM enrichment "
+                f"did not complete; nativeNodes={native_ready[1]}; request={request_id}"
+            )
+        elif not last_error:
+            last_error = (
+                "neither native nor combined UI_TREE marker arrived; " +
+                f"broadcast={broadcast[-700:]}; log={last_log[-1200:]}"
             )
         print(
-            "[acceptance][visual-ui-source] no matching app-owned response "
-            f"attempt={attempt}/2; " + last_error[-1000:],
+            "[acceptance][visual-ui-source] snapshot not complete "
+            f"attempt={attempt}/2 require_web_dom={require_web_dom}; " + last_error[-1000:],
             flush=True,
         )
-        if attempt == 1 and operation_deadline - time.monotonic() > 2.0:
-            continue
 
     if ready is None:
         raise RuntimeError(
-            "App-owned UI tree did not arrive after two bounded fresh-nonce attempts; "
-            f"private={private_active}; last_error={last_error}; log={last_log[-1600:]}"
+            "No valid app-owned UI snapshot after two bounded fresh-nonce attempts; "
+            f"private={private_active}; require_web_dom={require_web_dom}; "
+            f"last_error={last_error}; log={last_log[-1600:]}"
         )
 
-    filename, announced_nodes, request_id = ready
+    filename, announced_nodes, request_id, source, announced_native, announced_dom = ready
     if Path(filename).name != filename or not filename.startswith("nqv-ui-tree-" + request_id):
         raise RuntimeError("Unsafe app snapshot cache filename: " + repr(filename))
     cache_path = "cache/" + filename
     raw_json = ""
     try:
-        raw_json = run_bounded(
-            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
-            2.0, "read-cache",
-        )
-        records = json.loads(raw_json)
+        # AtomicFile may briefly rotate its backup while a late DOM callback is
+        # enriching the file. Retry one bounded read only for this transient gap.
+        read_errors = []
+        for read_attempt in range(2):
+            try:
+                raw_json = run_bounded(
+                    ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
+                    2.0, "read-cache-" + str(read_attempt + 1),
+                )
+                records = json.loads(raw_json)
+                break
+            except Exception as error:
+                read_errors.append(repr(error))
+                if read_attempt == 0 and operation_deadline - time.monotonic() > 0.35:
+                    time.sleep(0.12)
+                    continue
+                raise RuntimeError(
+                    "Could not read the matching app-owned cache file after bounded atomic-write retry; " +
+                    repr(read_errors)
+                ) from error
         if not isinstance(records, list) or not records:
             raise RuntimeError("App-owned snapshot contained no live nodes")
-        root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+        native_records = [item for item in records if isinstance(item, dict) and item.get("source") == "native"]
+        web_dom_records = [item for item in records if isinstance(item, dict) and item.get("source") == "web-dom"]
+        if not native_records:
+            raise RuntimeError(
+                "App-owned snapshot lost its native View nodes; " +
+                f"announcedNative={announced_native}; payload={raw_json[-1200:]}"
+            )
+        if require_web_dom and not web_dom_records:
+            raise RuntimeError(
+                "This screen requires live WebView DOM nodes but the matching snapshot is native-only; " +
+                f"request={request_id}; announcedDom={announced_dom}; records={len(records)}"
+            )
+        root = ET.Element("hierarchy", {"source": source})
         for item in records:
             if not isinstance(item, dict):
                 continue
@@ -1613,15 +1674,14 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
                 attrs["role"] = str(item["role"])
             ET.SubElement(root, "node", attrs)
         if len(root) == 0:
-            raise RuntimeError(
-                "App-owned snapshot had no nodes with measured bounds; " +
-                f"announced={announced_nodes}; payload={raw_json[-900:]}"
-            )
+            raise RuntimeError("App-owned snapshot had no nodes with measured bounds")
         evidence = {
-            "source": "app-owned-primary",
+            "source": source,
             "private_activity": private_active,
             "request_id": request_id,
             "announced_nodes": announced_nodes,
+            "native_nodes": len(native_records),
+            "web_dom_nodes": len(web_dom_records),
             "parsed_nodes": len(root),
             "records": records,
         }
@@ -1631,12 +1691,14 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
         )
         print(
             "[acceptance][visual-ui-source] app-owned-view+webdom PASS "
-            f"private={private_active} nodes={len(root)} request={request_id}",
+            if web_dom_records else
+            "[acceptance][visual-ui-source] app-owned-native-view PASS ",
+            f"private={private_active} nativeNodes={len(native_records)} "
+            f"webDomNodes={len(web_dom_records)} source={source} request={request_id}",
             flush=True,
         )
         return root
     finally:
-        # Cleanup is best-effort and cannot consume the next screen's input budget.
         if operation_deadline - time.monotonic() > 0.25:
             try:
                 run_bounded(
@@ -1652,13 +1714,14 @@ def visual_application_ui_tree_snapshot(timeout=12.0):
                 )
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False):
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase_remaining = check_acceptance_deadline("visual-ui-tree-start")
         primary_error = None
         try:
             root = visual_application_ui_tree_snapshot(
-                timeout=min(12.0, phase_remaining)
+                timeout=min(12.0, phase_remaining),
+                require_web_dom=require_web_dom,
             )
             check_acceptance_deadline("visual-app-owned-snapshot-complete")
             return root
@@ -2717,7 +2780,7 @@ def tap_menu_action(label, attempts=8):
     if label.casefold() == "trang chủ":
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            root = ui_tree()
+            root = ui_tree(require_web_dom=True)
             if start_page_is_active(root):
                 print("[acceptance][state] new-tab start page confirmed", flush=True)
                 return
@@ -10531,10 +10594,10 @@ visual_matrix_dir = out / "visual-matrix"
 visual_matrix_dir.mkdir(parents=True, exist_ok=True)
 visual_matrix_rows = []
 
-def visual_capture(key, label, expected=None, dock_page=None):
+def visual_capture(key, label, expected=None, dock_page=None, require_web_dom=False):
     screen_started = time.monotonic()
     checkpoint("visual-" + visual_theme_name + "-" + key + "-capture-start")
-    visible = ui_text()
+    visible = ui_text(ui_tree(require_web_dom=require_web_dom))
     if expected and expected.casefold() not in visible.casefold():
         capture("visual-matrix/" + key + "-unexpected-state.png")
         raise AssertionError(
@@ -10647,9 +10710,14 @@ def visual_run_theme(dark_mode):
     
     # Home and a real WebView page behind the fixed seven-control dock.
     tap("Trang chủ")
-    if not start_page_is_active(ui_tree()):
-        raise AssertionError("Home did not become active for the visual audit: " + ui_text()[-1800:])
-    visual_capture("home", "Trang chủ", expected="Xin chào, Nông Quang Vinh")
+    home_root = ui_tree(require_web_dom=True)
+    if not start_page_is_active(home_root):
+        raise AssertionError("Home did not become active for the visual audit: " + ui_text(home_root)[-1800:])
+    visual_capture(
+        "home", "Trang chủ",
+        expected="Xin chào, Nông Quang Vinh",
+        require_web_dom=True
+    )
     enter_url(FIXTURE_URL)
     visual_capture_web_dock()
     
