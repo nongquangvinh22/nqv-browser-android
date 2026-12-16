@@ -1703,6 +1703,11 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         " request=" + request_id,
         flush=True
     )
+    adb(
+        "shell", "run-as", package, "rm", "-f",
+        cache_path, receipt_path,
+        timeout=1.0, check=False
+    )
     return root
 
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
@@ -1795,7 +1800,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 receipt = parsed_receipt
         except Exception as receipt_error:
             last_error = "dispatch receipt unavailable: " + repr(receipt_error)
-        result_match = re.search(r"Broadcast completed: result=(-?\\d+)", broadcast)
+        result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast)
         result_code = int(result_match.group(1)) if result_match else None
         dispatch_outcome = str(receipt.get("outcome", "")) if receipt else ""
         if result_code != 100 or not dispatch_outcome.startswith("queued|"):
@@ -1998,8 +2003,9 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             try:
                 run_bounded(
                     ("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
-                     "rm", "-f", cache_path),
-                    0.40, "cleanup-cache",
+                     "rm", "-f", cache_path,
+                     "cache/nqv-ui-tree-dispatch-" + request_id + ".json"),
+                    0.40, "cleanup-cache-and-dispatch-receipt",
                 )
             except Exception as cleanup_error:
                 print(
@@ -3915,17 +3921,19 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     package = "vn.nongquangvinh.nqvbrowser"
 
     def snapshot_adb(args, cap, label):
-        if not bounded:
-            return adb(*args, check=False, timeout=cap)
-        remaining = min(
-            request_deadline - time.monotonic(),
-            check_acceptance_deadline("visual-navigation-snapshot:" + label),
-        )
+        remaining = request_deadline - time.monotonic()
+        if bounded:
+            remaining = min(
+                remaining,
+                check_acceptance_deadline("visual-navigation-snapshot:" + label),
+            )
         if remaining <= 0.05:
-            raise TimeoutError("Bounded navigation snapshot budget expired at " + label)
-        return bounded_adb_command(
-            list(args), timeout=min(cap, remaining), check=False
-        )
+            raise TimeoutError("Navigation snapshot budget expired at " + label)
+        if bounded:
+            return bounded_adb_command(
+                list(args), timeout=min(cap, remaining), check=False
+            )
+        return adb(*args, check=False, timeout=min(cap, remaining))
 
     def activity_owner(dump):
         lines = dump.splitlines()
@@ -4172,6 +4180,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         f"imeAccepting={snapshot.get('imeAcceptingText')} popup={snapshot.get('homeSuggestionsPopupShowing')}",
         flush=True
     )
+    if request_deadline - time.monotonic() > 0.20:
+        try:
+            snapshot_adb(
+                ("shell", "run-as", package, "rm", "-f",
+                 cache_path, "cache/nqv-navigation-dispatch-" + request_id + ".json"),
+                0.45, "cleanup-navigation-snapshot",
+            )
+        except Exception as cleanup_error:
+            print(
+                "[acceptance][navigation-snapshot] cleanup deferred: " + repr(cleanup_error),
+                flush=True
+            )
     return snapshot
 
 def _snapshot_rect(value):
