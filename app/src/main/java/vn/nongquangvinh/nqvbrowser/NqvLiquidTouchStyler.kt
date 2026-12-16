@@ -26,6 +26,7 @@ import android.webkit.WebView
 import androidx.dynamicanimation.animation.DynamicAnimation
 import androidx.dynamicanimation.animation.SpringAnimation
 import androidx.dynamicanimation.animation.SpringForce
+import com.example.liquidglass.GlassMaterial
 import com.example.liquidglass.LiquidGlassView
 import java.util.WeakHashMap
 import kotlin.math.max
@@ -40,14 +41,18 @@ import kotlin.math.min
  */
 internal object NqvLiquidTouchStyler {
     private val passiveViews = WeakHashMap<View, NqvTouchHaloDrawable>()
-    private const val NATIVE_SURFACE_LIMIT = 4
+    private const val NATIVE_SURFACE_LIMIT = 12
 
     fun install(root: View?, nativeSurfaceLimit: Int = NATIVE_SURFACE_LIMIT) {
         if (root == null) return
         val activityManager = root.context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         val powerManager = root.context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         val emulator = isEmulatorBuild()
-        val allowNativeLens = !emulator &&
+        // QWEA's blur path is GPU-backed from API 31 onward. Avoid its CPU
+        // pixel-processing path on Android 10/11, where only the spring/rim
+        // material should run.
+        val allowNativeLens = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !emulator &&
             root.isHardwareAccelerated &&
             !activityManager.isLowRamDevice &&
             !powerManager.isPowerSaveMode
@@ -231,12 +236,29 @@ internal object NqvLiquidTouchStyler {
         })
     }
 
-    private fun fallbackSurface(context: Context): Drawable =
-        GradientDrawable().apply {
-            setColor(Color.argb(196, 250, 252, 250))
-            setStroke(dp(context, 1f), Color.argb(220, 255, 255, 255))
+    private fun fallbackSurface(context: Context): Drawable {
+        val dark = runCatching {
+            context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
+                .getBoolean("dark_glass_enabled", false)
+        }.getOrDefault(false)
+        return GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (dark) intArrayOf(
+                Color.argb(128, 72, 88, 118),
+                Color.argb(92, 34, 47, 70)
+            ) else intArrayOf(
+                Color.argb(126, 255, 255, 255),
+                Color.argb(86, 231, 241, 255)
+            )
+        ).apply {
+            setStroke(dp(context, 1f), if (dark) {
+                Color.argb(220, 220, 232, 255)
+            } else {
+                Color.argb(224, 255, 255, 255)
+            })
             cornerRadius = dp(context, 18f).toFloat()
         }
+    }
 
     private fun dp(context: Context, value: Float): Int =
         (value * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
@@ -244,26 +266,30 @@ internal object NqvLiquidTouchStyler {
 
 private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context) {
     init {
-        useShaderPipeline = true
+        useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         useHardwareBlurWhenPossible = true
         enableBackdropBlur = true
+        material = GlassMaterial.REGULAR
         enableChromaticAberration = false
-        enableChromaticDispersion = false
+        // Chromatic dispersion is confined to the API 33+ SDF lens path.
+        // API 31/32 stays on RenderEffect so it never falls back to CPU pixels.
+        enableChromaticDispersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         enableEdgeHighlight = true
-        edgeHighlightOpacity = 72f
+        edgeHighlightOpacity = 88f
         edgeHighlightBorderWidth = 1.25f
         enableSensorHighlight = false
-        enableAdaptiveTint = false
+        enableAdaptiveTint = true
+        enableDynamicBackground = true
         cornerRadius = dp(16f)
         enablePressEffect = true
         pressScale = 0.95f
-        elasticity = 0.4f
+        elasticity = 0.42f
         bevelWidth = dp(6f)
-        refractionHeight = dp(18f)
-        refractionFalloff = 1.9f
-        dispersionStrength = 0.045f
-        glassTint = Color.argb(24, 255, 255, 255)
-        globalDownsampleFactor = 0.5f
+        refractionHeight = dp(14f)
+        refractionFalloff = 1.8f
+        dispersionStrength = 0.018f
+        glassTint = Color.argb(28, 255, 255, 255)
+        globalDownsampleFactor = 0.62f
         isClickable = true
         isFocusable = true
         clipChildren = false
@@ -306,11 +332,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
         isFocusable = true
         clipChildren = false
         clipToPadding = false
-        background = GradientDrawable().apply {
-            setColor(Color.argb(196, 250, 252, 250))
-            setStroke(dp(1f).toInt(), Color.argb(220, 255, 255, 255))
-            cornerRadius = dp(18f)
-        }
+        background = fallbackSurface(context)
         scaleXSpring.spring = SpringForce(1f)
             .setDampingRatio(0.72f)
             .setStiffness(520f)
