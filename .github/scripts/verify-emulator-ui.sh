@@ -1737,6 +1737,15 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         ".PrivateActivity" in resumed
         or "vn.nongquangvinh.nqvbrowser.PrivateActivity" in resumed
     )
+    normal_active = (
+        ".MainActivity" in resumed
+        or "vn.nongquangvinh.nqvbrowser.MainActivity" in resumed
+    )
+    if not (private_active or normal_active):
+        raise RuntimeError(
+            "visual-ui-snapshot-foreground-owner-unavailable: expected resumed MainActivity/PrivateActivity; "
+            f"observed={resumed!r}; activityDump={activity_dump[-1600:]}"
+        )
     component = (
         "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
         if private_active else
@@ -1765,8 +1774,52 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             last_error = repr(error)
             print(
                 "[acceptance][visual-ui-source] app-owned broadcast timeout "
-                f"attempt={attempt}/2; still observing only the file for nonce={request_id}",
+                f"attempt={attempt}/2; checking the same nonce's dispatch receipt before retry",
                 flush=True,
+            )
+
+        receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
+        receipt_output = ""
+        receipt = None
+        try:
+            receipt_output = run_bounded(
+                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", receipt_path),
+                0.85, "read-dispatch-receipt-attempt-" + str(attempt),
+            )
+            parsed_receipt = json.loads(receipt_output)
+            if (
+                isinstance(parsed_receipt, dict)
+                and parsed_receipt.get("requestId") == request_id
+                and parsed_receipt.get("kind") == "ui-tree"
+            ):
+                receipt = parsed_receipt
+        except Exception as receipt_error:
+            last_error = "dispatch receipt unavailable: " + repr(receipt_error)
+        result_match = re.search(r"Broadcast completed: result=(-?\\d+)", broadcast)
+        result_code = int(result_match.group(1)) if result_match else None
+        dispatch_outcome = str(receipt.get("outcome", "")) if receipt else ""
+        if result_code != 100 or not dispatch_outcome.startswith("queued|"):
+            last_error = (
+                "snapshot-dispatch-rejected: " +
+                f"resultCode={result_code}; outcome={dispatch_outcome!r}; "
+                f"receipt={receipt!r}; receiptRead={receipt_output[-700:]}; " +
+                f"broadcast={broadcast[-700:]}; owner={resumed!r}"
+            )
+            print(
+                "[acceptance][visual-ui-source] " + last_error,
+                flush=True,
+            )
+            if (
+                attempt < 2
+                and (
+                    dispatch_outcome.startswith("activity-reference-missing")
+                    or dispatch_outcome.startswith("activity-not-resumed")
+                )
+            ):
+                time.sleep(min(0.18, max(0.0, operation_deadline - time.monotonic())))
+                continue
+            raise RuntimeError(
+                "visual-ui-snapshot-dispatch-failed: " + last_error
             )
 
         first_native_at = None
@@ -1845,7 +1898,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         raise RuntimeError(
             "No valid app-owned UI snapshot after two bounded fresh-nonce attempts; "
             f"private={private_active}; require_web_dom={require_web_dom}; "
-            f"last_error={last_error}; fileRead={last_file_read[-1600:]}"
+            f"last_error={last_error}; fileRead={last_file_read[-1600:]}; " +
+            f"dispatch={receipt!r}; receiptRead={receipt_output[-900:]}; owner={resumed!r}"
         )
 
     filename, announced_nodes, request_id, source, announced_native, announced_dom = ready
