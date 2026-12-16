@@ -56,6 +56,54 @@ jobs:
           navigation_dom_evaluation = source.find("web.evaluateJavascript(homeDomScript)")
           if navigation_native_publish < 0 or navigation_dom_evaluation < 0 or navigation_native_publish >= navigation_dom_evaluation:
               raise SystemExit("AtomicFile navigation state must be published before the asynchronous home DOM callback")
+
+          navigation_contract = (
+              "navigationAcceptanceActivityResumed = true",
+              "activity-reference-missing|process=",
+              "activity-not-resumed|activity=",
+              "SNAPSHOT_DISPATCH_EXECUTED|requestId=",
+              "SNAPSHOT_FILE_WRITTEN|requestId=",
+              "SNAPSHOT_FILE_WRITE_FAILED|requestId=",
+              "UI_TREE_FILE_WRITTEN|id=",
+              "UI_TREE_WRITE_FAILED|id=",
+          )
+          missing_navigation = [item for item in navigation_contract if item not in source]
+          if missing_navigation:
+              raise SystemExit("Resumed-Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+
+          main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              for contract in (
+                  "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
+                  "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
+                  "activity-reference-missing",
+                  "activity-not-resumed",
+                  "setResultCode(if (queued && receiptError.isBlank()) 100 else 400)",
+                  "android.util.AtomicFile(file)",
+              ):
+                  if contract not in receiver_source:
+                      raise SystemExit(receiver_name + " Debug receiver lacks dispatch contract: " + contract)
+          private_receiver_start = debug_manifest.find('android:name=".PrivateNavigationAcceptanceTestReceiver"')
+          private_receiver_end = debug_manifest.find("</receiver>", private_receiver_start)
+          private_receiver_block = debug_manifest[private_receiver_start:private_receiver_end]
+          if 'android:process=":private"' not in private_receiver_block or "DEBUG_UI_TREE_SNAPSHOT" not in private_receiver_block:
+              raise SystemExit("Private receiver must be process-local and declare both navigation/UI-tree snapshot broadcasts")
+
+          harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+          harness_contract = (
+              "foreground-owner-unavailable",
+              "navigation-dispatch-rejected",
+              "navigation-snapshot-write-failed",
+              "read-dispatch-receipt",
+              "resultCode == 100",
+              "visual-ui-snapshot-foreground-owner-unavailable",
+              "visual-ui-snapshot-dispatch-failed",
+          )
+          missing_harness = [item for item in harness_contract if item not in harness]
+          if missing_harness:
+              raise SystemExit("Snapshot harness does not classify missing dispatch/file states: " + repr(missing_harness))
           print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
           PY
 
