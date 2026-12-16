@@ -5886,10 +5886,34 @@ media_log = "\n".join(line for line in media_log_full.splitlines() if "NQV-Media
     "Activity services:\n" + services + "\n\nNQV media service log:\n" + media_log,
     encoding="utf-8"
 )
-if "MEDIA_BRIDGE_HOOK_INSTALLED result=true" not in media_log:
+bridge_hook_pattern = re.compile(r"MEDIA_BRIDGE_HOOK_INSTALLED generation=(\\d+) result=true(?:\\s|$)")
+bridge_hook_fixture = "I/NQV-MediaPlayback: MEDIA_BRIDGE_HOOK_INSTALLED generation=2 result=true"
+bridge_hook_negative_fixture = "I/NQV-MediaPlayback: MEDIA_BRIDGE_HOOK_INSTALLED generation=2 result=false"
+if (
+    not bridge_hook_pattern.search(bridge_hook_fixture)
+    or bridge_hook_pattern.search(bridge_hook_negative_fixture)
+):
+    raise AssertionError("Media bridge hook diagnostic parser does not require an exact successful result marker")
+if not bridge_hook_pattern.search(media_log):
     capture("04-media-bridge-hook-missing.png")
     raise AssertionError("WebView did not expose the native media bridge to the page: " + media_log[-4000:])
-if "MEDIA_PLAYING_EVENT serviceCommandAccepted=true" not in media_log:
+media_playing_event_pattern = re.compile(
+    r"MEDIA_PLAYING_EVENT generation=(\\d+) userInitiated=true serviceCommandAccepted=true(?:\\s|$)"
+)
+media_playing_fixture = (
+    "I/NQV-MediaPlayback: MEDIA_PLAYING_EVENT generation=2 userInitiated=true "
+    "serviceCommandAccepted=true foreground=true"
+)
+media_playing_negative_fixture = (
+    "I/NQV-MediaPlayback: MEDIA_PLAYING_EVENT generation=2 userInitiated=true "
+    "serviceCommandAccepted=false foreground=true"
+)
+if (
+    not media_playing_event_pattern.search(media_playing_fixture)
+    or media_playing_event_pattern.search(media_playing_negative_fixture)
+):
+    raise AssertionError("Media playing diagnostic parser does not require an explicit user play and accepted service command")
+if not media_playing_event_pattern.search(media_log):
     capture("04-media-playing-event-missing.png")
     raise AssertionError(
         "HTMLMediaElement.play() did not promote MediaPlaybackService before HOME. Expected accepted FGS command marker. Detached Audio() elements are covered by the play() wrapper. Diagnostics: " +
