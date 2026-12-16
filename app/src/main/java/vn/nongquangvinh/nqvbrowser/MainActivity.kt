@@ -73,6 +73,7 @@ open class MainActivity : android.app.Activity() {
     companion object {
         @Volatile private var recoveryProbeSuppressMediaBridge = false
         @Volatile private var navigationAcceptanceActivity: WeakReference<MainActivity>? = null
+        @Volatile private var navigationAcceptanceActivityResumed = false
 
         /**
          * Debug-only acceptance control. It suppresses only the JS-to-native
@@ -98,25 +99,50 @@ open class MainActivity : android.app.Activity() {
          * reconstructs active-tab identity from old PAGE_STARTED/logcat entries.
          */
         @JvmStatic
-        fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): Boolean {
-            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
-                requestId.isBlank() || requestId.length > 80 ||
+        fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): String {
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else packageName
+            val pid = android.os.Process.myPid()
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return "release-build|process=$processName|pid=$pid"
+            }
+            if (requestId.isBlank() || requestId.length > 80 ||
                 requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
             ) {
-                return false
+                return "invalid-request-id|process=$processName|pid=$pid"
             }
-            val activity = navigationAcceptanceActivity?.get() ?: return false
-            activity.uiHandler.post {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.emitNavigationAcceptanceSnapshot(requestId)
-                } else {
+            val activity = navigationAcceptanceActivity?.get()
+                ?: return "activity-reference-missing|process=$processName|pid=$pid"
+            val identity = System.identityHashCode(activity)
+            if (activity.isFinishing || activity.isDestroyed) {
+                return "activity-finishing-or-destroyed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
+            }
+            if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
+                return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
+            }
+            val posted = activity.uiHandler.post {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== activity
+                ) {
                     android.util.Log.w(
                         "NQV-NavigationState",
-                        "SNAPSHOT_ACTIVITY_NOT_READY|requestId=" + requestId
+                        "SNAPSHOT_DISPATCH_DROPPED|requestId=$requestId|reason=activity-instance-changed|instance=$identity"
+                    )
+                } else {
+                    val written = activity.emitNavigationAcceptanceSnapshot(requestId)
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_DISPATCH_EXECUTED|requestId=$requestId|written=$written|" +
+                            "activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
                     )
                 }
             }
-            return true
+            return if (posted) {
+                "queued|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+            } else {
+                "handler-rejected|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+            }
         }
 
         /**
@@ -151,20 +177,48 @@ open class MainActivity : android.app.Activity() {
             return true
         }
         @JvmStatic
-        fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): Boolean {
-            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
-                requestId.isBlank() || requestId.length > 80 ||
+        fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): String {
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else packageName
+            val pid = android.os.Process.myPid()
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return "release-build|process=$processName|pid=$pid"
+            }
+            if (requestId.isBlank() || requestId.length > 80 ||
                 requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
-            ) return false
-            val activity = navigationAcceptanceActivity?.get() ?: return false
-            activity.uiHandler.post {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.emitAcceptanceUiTreeSnapshot(requestId)
+            ) return "invalid-request-id|process=$processName|pid=$pid"
+            val activity = navigationAcceptanceActivity?.get()
+                ?: return "activity-reference-missing|process=$processName|pid=$pid"
+            val identity = System.identityHashCode(activity)
+            if (activity.isFinishing || activity.isDestroyed) {
+                return "activity-finishing-or-destroyed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
+            }
+            if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
+                return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
+            }
+            val posted = activity.uiHandler.post {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== activity
+                ) {
+                    android.util.Log.w(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_DISPATCH_DROPPED|id=$requestId|reason=activity-instance-changed|instance=$identity"
+                    )
                 } else {
-                    android.util.Log.w("NQV-ViewSnapshot", "UI_TREE_REJECTED|id=$requestId|reason=activity-not-resumed")
+                    activity.emitAcceptanceUiTreeSnapshot(requestId)
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_DISPATCH_EXECUTED|id=$requestId|activity=${activity.javaClass.simpleName}|" +
+                            "instance=$identity|pid=$pid"
+                    )
                 }
             }
-            return true
+            return if (posted) {
+                "queued|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+            } else {
+                "handler-rejected|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+            }
         }
 
     }
@@ -434,6 +488,12 @@ open class MainActivity : android.app.Activity() {
         super.onCreate(savedInstanceState)
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
+            navigationAcceptanceActivityResumed = false
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=create|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
         }
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.WHITE
@@ -667,30 +727,60 @@ open class MainActivity : android.app.Activity() {
      * receiver triggers this on demand after any logcat clear, tab switch,
      * modal dismissal, browser relaunch, or native-download panel transition.
      */
-    private fun emitNavigationAcceptanceSnapshot(requestId: String) {
-        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+    private fun emitNavigationAcceptanceSnapshot(requestId: String): Boolean {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
 
-        // Navigation snapshots are structured acceptance evidence, not log text.
-        // Publish them through an app-owned nonce file so the harness never has
-        // to scan the entire Android log buffer to find one small JSON response.
+        // Navigation state is structured acceptance evidence. Publish it to a
+        // request-scoped AtomicFile; the receiver separately reports whether an
+        // active Activity accepted the dispatch before this file is read.
         val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")
-        fun persistSnapshot(value: JSONObject, stage: String) {
-            runCatching {
+        val errorFile = java.io.File(cacheDir, "nqv-navigation-error-$requestId.json")
+        fun persistSnapshot(value: JSONObject, stage: String): Boolean {
+            return runCatching {
+                val payload = value.toString().toByteArray(Charsets.UTF_8)
                 val atomicFile = android.util.AtomicFile(snapshotFile)
                 val output = atomicFile.startWrite()
                 try {
-                    output.write(value.toString().toByteArray(Charsets.UTF_8))
+                    output.write(payload)
                     atomicFile.finishWrite(output)
                 } catch (error: Throwable) {
                     atomicFile.failWrite(output)
                     throw error
                 }
-            }.onFailure {
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_FILE_WRITTEN|requestId=$requestId|stage=$stage|bytes=${snapshotFile.length()}|" +
+                        "pid=${android.os.Process.myPid()}|activity=${javaClass.simpleName}|" +
+                        "instance=${System.identityHashCode(this)}"
+                )
+                snapshotFile.isFile && snapshotFile.length() > 0L
+            }.getOrElse { error ->
+                val diagnostic = JSONObject()
+                    .put("requestId", requestId)
+                    .put("kind", "write-failed")
+                    .put("stage", stage)
+                    .put("errorClass", error.javaClass.name)
+                    .put("error", error.message ?: "")
+                    .put("pid", android.os.Process.myPid())
+                    .put("activity", javaClass.simpleName)
+                    .put("activityInstanceId", System.identityHashCode(this))
+                runCatching {
+                    val diagnosticAtomic = android.util.AtomicFile(errorFile)
+                    val diagnosticOutput = diagnosticAtomic.startWrite()
+                    try {
+                        diagnosticOutput.write(diagnostic.toString().toByteArray(Charsets.UTF_8))
+                        diagnosticAtomic.finishWrite(diagnosticOutput)
+                    } catch (writeError: Throwable) {
+                        diagnosticAtomic.failWrite(diagnosticOutput)
+                        throw writeError
+                    }
+                }
                 android.util.Log.e(
                     "NQV-NavigationState",
                     "SNAPSHOT_FILE_WRITE_FAILED|requestId=$requestId|stage=$stage",
-                    it
+                    error
                 )
+                false
             }
         }
 
@@ -700,12 +790,15 @@ open class MainActivity : android.app.Activity() {
                 .put("requestId", requestId)
                 .put("ready", false)
                 .put("reason", "activity-not-initialized")
-            persistSnapshot(unavailable, "activity-not-ready")
+            unavailable.put("activity", javaClass.simpleName)
+                .put("activityInstanceId", System.identityHashCode(this))
+                .put("processId", android.os.Process.myPid())
+            val written = persistSnapshot(unavailable, "activity-not-ready")
             android.util.Log.w(
                 "NQV-NavigationState",
                 "SNAPSHOT|requestId=" + requestId + "|" + unavailable
             )
-            return
+            return written
         }
 
         acceptanceModalDialogs.entries.removeAll { !it.key.isShowing }
@@ -752,6 +845,10 @@ open class MainActivity : android.app.Activity() {
             .put("requestId", requestId)
             .put("ready", true)
             .put("activity", javaClass.simpleName)
+            .put("activityInstanceId", System.identityHashCode(this))
+            .put("activityResumed", navigationAcceptanceActivityResumed)
+            .put("processId", android.os.Process.myPid())
+            .put("processName", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) android.app.Application.getProcessName() else packageName)
             .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
             .put("windowHasFocus", decorView.hasWindowFocus())
             .put("webViewHasFocus", web.hasFocus())
@@ -817,7 +914,7 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
-        persistSnapshot(snapshot, "activity")
+        val snapshotWritten = persistSnapshot(snapshot, "activity")
         // Keep the readable log breadcrumb for manual diagnostics; acceptance
         // consumes the complete AtomicFile payload above, never this log line.
         android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
@@ -882,6 +979,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        return snapshotWritten
     }
 
     /**
@@ -979,6 +1077,12 @@ open class MainActivity : android.app.Activity() {
                 try {
                     output.write(nodes.toString().toByteArray(Charsets.UTF_8))
                     atomicFile.finishWrite(output)
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_FILE_WRITTEN|id=$requestId|path=${file.name}|bytes=${file.length()}|" +
+                            "nativeNodes=$nativeNodeCount|pid=${android.os.Process.myPid()}|" +
+                            "activity=${javaClass.simpleName}|instance=${System.identityHashCode(this)}|stage=$source"
+                    )
                 } catch (error: Throwable) {
                     atomicFile.failWrite(output)
                     throw error
@@ -8868,6 +8972,12 @@ open class MainActivity : android.app.Activity() {
         activityInBackground = false
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
+            navigationAcceptanceActivityResumed = true
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=resumed|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         super.onResume()
@@ -8880,6 +8990,14 @@ open class MainActivity : android.app.Activity() {
 
     override fun onPause() {
         activityInBackground = true
+        if (navigationAcceptanceActivity?.get() === this) {
+            navigationAcceptanceActivityResumed = false
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=paused|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
+        }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_BACKGROUND_ENTER mediaOwner=${mediaPlaybackTab != null} serviceActive=$mediaServiceActive")
         flushCookiesAsync()
         // Keep WebView media alive and immediately probe before the Activity loses foreground.
@@ -8979,7 +9097,13 @@ open class MainActivity : android.app.Activity() {
     override fun onDestroy() {
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivity = null
+            navigationAcceptanceActivityResumed = false
         }
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=destroyed|activity=${javaClass.simpleName}|" +
+                "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+        )
         acceptanceModalDialogs.clear()
         pageTranslationEngine?.close()
         pageTranslationEngine = null
