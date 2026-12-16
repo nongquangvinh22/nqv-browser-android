@@ -1077,11 +1077,44 @@ open class MainActivity : android.app.Activity() {
                 try {
                     output.write(nodes.toString().toByteArray(Charsets.UTF_8))
                     atomicFile.finishWrite(output)
+
+                    // The UI-tree data remains a JSON array for existing visual
+                    // consumers. A nonce-bound metadata sidecar binds that array to
+                    // the exact resumed Activity/process that generated it.
+                    val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        android.app.Application.getProcessName()
+                    } else packageName
+                    val metadata = JSONObject()
+                        .put("requestId", requestId)
+                        .put("kind", "ui-tree")
+                        .put("treeFileName", file.name)
+                        .put("activity", javaClass.simpleName)
+                        .put("activityInstanceId", System.identityHashCode(this))
+                        .put("activityResumed", navigationAcceptanceActivityResumed)
+                        .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+                        .put("processId", android.os.Process.myPid())
+                        .put("processName", processName)
+                        .put("nativeNodes", nativeNodeCount)
+                        .put("webDomNodes", webDomNodeCount)
+                        .put("nodeCount", nodes.length())
+                        .put("source", source)
+                    val metadataFile = java.io.File(cacheDir, "nqv-ui-tree-meta-$requestId.json")
+                    val metadataAtomic = android.util.AtomicFile(metadataFile)
+                    val metadataOutput = metadataAtomic.startWrite()
+                    try {
+                        metadataOutput.write(metadata.toString().toByteArray(Charsets.UTF_8))
+                        metadataAtomic.finishWrite(metadataOutput)
+                    } catch (metadataError: Throwable) {
+                        metadataAtomic.failWrite(metadataOutput)
+                        throw metadataError
+                    }
                     android.util.Log.i(
                         "NQV-ViewSnapshot",
                         "UI_TREE_FILE_WRITTEN|id=$requestId|path=${file.name}|bytes=${file.length()}|" +
-                            "nativeNodes=$nativeNodeCount|pid=${android.os.Process.myPid()}|" +
-                            "activity=${javaClass.simpleName}|instance=${System.identityHashCode(this)}|stage=$source"
+                            "metadata=${metadataFile.name}|metadataBytes=${metadataFile.length()}|" +
+                            "nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount|" +
+                            "pid=${android.os.Process.myPid()}|activity=${javaClass.simpleName}|" +
+                            "instance=${System.identityHashCode(this)}|stage=$source"
                     )
                 } catch (error: Throwable) {
                     atomicFile.failWrite(output)
