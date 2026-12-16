@@ -4426,27 +4426,50 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "; path=" + cache_path + "; payload=" + snapshot_output[-1000:]
                 )
             if candidate.get("ready") is True:
-                detail = str((dispatch_receipt or {}).get("detail", ""))
-                expected_instance = re.search(r"(?:^|\|)instance=(\d+)(?:\||$)", detail)
-                expected_pid = re.search(r"(?:^|\|)pid=(\d+)(?:\||$)", detail)
-                if expected_instance is None or expected_pid is None:
-                    raise RuntimeError(
-                        "navigation-dispatch-receipt-missing-owner-identity: "
-                        f"request={request_id}; receipt={dispatch_receipt!r}"
-                    )
                 actual_instance = candidate.get("activityInstanceId")
                 actual_pid = candidate.get("processId")
-                if str(actual_instance) != expected_instance.group(1):
+                actual_process = candidate.get("processName")
+                if candidate.get("activity") != expected_activity:
+                    raise RuntimeError(
+                        "navigation-activity-owner-mismatch: "
+                        f"request={request_id}; expected={expected_activity}; actual={candidate.get('activity')!r}"
+                    )
+                if str(actual_instance) != str(dispatch_validation.get("instance")):
                     raise RuntimeError(
                         "navigation-activity-instance-mismatch: "
-                        f"request={request_id}; receiverInstance={expected_instance.group(1)}; "
+                        f"request={request_id}; receiverInstance={dispatch_validation.get('instance')!r}; "
                         f"snapshotInstance={actual_instance!r}; receipt={dispatch_receipt!r}"
                     )
-                if str(actual_pid) != expected_pid.group(1):
+                if str(actual_pid) != str(dispatch_validation.get("pid")):
                     raise RuntimeError(
                         "navigation-process-mismatch: "
-                        f"request={request_id}; receiverPid={expected_pid.group(1)}; "
+                        f"request={request_id}; receiverPid={dispatch_validation.get('pid')!r}; "
                         f"snapshotPid={actual_pid!r}; receipt={dispatch_receipt!r}"
+                    )
+                if actual_process != expected_process:
+                    raise RuntimeError(
+                        "navigation-process-name-mismatch: "
+                        f"request={request_id}; expected={expected_process!r}; actual={actual_process!r}"
+                    )
+                if candidate.get("activityResumed") is not True:
+                    raise RuntimeError(
+                        "navigation-snapshot-activity-not-resumed: request=" + request_id +
+                        "; payload=" + repr(candidate)
+                    )
+                if candidate.get("activityForeground") is not True:
+                    raise RuntimeError(
+                        "navigation-snapshot-activity-not-foreground: request=" + request_id +
+                        "; payload=" + repr(candidate)
+                    )
+                owner_after = snapshot_adb(
+                    ("shell", "dumpsys", "activity", "activities"),
+                    1.2, "verify-owner-after-snapshot",
+                )
+                owner_after_kind, owner_after_line = activity_owner(owner_after)
+                if owner_after_kind != owner_kind:
+                    raise RuntimeError(
+                        "navigation-foreground-owner-changed: request=" + request_id +
+                        "; before=" + repr(owner_line) + "; after=" + repr(owner_after_line)
                     )
                 snapshot = candidate
                 break
