@@ -10268,8 +10268,23 @@ def visual_capture(key, label, expected=None, dock_page=None):
         raise AssertionError(
             "Visual target " + label + " missing " + repr(expected) + ": " + visible[-2200:]
         )
+    snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
+        raise AssertionError("Fixed dock is not visible on " + label + ": " + repr(snapshot))
     if dock_page:
         assert_fixed_dock_page(dock_page, "visual-" + key)
+    else:
+        dock_bounds = (
+            "dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds",
+            "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds"
+        )
+        for bounds_key in dock_bounds:
+            bounds = snapshot.get(bounds_key)
+            if not isinstance(bounds, dict) or bounds.get("visible") is not True or bounds.get("width", 0) <= 0 or bounds.get("height", 0) <= 0:
+                raise AssertionError(
+                    "One of the seven fixed dock controls is hidden on " + label +
+                    ": " + bounds_key + "=" + repr(bounds)
+                )
     filename = key + "-" + visual_theme_name + ".png"
     capture("visual-matrix/" + filename)
     (visual_matrix_dir / (filename[:-4] + ".txt")).write_text(visible, encoding="utf-8")
