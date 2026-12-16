@@ -85,6 +85,9 @@ internal object NqvLiquidTouchStyler {
     fun updateGlassTheme(root: View?, dark: Boolean, excluded: View? = null) {
         if (root == null) return
         fun visit(view: View) {
+            if (view is NqvFallbackTouchContainer) {
+                view.refreshGlassTheme()
+            }
             if (view !== excluded && view is LiquidGlassView) {
                 view.glassTint = if (view is NqvQweaTouchContainer) {
                     if (dark) Color.argb(28, 47, 62, 91) else Color.argb(28, 255, 255, 255)
@@ -151,6 +154,9 @@ internal object NqvLiquidTouchStyler {
                     wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                     wrapper.isEnabled = child.isEnabled
                     wrapper.background = oldBackground ?: fallbackSurface(child.context)
+                    if (wrapper is NqvFallbackTouchContainer) {
+                        wrapper.usesStylerFallbackSurface = oldBackground == null
+                    }
                     child.background = null
                     wrapper.setOnClickListener {
                         if (child.isEnabled) child.performClick()
@@ -358,6 +364,13 @@ private class NqvQweaTouchContainer(context: Context) : LiquidGlassView(context)
 private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context) {
     private val density = resources.displayMetrics.density
     private val halo = NqvTouchHaloDrawable(density)
+    var usesStylerFallbackSurface: Boolean = true
+
+    fun refreshGlassTheme() {
+        if (usesStylerFallbackSurface) {
+            background = NqvLiquidTouchStyler.fallbackSurface(context)
+        }
+    }
     private val scaleXSpring = SpringAnimation(this, DynamicAnimation.SCALE_X)
     private val scaleYSpring = SpringAnimation(this, DynamicAnimation.SCALE_Y)
 
