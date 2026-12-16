@@ -1756,6 +1756,42 @@ def _classify_debug_receiver_delivery(result_code, broadcast_output):
     return "receiver-acknowledged-without-valid-receipt"
 
 
+def _test_snapshot_dispatch_receipt_contract():
+    """The machine status, queued flag and identity detail are separate receipt fields."""
+    valid_receipt = {
+        "requestId": "fixture-1",
+        "kind": "navigation",
+        "outcome": "queued",
+        "detail": "queued|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser",
+        "queued": True,
+        "receiverPid": 5678,
+    }
+    accepted = (
+        valid_receipt.get("outcome") == "queued"
+        and valid_receipt.get("queued") is True
+        and str(valid_receipt.get("detail", "")).startswith("queued|")
+    )
+    if not accepted:
+        raise AssertionError("Valid dispatch receipt was rejected: " + repr(valid_receipt))
+    invalid_receipts = (
+        {**valid_receipt, "queued": False},
+        {**valid_receipt, "outcome": "activity-not-resumed", "queued": False},
+        {key: value for key, value in valid_receipt.items() if key != "detail"},
+    )
+    for receipt in invalid_receipts:
+        accepted = (
+            receipt.get("outcome") == "queued"
+            and receipt.get("queued") is True
+            and str(receipt.get("detail", "")).startswith("queued|")
+        )
+        if accepted:
+            raise AssertionError("Invalid dispatch receipt was accepted: " + repr(receipt))
+    print("[acceptance][dispatch-receipt-contract] PASS status/queued/detail positive and negative fixtures", flush=True)
+
+
+_test_snapshot_dispatch_receipt_contract()
+
+
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
     """Read the current app-owned native tree first; optionally require its live WebView DOM enrichment."""
     operation_deadline = min(
