@@ -1460,8 +1460,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         )
 
 
-def visual_application_ui_tree_snapshot(timeout=4.5):
-    """Read the live app-owned View+WebView tree under one hard visual-phase budget."""
+def visual_application_ui_tree_snapshot(timeout=12.0):
+    """Prefer the live app View+WebView tree; retry one transient slow broadcast with a fresh nonce."""
     operation_deadline = min(
         time.monotonic() + timeout,
         active_section_deadline if active_section_deadline is not None else suite_deadline,
@@ -1479,10 +1479,10 @@ def visual_application_ui_tree_snapshot(timeout=4.5):
             list(args), timeout=min(cap, remaining), check=False
         )
 
-    # Determine which process owns the currently resumed Activity. The regular
-    # and private receivers share the same Debug-only UI-tree action contract.
+    # Resolve the foreground process once. MainActivity and PrivateActivity have
+    # separate process-local Activity references and their own Debug receivers.
     activity_dump = run_bounded(
-        ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
+        ("shell", "dumpsys", "activity", "activities"), 2.0, "activity-owner"
     )
     activity_lines = activity_dump.splitlines()
     resumed = next((line for line in activity_lines if "topResumedActivity" in line), "")
@@ -1497,43 +1497,83 @@ def visual_application_ui_tree_snapshot(timeout=4.5):
         if private_active else
         "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
     )
-
-    request_id = "nqv-visual-" + str(time.monotonic_ns())
     action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
-    broadcast = run_bounded(
-        ("shell", "am", "broadcast", "-n", component, "-a", action,
-         "--es", "requestId", request_id),
-        1.6, "broadcast",
-    )
-    ready_pattern = re.compile(
-        r"UI_TREE_READY\|id=" + re.escape(request_id) +
-        r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
-    )
+
     ready = None
     last_log = ""
-    while operation_deadline - time.monotonic() > 0.15:
-        last_log = run_bounded(
-            ("shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I"),
-            0.95, "wait-ready",
+    last_error = ""
+    # API 35's ADB bridge had a measured one-off >1.6s broadcast delay after
+    # many successful app-owned snapshots. Allow one separately bounded fresh
+    # nonce retry; never accept a stale snapshot belonging to another request.
+    for attempt in range(1, 3):
+        remaining = operation_deadline - time.monotonic()
+        if remaining <= 0.15:
+            break
+        request_id = "nqv-visual-" + str(time.monotonic_ns())
+        ready_pattern = re.compile(
+            r"UI_TREE_READY\|id=" + re.escape(request_id) +
+            r"\|file=([A-Za-z0-9._-]+\.json)\|nodes=(\d+)\|source=native\+webdom"
         )
-        for line in last_log.splitlines():
-            match = ready_pattern.search(line)
-            if match:
-                ready = (match.group(1), int(match.group(2)))
+        broadcast = ""
+        try:
+            broadcast = run_bounded(
+                ("shell", "am", "broadcast", "-n", component, "-a", action,
+                 "--es", "requestId", request_id),
+                2.8, "broadcast-attempt-" + str(attempt),
+            )
+        except BoundedAdbCommandTimeout as error:
+            last_error = repr(error)
+            print(
+                "[acceptance][visual-ui-source] app-owned broadcast timeout "
+                f"attempt={attempt}/2; checking for a late matching response before retry",
+                flush=True,
+            )
+
+        ready_deadline = min(operation_deadline, time.monotonic() + 2.6)
+        while ready is None and time.monotonic() < ready_deadline:
+            remaining = ready_deadline - time.monotonic()
+            if remaining <= 0.05:
                 break
+            try:
+                last_log = run_bounded(
+                    ("shell", "logcat", "-d", "-s", "NQV-ViewSnapshot:I"),
+                    1.25, "wait-ready-attempt-" + str(attempt),
+                )
+            except BoundedAdbCommandTimeout as error:
+                last_error = repr(error)
+                time.sleep(min(0.12, max(0.0, ready_deadline - time.monotonic())))
+                continue
+            for line in last_log.splitlines():
+                match = ready_pattern.search(line)
+                if match:
+                    ready = (match.group(1), int(match.group(2)), request_id)
+                    break
+            if ready is None:
+                time.sleep(min(0.12, max(0.0, ready_deadline - time.monotonic())))
+
         if ready is not None:
             break
-        remaining = operation_deadline - time.monotonic()
-        if remaining > 0.1:
-            time.sleep(min(0.10, remaining))
+
+        if not last_error:
+            last_error = (
+                "matching UI_TREE_READY was not observed; broadcast=" +
+                broadcast[-700:] + "; log=" + last_log[-1200:]
+            )
+        print(
+            "[acceptance][visual-ui-source] no matching app-owned response "
+            f"attempt={attempt}/2; " + last_error[-1000:],
+            flush=True,
+        )
+        if attempt == 1 and operation_deadline - time.monotonic() > 2.0:
+            continue
 
     if ready is None:
         raise RuntimeError(
-            "App-owned UI tree did not arrive within the bounded visual budget; "
-            f"private={private_active}; broadcast={broadcast[-900:]}; log={last_log[-1500:]}"
+            "App-owned UI tree did not arrive after two bounded fresh-nonce attempts; "
+            f"private={private_active}; last_error={last_error}; log={last_log[-1600:]}"
         )
 
-    filename, announced_nodes = ready
+    filename, announced_nodes, request_id = ready
     if Path(filename).name != filename or not filename.startswith("nqv-ui-tree-" + request_id):
         raise RuntimeError("Unsafe app snapshot cache filename: " + repr(filename))
     cache_path = "cache/" + filename
@@ -1541,7 +1581,7 @@ def visual_application_ui_tree_snapshot(timeout=4.5):
     try:
         raw_json = run_bounded(
             ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
-            1.4, "read-cache",
+            2.0, "read-cache",
         )
         records = json.loads(raw_json)
         if not isinstance(records, list) or not records:
@@ -1596,14 +1636,13 @@ def visual_application_ui_tree_snapshot(timeout=4.5):
         )
         return root
     finally:
-        # Cache cleanup is best-effort and never allowed to consume the phase's
-        # remaining assertion/capture budget.
-        if operation_deadline - time.monotonic() > 0.20:
+        # Cleanup is best-effort and cannot consume the next screen's input budget.
+        if operation_deadline - time.monotonic() > 0.25:
             try:
                 run_bounded(
                     ("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
                      "rm", "-f", cache_path),
-                    0.35, "cleanup-cache",
+                    0.40, "cleanup-cache",
                 )
             except Exception as cleanup_error:
                 print(
@@ -1619,7 +1658,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True):
         primary_error = None
         try:
             root = visual_application_ui_tree_snapshot(
-                timeout=min(4.5, phase_remaining)
+                timeout=min(12.0, phase_remaining)
             )
             check_acceptance_deadline("visual-app-owned-snapshot-complete")
             return root
