@@ -31,10 +31,10 @@ jobs:
           dollar = chr(36)
           slash = chr(92)
           required = (
-              "UI_TREE_NATIVE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nativeNodeCount}|source=native",
+              "UI_TREE_NATIVE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=$nativeNodeCount|source=native",
               "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
-              "|nativeNodes=" + dollar + "{nativeNodeCount}",
-              "|webDomNodes=" + dollar + "{webDomNodeCount}",
+              "|nativeNodes=$nativeNodeCount",
+              "|webDomNodes=$webDomNodeCount",
               "persistSnapshot(source = \"native\", webDomNodeCount = 0)",
               "android.util.AtomicFile(file)",
               '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
