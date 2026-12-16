@@ -6359,7 +6359,7 @@ open class MainActivity : android.app.Activity() {
             pages.forEach { page ->
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(16f, true)
+                    background = dialogGlassBackground(16f)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     isClickable = true
                     isFocusable = true
@@ -6411,7 +6411,7 @@ open class MainActivity : android.app.Activity() {
                 ).apply { bottomMargin = dp(7) })
             }
         }
-        content.background = glassBackground(24f, true)
+        content.background = dialogGlassBackground(24f)
         content.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
         ))
@@ -6428,13 +6428,13 @@ open class MainActivity : android.app.Activity() {
         dialog = builder.create()
         dialog.show()
         trackAcceptanceDialog(dialog, if (allowRemove) "bookmarks" else "history")
-        applyGlassWindow(dialog)
+        applyGlassWindow(dialog, dimAmount = 0.46f)
     }
 
     private fun showDownloads() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(24f, true)
+            background = dialogGlassBackground(24f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val scroll = ScrollView(this)
@@ -6467,7 +6467,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = glassBackground(18f, false)
+                    background = dialogGlassBackground(18f)
                     setPadding(dp(12), dp(11), dp(12), dp(11))
                 }
                 card.addView(ImageView(this).apply {
@@ -6510,7 +6510,7 @@ open class MainActivity : android.app.Activity() {
             .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
                 runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
             }
-            .setNegativeButton("Đóng", null))
+            .setNegativeButton("Đóng", null), dimAmount = 0.46f)
     }
 
     private fun dockPageIsVisible(): Boolean =
@@ -7776,6 +7776,28 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    /**
+     * More opaque glass for modal lists. The standard glassBackground is intentionally
+     * translucent for floating controls, but on API 35 emulator fallback it allowed
+     * live video/DOM text behind history, bookmarks and downloads to collide with rows.
+     * Keep a small 5–8% backdrop contribution while preserving legible foreground text.
+     */
+    private fun dialogGlassBackground(radius: Float): GradientDrawable {
+        val colors = if (darkGlassEnabled) {
+            intArrayOf(Color.argb(242, 46, 57, 78), Color.argb(234, 25, 34, 52))
+        } else {
+            intArrayOf(Color.argb(242, 255, 255, 255), Color.argb(234, 239, 245, 255))
+        }
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), if (darkGlassEnabled) {
+                Color.argb(225, 112, 132, 164)
+            } else {
+                Color.argb(225, 255, 255, 255)
+            })
+        }
+    }
+
     private fun supportsNativeBackdropBlur(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
@@ -7877,11 +7899,11 @@ open class MainActivity : android.app.Activity() {
         )
     }
 
-    private fun applyGlassWindow(dialog: android.app.Dialog) {
+    private fun applyGlassWindow(dialog: android.app.Dialog, dimAmount: Float = 0.30f) {
         dialog.window?.let { window ->
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window.setDimAmount(0.30f)
+            window.setDimAmount(dimAmount.coerceIn(0.0f, 0.70f))
             val useNativeBlur = supportsNativeBackdropBlur()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
@@ -7914,12 +7936,13 @@ open class MainActivity : android.app.Activity() {
 
     private fun showGlassDialog(
         builder: AlertDialog.Builder,
-        onDismiss: (() -> Unit)? = null
+        onDismiss: (() -> Unit)? = null,
+        dimAmount: Float = 0.30f
     ): AlertDialog {
         val dialog = builder.create()
         dialog.show()
         trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog), onDismiss)
-        applyGlassWindow(dialog)
+        applyGlassWindow(dialog, dimAmount = dimAmount)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.window?.decorView?.post {
