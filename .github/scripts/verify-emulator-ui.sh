@@ -1632,29 +1632,6 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
             f"progress={progress!r}; receipt={receipt!r}; owner={owner_line!r}"
         )
 
-    progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
-    progress_output = adb(
-        "shell", "run-as", package, "cat", progress_path,
-        timeout=1.2, check=False
-    )
-    try:
-        progress = json.loads(progress_output)
-    except Exception:
-        progress = None
-    progress_state = _classify_snapshot_progress(
-        progress, request_id, {"requestId": request_id}, max_elapsed_ms=int(timeout * 1000)
-    )
-    progress_problems = _validate_published_progress(
-        progress, request_id, "ui-tree", expected_activity, expected_process,
-        receipt_validation, int(timeout * 1000),
-    )
-    if progress_problems:
-        raise RuntimeError(
-            "uiautomator-ui-tree-" + progress_state + ": "
-            f"request={request_id}; progressProblems={progress_problems!r}; "
-            f"progress={progress!r}; receipt={receipt!r}; owner={owner_line!r}"
-        )
-
     raw_json = ""
     records = None
     native_node_count = 0
