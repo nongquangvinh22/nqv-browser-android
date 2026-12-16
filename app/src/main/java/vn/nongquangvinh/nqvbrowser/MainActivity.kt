@@ -6702,7 +6702,7 @@ open class MainActivity : android.app.Activity() {
         dockPageHost.addView(pageSurface, FrameLayout.LayoutParams(-1, -1))
         // Dynamic Settings/About/licence surfaces are created after root setup.
         // Apply the same touch-lens styling to their live controls on insertion.
-        NqvLiquidTouchStyler.install(content, nativeSurfaceLimit = 8)
+        NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)
         dockPageHost.visibility = View.VISIBLE
         browserChromeVisible = true
         toolbarRoot.visibility = View.VISIBLE
