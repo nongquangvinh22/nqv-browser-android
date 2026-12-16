@@ -3789,14 +3789,15 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
-    Ask the foreground Activity for an authoritative, nonce-bound snapshot.
-    The Debug app publishes it with AtomicFile; no logcat dump is needed to
-    discover either the native Activity state or the asynchronous home DOM.
+    Request a live snapshot only from the actually resumed MainActivity/PrivateActivity.
+    The receiver publishes a nonce-bound dispatch receipt before the Activity callback
+    is queued; the Activity then publishes its own state through AtomicFile.
     """
     bounded = bounded or active_section in (
         "gemini-light-visual-evidence", "gemini-dark-visual-evidence"
     )
     request_deadline = time.monotonic() + timeout
+    package = "vn.nongquangvinh.nqvbrowser"
 
     def snapshot_adb(args, cap, label):
         if not bounded:
@@ -3811,67 +3812,198 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             list(args), timeout=min(cap, remaining), check=False
         )
 
-    # MainActivity and PrivateActivity use separate Android processes.
-    # Select the receiver from the actual top-resumed Activity on every request.
-    activity_dump = snapshot_adb(
-        ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
-    )
-    activity_lines = activity_dump.splitlines()
-    top_resumed_line = next((
-        line for line in activity_lines if "topResumedActivity" in line
-    ), "")
-    if not top_resumed_line:
-        top_resumed_line = next((
-            line for line in activity_lines if "mResumedActivity" in line
-        ), "")
-    private_process_active = (
-        ".PrivateActivity" in top_resumed_line
-        or "vn.nongquangvinh.nqvbrowser.PrivateActivity" in top_resumed_line
-    )
+    def activity_owner(dump):
+        lines = dump.splitlines()
+        resumed = next((line for line in lines if "topResumedActivity" in line), "")
+        if not resumed:
+            resumed = next((line for line in lines if "mResumedActivity" in line), "")
+        if ".PrivateActivity" in resumed or package + ".PrivateActivity" in resumed:
+            return "private", resumed
+        if ".MainActivity" in resumed or package + ".MainActivity" in resumed:
+            return "normal", resumed
+        return None, resumed or "no-top-resumed-activity-line"
+
+    # Do not silently route to MainActivity when the keyguard, launcher, or another
+    # task still owns the foreground. Wait for the real browser Activity, bounded by
+    # this request and the active acceptance phase.
+    activity_dump = ""
+    owner_kind = None
+    owner_line = ""
+    owner_observations = []
+    while time.monotonic() < request_deadline:
+        activity_dump = snapshot_adb(
+            ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
+        )
+        owner_kind, owner_line = activity_owner(activity_dump)
+        owner_observations.append(owner_line)
+        if owner_kind is not None:
+            break
+        time.sleep(min(0.12, max(0.0, request_deadline - time.monotonic())))
+    if owner_kind is None:
+        raise RuntimeError(
+            "foreground-owner-unavailable: no resumed NQV MainActivity/PrivateActivity; "
+            f"observed={owner_observations[-8:]!r}; activityDump={activity_dump[-2500:]}"
+        )
+
     receiver_component = (
-        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
-        if private_process_active
-        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+        package + "/.PrivateNavigationAcceptanceTestReceiver"
+        if owner_kind == "private"
+        else package + "/.NavigationAcceptanceTestReceiver"
     )
-    request_id = str(int(time.monotonic() * 1000000))
-    request_output = snapshot_adb(
-        ("shell", "am", "broadcast", "-n",
-         receiver_component,
-         "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
-         "--es", "requestId", request_id),
-        1.5, "broadcast",
-    )
+    base_request_id = str(int(time.monotonic() * 1000000))
+    request_id = ""
+    request_output = ""
+    dispatch_output = ""
+    dispatch_receipt = None
+    dispatch_outcome = ""
+    dispatch_attempts = []
+    dispatch_deadline = request_deadline
+
+    # Retry only an explicit, observable lifecycle refusal. A successful dispatch
+    # must be acknowledged with result code 100 and a same-nonce AtomicFile receipt.
+    for dispatch_attempt in range(1, 5):
+        if time.monotonic() >= dispatch_deadline:
+            break
+        request_id = base_request_id + "-a" + str(dispatch_attempt)
+        request_output = snapshot_adb(
+            ("shell", "am", "broadcast", "-n",
+             receiver_component,
+             "-a", package + ".action.DEBUG_NAVIGATION_SNAPSHOT",
+             "--es", "requestId", request_id),
+            1.5, "broadcast-attempt-" + str(dispatch_attempt),
+        )
+        result_match = re.search(r"Broadcast completed: result=(-?\d+)", request_output)
+        result_code = int(result_match.group(1)) if result_match else None
+        receipt_path = "cache/nqv-navigation-dispatch-" + request_id + ".json"
+        try:
+            dispatch_output = snapshot_adb(
+                ("shell", "run-as", package, "cat", receipt_path),
+                0.85, "read-dispatch-receipt-" + str(dispatch_attempt),
+            )
+            candidate_receipt = json.loads(dispatch_output)
+        except Exception:
+            candidate_receipt = None
+        if (
+            isinstance(candidate_receipt, dict)
+            and candidate_receipt.get("requestId") == request_id
+            and candidate_receipt.get("kind") == "navigation"
+        ):
+            dispatch_receipt = candidate_receipt
+            dispatch_outcome = str(candidate_receipt.get("outcome", ""))
+        elif result_code == 100:
+            data_match = re.search(
+                r"Broadcast completed: result=-?\d+, data=(.*?)(?:, extras:|$)",
+                request_output
+            )
+            dispatch_outcome = data_match.group(1).strip() if data_match else "queued-without-readable-receipt"
+        else:
+            dispatch_outcome = "receiver-not-acknowledged"
+        dispatch_attempts.append({
+            "attempt": dispatch_attempt,
+            "requestId": request_id,
+            "resultCode": result_code,
+            "outcome": dispatch_outcome,
+            "receipt": dispatch_receipt,
+            "broadcast": request_output[-900:],
+            "receiptRead": dispatch_output[-600:],
+        })
+        if result_code == 100 and dispatch_outcome.startswith("queued|"):
+            break
+        lifecycle_refusal = (
+            dispatch_outcome.startswith("activity-reference-missing")
+            or dispatch_outcome.startswith("activity-not-resumed")
+        )
+        if lifecycle_refusal and dispatch_attempt < 4:
+            # Re-read the real Activity owner before the next request; do not spin
+            # retries against an unchanged lifecycle state.
+            activity_dump = snapshot_adb(
+                ("shell", "dumpsys", "activity", "activities"), 1.2,
+                "activity-owner-after-refusal-" + str(dispatch_attempt),
+            )
+            owner_kind, owner_line = activity_owner(activity_dump)
+            owner_observations.append(owner_line)
+            time.sleep(min(0.18, max(0.0, dispatch_deadline - time.monotonic())))
+            continue
+        raise RuntimeError(
+            "navigation-dispatch-rejected: receiver did not queue the request on a resumed Activity; "
+            f"owner={owner_kind}:{owner_line}; outcome={dispatch_outcome}; "
+            f"resultCode={result_code}; attempts={dispatch_attempts!r}; "
+            f"activityDump={activity_dump[-1600:]}"
+        )
+    else:
+        raise RuntimeError(
+            "navigation-dispatch-deadline: no accepted Activity dispatch before request deadline; "
+            f"owner={owner_kind}:{owner_line}; attempts={dispatch_attempts!r}"
+        )
+
     cache_path = "cache/nqv-navigation-" + request_id + ".json"
-    snapshot_output = ""
-    snapshot = None
-    snapshot_deadline = request_deadline
+    error_path = "cache/nqv-navigation-error-" + request_id + ".json"
 
     def read_snapshot_file(label):
         return snapshot_adb(
-            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
+            ("shell", "run-as", package, "cat", cache_path),
             1.4, label,
         )
 
+    snapshot_output = ""
+    snapshot = None
+    snapshot_deadline = request_deadline
     while time.monotonic() < snapshot_deadline:
         snapshot_output = read_snapshot_file("read-activity-snapshot")
         try:
             candidate = json.loads(snapshot_output)
         except Exception:
             candidate = None
-        if (
-            isinstance(candidate, dict)
-            and candidate.get("requestId") == request_id
-            and candidate.get("ready") is True
-        ):
-            snapshot = candidate
-            break
+        if isinstance(candidate, dict):
+            candidate_id = candidate.get("requestId")
+            if candidate_id != request_id:
+                raise RuntimeError(
+                    "navigation-nonce-mismatch: expected=" + request_id +
+                    "; payloadRequestId=" + repr(candidate_id) +
+                    "; path=" + cache_path + "; payload=" + snapshot_output[-1000:]
+                )
+            if candidate.get("ready") is True:
+                snapshot = candidate
+                break
+            raise RuntimeError(
+                "navigation-activity-not-ready: nonce matched but Activity reported ready=false; "
+                f"request={request_id}; payload={candidate!r}; "
+                f"dispatch={dispatch_receipt!r}; owner={owner_line!r}"
+            )
         time.sleep(min(0.08, max(0.0, snapshot_deadline - time.monotonic())))
 
     if snapshot is None:
+        file_state = snapshot_adb(
+            ("shell", "run-as", package, "ls", "-l", cache_path),
+            0.85, "inspect-navigation-file-state",
+        )
+        write_error = snapshot_adb(
+            ("shell", "run-as", package, "cat", error_path),
+            0.85, "inspect-navigation-write-error",
+        )
+        write_failure = None
+        try:
+            parsed_error = json.loads(write_error)
+            if isinstance(parsed_error, dict) and parsed_error.get("requestId") == request_id:
+                write_failure = parsed_error
+        except Exception:
+            pass
+        if write_failure is not None:
+            failure_kind = "write-failed"
+        elif "No such file" in file_state or "not found" in file_state.casefold():
+            failure_kind = "missing-file-after-accepted-dispatch"
+        elif re.search(r"\s0\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
+            failure_kind = "empty-file-after-accepted-dispatch"
+        elif snapshot_output:
+            failure_kind = "invalid-or-incomplete-json"
+        else:
+            failure_kind = "activity-handler-did-not-publish"
         raise RuntimeError(
-            "Foreground browser Activity did not publish its nonce-bound AtomicFile navigation snapshot; "
-            f"request={request_id}; path={cache_path}; "
-            f"broadcast={request_output[-1200:]}; fileRead={snapshot_output[-1600:]}"
+            "navigation-snapshot-" + failure_kind + ": "
+            f"request={request_id}; receiver={receiver_component}; outcome={dispatch_outcome}; "
+            f"receipt={dispatch_receipt!r}; fileState={file_state!r}; "
+            f"writeFailure={write_failure!r}; fileRead={snapshot_output[-1400:]}; "
+            f"owner={owner_line!r}; activityDump={activity_dump[-1200:]}"
         )
 
     home_dom_log = ""
@@ -3908,10 +4040,15 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     )
     snapshot["homeDomLog"] = home_dom_log
     snapshot["snapshotRequest"] = request_output
+    snapshot["snapshotDispatch"] = dispatch_receipt or {
+        "outcome": dispatch_outcome,
+        "attempts": dispatch_attempts,
+    }
     print(
         "[acceptance][navigation-snapshot] "
         f"source=atomic-file request={request_id} "
-        f"activity={snapshot.get('activity')} private={snapshot.get('privateMode')} "
+        f"activity={snapshot.get('activity')} instance={snapshot.get('activityInstanceId')} "
+        f"pid={snapshot.get('processId')} private={snapshot.get('privateMode')} "
         f"tab={snapshot.get('tabId')} kind={snapshot.get('pageKind')} "
         f"url={snapshot.get('webViewUrl')} chrome={snapshot.get('chromeVisible')} "
         f"address={snapshot.get('addressVisible')} modals={snapshot.get('modalKinds')} "
@@ -3921,7 +4058,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         flush=True
     )
     return snapshot
-
 
 def _snapshot_rect(value):
     if not isinstance(value, dict) or value.get("visible") is not True:
