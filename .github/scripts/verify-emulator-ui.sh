@@ -1756,37 +1756,140 @@ def _classify_debug_receiver_delivery(result_code, broadcast_output):
     return "receiver-acknowledged-without-valid-receipt"
 
 
+def _parse_dispatch_detail(detail):
+    """Parse the Debug receiver's key/value identity payload with either legacy delimiter."""
+    segments = re.split(r"[|;]", str(detail or ""))
+    status = segments[0].strip() if segments else ""
+    fields = {}
+    for segment in segments[1:]:
+        if "=" not in segment:
+            continue
+        key, value = segment.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key:
+            fields[key] = value
+    return status, fields
+
+
+def _validate_dispatch_receipt(
+    receipt,
+    result_code,
+    expected_request_id,
+    expected_kind,
+    expected_activity,
+    expected_process,
+):
+    """Reject mismatched owner/nonce/kind/process, but accept both | and ; field separators."""
+    problems = []
+    if result_code != 100:
+        problems.append("result-code-not-100:" + repr(result_code))
+    if not isinstance(receipt, dict):
+        return {"accepted": False, "problems": problems + ["receipt-missing"], "fields": {}}
+    if receipt.get("requestId") != expected_request_id:
+        problems.append("nonce-mismatch:" + repr(receipt.get("requestId")))
+    if receipt.get("kind") != expected_kind:
+        problems.append("kind-mismatch:" + repr(receipt.get("kind")))
+    if receipt.get("outcome") != "queued":
+        problems.append("outcome-not-queued:" + repr(receipt.get("outcome")))
+    if receipt.get("queued") is not True:
+        problems.append("queued-flag-not-true:" + repr(receipt.get("queued")))
+
+    detail_status, fields = _parse_dispatch_detail(receipt.get("detail", ""))
+    if detail_status != "queued":
+        problems.append("detail-status-not-queued:" + repr(detail_status))
+    if fields.get("activity") != expected_activity:
+        problems.append("activity-owner-mismatch:" + repr(fields.get("activity")))
+    if fields.get("process") != expected_process:
+        problems.append("activity-process-mismatch:" + repr(fields.get("process")))
+    try:
+        detail_pid = int(fields.get("pid", ""))
+        if detail_pid <= 0:
+            raise ValueError("non-positive pid")
+    except (TypeError, ValueError):
+        detail_pid = None
+        problems.append("activity-pid-invalid:" + repr(fields.get("pid")))
+    try:
+        receiver_pid = int(receipt.get("receiverPid"))
+        if receiver_pid <= 0:
+            raise ValueError("non-positive receiverPid")
+    except (TypeError, ValueError):
+        receiver_pid = None
+        problems.append("receiver-pid-invalid:" + repr(receipt.get("receiverPid")))
+    if detail_pid is not None and receiver_pid is not None and detail_pid != receiver_pid:
+        problems.append("receiver-detail-pid-mismatch")
+    try:
+        instance_id = int(fields.get("instance", ""))
+        if instance_id <= 0:
+            raise ValueError("non-positive instance")
+    except (TypeError, ValueError):
+        instance_id = None
+        problems.append("activity-instance-invalid:" + repr(fields.get("instance")))
+    if receipt.get("receiverProcess") != expected_process:
+        problems.append("receiver-process-mismatch:" + repr(receipt.get("receiverProcess")))
+    if fields.get("process") != receipt.get("receiverProcess"):
+        problems.append("detail-receiver-process-mismatch")
+
+    return {
+        "accepted": not problems,
+        "problems": problems,
+        "fields": fields,
+        "activity": fields.get("activity"),
+        "process": fields.get("process"),
+        "pid": detail_pid,
+        "receiverPid": receiver_pid,
+        "instance": instance_id,
+        "detailStatus": detail_status,
+    }
+
+
 def _test_snapshot_dispatch_receipt_contract():
-    """The machine status, queued flag and identity detail are separate receipt fields."""
-    valid_receipt = {
+    """Positive and negative fixtures for navigation and UI-tree receipt validation."""
+    valid_base = {
         "requestId": "fixture-1",
         "kind": "navigation",
         "outcome": "queued",
-        "detail": "queued|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser",
         "queued": True,
+        "receiverProcess": "vn.nongquangvinh.nqvbrowser",
         "receiverPid": 5678,
     }
-    accepted = (
-        valid_receipt.get("outcome") == "queued"
-        and valid_receipt.get("queued") is True
-        and str(valid_receipt.get("detail", "")).startswith("queued|")
-    )
-    if not accepted:
-        raise AssertionError("Valid dispatch receipt was rejected: " + repr(valid_receipt))
-    invalid_receipts = (
-        {**valid_receipt, "queued": False},
-        {**valid_receipt, "outcome": "activity-not-resumed", "queued": False},
-        {key: value for key, value in valid_receipt.items() if key != "detail"},
-    )
-    for receipt in invalid_receipts:
-        accepted = (
-            receipt.get("outcome") == "queued"
-            and receipt.get("queued") is True
-            and str(receipt.get("detail", "")).startswith("queued|")
+    pipe_receipt = {
+        **valid_base,
+        "detail": "queued|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser",
+    }
+    semicolon_receipt = {
+        **valid_base,
+        "detail": "queued;activity=MainActivity;instance=1234;pid=5678;process=vn.nongquangvinh.nqvbrowser",
+    }
+    for label, receipt in (("pipe", pipe_receipt), ("semicolon", semicolon_receipt)):
+        result = _validate_dispatch_receipt(
+            receipt, 100, "fixture-1", "navigation", "MainActivity",
+            "vn.nongquangvinh.nqvbrowser",
         )
-        if accepted:
-            raise AssertionError("Invalid dispatch receipt was accepted: " + repr(receipt))
-    print("[acceptance][dispatch-receipt-contract] PASS status/queued/detail positive and negative fixtures", flush=True)
+        if not result["accepted"] or result["instance"] != 1234 or result["pid"] != 5678:
+            raise AssertionError("Valid " + label + " receipt was rejected: " + repr(result))
+
+    invalid_cases = (
+        ("wrong-owner", pipe_receipt, 100, "fixture-1", "navigation", "PrivateActivity", "vn.nongquangvinh.nqvbrowser"),
+        ("wrong-nonce", pipe_receipt, 100, "another-request", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+        ("not-resumed", {
+            **pipe_receipt, "outcome": "activity-not-resumed", "queued": False,
+            "detail": "activity-not-resumed|activity=MainActivity|instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser",
+        }, 400, "fixture-1", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+        ("wrong-result", pipe_receipt, 0, "fixture-1", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+        ("wrong-kind", pipe_receipt, 100, "fixture-1", "ui-tree", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+        ("wrong-process", pipe_receipt, 100, "fixture-1", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser:private"),
+        ("wrong-receiver-pid", {**pipe_receipt, "receiverPid": 8888}, 100, "fixture-1", "navigation", "MainActivity", "vn.nongquangvinh.nqvbrowser"),
+    )
+    for label, receipt, code, nonce, kind, activity, process in invalid_cases:
+        result = _validate_dispatch_receipt(receipt, code, nonce, kind, activity, process)
+        if result["accepted"]:
+            raise AssertionError("Invalid " + label + " receipt was accepted")
+    print(
+        "[acceptance][dispatch-receipt-contract] PASS pipe/semicolon; rejects wrong owner, nonce, "
+        "not-resumed, resultCode, kind, process and PID",
+        flush=True,
+    )
 
 
 _test_snapshot_dispatch_receipt_contract()
