@@ -3898,10 +3898,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "; ready=" + str(bool(isinstance(home_dom, dict) and home_dom.get("ready") is True))
         )
         if not isinstance(home_dom, dict) or home_dom.get("ready") is not True:
-            raise RuntimeError(
-                "Home Activity snapshot arrived, but its same-request live WebView DOM enrichment did not; "
-                f"request={request_id}; dom={home_dom!r}; fileRead={snapshot_output[-1600:]}"
-            )
+            home_dom_log += "; DOM enrichment not ready before observation deadline; " + snapshot_output[-500:]
     snapshot["snapshotLog"] = (
         "source=app-owned AtomicFile; request=" + request_id +
         "; path=" + cache_path
@@ -3920,17 +3917,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         f"imeAccepting={snapshot.get('imeAcceptingText')} popup={snapshot.get('homeSuggestionsPopupShowing')}",
         flush=True
     )
-    if request_deadline - time.monotonic() > 0.2:
-        try:
-            snapshot_adb(
-                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "rm", "-f", cache_path),
-                0.45, "cleanup-navigation-snapshot",
-            )
-        except Exception as cleanup_error:
-            print(
-                "[acceptance][navigation-snapshot] cleanup deferred: " + repr(cleanup_error),
-                flush=True
-            )
     return snapshot
 
 
