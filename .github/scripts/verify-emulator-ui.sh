@@ -1024,7 +1024,7 @@ def _bounded_logcat_read_with_retry(
     max_attempts=3,
     backoff_seconds=(0.12, 0.24),
 ):
-    """Retry only transient host-side logcat timeouts, bounded by caller and section deadlines."""
+    """Retry transient logcat timeouts and record the actual cost of every bounded read."""
     last_timeout = None
     attempts_made = 0
     for attempt in range(1, max_attempts + 1):
@@ -1036,13 +1036,29 @@ def _bounded_logcat_read_with_retry(
             break
 
         attempts_made = attempt
+        attempt_timeout = min(timeout, remaining)
+        attempt_started = time.monotonic()
         try:
-            # Preserve the caller's per-attempt timeout. The retry budget is
-            # separate and is always clipped to the active section (and optional
-            # observation-loop) deadline.
-            return read_once(min(timeout, remaining))
+            result = read_once(attempt_timeout)
+            elapsed = time.monotonic() - attempt_started
+            result_bytes = len(result.encode("utf-8", errors="replace"))
+            result_lines = len(result.splitlines())
+            print(
+                f"[acceptance][logcat-read] attempt={attempt}/{max_attempts} "
+                f"outcome=success elapsed={elapsed:.3f}s budget={attempt_timeout:.3f}s "
+                f"lines={result_lines} bytes={result_bytes} operation={operation!r}",
+                flush=True
+            )
+            return result
         except BoundedAdbCommandTimeout as error:
             last_timeout = error
+            elapsed = time.monotonic() - attempt_started
+            print(
+                f"[acceptance][logcat-read] attempt={attempt}/{max_attempts} "
+                f"outcome=timeout elapsed={elapsed:.3f}s budget={attempt_timeout:.3f}s "
+                f"operation={operation!r} error={error}",
+                flush=True
+            )
             if attempt >= max_attempts:
                 break
             section_remaining = check_acceptance_deadline("logcat-retry:" + operation)
@@ -1074,9 +1090,18 @@ def _bounded_logcat_read_with_retry(
     )
 
 
-def bounded_logcat_snapshot(tags, timeout=3.0, deadline=None):
-    """Read filtered logcat with bounded timeout-only retries; exhaustion remains a hard failure."""
-    args = ["logcat", "-d", "-v", "time", "-s", *tags]
+def _bounded_logcat_args(tags, max_lines=1000):
+    """Build a bounded, app-relevant logcat tail; never dump the complete buffer."""
+    if not tags or any(not isinstance(tag, str) or not tag.strip() for tag in tags):
+        raise ValueError("At least one non-empty logcat tag is required")
+    if not isinstance(max_lines, int) or not 1 <= max_lines <= 5000:
+        raise ValueError("max_lines must be between 1 and 5000")
+    return ["logcat", "-d", "-b", "main", "-t", str(max_lines), "-v", "time", "-s", *tags]
+
+
+def bounded_logcat_snapshot(tags, timeout=3.0, deadline=None, max_lines=1000):
+    """Read only a bounded tail from the main buffer; timeout retries never hide missing evidence."""
+    args = _bounded_logcat_args(tags, max_lines=max_lines)
     operation = " ".join(args)
     return _bounded_logcat_read_with_retry(
         lambda attempt_timeout: bounded_adb_command(args, timeout=attempt_timeout),
@@ -1139,7 +1164,19 @@ def _test_bounded_logcat_retry_contract():
 
 
 _test_bounded_logcat_retry_contract()
-print("[acceptance][logcat-recovery] PASS bounded retry positive/negative contract fixtures", flush=True)
+_expected_bounded_logcat_args = [
+    "logcat", "-d", "-b", "main", "-t", "17", "-v", "time", "-s", "NQV-Navigation:I"
+]
+if _bounded_logcat_args(["NQV-Navigation:I"], max_lines=17) != _expected_bounded_logcat_args:
+    raise AssertionError("Bounded logcat must pin the main buffer and a finite tail before tag filtering")
+for _invalid_line_limit in (0, 5001, True):
+    try:
+        _bounded_logcat_args(["NQV-Navigation:I"], max_lines=_invalid_line_limit)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Bounded logcat accepted an invalid line limit: " + repr(_invalid_line_limit))
+print("[acceptance][logcat-recovery] PASS timeout retry fixtures and finite main-buffer tail contract", flush=True)
 
 def youtube_player_log_snapshot(timeout=3.0):
     """Read JavaScript console and native YouTube/player tags in one bounded ADB call."""
@@ -3753,9 +3790,9 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
-    Ask the live Android Activity for one authoritative snapshot. This response
-    is generated after each request, so prior logcat clears cannot erase the
-    current active-tab/page/chrome/modal state.
+    Ask the foreground Activity for an authoritative, nonce-bound snapshot.
+    The Debug app publishes it with AtomicFile; no logcat dump is needed to
+    discover either the native Activity state or the asynchronous home DOM.
     """
     bounded = bounded or active_section in (
         "gemini-light-visual-evidence", "gemini-dark-visual-evidence"
@@ -3764,7 +3801,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
     def snapshot_adb(args, cap, label):
         if not bounded:
-            return adb(*args, check=False)
+            return adb(*args, check=False, timeout=cap)
         remaining = min(
             request_deadline - time.monotonic(),
             check_acceptance_deadline("visual-navigation-snapshot:" + label),
@@ -3776,7 +3813,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         )
 
     # MainActivity and PrivateActivity use separate Android processes.
-    # A static WeakReference in the main process cannot see the private Activity.
     # Select the receiver from the actual top-resumed Activity on every request.
     activity_dump = snapshot_adb(
         ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
@@ -3806,79 +3842,79 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
          "--es", "requestId", request_id),
         1.5, "broadcast",
     )
-    marker = "SNAPSHOT|" + request_id + "|"
+    cache_path = "cache/nqv-navigation-" + request_id + ".json"
+    snapshot_output = ""
     snapshot = None
-    snapshot_log = ""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        # Keep navigation-state snapshots on the same timeout-only retry path
-        # as URL submission and the other logcat observers. The previous visual
-        # branch called snapshot_adb() directly, bypassing PR #14's bounded
-        # 3-attempt retry/backoff policy when the emulator was under load.
-        snapshot_log = bounded_logcat_snapshot(
-            ["NQV-NavigationState:I"],
-            timeout=0.95 if bounded else 3.0,
-            deadline=request_deadline if bounded else None,
+    snapshot_deadline = request_deadline
+
+    def read_snapshot_file(label):
+        return snapshot_adb(
+            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
+            1.4, label,
         )
-        for line in reversed(snapshot_log.splitlines()):
-            index = line.find(marker)
-            if index < 0:
-                continue
-            payload = line[index + len(marker):].strip()
-            try:
-                candidate = json.loads(payload)
-            except Exception:
-                continue
-            if candidate.get("requestId") == request_id and candidate.get("ready") is True:
-                snapshot = candidate
-                break
-        if snapshot is not None:
+
+    while time.monotonic() < snapshot_deadline:
+        snapshot_output = read_snapshot_file("read-activity-snapshot")
+        try:
+            candidate = json.loads(snapshot_output)
+        except Exception:
+            candidate = None
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("requestId") == request_id
+            and candidate.get("ready") is True
+        ):
+            snapshot = candidate
             break
-        time.sleep(0.12)
+        time.sleep(min(0.08, max(0.0, snapshot_deadline - time.monotonic())))
 
     if snapshot is None:
         raise RuntimeError(
-            "Foreground browser Activity did not answer its process-local navigation snapshot request; "
-            f"request={request_id}; broadcast={request_output[-1200:]}; log={snapshot_log[-2500:]}"
+            "Foreground browser Activity did not publish its nonce-bound AtomicFile navigation snapshot; "
+            f"request={request_id}; path={cache_path}; "
+            f"broadcast={request_output[-1200:]}; fileRead={snapshot_output[-1600:]}"
         )
 
-    home_dom = None
     home_dom_log = ""
     if snapshot.get("pageKind") == "home":
-        dom_marker = "HOME_DOM|" + request_id + "|"
         dom_deadline = min(
             time.monotonic() + min(2.2, timeout),
             request_deadline,
         )
-        while time.monotonic() < dom_deadline:
-            home_dom_log = (
-                snapshot_adb(
-                    ("shell", "logcat", "-d", "-v", "time", "-s", "NQV-NavigationState:I"),
-                    0.95, "read-home-dom",
-                )
-                if bounded else
-                bounded_logcat_snapshot(["NQV-NavigationState:I"], timeout=3.0)
+        home_dom = snapshot.get("homeDom")
+        while not (isinstance(home_dom, dict) and home_dom.get("ready") is True) and time.monotonic() < dom_deadline:
+            snapshot_output = read_snapshot_file("read-home-dom-enrichment")
+            try:
+                candidate = json.loads(snapshot_output)
+            except Exception:
+                candidate = None
+            if (
+                isinstance(candidate, dict)
+                and candidate.get("requestId") == request_id
+                and candidate.get("ready") is True
+            ):
+                snapshot = candidate
+                home_dom = snapshot.get("homeDom")
+            time.sleep(min(0.08, max(0.0, dom_deadline - time.monotonic())))
+        snapshot["homeDom"] = home_dom if isinstance(home_dom, dict) else None
+        home_dom_log = (
+            "source=app-owned AtomicFile; request=" + request_id +
+            "; ready=" + str(bool(isinstance(home_dom, dict) and home_dom.get("ready") is True))
+        )
+        if not isinstance(home_dom, dict) or home_dom.get("ready") is not True:
+            raise RuntimeError(
+                "Home Activity snapshot arrived, but its same-request live WebView DOM enrichment did not; "
+                f"request={request_id}; dom={home_dom!r}; fileRead={snapshot_output[-1600:]}"
             )
-            for line in reversed(home_dom_log.splitlines()):
-                index = line.find(dom_marker)
-                if index < 0:
-                    continue
-                payload = line[index + len(dom_marker):].strip()
-                try:
-                    home_dom = json.loads(payload)
-                except Exception:
-                    home_dom = None
-                if home_dom is not None:
-                    break
-            if home_dom is not None and home_dom.get("ready") is True:
-                break
-            time.sleep(0.12)
-        snapshot["homeDom"] = home_dom
-        snapshot["homeDomLog"] = home_dom_log
-    snapshot["snapshotLog"] = snapshot_log
+    snapshot["snapshotLog"] = (
+        "source=app-owned AtomicFile; request=" + request_id +
+        "; path=" + cache_path
+    )
+    snapshot["homeDomLog"] = home_dom_log
     snapshot["snapshotRequest"] = request_output
     print(
         "[acceptance][navigation-snapshot] "
+        f"source=atomic-file request={request_id} "
         f"activity={snapshot.get('activity')} private={snapshot.get('privateMode')} "
         f"tab={snapshot.get('tabId')} kind={snapshot.get('pageKind')} "
         f"url={snapshot.get('webViewUrl')} chrome={snapshot.get('chromeVisible')} "
@@ -3888,6 +3924,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         f"imeAccepting={snapshot.get('imeAcceptingText')} popup={snapshot.get('homeSuggestionsPopupShowing')}",
         flush=True
     )
+    if request_deadline - time.monotonic() > 0.2:
+        try:
+            snapshot_adb(
+                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "rm", "-f", cache_path),
+                0.45, "cleanup-navigation-snapshot",
+            )
+        except Exception as cleanup_error:
+            print(
+                "[acceptance][navigation-snapshot] cleanup deferred: " + repr(cleanup_error),
+                flush=True
+            )
     return snapshot
 
 
@@ -4653,8 +4700,8 @@ def enter_url(url):
     )
     expected_navigation_url = quote(url, safe="-_.!~*'()")
     native_download_route = url == "https://nqv-fixture.test/download-test.txt"
-    navigation_before_enter = adb(
-        "shell", "logcat", "-d", "-s", "NQV-Navigation:I", check=False
+    navigation_before_enter = bounded_logcat_snapshot(
+        ["NQV-Navigation:I"], timeout=3.0, max_lines=2000
     )
     previous_started_records = _navigation_event_records(
         navigation_before_enter, "ACTIVE_PAGE_STARTED|"
