@@ -2023,6 +2023,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             "visual-ui-snapshot-foreground-owner-unavailable: expected resumed MainActivity/PrivateActivity; "
             f"observed={resumed!r}; activityDump={activity_dump[-1600:]}"
         )
+    expected_activity = "PrivateActivity" if private_active else "MainActivity"
+    expected_process = "vn.nongquangvinh.nqvbrowser" + (":private" if private_active else "")
     component = (
         "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
         if private_active else
@@ -2064,25 +2066,19 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 0.85, "read-dispatch-receipt-attempt-" + str(attempt),
             )
             parsed_receipt = json.loads(receipt_output)
-            if (
-                isinstance(parsed_receipt, dict)
-                and parsed_receipt.get("requestId") == request_id
-                and parsed_receipt.get("kind") == "ui-tree"
-            ):
+            if isinstance(parsed_receipt, dict):
                 receipt = parsed_receipt
         except Exception as receipt_error:
             last_error = "dispatch receipt unavailable: " + repr(receipt_error)
         result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast)
         result_code = int(result_match.group(1)) if result_match else None
+        receipt_validation = _validate_dispatch_receipt(
+            receipt, result_code, request_id, "ui-tree", expected_activity, expected_process
+        )
         dispatch_status = str(receipt.get("outcome", "")) if receipt else ""
         dispatch_outcome = str(receipt.get("detail", "")) if receipt else ""
         dispatch_queued = receipt.get("queued") is True if receipt else False
-        if (
-            result_code != 100
-            or dispatch_status != "queued"
-            or not dispatch_queued
-            or not dispatch_outcome.startswith("queued|")
-        ):
+        if not receipt_validation["accepted"]:
             delivery_kind = (
                 _classify_debug_receiver_delivery(result_code, broadcast)
                 if receipt is None else "receiver-receipt-rejected"
@@ -2091,7 +2087,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 "snapshot-dispatch-rejected: " +
                 f"delivery={delivery_kind}; status={dispatch_status!r}; queued={dispatch_queued}; " +
                 f"resultCode={result_code}; detail={dispatch_outcome!r}; "
-                f"receipt={receipt!r}; receiptRead={receipt_output[-700:]}; " +
+                f"validation={receipt_validation!r}; receipt={receipt!r}; receiptRead={receipt_output[-700:]}; " +
                 f"broadcast={broadcast[-700:]}; owner={resumed!r}"
             )
             print(
@@ -2256,6 +2252,27 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
             raise RuntimeError(
                 "This screen requires live WebView DOM nodes but the matching snapshot is native-only; " +
                 f"request={request_id}; announcedDom={announced_dom}; records={len(records)}"
+            )
+        metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
+        metadata_output = run_bounded(
+            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", metadata_path),
+            1.2, "read-ui-tree-owner-metadata",
+        )
+        try:
+            metadata = json.loads(metadata_output)
+        except Exception as error:
+            raise RuntimeError(
+                "visual-ui-tree-metadata-invalid: "
+                f"request={request_id}; metadataRead={metadata_output[-900:]}; error={error!r}"
+            )
+        metadata_problems = _validate_ui_tree_metadata(
+            metadata, request_id, filename, expected_activity, expected_process, receipt_validation
+        )
+        if metadata_problems:
+            raise RuntimeError(
+                "visual-ui-tree-metadata-owner-mismatch: "
+                f"request={request_id}; problems={metadata_problems!r}; metadata={metadata!r}; "
+                f"receipt={receipt!r}; owner={resumed!r}"
             )
         root = ET.Element("hierarchy", {"source": source})
         for item in records:
