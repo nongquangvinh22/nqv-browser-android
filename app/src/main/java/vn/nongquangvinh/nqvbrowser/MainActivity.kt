@@ -1098,8 +1098,30 @@ open class MainActivity : android.app.Activity() {
                         "UI_TREE_NATIVE_READY|id=$requestId|file=${file.name}|nodes=$nativeNodeCount|source=native"
                     )
                 }
-            }.onFailure {
-                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId|source=$source", it)
+            }.onFailure { error ->
+                val diagnostic = JSONObject()
+                    .put("requestId", requestId)
+                    .put("kind", "write-failed")
+                    .put("stage", source)
+                    .put("errorClass", error.javaClass.name)
+                    .put("error", error.message ?: "")
+                    .put("nativeNodes", nativeNodeCount)
+                    .put("pid", android.os.Process.myPid())
+                    .put("activity", javaClass.simpleName)
+                    .put("activityInstanceId", System.identityHashCode(this))
+                runCatching {
+                    val errorFile = java.io.File(cacheDir, "nqv-ui-tree-error-$requestId.json")
+                    val errorAtomic = android.util.AtomicFile(errorFile)
+                    val errorOutput = errorAtomic.startWrite()
+                    try {
+                        errorOutput.write(diagnostic.toString().toByteArray(Charsets.UTF_8))
+                        errorAtomic.finishWrite(errorOutput)
+                    } catch (writeError: Throwable) {
+                        errorAtomic.failWrite(errorOutput)
+                        throw writeError
+                    }
+                }
+                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId|source=$source", error)
             }
         }
 
