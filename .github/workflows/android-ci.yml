@@ -97,7 +97,7 @@ jobs:
               "navigation-dispatch-rejected",
               "failure_kind = \"write-failed\"",
               "read-dispatch-receipt",
-              "resultCode == 100",
+              "result_code == 100",
               "visual-ui-snapshot-foreground-owner-unavailable",
               "visual-ui-snapshot-dispatch-failed",
           )
