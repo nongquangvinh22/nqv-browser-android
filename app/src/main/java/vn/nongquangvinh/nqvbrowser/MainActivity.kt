@@ -6561,6 +6561,74 @@ open class MainActivity : android.app.Activity() {
     private fun dockPageIsVisible(): Boolean =
         ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE
 
+    /**
+     * Native backdrop material for full-screen dock pages. A separate LiquidGlassView
+     * owns only the surface pixels; all real text, scrolling and controls stay in the
+     * original child tree above it. API 31/32 use RenderEffect GPU blur, API 33+ uses
+     * the SDF/AGSL lens. Emulator/unsupported devices retain the translucent drawable.
+     */
+    private fun createDockPageGlassHost(surface: View): View {
+        if (!supportsNativeBackdropBlur()) return surface
+
+        val previousBackground = surface.background
+        val glass = runCatching {
+            com.example.liquidglass.LiquidGlassView(this).apply {
+                useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                useHardwareBlurWhenPossible = true
+                enableBackdropBlur = true
+                material = com.example.liquidglass.GlassMaterial.REGULAR
+                blurAmount = 0.42f
+                saturation = 165f
+                blurMethod = com.example.liquidglass.BlurMethod.SMART
+                enableChromaticAberration = false
+                enableChromaticDispersion = false
+                enableEdgeHighlight = true
+                edgeHighlightOpacity = 86f
+                edgeHighlightBorderWidth = 1.2f
+                enableSensorHighlight = false
+                enableAdaptiveTint = true
+                enableDynamicBackground = true
+                cornerRadius = dp(28).toFloat()
+                bevelWidth = dp(7).toFloat()
+                refractionHeight = dp(14).toFloat()
+                refractionFalloff = 1.8f
+                glassTint = if (darkGlassEnabled) {
+                    Color.argb(26, 47, 62, 91)
+                } else {
+                    Color.argb(22, 255, 255, 255)
+                }
+                globalDownsampleFactor = 0.68f
+                backdropSource = webContainer
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                clipChildren = false
+                clipToPadding = false
+                setBackgroundColor(Color.TRANSPARENT)
+            }
+        }.getOrElse { error ->
+            android.util.Log.w("NQV-Glass", "DOCK_PAGE_LENS_FALLBACK|reason=construct-failed", error)
+            return surface
+        }
+
+        surface.background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        glass.addView(
+            surface,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        glass.elevation = dp(2).toFloat()
+        android.util.Log.i(
+            "NQV-Glass",
+            "DOCK_PAGE_LENS_READY|renderer=" +
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "QWEA_SDF_AGSL" else "QWEA_GPU_RENDEREFFECT") +
+                "|material=REGULAR|blurAmount=0.42|source=webContainer"
+        )
+        return glass
+    }
+
     private fun showDockPage(title: String, content: View, accessibilityLabel: String) {
         if (!::dockPageHost.isInitialized || !::toolbarRoot.isInitialized) return
         if (!browserChromeVisible) setBrowserFullscreen(false)
@@ -6619,7 +6687,8 @@ open class MainActivity : android.app.Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         surface.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
-        dockPageHost.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        val pageSurface = createDockPageGlassHost(surface)
+        dockPageHost.addView(pageSurface, FrameLayout.LayoutParams(-1, -1))
         // Dynamic Settings/About/licence surfaces are created after root setup.
         // Apply the same touch-lens styling to their live controls on insertion.
         NqvLiquidTouchStyler.install(content, nativeSurfaceLimit = 8)
