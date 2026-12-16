@@ -923,52 +923,44 @@ open class MainActivity : android.app.Activity() {
             .forEach(::addNativeNode)
 
         val web = activeTab?.webView
-        val finishSnapshot: (JSONArray?) -> Unit = { domNodes ->
-            if (domNodes != null && web != null && activeTab?.webView === web) {
-                val location = IntArray(2)
-                web.getLocationOnScreen(location)
-                val scale = web.scale.coerceAtLeast(0.1f)
-                for (index in 0 until domNodes.length()) {
-                    val item = domNodes.optJSONObject(index) ?: continue
-                    val rect = item.optJSONObject("bounds") ?: continue
-                    val left = location[0] + (rect.optDouble("left") * scale).toInt()
-                    val top = location[1] + (rect.optDouble("top") * scale).toInt()
-                    val right = location[0] + (rect.optDouble("right") * scale).toInt()
-                    val bottom = location[1] + (rect.optDouble("bottom") * scale).toInt()
-                    if (right <= left || bottom <= top) continue
-                    nodes.put(JSONObject()
-                        .put("source", "web-dom")
-                        .put("class", "android.webkit.WebView." + item.optString("tag", "node"))
-                        .put("text", item.optString("text"))
-                        .put("contentDescription", item.optString("description"))
-                        .put("clickable", item.optBoolean("clickable"))
-                        .put("enabled", item.optBoolean("enabled", true))
-                        .put("focusable", item.optBoolean("focusable"))
-                        .put("checkable", item.optBoolean("checkable"))
-                        .put("checked", item.optBoolean("checked"))
-                        .put("selected", item.optBoolean("selected"))
-                        .put("scrollable", item.optBoolean("scrollable"))
-                        .put("importantForAccessibility", View.IMPORTANT_FOR_ACCESSIBILITY_YES)
-                        .put("resourceId", item.optString("resourceId"))
-                        .put("role", item.optString("role"))
-                        .put("bounds", "[$left,$top][$right,$bottom]")
+        val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
+        val nativeNodeCount = nodes.length()
+
+        fun persistSnapshot(source: String, webDomNodeCount: Int) {
+            runCatching {
+                // Publish a complete native View tree immediately. A slow WebView
+                // evaluateJavascript callback must never suppress the real dock,
+                // dialogs, menu rows or other native controls already collected.
+                val atomicFile = android.util.AtomicFile(file)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(nodes.toString().toByteArray(Charsets.UTF_8))
+                    atomicFile.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+                if (source == "native+webdom") {
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount|source=native+webdom"
+                    )
+                } else {
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_NATIVE_READY|id=$requestId|file=${file.name}|nodes=$nativeNodeCount|source=native"
                     )
                 }
-            }
-            runCatching {
-                val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
-                file.writeText(nodes.toString(), Charsets.UTF_8)
-                android.util.Log.i(
-                    "NQV-ViewSnapshot",
-                    "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom"
-                )
             }.onFailure {
-                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId", it)
+                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId|source=$source", it)
             }
         }
 
+        // The native tree is authoritative and available synchronously on this
+        // Activity's UI thread. The WebView DOM is an enrichment, never a gate.
+        persistSnapshot(source = "native", webDomNodeCount = 0)
+
         if (web == null) {
-            finishSnapshot(null)
             return
         }
         val script = """
@@ -1012,10 +1004,55 @@ open class MainActivity : android.app.Activity() {
             }.getOrNull()
             val parsed = runCatching { JSONArray(decoded ?: "[]") }.getOrNull()
             if (parsed == null) {
-                android.util.Log.w("NQV-ViewSnapshot", "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|raw=${raw.orEmpty().take(400)}")
-                finishSnapshot(null)
+                android.util.Log.w(
+                    "NQV-ViewSnapshot",
+                    "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|nativeNodes=$nativeNodeCount|raw=${raw.orEmpty().take(400)}"
+                )
+            } else if (activeTab !== tab || activeTab?.webView !== web || isFinishing || isDestroyed) {
+                android.util.Log.w(
+                    "NQV-ViewSnapshot",
+                    "WEB_DOM_SNAPSHOT_STALE|id=$requestId|nativeNodes=$nativeNodeCount|domNodes=${parsed.length()}"
+                )
             } else {
-                finishSnapshot(parsed)
+                val location = IntArray(2)
+                web.getLocationOnScreen(location)
+                val scale = web.scale.coerceAtLeast(0.1f)
+                var appendedDomNodes = 0
+                for (index in 0 until parsed.length()) {
+                    val item = parsed.optJSONObject(index) ?: continue
+                    val rect = item.optJSONObject("bounds") ?: continue
+                    val left = location[0] + (rect.optDouble("left") * scale).toInt()
+                    val top = location[1] + (rect.optDouble("top") * scale).toInt()
+                    val right = location[0] + (rect.optDouble("right") * scale).toInt()
+                    val bottom = location[1] + (rect.optDouble("bottom") * scale).toInt()
+                    if (right <= left || bottom <= top) continue
+                    nodes.put(JSONObject()
+                        .put("source", "web-dom")
+                        .put("class", "android.webkit.WebView." + item.optString("tag", "node"))
+                        .put("text", item.optString("text"))
+                        .put("contentDescription", item.optString("description"))
+                        .put("clickable", item.optBoolean("clickable"))
+                        .put("enabled", item.optBoolean("enabled", true))
+                        .put("focusable", item.optBoolean("focusable"))
+                        .put("checkable", item.optBoolean("checkable"))
+                        .put("checked", item.optBoolean("checked"))
+                        .put("selected", item.optBoolean("selected"))
+                        .put("scrollable", item.optBoolean("scrollable"))
+                        .put("importantForAccessibility", View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+                        .put("resourceId", item.optString("resourceId"))
+                        .put("role", item.optString("role"))
+                        .put("bounds", "[$left,$top][$right,$bottom]")
+                    )
+                    appendedDomNodes++
+                }
+                if (appendedDomNodes > 0) {
+                    persistSnapshot(source = "native+webdom", webDomNodeCount = appendedDomNodes)
+                } else {
+                    android.util.Log.w(
+                        "NQV-ViewSnapshot",
+                        "WEB_DOM_SNAPSHOT_EMPTY|id=$requestId|nativeNodes=$nativeNodeCount"
+                    )
+                }
             }
         }
     }
