@@ -4511,94 +4511,194 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
     cache_path = "cache/nqv-navigation-" + request_id + ".json"
     error_path = "cache/nqv-navigation-error-" + request_id + ".json"
+    progress_path = "cache/nqv-navigation-progress-" + request_id + ".json"
 
-    def read_snapshot_file(label):
+    def read_cache_json(path, label, cap=1.0):
         return snapshot_adb(
-            ("shell", "run-as", package, "cat", cache_path),
-            1.4, label,
+            ("shell", "run-as", package, "cat", path),
+            cap, label,
         )
 
+    progress = None
+    progress_output = ""
+    progress_read_error = ""
     snapshot_output = ""
     snapshot = None
-    snapshot_deadline = request_deadline
-    while time.monotonic() < snapshot_deadline:
-        snapshot_output = read_snapshot_file("read-activity-snapshot")
-        try:
-            candidate = json.loads(snapshot_output)
-        except Exception:
-            candidate = None
-        if isinstance(candidate, dict):
-            candidate_id = candidate.get("requestId")
-            if candidate_id != request_id:
-                raise RuntimeError(
-                    "navigation-nonce-mismatch: expected=" + request_id +
-                    "; payloadRequestId=" + repr(candidate_id) +
-                    "; path=" + cache_path + "; payload=" + snapshot_output[-1000:]
-                )
-            if candidate.get("ready") is True:
-                actual_instance = candidate.get("activityInstanceId")
-                actual_pid = candidate.get("processId")
-                actual_process = candidate.get("processName")
-                if candidate.get("activity") != expected_activity:
-                    raise RuntimeError(
-                        "navigation-activity-owner-mismatch: "
-                        f"request={request_id}; expected={expected_activity}; actual={candidate.get('activity')!r}"
-                    )
-                if str(actual_instance) != str(dispatch_validation.get("instance")):
-                    raise RuntimeError(
-                        "navigation-activity-instance-mismatch: "
-                        f"request={request_id}; receiverInstance={dispatch_validation.get('instance')!r}; "
-                        f"snapshotInstance={actual_instance!r}; receipt={dispatch_receipt!r}"
-                    )
-                if str(actual_pid) != str(dispatch_validation.get("pid")):
-                    raise RuntimeError(
-                        "navigation-process-mismatch: "
-                        f"request={request_id}; receiverPid={dispatch_validation.get('pid')!r}; "
-                        f"snapshotPid={actual_pid!r}; receipt={dispatch_receipt!r}"
-                    )
-                if actual_process != expected_process:
-                    raise RuntimeError(
-                        "navigation-process-name-mismatch: "
-                        f"request={request_id}; expected={expected_process!r}; actual={actual_process!r}"
-                    )
-                if candidate.get("activityResumed") is not True:
-                    raise RuntimeError(
-                        "navigation-snapshot-activity-not-resumed: request=" + request_id +
-                        "; payload=" + repr(candidate)
-                    )
-                if candidate.get("activityForeground") is not True:
-                    raise RuntimeError(
-                        "navigation-snapshot-activity-not-foreground: request=" + request_id +
-                        "; payload=" + repr(candidate)
-                    )
-                owner_after = snapshot_adb(
-                    ("shell", "dumpsys", "activity", "activities"),
-                    1.2, "verify-owner-after-snapshot",
-                )
-                owner_after_kind, owner_after_line = activity_owner(owner_after)
-                if owner_after_kind != owner_kind:
-                    raise RuntimeError(
-                        "navigation-foreground-owner-changed: request=" + request_id +
-                        "; before=" + repr(owner_line) + "; after=" + repr(owner_after_line)
-                    )
-                snapshot = candidate
-                break
-            raise RuntimeError(
-                "navigation-activity-not-ready: nonce matched but Activity reported ready=false; "
-                f"request={request_id}; payload={candidate!r}; "
-                f"dispatch={dispatch_receipt!r}; owner={owner_line!r}"
-            )
-        time.sleep(min(0.08, max(0.0, snapshot_deadline - time.monotonic())))
+    snapshot_read_error = ""
+    progress_state = ""
+    progress_deadline = request_deadline
 
-    if snapshot is None:
-        file_state = snapshot_adb(
+    def parse_progress(raw):
+        try:
+            value = json.loads(raw)
+            return value if isinstance(value, dict) else None
+        except Exception:
+            return None
+
+    def progress_owner_problems(value):
+        problems = []
+        if not isinstance(value, dict):
+            return ["progress-missing-or-invalid"]
+        if value.get("requestId") != request_id:
+            problems.append("progress-nonce-mismatch")
+        if value.get("kind") != "navigation":
+            problems.append("progress-kind-mismatch")
+        if value.get("activity") != expected_activity:
+            problems.append("progress-activity-mismatch")
+        if value.get("processName") != expected_process:
+            problems.append("progress-process-mismatch")
+        if value.get("activityInstanceId") != dispatch_validation.get("instance"):
+            problems.append("progress-activity-instance-mismatch")
+        if value.get("processId") != dispatch_validation.get("pid"):
+            problems.append("progress-process-pid-mismatch")
+        return problems
+
+    # A synchronous main-Looper receiver returns "published" only after the
+    # payload AtomicFile and progress AtomicFile have both completed. Read it once.
+    # Only genuinely off-main calls can return "queued"; for those, observe the
+    # same nonce's progress state rather than repeatedly polling an empty payload.
+    if dispatch_validation.get("published"):
+        try:
+            progress_output = read_cache_json(progress_path, "read-navigation-progress", 0.75)
+            progress = parse_progress(progress_output)
+            if progress is None:
+                progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+        except Exception as error:
+            progress_read_error = repr(error)
+        progress_state = str(progress.get("state", "")) if progress else ""
+        try:
+            snapshot_output = read_cache_json(cache_path, "read-published-navigation-snapshot", 1.25)
+            snapshot = parse_progress(snapshot_output)
+            if snapshot is None:
+                snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
+        except Exception as error:
+            snapshot_read_error = repr(error)
+    else:
+        while time.monotonic() < progress_deadline:
+            try:
+                progress_output = read_cache_json(progress_path, "observe-navigation-progress", 0.75)
+                progress = parse_progress(progress_output)
+                if progress is not None:
+                    progress_state = str(progress.get("state", ""))
+                    if progress_state in ("published", "write-failed", "activity-instance-changed"):
+                        break
+            except Exception as error:
+                progress_read_error = repr(error)
+            time.sleep(min(0.08, max(0.0, progress_deadline - time.monotonic())))
+        if progress_state == "published":
+            try:
+                snapshot_output = read_cache_json(cache_path, "read-published-navigation-snapshot", 1.25)
+                snapshot = parse_progress(snapshot_output)
+                if snapshot is None:
+                    snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
+            except Exception as error:
+                snapshot_read_error = repr(error)
+
+    progress_problems = progress_owner_problems(progress) if progress is not None else []
+    if isinstance(snapshot, dict):
+        candidate_id = snapshot.get("requestId")
+        if candidate_id != request_id:
+            raise RuntimeError(
+                "navigation-published-mismatch: expected=" + request_id +
+                "; payloadRequestId=" + repr(candidate_id) +
+                "; path=" + cache_path + "; payload=" + snapshot_output[-1000:] +
+                "; progress=" + repr(progress)
+            )
+        if snapshot.get("ready") is not True:
+            raise RuntimeError(
+                "navigation-snapshot-activity-not-ready: nonce matched but Activity reported ready=false; "
+                f"request={request_id}; payload={snapshot!r}; progress={progress!r}"
+            )
+        if snapshot.get("activity") != expected_activity:
+            raise RuntimeError(
+                "navigation-activity-owner-mismatch: "
+                f"request={request_id}; expected={expected_activity}; actual={snapshot.get('activity')!r}"
+            )
+        if str(snapshot.get("activityInstanceId")) != str(dispatch_validation.get("instance")):
+            raise RuntimeError(
+                "navigation-activity-instance-mismatch: request=" + request_id +
+                "; receiverInstance=" + repr(dispatch_validation.get("instance")) +
+                "; snapshotInstance=" + repr(snapshot.get("activityInstanceId"))
+            )
+        if str(snapshot.get("processId")) != str(dispatch_validation.get("pid")):
+            raise RuntimeError(
+                "navigation-process-mismatch: request=" + request_id +
+                "; receiverPid=" + repr(dispatch_validation.get("pid")) +
+                "; snapshotPid=" + repr(snapshot.get("processId"))
+            )
+        if snapshot.get("processName") != expected_process:
+            raise RuntimeError(
+                "navigation-process-name-mismatch: request=" + request_id +
+                "; expected=" + repr(expected_process) +
+                "; actual=" + repr(snapshot.get("processName"))
+            )
+        if snapshot.get("activityResumed") is not True or snapshot.get("activityForeground") is not True:
+            raise RuntimeError(
+                "navigation-snapshot-activity-not-foreground: request=" + request_id +
+                "; payload=" + repr(snapshot)
+            )
+        if progress is not None:
+            if progress_problems:
+                raise RuntimeError(
+                    "navigation-published-mismatch: progress owner/nonce does not match receipt; "
+                    f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
+                )
+            progress_class = _classify_snapshot_progress(
+                progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
+            )
+            if progress_class == "published-late":
+                raise RuntimeError(
+                    "navigation-published-late: request=" + request_id +
+                    "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
+                )
+            if progress_class != "published":
+                raise RuntimeError(
+                    "navigation-published-mismatch: receipt says published but progress says " +
+                    progress_class + "; progress=" + repr(progress)
+                )
+        owner_after = snapshot_adb(
+            ("shell", "dumpsys", "activity", "activities"),
+            1.2, "verify-owner-after-snapshot",
+        )
+        owner_after_kind, owner_after_line = activity_owner(owner_after)
+        if owner_after_kind != owner_kind:
+            raise RuntimeError(
+                "navigation-foreground-owner-changed: request=" + request_id +
+                "; before=" + repr(owner_line) + "; after=" + repr(owner_after_line)
+            )
+    else:
+        # Diagnostics are intentionally bounded independently of the expired
+        # observation budget. One read per sidecar/file; never retry the same
+        # failing cache operation blindly.
+        def diagnostic_adb(args, label, cap=0.65):
+            try:
+                if bounded:
+                    remaining = check_acceptance_deadline("navigation-snapshot-diagnostic:" + label)
+                    if remaining <= 0.05:
+                        return "<acceptance-deadline-expired>"
+                    return bounded_adb_command(
+                        list(args), timeout=min(cap, remaining), check=False
+                    )
+                return adb(*args, timeout=cap, check=False)
+            except Exception as error:
+                return "<diagnostic-read-failed:" + repr(error) + ">"
+
+        file_state = diagnostic_adb(
             ("shell", "run-as", package, "ls", "-l", cache_path),
-            0.85, "inspect-navigation-file-state",
+            "inspect-payload-file",
         )
-        write_error = snapshot_adb(
+        write_error = diagnostic_adb(
             ("shell", "run-as", package, "cat", error_path),
-            0.85, "inspect-navigation-write-error",
+            "inspect-write-error",
         )
+        if progress is None and not progress_read_error:
+            progress_output = diagnostic_adb(
+                ("shell", "run-as", package, "cat", progress_path),
+                "inspect-progress",
+            )
+            progress = parse_progress(progress_output)
+            progress_state = str(progress.get("state", "")) if progress else ""
+            progress_problems = progress_owner_problems(progress) if progress else []
         write_failure = None
         try:
             parsed_error = json.loads(write_error)
@@ -4606,23 +4706,36 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 write_failure = parsed_error
         except Exception:
             pass
-        if write_failure is not None:
+        classification = _classify_snapshot_progress(
+            progress, request_id, None,
+            max_elapsed_ms=int(timeout * 1000),
+        )
+        if write_failure is not None or classification == "write-failed":
             failure_kind = "write-failed"
+        elif classification in (
+            "queued-not-started", "started-not-finished", "published-mismatch",
+            "published-late", "activity-instance-changed",
+        ):
+            failure_kind = classification
         elif "No such file" in file_state or "not found" in file_state.casefold():
             failure_kind = "missing-file-after-accepted-dispatch"
         elif re.search(r"\s0\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
             failure_kind = "empty-file-after-accepted-dispatch"
-        elif snapshot_output:
-            failure_kind = "invalid-or-incomplete-json"
+        elif snapshot_read_error or snapshot_output:
+            failure_kind = "published-mismatch"
         else:
-            failure_kind = "activity-handler-did-not-publish"
+            failure_kind = "progress-missing"
         raise RuntimeError(
             "navigation-snapshot-" + failure_kind + ": "
-            f"request={request_id}; receiver={receiver_component}; outcome={dispatch_outcome}; "
-            f"receipt={dispatch_receipt!r}; fileState={file_state!r}; "
-            f"writeFailure={write_failure!r}; fileRead={snapshot_output[-1400:]}; "
-            f"owner={owner_line!r}; activityDump={activity_dump[-1200:]}"
+            f"request={request_id}; receiptStatus={dispatch_status}; receipt={dispatch_receipt!r}; "
+            f"progress={progress!r}; progressReadError={progress_read_error!r}; "
+            f"progressOwnerProblems={progress_problems!r}; fileState={file_state!r}; "
+            f"writeFailure={write_failure!r}; snapshotReadError={snapshot_read_error!r}; "
+            f"progressRead={progress_output[-900:]}; fileRead={snapshot_output[-1000:]}; "
+            f"owner={owner_line!r}; activityDump={activity_dump[-1000:]}"
         )
+
+    home_dom_log = ""
 
     home_dom_log = ""
     if snapshot.get("pageKind") == "home":
