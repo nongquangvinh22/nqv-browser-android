@@ -5566,6 +5566,9 @@ open class MainActivity : android.app.Activity() {
             }
             lens.invalidate()
         }
+        // Update already-mounted SDF/GPU controls and dock-page lens materials
+        // without changing the dock lens' dedicated CLEAR tint.
+        NqvLiquidTouchStyler.updateGlassTheme(root, darkGlassEnabled, dockGlassLens)
         toolbarRoot.elevation = dp(20).toFloat()
         toolbarRoot.translationZ = dp(3).toFloat()
         addressCard.background = glassBackground(21f, true)
