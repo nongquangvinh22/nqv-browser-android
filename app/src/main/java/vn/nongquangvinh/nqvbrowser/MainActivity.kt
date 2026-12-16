@@ -8986,8 +8986,8 @@ private class NqvDockGlassDrawable(
         paint.style = android.graphics.Paint.Style.FILL
         paint.shader = android.graphics.LinearGradient(
             rect.left, rect.top, rect.left, rect.bottom,
-            if (dark) intArrayOf(Color.argb(153, 28, 28, 35), Color.argb(140, 22, 22, 30))
-            else intArrayOf(Color.argb(166, 255, 255, 255), Color.argb(135, 236, 241, 252)),
+            if (dark) intArrayOf(Color.argb(132, 34, 45, 68), Color.argb(108, 20, 31, 51))
+            else intArrayOf(Color.argb(142, 255, 255, 255), Color.argb(112, 232, 242, 255)),
             null, android.graphics.Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(rect, radius, radius, paint)
