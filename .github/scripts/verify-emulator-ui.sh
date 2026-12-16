@@ -4138,14 +4138,20 @@ def enter_url(url):
             and state["inputFocused"] is True
             and state["inputValueExact"] is True
             and state["visibilityState"] == "visible"
-            and not state["homeSuggestionsPopupShowing"]
+            # The home Suggest PopupWindow is deliberately non-focusable so it
+            # cannot steal Enter from the WebView search input. A visible popup is
+            # compatible with submission only when the app confirms focusable=false;
+            # all Activity/WebView/DOM focus checks above remain mandatory.
+            and (
+                state["homeSuggestionsPopupShowing"] is not True
+                or state["homeSuggestionsPopupFocusable"] is False
+            )
             and state["modalCount"] == 0
         )
 
     if selected_home:
         ready_deadline = time.monotonic() + 7.0
         ready_attempt = 0
-        popup_dismiss_tap_used = False
         while time.monotonic() < ready_deadline:
             ready_attempt += 1
             home_focus_snapshot = request_app_navigation_snapshot(timeout=3.0)
@@ -4160,19 +4166,11 @@ def enter_url(url):
                     flush=True
                 )
                 break
-            if (
-                focus_state["homeSuggestionsPopupShowing"] is True
-                and focus_state["inputValueExact"] is True
-                and not popup_dismiss_tap_used
-            ):
-                print(
-                    "[acceptance][url-submit] native Suggest popup visible; retapping same input once",
-                    flush=True
-                )
-                adb("shell", "input", "tap", str(x), str(y), timeout=12)
-                popup_dismiss_tap_used = True
-            else:
-                time.sleep(0.2)
+            # Do not tap the WebView input again merely to dismiss its
+            # non-focusable Suggest overlay. If native/DOM focus is not ready,
+            # keep observing the Activity state until it is ready or the original
+            # deadline expires; the exact input value is never rewritten.
+            time.sleep(0.2)
         else:
             (out / "01-url-navigation-started.txt").write_text(
                 "NavigationStarted=False\nReason=home-input-native-focus-not-ready-before-Enter\n" +
@@ -4271,13 +4269,9 @@ def enter_url(url):
             if retry_proof and no_submit_observed:
                 refocus_snapshot = retry_snapshot
                 if not home_input_ready(refocus_snapshot):
-                    if (
-                        retry_state["homeSuggestionsPopupShowing"] is True
-                        and retry_state["inputValueExact"] is True
-                        and not popup_dismiss_tap_used
-                    ):
-                        adb("shell", "input", "tap", str(x), str(y), timeout=12)
-                        popup_dismiss_tap_used = True
+                    # Re-observe the same Activity/input instead of tapping
+                    # through the non-focusable Suggest overlay and risking a
+                    # second focus transition.
                     refocus_deadline = time.monotonic() + 5.0
                     while time.monotonic() < refocus_deadline:
                         refocus_snapshot = request_app_navigation_snapshot(timeout=3.0)
