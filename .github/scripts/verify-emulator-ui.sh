@@ -4865,10 +4865,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         )
         home_dom = snapshot.get("homeDom")
         while not (isinstance(home_dom, dict) and home_dom.get("ready") is True) and time.monotonic() < dom_deadline:
-            snapshot_output = read_snapshot_file("read-home-dom-enrichment")
+            dom_remaining = dom_deadline - time.monotonic()
+            if dom_remaining <= 0.05:
+                break
             try:
+                snapshot_output = read_cache_json(
+                    cache_path,
+                    "read-home-dom-enrichment",
+                    cap=min(0.75, dom_remaining),
+                )
                 candidate = json.loads(snapshot_output)
-            except Exception:
+            except Exception as error:
+                snapshot_read_error = repr(error)
                 candidate = None
             if (
                 isinstance(candidate, dict)
