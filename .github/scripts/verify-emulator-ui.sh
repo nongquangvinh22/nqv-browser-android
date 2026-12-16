@@ -4295,6 +4295,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             f"observed={owner_observations[-8:]!r}; activityDump={activity_dump[-2500:]}"
         )
 
+    expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
+    expected_process = package + (":private" if owner_kind == "private" else "")
     receiver_component = (
         package + "/.PrivateNavigationAcceptanceTestReceiver"
         if owner_kind == "private"
@@ -4335,11 +4337,11 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             candidate_receipt = json.loads(dispatch_output)
         except Exception:
             candidate_receipt = None
-        if (
-            isinstance(candidate_receipt, dict)
-            and candidate_receipt.get("requestId") == request_id
-            and candidate_receipt.get("kind") == "navigation"
-        ):
+        dispatch_validation = _validate_dispatch_receipt(
+            candidate_receipt, result_code, request_id, "navigation",
+            expected_activity, expected_process,
+        )
+        if isinstance(candidate_receipt, dict):
             dispatch_receipt = candidate_receipt
             dispatch_status = str(candidate_receipt.get("outcome", ""))
             dispatch_queued = candidate_receipt.get("queued") is True
@@ -4367,12 +4369,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "broadcast": request_output[-900:],
             "receiptRead": dispatch_output[-600:],
         })
-        if (
-            result_code == 100
-            and dispatch_status == "queued"
-            and dispatch_queued
-            and dispatch_outcome.startswith("queued|")
-        ):
+        if dispatch_validation["accepted"]:
             break
         lifecycle_refusal = dispatch_status in (
             "activity-reference-missing",
@@ -4393,7 +4390,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "navigation-dispatch-rejected: receiver did not queue the request on a resumed Activity; "
             f"owner={owner_kind}:{owner_line}; status={dispatch_status}; "
             f"queued={dispatch_queued}; detail={dispatch_outcome}; "
-            f"resultCode={result_code}; attempts={dispatch_attempts!r}; "
+            f"validation={dispatch_validation!r}; resultCode={result_code}; attempts={dispatch_attempts!r}; "
             f"activityDump={activity_dump[-1600:]}"
         )
     else:
