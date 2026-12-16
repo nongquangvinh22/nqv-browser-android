@@ -629,12 +629,59 @@ def require_text(needle, attempts=8):
     raise AssertionError("Expected UI text not found: " + needle)
 
 
+def normal_profile_accessibility_matches(expected, candidate, root):
+    """Verify the restored accessibility tree against the page type captured before PrivateActivity."""
+    visible = ui_text(root)
+    folded = visible.casefold()
+    if menu_is_open(root) or video_toolbar_guide_dialog_present(root):
+        return False
+
+    if expected.get("pageKind") == "home":
+        return start_page_is_active(root)
+
+    if expected.get("pageKind") == "website":
+        if (
+            candidate.get("webViewVisible") is not True
+            or candidate.get("chromeVisible") is not True
+            or candidate.get("addressVisible") is not True
+            or candidate.get("dockPageVisible") is not False
+        ):
+            return False
+        try:
+            webview_bounds(root)
+        except Exception:
+            return False
+
+        # The navigation snapshot already checks the exact original URL/title.
+        # The accessibility tree must independently expose the restored origin
+        # in the real address control and all seven visible fixed-dock targets.
+        host = (urlsplit(str(expected.get("webViewUrl") or "")).hostname or "").casefold()
+        if not host or host not in folded:
+            return False
+        for key in (
+            "dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds",
+            "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds",
+        ):
+            bounds = candidate.get(key)
+            if (
+                not isinstance(bounds, dict)
+                or bounds.get("visible") is not True
+                or bounds.get("width", 0) <= 0
+                or bounds.get("height", 0) <= 0
+            ):
+                return False
+        return True
+
+    # Do not silently map an unknown original page kind onto the new-tab page.
+    return False
+
+
 def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="private-session-close"):
     """
-    Wait until the original MainActivity has not only resumed but regained
-    window/WebView focus, then prove the exact home tab is stably visible.
-    Activity.onResume precedes focus transfer when PrivateActivity finishes;
-    activityForeground alone is therefore not a completed restore condition.
+    Wait for MainActivity to regain window/WebView focus and prove the exact
+    original normal-profile tab is accessible. A normal profile can restore
+    either its new-tab home or a website; the accessibility predicate follows
+    the captured pageKind rather than assuming every restored tab is the home page.
     """
     expected = {
         key: expected_snapshot.get(key)
@@ -649,12 +696,19 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
 
     def is_restored_snapshot(candidate):
         return (
-            candidate.get("activity") == "MainActivity"
+            candidate.get("ready") is True
+            and candidate.get("activity") == "MainActivity"
             and candidate.get("privateMode") is False
             and candidate.get("activityForeground") is True
             and candidate.get("windowHasFocus") is True
+            and candidate.get("webViewHasFocus") is True
             and candidate.get("webViewHasWindowFocus") is True
+            and candidate.get("webViewVisible") is True
+            and candidate.get("chromeVisible") is True
+            and candidate.get("addressVisible") is True
+            and candidate.get("dockPageVisible") is False
             and candidate.get("imeVisible") is False
+            and candidate.get("imeAcceptingText") is False
             and candidate.get("homeSuggestionsPopupShowing") is False
             and candidate.get("modalKinds") == []
             and all(candidate.get(key) == value for key, value in expected.items())
@@ -668,13 +722,16 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
                 stable_signature = None
                 stable_samples = 0
                 print(
-                    "[acceptance][private-restore-wait] MainActivity not visually resumed yet "
+                    "[acceptance][private-restore-wait] MainActivity not yet in the expected focused state "
                     f"activity={candidate.get('activity')} "
                     f"foreground={candidate.get('activityForeground')} "
                     f"windowFocus={candidate.get('windowHasFocus')} "
+                    f"webViewFocus={candidate.get('webViewHasFocus')} "
                     f"webViewWindowFocus={candidate.get('webViewHasWindowFocus')} "
+                    f"chrome={candidate.get('chromeVisible')} "
+                    f"address={candidate.get('addressVisible')} "
                     f"ime={candidate.get('imeVisible')} "
-                    f"tab={candidate.get('tabId')}",
+                    f"tab={candidate.get('tabId')} pageKind={candidate.get('pageKind')}",
                     flush=True,
                 )
             else:
@@ -695,21 +752,23 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
                     root = ui_tree()
                     visible = ui_text(root)
                     last_root_text = visible
-                    home_ready = (
-                        start_page_is_active(root)
-                        and not video_toolbar_guide_dialog_present(root)
+                    accessibility_ready = normal_profile_accessibility_matches(
+                        expected, candidate, root
                     )
-                    if not home_ready:
+                    if not accessibility_ready:
                         stable_signature = None
                         stable_samples = 0
                         print(
-                            "[acceptance][private-restore-wait] focused MainActivity snapshot "
-                            "did not yet have the original home accessibility tree",
+                            "[acceptance][private-restore-wait] stable Activity snapshot did not yet "
+                            f"match expected pageKind={expected.get('pageKind')} accessibility state; "
+                            f"webViewVisible={candidate.get('webViewVisible')} "
+                            f"chromeVisible={candidate.get('chromeVisible')} "
+                            f"addressVisible={candidate.get('addressVisible')}",
                             flush=True,
                         )
                     else:
-                        # Confirm focus and tab identity again after observing the
-                        # actual accessibility tree, not before a transition/frame.
+                        # Confirm focus, URL/title, page kind and original tab identity
+                        # again after observing the real accessibility tree.
                         confirmed = request_app_navigation_snapshot(timeout=3.0)
                         if (
                             is_restored_snapshot(confirmed)
@@ -725,6 +784,7 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
                                 f"context={context}\nExpected normal snapshot={expected!r}\n"
                                 f"Restored normal snapshot={confirmed!r}\n"
                                 f"Stable focused samples={stable_samples}\n"
+                                f"Page-kind accessibility verification=PASS ({expected.get('pageKind')})\n"
                                 f"Restored UI text={visible}\n"
                             )
                             filename = re.sub(
@@ -735,7 +795,8 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
                             )
                             print(
                                 "[acceptance][private-restore-wait] PASS "
-                                f"context={context} stableFocusedSamples={stable_samples} "
+                                f"context={context} pageKind={expected.get('pageKind')} "
+                                f"stableFocusedSamples={stable_samples} "
                                 f"tab={confirmed.get('tabId')}",
                                 flush=True,
                             )
@@ -753,7 +814,7 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
         time.sleep(0.25)
 
     raise AssertionError(
-        "Closing PrivateActivity did not restore the same focused, visible normal-profile home tab "
+        "Closing PrivateActivity did not restore the same focused, visible normal-profile page "
         f"within {timeout:.1f}s; context={context}; expected={expected!r}; "
         f"lastSnapshot={last_snapshot!r}; lastRootText={last_root_text[-1600:]!r}; "
         f"errors={errors[-8:]!r}"
