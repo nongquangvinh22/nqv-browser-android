@@ -10738,6 +10738,102 @@ visual_matrix_dir = out / "visual-matrix"
 visual_matrix_dir.mkdir(parents=True, exist_ok=True)
 visual_matrix_rows = []
 
+def assert_fixed_dock_visual_measurement(snapshot, label):
+    """Measure the same 64dp/16dp dock and seven touch targets on every non-dock-page screen."""
+    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
+        raise AssertionError("Fixed dock chrome/address is hidden on " + label + ": " + repr(snapshot))
+
+    bounds_keys = (
+        "dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds",
+        "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds",
+    )
+    for key in bounds_keys:
+        rect = snapshot.get(key) or {}
+        if (
+            not isinstance(rect, dict)
+            or rect.get("visible") is not True
+            or rect.get("width", 0) <= 0
+            or rect.get("height", 0) <= 0
+        ):
+            raise AssertionError(
+                "One of seven fixed dock controls is hidden/zero-sized on " +
+                label + ": " + key + "=" + repr(rect)
+            )
+
+    density_output = adb("shell", "wm", "density", check=False)
+    density_match = re.search(
+        r"(?im)^\s*(?:Override|Physical)\s+density:\s*(\d+)\s*$",
+        density_output
+    )
+    if not density_match:
+        raise AssertionError("Could not read display density for dock measurement on " + label + ": " + density_output)
+    density_dpi = int(density_match.group(1))
+    density = density_dpi / 160.0
+
+    geometry = {
+        "toolbarHeightDp": (62.0, 66.0),
+        "toolbarLeftMarginDp": (14.0, 18.0),
+        "toolbarRightMarginDp": (14.0, 18.0),
+        "toolbarBottomMarginDp": (14.0, 18.0),
+    }
+    measured_geometry = {}
+    for key, (minimum, maximum) in geometry.items():
+        actual = float(snapshot.get(key, -1))
+        measured_geometry[key] = actual
+        if not minimum <= actual <= maximum:
+            raise AssertionError(
+                "Fixed dock geometry outside 64dp/16dp target on " + label +
+                ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
+            )
+
+    controls = (
+        ("Back", "dockBackButtonBounds", 48.0, 47.0),
+        ("Forward", "dockForwardButtonBounds", 48.0, 47.0),
+        ("Shield", "dockShieldBounds", 48.0, 47.0),
+        ("Address", "dockAddressBounds", 44.0, 38.0),
+        ("Reload", "dockReloadBounds", 48.0, 47.0),
+        ("Tabs", "dockTabsBounds", 48.0, 47.0),
+        ("Menu", "dockMenuBounds", 48.0, 47.0),
+    )
+    measured_controls = {}
+    for control, key, minimum_width_dp, minimum_height_dp in controls:
+        rect = snapshot[key]
+        width_dp = float(rect["width"]) / density
+        height_dp = float(rect["height"]) / density
+        measured_controls[control] = {
+            "width_dp": round(width_dp, 2),
+            "height_dp": round(height_dp, 2),
+        }
+        if width_dp < minimum_width_dp - 0.5 or height_dp < minimum_height_dp:
+            raise AssertionError(
+                "Fixed dock touch target undersized on " + label + ": " +
+                control + " measured=" + repr(measured_controls[control]) +
+                " expected_minimum=" + repr((minimum_width_dp, minimum_height_dp))
+            )
+
+    evidence_key = re.sub(r"[^a-z0-9-]+", "-", str(label).casefold()).strip("-")
+    evidence = {
+        "screen": label,
+        "density_dpi": density_dpi,
+        "dock_geometry_dp": measured_geometry,
+        "seven_touch_targets": measured_controls,
+    }
+    (out / ("dock-measure-visual-" + evidence_key + ".json")).write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][fixed-dock-visual] screen=" + repr(label) +
+        " controls=7/7 height_dp=" + str(measured_geometry["toolbarHeightDp"]) +
+        " margins=" + repr((
+            measured_geometry["toolbarLeftMarginDp"],
+            measured_geometry["toolbarRightMarginDp"],
+            measured_geometry["toolbarBottomMarginDp"],
+        )),
+        flush=True,
+    )
+
+
 def visual_capture(key, label, expected=None, dock_page=None, require_web_dom=False):
     screen_started = time.monotonic()
     checkpoint("visual-" + visual_theme_name + "-" + key + "-capture-start")
@@ -10753,17 +10849,7 @@ def visual_capture(key, label, expected=None, dock_page=None, require_web_dom=Fa
     if dock_page:
         assert_fixed_dock_page(dock_page, "visual-" + key)
     else:
-        dock_bounds = (
-            "dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds",
-            "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds"
-        )
-        for bounds_key in dock_bounds:
-            bounds = snapshot.get(bounds_key)
-            if not isinstance(bounds, dict) or bounds.get("visible") is not True or bounds.get("width", 0) <= 0 or bounds.get("height", 0) <= 0:
-                raise AssertionError(
-                    "One of the seven fixed dock controls is hidden on " + label +
-                    ": " + bounds_key + "=" + repr(bounds)
-                )
+        assert_fixed_dock_visual_measurement(snapshot, label)
     filename = key + "-" + visual_theme_name + ".png"
     capture("visual-matrix/" + filename)
     (visual_matrix_dir / (filename[:-4] + ".txt")).write_text(visible, encoding="utf-8")
@@ -10825,8 +10911,7 @@ def visual_capture_web_dock():
     screen_started = time.monotonic()
     checkpoint("visual-" + visual_theme_name + "-web-full-bleed-dock-capture-start")
     snapshot = request_app_navigation_snapshot(timeout=3.0, bounded=True)
-    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
-        raise AssertionError("Fixed dock missing on the website: " + repr(snapshot))
+    assert_fixed_dock_visual_measurement(snapshot, "Web full-bleed + dock · " + visual_theme_name)
     if snapshot.get("webViewportTopMarginDp") != 0 or snapshot.get("webViewportBottomMarginDp") != 0:
         raise AssertionError("WebView is not full-bleed behind the dock: " + repr(snapshot))
     if float(snapshot.get("webViewportPercent", 0)) < 98.0:
