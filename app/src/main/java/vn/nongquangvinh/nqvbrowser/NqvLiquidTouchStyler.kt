@@ -236,7 +236,7 @@ internal object NqvLiquidTouchStyler {
         })
     }
 
-    private fun fallbackSurface(context: Context): Drawable {
+    internal fun fallbackSurface(context: Context): Drawable {
         val dark = runCatching {
             context.getSharedPreferences("nqv_browser", Context.MODE_PRIVATE)
                 .getBoolean("dark_glass_enabled", false)
@@ -332,7 +332,7 @@ private class NqvFallbackTouchContainer(context: Context) : FrameLayout(context)
         isFocusable = true
         clipChildren = false
         clipToPadding = false
-        background = fallbackSurface(context)
+        background = NqvLiquidTouchStyler.fallbackSurface(context)
         scaleXSpring.spring = SpringForce(1f)
             .setDampingRatio(0.72f)
             .setStiffness(520f)
