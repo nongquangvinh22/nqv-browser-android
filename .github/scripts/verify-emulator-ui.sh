@@ -631,9 +631,10 @@ def require_text(needle, attempts=8):
 
 def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="private-session-close"):
     """
-    Wait for the actual MainActivity and prove it has resumed the exact normal-profile
-    tab that was active before opening PrivateActivity. The regular home screen has no
-    standalone 'Thường' label; mode/profile identity is owned by the Activity snapshot.
+    Wait until the original MainActivity has not only resumed but regained
+    window/WebView focus, then prove the exact home tab is stably visible.
+    Activity.onResume precedes focus transfer when PrivateActivity finishes;
+    activityForeground alone is therefore not a completed restore condition.
     """
     expected = {
         key: expected_snapshot.get(key)
@@ -641,39 +642,121 @@ def wait_for_normal_profile_restore(expected_snapshot, timeout=12.0, context="pr
     }
     deadline = time.monotonic() + timeout
     last_snapshot = None
+    last_root_text = ""
     errors = []
+    stable_signature = None
+    stable_samples = 0
+
+    def is_restored_snapshot(candidate):
+        return (
+            candidate.get("activity") == "MainActivity"
+            and candidate.get("privateMode") is False
+            and candidate.get("activityForeground") is True
+            and candidate.get("windowHasFocus") is True
+            and candidate.get("webViewHasWindowFocus") is True
+            and candidate.get("imeVisible") is False
+            and candidate.get("homeSuggestionsPopupShowing") is False
+            and candidate.get("modalKinds") == []
+            and all(candidate.get(key) == value for key, value in expected.items())
+        )
+
     while time.monotonic() < deadline:
         try:
             candidate = request_app_navigation_snapshot(timeout=3.0)
             last_snapshot = candidate
-            restored = (
-                candidate.get("activity") == "MainActivity"
-                and candidate.get("privateMode") is False
-                and candidate.get("activityForeground") is True
-                and candidate.get("modalKinds") == []
-                and all(candidate.get(key) == value for key, value in expected.items())
-            )
-            if restored:
-                root = ui_tree()
-                visible = ui_text(root)
-                evidence = (
-                    f"context={context}\nExpected normal snapshot={expected!r}\n"
-                    f"Restored normal snapshot={candidate!r}\n"
-                    f"Restored UI text={visible}\n"
+            if not is_restored_snapshot(candidate):
+                stable_signature = None
+                stable_samples = 0
+                print(
+                    "[acceptance][private-restore-wait] MainActivity not visually resumed yet "
+                    f"activity={candidate.get('activity')} "
+                    f"foreground={candidate.get('activityForeground')} "
+                    f"windowFocus={candidate.get('windowHasFocus')} "
+                    f"webViewWindowFocus={candidate.get('webViewHasWindowFocus')} "
+                    f"ime={candidate.get('imeVisible')} "
+                    f"tab={candidate.get('tabId')}",
+                    flush=True,
                 )
-                filename = re.sub(r"[^a-z0-9-]+", "-", context.casefold()).strip("-")
-                (out / f"{filename}-normal-profile-restored.txt").write_text(
-                    evidence, encoding="utf-8"
+            else:
+                signature = tuple(
+                    candidate.get(key)
+                    for key in (
+                        "tabId", "tabCount", "pageKind", "webViewUrl",
+                        "webViewTitle", "windowCurrentFocusClass",
+                    )
                 )
-                return candidate, root, visible
+                if signature == stable_signature:
+                    stable_samples += 1
+                else:
+                    stable_signature = signature
+                    stable_samples = 1
+
+                if stable_samples >= 2:
+                    root = ui_tree()
+                    visible = ui_text(root)
+                    last_root_text = visible
+                    home_ready = (
+                        start_page_is_active(root)
+                        and not video_toolbar_guide_dialog_present(root)
+                    )
+                    if not home_ready:
+                        stable_signature = None
+                        stable_samples = 0
+                        print(
+                            "[acceptance][private-restore-wait] focused MainActivity snapshot "
+                            "did not yet have the original home accessibility tree",
+                            flush=True,
+                        )
+                    else:
+                        # Confirm focus and tab identity again after observing the
+                        # actual accessibility tree, not before a transition/frame.
+                        confirmed = request_app_navigation_snapshot(timeout=3.0)
+                        if (
+                            is_restored_snapshot(confirmed)
+                            and tuple(
+                                confirmed.get(key)
+                                for key in (
+                                    "tabId", "tabCount", "pageKind", "webViewUrl",
+                                    "webViewTitle", "windowCurrentFocusClass",
+                                )
+                            ) == stable_signature
+                        ):
+                            evidence = (
+                                f"context={context}\nExpected normal snapshot={expected!r}\n"
+                                f"Restored normal snapshot={confirmed!r}\n"
+                                f"Stable focused samples={stable_samples}\n"
+                                f"Restored UI text={visible}\n"
+                            )
+                            filename = re.sub(
+                                r"[^a-z0-9-]+", "-", context.casefold()
+                            ).strip("-")
+                            (out / f"{filename}-normal-profile-restored.txt").write_text(
+                                evidence, encoding="utf-8"
+                            )
+                            print(
+                                "[acceptance][private-restore-wait] PASS "
+                                f"context={context} stableFocusedSamples={stable_samples} "
+                                f"tab={confirmed.get('tabId')}",
+                                flush=True,
+                            )
+                            return confirmed, root, visible
+                        stable_signature = None
+                        stable_samples = 0
+                        print(
+                            "[acceptance][private-restore-wait] focus/tab changed during final confirmation",
+                            flush=True,
+                        )
         except Exception as error:
             errors.append(repr(error))
+            stable_signature = None
+            stable_samples = 0
         time.sleep(0.25)
 
     raise AssertionError(
-        "Closing PrivateActivity did not restore the same normal-profile Activity/tab "
+        "Closing PrivateActivity did not restore the same focused, visible normal-profile home tab "
         f"within {timeout:.1f}s; context={context}; expected={expected!r}; "
-        f"lastSnapshot={last_snapshot!r}; errors={errors[-8:]!r}"
+        f"lastSnapshot={last_snapshot!r}; lastRootText={last_root_text[-1600:]!r}; "
+        f"errors={errors[-8:]!r}"
     )
 
 
