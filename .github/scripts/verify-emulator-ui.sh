@@ -1753,7 +1753,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     )
     adb(
         "shell", "run-as", package, "rm", "-f",
-        cache_path, receipt_path,
+        cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
         timeout=1.0, check=False
     )
     return root
@@ -2331,7 +2331,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 run_bounded(
                     ("shell", "run-as", "vn.nongquangvinh.nqvbrowser",
                      "rm", "-f", cache_path,
-                     "cache/nqv-ui-tree-dispatch-" + request_id + ".json"),
+                     "cache/nqv-ui-tree-dispatch-" + request_id + ".json",
+                     "cache/nqv-ui-tree-meta-" + request_id + ".json"),
                     0.40, "cleanup-cache-and-dispatch-receipt",
                 )
             except Exception as cleanup_error:
