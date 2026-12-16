@@ -96,6 +96,9 @@ jobs:
                   '.put("outcome", outcomeStatus)',
                   "setResultCode(if (queued && receiptError.isBlank()) 100 else 400)",
                   "android.util.AtomicFile(file)",
+                  "val outcomeStatus = outcome.substringBefore('|').substringBefore(';')",
+                  'val queued = outcomeStatus == "queued"',
+                  '.put("outcome", outcomeStatus)',
               )
               missing_receiver = [item for item in receiver_contract if item not in receiver_source]
               if missing_receiver:
@@ -132,6 +135,15 @@ jobs:
               "_validate_dispatch_receipt",
               "_validate_ui_tree_metadata",
               "_test_snapshot_dispatch_receipt_contract",
+              '"wrong-owner"',
+              '"wrong-nonce"',
+              '"not-resumed"',
+              '"wrong-result"',
+              "result_code != 100",
+              "dispatch_validation[\"accepted\"]",
+              "receipt_validation[\"accepted\"]",
+              "navigation-foreground-owner-changed",
+              "visual-ui-tree-metadata-owner-mismatch",
               'receipt.get("detail", "")',
               'nqv-ui-tree-meta-',
               "metadata-activity-not-resumed",
