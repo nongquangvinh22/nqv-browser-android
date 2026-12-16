@@ -78,6 +78,53 @@ jobs:
               raise SystemExit("MainActivity Debug receiver does not expose the live app-owned UI snapshot")
           if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' not in debug_manifest or 'android:process=":private"' not in debug_manifest:
               raise SystemExit("Private UI snapshot receiver is not hosted in the isolated :private process")
+
+          private_receiver_start = debug_manifest.find('android:name=".PrivateNavigationAcceptanceTestReceiver"')
+          private_receiver_end = debug_manifest.find("</receiver>", private_receiver_start)
+          private_receiver_block = debug_manifest[private_receiver_start:private_receiver_end]
+          if "DEBUG_UI_TREE_SNAPSHOT" not in private_receiver_block:
+              raise SystemExit("Private :private receiver must declare the UI-tree snapshot action")
+
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              receiver_contract = (
+                  "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
+                  "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
+                  "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
+                  "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
+                  "setResultCode(if (queued && receiptError.isBlank()) 100 else 400)",
+                  "android.util.AtomicFile(file)",
+              )
+              missing_receiver = [item for item in receiver_contract if item not in receiver_source]
+              if missing_receiver:
+                  raise SystemExit(receiver_name + " receiver dispatch/receipt contract mismatch: " + repr(missing_receiver))
+
+          navigation_contract = (
+              "navigationAcceptanceActivityResumed = true",
+              "activity-reference-missing|process=",
+              "activity-not-resumed|activity=",
+              "SNAPSHOT_DISPATCH_EXECUTED|requestId=",
+              "SNAPSHOT_FILE_WRITTEN|requestId=",
+              "SNAPSHOT_FILE_WRITE_FAILED|requestId=",
+              "UI_TREE_FILE_WRITTEN|id=",
+              "UI_TREE_WRITE_FAILED|id=",
+          )
+          missing_navigation = [item for item in navigation_contract if item not in source]
+          if missing_navigation:
+              raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+
+          harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+          harness_contract = (
+              "foreground-owner-unavailable",
+              "navigation-dispatch-rejected",
+              'failure_kind = "write-failed"',
+              "read-dispatch-receipt",
+              "resultCode == 100",
+              "visual-ui-snapshot-foreground-owner-unavailable",
+              "visual-ui-snapshot-dispatch-failed",
+          )
+          missing_harness = [item for item in harness_contract if item not in harness]
+          if missing_harness:
+              raise SystemExit("Snapshot harness does not classify Activity/dispatch/file failures: " + repr(missing_harness))
           print('PASS: app-owned snapshots publish native View nodes before WebView DOM enrichment, report source/counts truthfully, and route both Activity processes correctly')
           PY
 
