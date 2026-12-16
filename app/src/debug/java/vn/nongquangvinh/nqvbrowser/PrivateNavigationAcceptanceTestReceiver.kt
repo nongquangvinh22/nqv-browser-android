@@ -30,6 +30,10 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
                 val accepted = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
                 Log.i(TAG, "SNAPSHOT_REQUEST|requestId=" + requestId + "|accepted=" + accepted)
             }
+            ACTION_UI_TREE_SNAPSHOT -> {
+                val accepted = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
+                Log.i(TAG, "UI_TREE_REQUEST|id=$requestId|accepted=$accepted")
+            }
             ACTION_SET_ACCEPTANCE_INPUT -> {
                 val target = intent.getStringExtra(EXTRA_INPUT_TARGET).orEmpty()
                 val encoded = intent.getStringExtra(EXTRA_INPUT_VALUE_B64).orEmpty()
@@ -55,6 +59,8 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_NAVIGATION_SNAPSHOT =
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT"
+        const val ACTION_UI_TREE_SNAPSHOT =
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
         const val EXTRA_REQUEST_ID = "requestId"
         const val ACTION_SET_ACCEPTANCE_INPUT =
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT"
