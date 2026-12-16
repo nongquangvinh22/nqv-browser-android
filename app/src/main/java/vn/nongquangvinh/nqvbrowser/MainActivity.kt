@@ -100,7 +100,8 @@ open class MainActivity : android.app.Activity() {
         @JvmStatic
         fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): Boolean {
             if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
-                requestId.isBlank() || requestId.length > 80
+                requestId.isBlank() || requestId.length > 80 ||
+                requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
             ) {
                 return false
             }
@@ -668,12 +669,41 @@ open class MainActivity : android.app.Activity() {
      */
     private fun emitNavigationAcceptanceSnapshot(requestId: String) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+
+        // Navigation snapshots are structured acceptance evidence, not log text.
+        // Publish them through an app-owned nonce file so the harness never has
+        // to scan the entire Android log buffer to find one small JSON response.
+        val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")
+        fun persistSnapshot(value: JSONObject, stage: String) {
+            runCatching {
+                val atomicFile = android.util.AtomicFile(snapshotFile)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(value.toString().toByteArray(Charsets.UTF_8))
+                    atomicFile.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+            }.onFailure {
+                android.util.Log.e(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_FILE_WRITE_FAILED|requestId=$requestId|stage=$stage",
+                    it
+                )
+            }
+        }
+
         val tab = activeTab
         if (tab == null || !::toolbarRoot.isInitialized || !::webContainer.isInitialized) {
+            val unavailable = JSONObject()
+                .put("requestId", requestId)
+                .put("ready", false)
+                .put("reason", "activity-not-initialized")
+            persistSnapshot(unavailable, "activity-not-ready")
             android.util.Log.w(
                 "NQV-NavigationState",
-                "SNAPSHOT|requestId=" + requestId + "|" +
-                    JSONObject().put("ready", false).put("reason", "activity-not-initialized")
+                "SNAPSHOT|requestId=" + requestId + "|" + unavailable
             )
             return
         }
@@ -787,6 +817,9 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
+        persistSnapshot(snapshot, "activity")
+        // Keep the readable log breadcrumb for manual diagnostics; acceptance
+        // consumes the complete AtomicFile payload above, never this log line.
         android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
 
         if (pageKind == "home") {
@@ -835,6 +868,13 @@ open class MainActivity : android.app.Activity() {
                         val value = org.json.JSONTokener(rawResult ?: "null").nextValue()
                         if (value is String) value else value.toString()
                     }.getOrDefault(rawResult ?: "null")
+                    val homeDomSnapshot = runCatching { JSONObject(jsonText) }
+                        .getOrElse {
+                            JSONObject().put("ready", false).put("reason", "invalid-home-dom-json")
+                        }
+                    snapshot.put("homeDom", homeDomSnapshot)
+                    persistSnapshot(snapshot, "home-dom")
+                    // Keep a concise breadcrumb for manual diagnostics only.
                     android.util.Log.i(
                         "NQV-NavigationState",
                         "HOME_DOM|" + requestId + "|" + jsonText
