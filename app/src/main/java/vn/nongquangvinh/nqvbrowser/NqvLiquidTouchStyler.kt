@@ -59,9 +59,22 @@ internal object NqvLiquidTouchStyler {
         if (emulator) {
             Log.i("NQV-LiquidTouch", "RENDERER_FALLBACK|reason=emulator|renderer=spring_radial")
         }
-        val state = InstallState(
-            if (allowNativeLens) nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT) else 0
+        val selectedLimit = if (allowNativeLens) {
+            nativeSurfaceLimit.coerceIn(0, NATIVE_SURFACE_LIMIT)
+        } else 0
+        Log.i(
+            "NQV-LiquidTouch",
+            "RENDERER_SELECTION|api=${Build.VERSION.SDK_INT}|emulator=$emulator|" +
+                "hardware=${root.isHardwareAccelerated}|lowRam=${activityManager.isLowRamDevice}|" +
+                "powerSave=${powerManager.isPowerSaveMode}|nativeLimit=$selectedLimit|" +
+                "renderer=" + when {
+                    emulator -> "spring_radial_emulator"
+                    !allowNativeLens -> "spring_radial_fallback"
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> "qwea_sdf_agsl"
+                    else -> "qwea_gpu_rendereffect"
+                }
         )
+        val state = InstallState(selectedLimit)
         if (root is ViewGroup) {
             installInto(root, state)
         } else {
@@ -169,7 +182,7 @@ internal object NqvLiquidTouchStyler {
     }
 
     private fun createContainer(context: Context, state: InstallState): FrameLayout {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             state.nativeSurfacesRemaining > 0
         ) {
             val native = runCatching { NqvQweaTouchContainer(context) }.getOrNull()
