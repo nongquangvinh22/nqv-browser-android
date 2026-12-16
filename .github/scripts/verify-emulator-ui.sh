@@ -1094,7 +1094,7 @@ def _bounded_logcat_args(tags, max_lines=1000):
     """Build a bounded, app-relevant logcat tail; never dump the complete buffer."""
     if not tags or any(not isinstance(tag, str) or not tag.strip() for tag in tags):
         raise ValueError("At least one non-empty logcat tag is required")
-    if not isinstance(max_lines, int) or not 1 <= max_lines <= 5000:
+    if isinstance(max_lines, bool) or not isinstance(max_lines, int) or not 1 <= max_lines <= 5000:
         raise ValueError("max_lines must be between 1 and 5000")
     return ["logcat", "-d", "-b", "main", "-t", str(max_lines), "-v", "time", "-s", *tags]
 
@@ -1716,7 +1716,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 break
             try:
                 last_file_read = run_bounded(
-                    ("shell", "run-as", "vn.nongquangvinh22.nqvbrowser", "cat", cache_path),
+                    ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", cache_path),
                     1.5, "read-nonce-ui-tree-attempt-" + str(attempt),
                 )
                 records_probe = json.loads(last_file_read)
