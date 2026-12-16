@@ -53,8 +53,12 @@ class MediaPlaybackService : Service() {
         // Retain the renderer while this foreground service owns active background playback.
         // Activity destruction must not drop the WebView/audio pipeline mid-song.
         @Volatile private var retainedWebView: WebView? = null
-        @Volatile var isPausedByUser: Boolean = false
-            private set
+        // Companion lifetime survives a service-component restart within this process.
+        private val playbackIntentGate = MediaPlaybackIntentGate()
+        val isPausedByUser: Boolean
+            get() = playbackIntentGate.isUserPaused()
+        val isPlaybackBlockedByUserIntent: Boolean
+            get() = playbackIntentGate.blocksPassivePlayback()
         @Volatile var isPausedByPage: Boolean = false
             private set
         @Volatile private var foregroundActive: Boolean = false
@@ -75,6 +79,9 @@ class MediaPlaybackService : Service() {
         fun audioPlaybackDiagnostic(): String = audioPlaybackConfigSnapshot
 
         fun isForegroundActive(): Boolean = foregroundActive
+        fun currentPlaybackIntentGeneration(): Long = playbackIntentGate.currentGeneration()
+        fun isCurrentPlaybackIntentGeneration(generation: Long): Boolean =
+            playbackIntentGate.isCurrentGeneration(generation)
 
         fun setActiveWebView(webView: WebView?) {
             val previous = retainedWebView
@@ -93,6 +100,7 @@ class MediaPlaybackService : Service() {
                 action = ACTION_START
                 putExtra("title", title.take(90))
                 putExtra("url", pageUrl.take(180))
+                putExtra("intentGeneration", currentPlaybackIntentGeneration())
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
@@ -113,24 +121,58 @@ class MediaPlaybackService : Service() {
 
         fun arm(context: Context): Boolean = sendStartIntent(context, ACTION_ARM, "Sẵn sàng phát nền", "")
 
-        fun resumeFromPage(context: Context, title: String = "", pageUrl: String = ""): Boolean =
-            sendStartIntent(context, ACTION_WEB_PLAYING, title, pageUrl)
+        fun resumeFromPage(
+            context: Context,
+            title: String = "",
+            pageUrl: String = "",
+            intentGeneration: Long = currentPlaybackIntentGeneration(),
+            userInitiated: Boolean = false
+        ): Boolean = sendStartIntent(
+            context, ACTION_WEB_PLAYING, title, pageUrl,
+            intentGeneration = intentGeneration, userInitiated = userInitiated
+        )
 
-        fun noteWebMediaPaused(context: Context, title: String = "", pageUrl: String = ""): Boolean {
+        fun requestExplicitPlay(context: Context): Boolean =
+            sendStartIntent(context, ACTION_PLAY, "", "")
+
+        fun noteWebMediaPaused(
+            context: Context,
+            title: String = "",
+            pageUrl: String = "",
+            intentGeneration: Long = currentPlaybackIntentGeneration()
+        ): Boolean {
             if (!foregroundActive) return false
-            return sendStartIntent(context, ACTION_WEB_PAUSED, title, pageUrl)
+            return sendStartIntent(
+                context, ACTION_WEB_PAUSED, title, pageUrl,
+                intentGeneration = intentGeneration
+            )
         }
 
-        fun noteWebMediaEnded(context: Context): Boolean {
+        fun noteWebMediaEnded(
+            context: Context,
+            intentGeneration: Long = currentPlaybackIntentGeneration()
+        ): Boolean {
             if (!foregroundActive) return false
-            return sendStartIntent(context, ACTION_WEB_ENDED, "", "")
+            return sendStartIntent(
+                context, ACTION_WEB_ENDED, "", "",
+                intentGeneration = intentGeneration
+            )
         }
 
-        private fun sendStartIntent(context: Context, action: String, title: String, pageUrl: String): Boolean {
+        private fun sendStartIntent(
+            context: Context,
+            action: String,
+            title: String,
+            pageUrl: String,
+            intentGeneration: Long = currentPlaybackIntentGeneration(),
+            userInitiated: Boolean = false
+        ): Boolean {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 this.action = action
                 putExtra("title", title.take(90))
                 putExtra("url", pageUrl.take(180))
+                putExtra("intentGeneration", intentGeneration)
+                putExtra("userInitiated", userInitiated)
             }
             return try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -217,18 +259,23 @@ class MediaPlaybackService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 playProbeGeneration++
+                val intentGeneration = playbackIntentGate.explicitStop()
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=explicit-stop"
+                )
                 recordDiagnostic("ACTION_STOP received", "Người dùng nhấn Dừng")
-                pauseWebMedia(resetPosition = true)
+                pauseWebMedia(resetPosition = true, intentGeneration = intentGeneration)
                 isPlaying = false
-                isPausedByUser = false
                 isPausedByPage = false
+                releaseBackgroundPlaybackVisibilityRetention("notification-stop")
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 sessionActiveSnapshot = false
-
                 setActiveWebView(null)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
+                foregroundActive = false
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -246,22 +293,24 @@ class MediaPlaybackService : Service() {
                         " playing=" + isPlaying +
                         " retained=" + (retainedWebView != null)
                 )
-                // This Debug-only path simulates Android stopping the Service component,
-                // not the app process. Keep Activity/WebView and HTMLMediaElement alive so
-                // the Activity monitor can observe and rebuild the missing FGS.
                 releaseWakeLock()
                 mediaSession?.isActive = false
                 sessionActiveSnapshot = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 isForeground = false
+                foregroundActive = false
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
                 playProbeGeneration++
-                pauseWebMedia(resetPosition = false)
+                val intentGeneration = playbackIntentGate.explicitPause()
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=notification-or-explicit-pause"
+                )
+                pauseWebMedia(resetPosition = false, intentGeneration = intentGeneration)
                 isPlaying = false
-                isPausedByUser = true
                 isPausedByPage = false
                 releaseBackgroundPlaybackVisibilityRetention("notification-pause")
                 releaseWakeLock()
@@ -272,26 +321,45 @@ class MediaPlaybackService : Service() {
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: "Sẵn sàng phát nền"
                 pageUrl = intent?.getStringExtra("url").orEmpty()
                 isPlaying = false
-                isPausedByUser = false
                 isPausedByPage = false
                 mediaSession?.isActive = true
+                sessionActiveSnapshot = true
                 updateMediaMetadata()
                 startAsForeground(buildNotification())
                 publishPlaybackState()
                 updateNotification()
-                Log.i("NQV-MediaPlayback", "BACKGROUND_PLAYBACK_ARMED notificationVisible=true")
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "BACKGROUND_PLAYBACK_ARMED notificationVisible=true userIntentMode=" +
+                        playbackIntentGate.snapshot().mode
+                )
             }
             ACTION_WEB_PLAYING -> {
+                val eventGeneration = intent?.getLongExtra(
+                    "intentGeneration", playbackIntentGate.currentGeneration()
+                ) ?: playbackIntentGate.currentGeneration()
+                val userInitiated = intent?.getBooleanExtra("userInitiated", false) ?: false
+                val decision = playbackIntentGate.evaluatePlayingEvent(eventGeneration, userInitiated)
+                if (decision == MediaPlaybackIntentGate.PlayingDecision.REJECTED_STALE_GENERATION ||
+                    decision == MediaPlaybackIntentGate.PlayingDecision.REJECTED_FUTURE_GENERATION ||
+                    decision == MediaPlaybackIntentGate.PlayingDecision.REJECTED_USER_INTENT_LATCH
+                ) {
+                    rejectPlaybackIntent(startId, ACTION_WEB_PLAYING, eventGeneration, decision.name)
+                    return START_NOT_STICKY
+                }
+                if (decision == MediaPlaybackIntentGate.PlayingDecision.ACCEPTED_EXPLICIT_PLAY) {
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "MEDIA_EXPLICIT_PLAY_GESTURE_ACCEPTED generation=$eventGeneration"
+                    )
+                }
                 playProbeGeneration++
                 isPausedByPage = false
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url")?.takeIf { it.isNotBlank() } ?: pageUrl
-                // WebView/Chromium has already started this HTMLMediaElement and owns
-                // its AudioFocusDelegate. Never call play() again or request a second focus.
                 isPlaying = true
-                isPausedByUser = false
-                isPausedByPage = false
                 mediaSession?.isActive = true
+                sessionActiveSnapshot = true
                 updateMediaMetadata()
                 if (!isForeground) startAsForeground(buildNotification())
                 (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
@@ -301,9 +369,23 @@ class MediaPlaybackService : Service() {
                 acquireWakeLock()
                 publishPlaybackState()
                 updateNotification()
-                Log.i("NQV-MediaPlayback", "WEB_MEDIA_PROMOTED_TO_FOREGROUND url=$pageUrl")
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "WEB_MEDIA_PROMOTED_TO_FOREGROUND generation=$eventGeneration userInitiated=$userInitiated url=$pageUrl"
+                )
             }
             ACTION_WEB_PAUSED -> {
+                val eventGeneration = intent?.getLongExtra(
+                    "intentGeneration", playbackIntentGate.currentGeneration()
+                ) ?: playbackIntentGate.currentGeneration()
+                if (!playbackIntentGate.isCurrentGeneration(eventGeneration)) {
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_PAUSE_EVENT_IGNORED_STALE generation=$eventGeneration current=" +
+                            playbackIntentGate.currentGeneration()
+                    )
+                    return START_STICKY
+                }
                 playProbeGeneration++
                 isPlaying = false
                 isPausedByPage = true
@@ -312,9 +394,23 @@ class MediaPlaybackService : Service() {
                 recordDiagnostic("HTML media paused by page controls", null)
                 publishPlaybackState()
                 updateNotification()
-                Log.i("NQV-MediaPlayback", "WEB_MEDIA_PAUSED foreground=$isForeground page=$pageUrl")
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "WEB_MEDIA_PAUSED generation=$eventGeneration foreground=$isForeground page=$pageUrl"
+                )
             }
             ACTION_WEB_ENDED -> {
+                val eventGeneration = intent?.getLongExtra(
+                    "intentGeneration", playbackIntentGate.currentGeneration()
+                ) ?: playbackIntentGate.currentGeneration()
+                if (!playbackIntentGate.isCurrentGeneration(eventGeneration)) {
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_ENDED_EVENT_IGNORED_STALE generation=$eventGeneration current=" +
+                            playbackIntentGate.currentGeneration()
+                    )
+                    return START_STICKY
+                }
                 playProbeGeneration++
                 isPlaying = false
                 isPausedByPage = true
@@ -323,38 +419,99 @@ class MediaPlaybackService : Service() {
                 recordDiagnostic("All HTML media elements ended", null)
                 publishPlaybackState()
                 updateNotification()
-                Log.i("NQV-MediaPlayback", "WEB_MEDIA_ENDED_PAUSED|foreground=$isForeground|page=$pageUrl")
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "WEB_MEDIA_ENDED_PAUSED|generation=$eventGeneration|foreground=$isForeground|page=$pageUrl"
+                )
             }
             ACTION_PLAY -> {
-                // Notification/MediaSession Play is only a request. Chromium may reject
-                // HTMLMediaElement.play() without transient user activation; do not claim
-                // Playing or hold the wake lock until WebView state confirms playback.
-                isPausedByUser = false
+                val intentGeneration = playbackIntentGate.explicitPlay()
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=explicit-play"
+                )
+                playProbeGeneration++
                 isPausedByPage = false
                 isPlaying = false
                 mediaSession?.isActive = true
+                sessionActiveSnapshot = true
                 releaseWakeLock()
                 publishPlaybackState()
                 updateNotification()
-                playWebMedia()
+                playWebMedia(intentGeneration)
             }
             ACTION_START, null -> {
+                val eventGeneration = intent?.getLongExtra(
+                    "intentGeneration", playbackIntentGate.currentGeneration()
+                ) ?: playbackIntentGate.currentGeneration()
+                if (!playbackIntentGate.acceptsRecovery(eventGeneration)) {
+                    rejectPlaybackIntent(
+                        startId,
+                        ACTION_START,
+                        eventGeneration,
+                        "recovery-not-authorized-by-current-user-intent"
+                    )
+                    return START_NOT_STICKY
+                }
                 mediaTitle = intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: mediaTitle
                 pageUrl = intent?.getStringExtra("url").orEmpty()
-                // The owner calls start() synchronously from the WebView "playing" event
-                // while Activity is visible. Chromium owns audio focus for HTML media.
                 isPlaying = true
-                isPausedByUser = false
                 isPausedByPage = false
                 mediaSession?.isActive = true
+                sessionActiveSnapshot = true
                 updateMediaMetadata()
                 startAsForeground(buildNotification())
                 acquireWakeLock()
                 publishPlaybackState()
                 updateNotification()
+                Log.i(
+                    "NQV-MediaPlayback",
+                    "MEDIA_SERVICE_RECOVERY_PROMOTED generation=$eventGeneration"
+                )
             }
         }
+        }
         return START_STICKY
+    }
+
+    private fun rejectPlaybackIntent(
+        startId: Int,
+        action: String,
+        eventGeneration: Long,
+        reason: String
+    ) {
+        val snapshot = playbackIntentGate.snapshot()
+        Log.w(
+            "NQV-MediaPlayback",
+            "MEDIA_PLAYING_EVENT_REJECTED|action=$action|reason=$reason|" +
+                "eventGeneration=$eventGeneration|currentGeneration=${snapshot.generation}|" +
+                "userIntentMode=${snapshot.mode}"
+        )
+        releaseBackgroundPlaybackVisibilityRetention("rejected-$reason")
+        releaseWakeLock()
+        when (snapshot.mode) {
+            MediaPlaybackIntentGate.Mode.USER_PAUSED -> {
+                isPlaying = false
+                mediaSession?.isActive = true
+                sessionActiveSnapshot = true
+                if (!isForeground) startAsForeground(buildNotification())
+                publishPlaybackState()
+                updateNotification()
+            }
+            MediaPlaybackIntentGate.Mode.USER_STOPPED -> {
+                isPlaying = false
+                mediaSession?.isActive = false
+                sessionActiveSnapshot = false
+                if (isForeground) stopForeground(STOP_FOREGROUND_REMOVE)
+                isForeground = false
+                foregroundActive = false
+                stopSelf(startId)
+            }
+            MediaPlaybackIntentGate.Mode.PLAYABLE -> {
+                // A stale callback after an explicit new Play must not mutate current state.
+                Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_REJECTED_NO_STATE_CHANGE")
+            }
+        }
     }
 
     private fun registerAudioPlaybackObserver() {
@@ -428,39 +585,51 @@ class MediaPlaybackService : Service() {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
                     playProbeGeneration++
+                    val intentGeneration = playbackIntentGate.explicitPlay()
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=media-session-explicit-play"
+                    )
                     isPlaying = false
-                    isPausedByUser = false
+                    isPausedByPage = false
                     releaseWakeLock()
                     publishPlaybackState()
                     updateNotification()
-                    playWebMedia()
+                    playWebMedia(intentGeneration)
                 }
 
                 override fun onPause() {
                     playProbeGeneration++
-                    pauseWebMedia(resetPosition = false)
+                    val intentGeneration = playbackIntentGate.explicitPause()
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=media-session-explicit-pause"
+                    )
+                    pauseWebMedia(resetPosition = false, intentGeneration = intentGeneration)
                     isPlaying = false
-                    isPausedByUser = true
                     isPausedByPage = false
                     releaseBackgroundPlaybackVisibilityRetention("media-session-pause")
                     releaseWakeLock()
-
                     publishPlaybackState()
                     updateNotification()
                 }
 
                 override fun onStop() {
                     playProbeGeneration++
-                    pauseWebMedia(resetPosition = true)
+                    val intentGeneration = playbackIntentGate.explicitStop()
+                    Log.i(
+                        "NQV-MediaPlayback",
+                        "MEDIA_INTENT_GENERATION generation=$intentGeneration reason=media-session-explicit-stop"
+                    )
+                    pauseWebMedia(resetPosition = true, intentGeneration = intentGeneration)
                     isPlaying = false
-                    isPausedByUser = false
                     isPausedByPage = false
                     releaseBackgroundPlaybackVisibilityRetention("media-session-stop")
                     releaseWakeLock()
-
                     publishPlaybackState()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     isForeground = false
+                    foregroundActive = false
                     stopSelf()
                 }
             })
@@ -623,7 +792,7 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun playWebMedia() {
+    private fun playWebMedia(intentGeneration: Long) {
         val generation = ++playProbeGeneration
         val webView = retainedWebView
         if (webView == null) {
@@ -631,7 +800,8 @@ class MediaPlaybackService : Service() {
             return
         }
         evaluateMedia(
-            "(function(){var items=Array.from(document.querySelectorAll('audio,video'));" +
+            "(function(){window.__nqvMediaIntentGeneration=$intentGeneration;" +
+                "var items=Array.from(document.querySelectorAll('audio,video'));" +
                 "items.forEach(function(m){try{var p=m.play();if(p&&typeof p.catch==='function'){" +
                 "p.catch(function(e){try{console.warn('NQV_MEDIA_PLAY_REJECTED|'+String(e&&e.name||'Error'));}catch(ignore){}});}" +
                 "}catch(e){try{console.warn('NQV_MEDIA_PLAY_REJECTED|'+String(e&&e.name||'Error'));}catch(ignore){}}});" +
@@ -677,7 +847,6 @@ class MediaPlaybackService : Service() {
     ) {
         if (generation != playProbeGeneration) return
         isPlaying = probeAvailable && foundMedia > 0 && playingMedia > 0
-        isPausedByUser = false
         isPausedByPage = false
         if (isPlaying) {
             (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(
@@ -711,10 +880,11 @@ class MediaPlaybackService : Service() {
         (retainedWebView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, reason)
     }
 
-    private fun pauseWebMedia(resetPosition: Boolean) {
+    private fun pauseWebMedia(resetPosition: Boolean, intentGeneration: Long) {
         val reset = if (resetPosition) "try{m.currentTime=0;}catch(e){}" else ""
         evaluateMedia(
-            "(function(){document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();$reset}catch(e){}});})()"
+            "(function(){window.__nqvMediaIntentGeneration=$intentGeneration;" +
+                "document.querySelectorAll('audio,video').forEach(function(m){try{m.pause();$reset}catch(e){}});})()"
         )
     }
 
@@ -798,7 +968,7 @@ class MediaPlaybackService : Service() {
         sessionActiveSnapshot = false
         isForeground = false
         foregroundActive = false
-        isPausedByUser = false
+        // Keep the process-level explicit Pause/Stop latch across service-component recreation.
         isPausedByPage = false
         wakeLockHeldSnapshot = false
         unregisterAudioPlaybackObserver()

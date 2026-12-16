@@ -2631,25 +2631,110 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun installMediaPlaybackHooks(web: WebView) {
-        // The document listener handles attached media; wrapping play() also catches
-        // detached Audio() objects. A unique console event reaches native WebChromeClient.
-        val script = "(function(){if(window.__nqvMediaBridgeInstalled)return true;" +
-            "window.__nqvMediaBridgeInstalled=true;var p=HTMLMediaElement.prototype;var original=p.play;" +
-            "if(original&&!original.__nqvWrapped){var wrapped=function(){var media=this;var result=original.apply(media,arguments);" +
-            "var notify=function(){if(!media.paused&&!media.ended){try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}};" +
-            "if(result&&typeof result.then==='function'){result.then(notify).catch(function(){});}else{setTimeout(notify,0);}return result;};" +
-            "wrapped.__nqvWrapped=true;p.play=wrapped;}" +
-            "document.addEventListener('playing',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO')){" +
-            "try{console.log('NQV_MEDIA_PLAYING|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));}catch(e){}}},true);" +
-            "var reportIdle=function(kind,delay){setTimeout(function(){var items=Array.from(document.querySelectorAll('audio,video'));" +
-            "var active=items.some(function(v){return !v.paused&&!v.ended&&v.readyState>0;});if(!active){try{" +
-            "console.log('NQV_MEDIA_'+kind+'|'+encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));" +
-            "}catch(ignore){}}},delay);};" +
-            "document.addEventListener('pause',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO'))reportIdle('PAUSED',650);},true);" +
-            "document.addEventListener('ended',function(e){var m=e.target;if(m&&(m.tagName==='AUDIO'||m.tagName==='VIDEO'))reportIdle('ENDED',250);},true);" +
-            "return true;})()"
+        // Every async event carries the generation at which its play() request started.
+        // Trusted media-surface gestures are explicit Play; passive callbacks are not.
+        val initialGeneration = MediaPlaybackService.currentPlaybackIntentGeneration()
+        val script = """
+            (function(initialGeneration){
+              var existing=Number(window.__nqvMediaIntentGeneration);
+              if(!Number.isSafeInteger(existing)||existing<0)existing=initialGeneration;
+              window.__nqvMediaIntentGeneration=Math.max(existing,initialGeneration);
+              if(window.__nqvMediaBridgeInstalled)return true;
+              window.__nqvMediaBridgeInstalled=true;
+              var prototype=HTMLMediaElement.prototype;
+              var originalPlay=prototype.play;
+              var records=new WeakMap();
+              var gestureGeneration=-1;
+              var gestureAt=0;
+              var currentGeneration=function(){
+                var value=Number(window.__nqvMediaIntentGeneration);
+                return Number.isSafeInteger(value)&&value>=0?value:initialGeneration;
+              };
+              var isMediaTarget=function(event){
+                var path=event&&typeof event.composedPath==='function'?event.composedPath():[event&&event.target];
+                return path.some(function(node){return node&&(node.tagName==='AUDIO'||node.tagName==='VIDEO');});
+              };
+              var rememberGesture=function(event){
+                if(!event||!event.isTrusted||!isMediaTarget(event))return;
+                gestureGeneration=currentGeneration();
+                gestureAt=Date.now();
+              };
+              ['pointerdown','touchstart','keydown','click'].forEach(function(name){
+                document.addEventListener(name,rememberGesture,true);
+              });
+              var freshGesture=function(){
+                var activated=false;
+                try{activated=!!(navigator.userActivation&&navigator.userActivation.isActive);}catch(ignore){}
+                return activated||(gestureGeneration===currentGeneration()&&Date.now()-gestureAt<=2500);
+              };
+              var emitPlaying=function(media,record){
+                if(!media.paused&&!media.ended){
+                  try{
+                    console.log('NQV_MEDIA_PLAYING|'+record.generation+'|'+
+                      (record.userInitiated?'1':'0')+'|'+encodeURIComponent(document.title)+'|'+
+                      encodeURIComponent(location.href));
+                  }catch(ignore){}
+                }
+              };
+              if(originalPlay&&!originalPlay.__nqvWrapped){
+                var wrappedPlay=function(){
+                  var media=this;
+                  var record={generation:currentGeneration(),userInitiated:freshGesture()};
+                  records.set(media,record);
+                  var result=originalPlay.apply(media,arguments);
+                  var notify=function(){emitPlaying(media,record);};
+                  if(result&&typeof result.then==='function')result.then(notify).catch(function(){});
+                  else setTimeout(notify,0);
+                  return result;
+                };
+                wrappedPlay.__nqvWrapped=true;
+                prototype.play=wrappedPlay;
+              }
+              document.addEventListener('playing',function(event){
+                var media=event.target;
+                if(!media||(media.tagName!=='AUDIO'&&media.tagName!=='VIDEO'))return;
+                var record=records.get(media);
+                if(freshGesture()){
+                  record={generation:currentGeneration(),userInitiated:true};
+                  records.set(media,record);
+                }
+                if(!record)record={generation:currentGeneration(),userInitiated:false};
+                emitPlaying(media,record);
+              },true);
+              var reportIdle=function(kind,delay,generation){
+                setTimeout(function(){
+                  var items=Array.from(document.querySelectorAll('audio,video'));
+                  var active=items.some(function(media){return !media.paused&&!media.ended&&media.readyState>0;});
+                  if(!active){
+                    try{
+                      console.log('NQV_MEDIA_'+kind+'|'+generation+'|'+
+                        encodeURIComponent(document.title)+'|'+encodeURIComponent(location.href));
+                    }catch(ignore){}
+                  }
+                },delay);
+              };
+              document.addEventListener('pause',function(event){
+                var media=event.target;
+                if(media&&(media.tagName==='AUDIO'||media.tagName==='VIDEO')){
+                  var record=records.get(media);
+                  reportIdle('PAUSED',650,record?record.generation:currentGeneration());
+                }
+              },true);
+              document.addEventListener('ended',function(event){
+                var media=event.target;
+                if(media&&(media.tagName==='AUDIO'||media.tagName==='VIDEO')){
+                  var record=records.get(media);
+                  reportIdle('ENDED',250,record?record.generation:currentGeneration());
+                }
+              },true);
+              return true;
+            })(__NQV_INITIAL_GENERATION__)
+        """.trimIndent().replace("__NQV_INITIAL_GENERATION__", initialGeneration.toString())
         web.evaluateJavascript(script) { result ->
-            android.util.Log.i("NQV-MediaPlayback", "MEDIA_BRIDGE_HOOK_INSTALLED result=" + result)
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_BRIDGE_HOOK_INSTALLED generation=$initialGeneration result=$result"
+            )
         }
     }
 
@@ -2746,41 +2831,73 @@ open class MainActivity : android.app.Activity() {
                 }
             }
             message.startsWith("NQV_MEDIA_PAUSED|") -> {
-                if (tab === mediaPlaybackTab && tab in tabs) {
-                    android.util.Log.i("NQV-MediaPlayback", "PAGE_MEDIA_PAUSED tabId=${tab.id} active=${activeTab === tab}")
+                val fields = message.split('|', limit = 4)
+                val intentGeneration = fields.getOrNull(1)?.toLongOrNull() ?: -1L
+                if (tab === mediaPlaybackTab && tab in tabs &&
+                    MediaPlaybackService.isCurrentPlaybackIntentGeneration(intentGeneration)
+                ) {
+                    android.util.Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_PAUSED tabId=${tab.id} generation=$intentGeneration active=${activeTab === tab}"
+                    )
                     updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
                     mediaServiceActive = MediaPlaybackService.noteWebMediaPaused(
-                        this,
-                        tab.title,
-                        tab.url
+                        this, tab.title, tab.url, intentGeneration
                     ) || mediaServiceActive
+                } else {
+                    android.util.Log.d(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_PAUSED_IGNORED_STALE tabId=${tab.id} eventGeneration=$intentGeneration " +
+                            "currentGeneration=${MediaPlaybackService.currentPlaybackIntentGeneration()}"
+                    )
                 }
             }
             message.startsWith("NQV_MEDIA_ENDED|") -> {
-                if (tab === mediaPlaybackTab && tab in tabs) {
-                    android.util.Log.i("NQV-MediaPlayback", "PAGE_MEDIA_ENDED tabId=${tab.id} url=${Uri.encode(tab.url)}")
+                val fields = message.split('|', limit = 4)
+                val intentGeneration = fields.getOrNull(1)?.toLongOrNull() ?: -1L
+                if (tab === mediaPlaybackTab && tab in tabs &&
+                    MediaPlaybackService.isCurrentPlaybackIntentGeneration(intentGeneration)
+                ) {
+                    android.util.Log.i(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_ENDED tabId=${tab.id} generation=$intentGeneration url=${Uri.encode(tab.url)}"
+                    )
                     updateBackgroundPlaybackVisibilityRetention(tab, mediaPlaying = false)
-                    mediaServiceActive = MediaPlaybackService.noteWebMediaEnded(this)
+                    mediaServiceActive = MediaPlaybackService.noteWebMediaEnded(this, intentGeneration)
+                } else {
+                    android.util.Log.d(
+                        "NQV-MediaPlayback",
+                        "PAGE_MEDIA_ENDED_IGNORED_STALE tabId=${tab.id} eventGeneration=$intentGeneration " +
+                            "currentGeneration=${MediaPlaybackService.currentPlaybackIntentGeneration()}"
+                    )
                 }
             }
             message.startsWith("NQV_MEDIA_PLAYING|") -> {
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
                     recoveryProbeSuppressMediaBridge
                 ) {
-                    // Leave the page's actual audio/video element and audio focus alone.
-                    // The Debug test must force the periodic Activity monitor to recover
-                    // the missing FGS rather than allowing this bridge callback to do so.
                     android.util.Log.i(
                         "NQV-MediaPlayback",
                         "RECOVERY_TEST_MEDIA_BRIDGE_SUPPRESSED tabActive=" + (activeTab === tab)
                     )
                 } else {
-                    val fields = message.split('|', limit = 3)
-                    promoteWebMediaToForeground(
-                        tab,
-                        Uri.decode(fields.getOrElse(1) { "" }),
-                        Uri.decode(fields.getOrElse(2) { "" })
-                    )
+                    val fields = message.split('|', limit = 5)
+                    val intentGeneration = fields.getOrNull(1)?.toLongOrNull()
+                    val userInitiated = fields.getOrNull(2) == "1"
+                    if (intentGeneration == null) {
+                        android.util.Log.w(
+                            "NQV-MediaPlayback",
+                            "MEDIA_PLAYING_EVENT_IGNORED reason=missing-intent-generation"
+                        )
+                    } else {
+                        promoteWebMediaToForeground(
+                            tab,
+                            Uri.decode(fields.getOrElse(3) { "" }),
+                            Uri.decode(fields.getOrElse(4) { "" }),
+                            intentGeneration,
+                            userInitiated
+                        )
+                    }
                 }
             }
             message.startsWith("NQV_VIDEO_TOOLS_BOUNDS|") -> {
@@ -2849,9 +2966,32 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
-    private fun promoteWebMediaToForeground(tab: BrowserTab, title: String, url: String) {
+    private fun promoteWebMediaToForeground(
+        tab: BrowserTab,
+        title: String,
+        url: String,
+        intentGeneration: Long,
+        userInitiated: Boolean
+    ) {
         if (privateMode || !backgroundPlaybackEnabled() || tab !in tabs) {
-            android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_IGNORED")
+            android.util.Log.i("NQV-MediaPlayback", "MEDIA_PLAYING_EVENT_IGNORED reason=feature-or-tab")
+            return
+        }
+        val currentGeneration = MediaPlaybackService.currentPlaybackIntentGeneration()
+        if (intentGeneration != currentGeneration) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_PLAYING_EVENT_IGNORED reason=stale-generation eventGeneration=$intentGeneration " +
+                    "currentGeneration=$currentGeneration userInitiated=$userInitiated"
+            )
+            return
+        }
+        if (MediaPlaybackService.isPlaybackBlockedByUserIntent && !userInitiated) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "MEDIA_PLAYING_EVENT_IGNORED reason=explicit-user-intent-latch generation=$intentGeneration " +
+                    "userInitiated=$userInitiated"
+            )
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2862,17 +3002,14 @@ open class MainActivity : android.app.Activity() {
         mediaPlaybackTab = tab
         val safeTitle = title.takeIf { it.isNotBlank() } ?: tab.title
         val safeUrl = url.takeIf { it.startsWith("http", true) } ?: tab.url
-        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
-            MediaPlaybackService.resumeFromPage(this, safeTitle, safeUrl)
-        } else {
-            MediaPlaybackService.start(this, safeTitle, safeUrl)
-        }
-        // Ask for notification permission on the first real media interaction.
-        // The foreground media service itself is started independently of this grant.
+        mediaServiceActive = MediaPlaybackService.resumeFromPage(
+            this, safeTitle, safeUrl, intentGeneration, userInitiated
+        )
         requestMediaNotificationPermissionIfNeeded()
         android.util.Log.i(
             "NQV-MediaPlayback",
-            "MEDIA_PLAYING_EVENT serviceCommandAccepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+            "MEDIA_PLAYING_EVENT generation=$intentGeneration userInitiated=$userInitiated " +
+                "serviceCommandAccepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
         )
     }
 
@@ -2886,16 +3023,8 @@ open class MainActivity : android.app.Activity() {
         MediaPlaybackService.setActiveWebView(tab.webView)
         mediaRecoveryGate.beginSession(tab.id)
         mediaPlaybackTab = tab
-        mediaServiceActive = if (MediaPlaybackService.isForegroundActive()) {
-            MediaPlaybackService.resumeFromPage(this, tab.title, tab.url)
-        } else {
-            MediaPlaybackService.start(this, tab.title, tab.url)
-        }
+        mediaServiceActive = MediaPlaybackService.requestExplicitPlay(this)
         requestMediaNotificationPermissionIfNeeded()
-        tab.webView.evaluateJavascript(
-            "(function(){var v=document.querySelector('video');if(v){v.muted=false;v.volume=1;try{var p=v.play();if(p&&p.catch)p.catch(function(){});}catch(e){}}return 'audio-mode-enabled';})()",
-            null
-        )
         showToast(if (mediaServiceActive) "Đã kích hoạt audio nền. Dùng thông báo để điều khiển." else "Không khởi động được dịch vụ phát nền.")
     }
 
@@ -8278,6 +8407,13 @@ open class MainActivity : android.app.Activity() {
 
     /** At most two unexpected FGS restarts for one continuous media-owner session. */
     private fun attemptMediaServiceRecovery(tab: BrowserTab, reason: String): Boolean {
+        if (MediaPlaybackService.isPlaybackBlockedByUserIntent) {
+            android.util.Log.i(
+                "NQV-MediaPlayback",
+                "RECOVERY_SUPPRESSED_BY_USER_INTENT generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} reason=$reason"
+            )
+            return false
+        }
         val decision = mediaRecoveryGate.acquire(tab.id)
         if (!decision.allowed) {
             if (decision.firstLimitRejection) {
@@ -8403,7 +8539,19 @@ open class MainActivity : android.app.Activity() {
                                 "probe tabUrl=${candidate.url} title=${candidate.title} jsResult=$result enabled=${backgroundPlaybackEnabled()}"
                             )
                         }
-                        if (result == "true") {
+                        if (result == "true" &&
+                            (MediaPlaybackService.isPlaybackBlockedByUserIntent ||
+                                MediaPlaybackService.isPausedByPage)
+                        ) {
+                            updateBackgroundPlaybackVisibilityRetention(candidate, mediaPlaying = false)
+                            android.util.Log.i(
+                                "NQV-MediaPlayback",
+                                "MEDIA_MONITOR_PLAYING_IGNORED reason=user-intent-or-page-pause " +
+                                    "generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} " +
+                                    "userBlocked=${MediaPlaybackService.isPlaybackBlockedByUserIntent} " +
+                                    "pagePaused=${MediaPlaybackService.isPausedByPage}"
+                            )
+                        } else if (result == "true") {
                             val ownerChanged = mediaPlaybackTab !== candidate
                             if (ownerChanged) mediaRecoveryGate.beginSession(candidate.id)
                             val foregroundAlive = MediaPlaybackService.isForegroundActive()
@@ -8519,7 +8667,10 @@ open class MainActivity : android.app.Activity() {
         // The monitor remains scheduled while this Activity is paused; the media FGS owns priority.
         // Promote an already-detected playback owner before the Activity leaves foreground.
         mediaPlaybackTab?.let { owner ->
-            if (backgroundPlaybackEnabled() && !privateMode) {
+            if (backgroundPlaybackEnabled() && !privateMode &&
+                !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+                !MediaPlaybackService.isPausedByPage
+            ) {
                 MediaPlaybackService.setActiveWebView(owner.webView)
                 val serviceAlive = MediaPlaybackService.isForegroundActive()
                 if (!mediaServiceActive || !serviceAlive) {
@@ -8536,13 +8687,19 @@ open class MainActivity : android.app.Activity() {
                         )
                     }
                 }
-                updateBackgroundPlaybackVisibilityRetention(
-                    owner,
-                    mediaPlaying = !MediaPlaybackService.isPausedByUser && !MediaPlaybackService.isPausedByPage
-                )
+                updateBackgroundPlaybackVisibilityRetention(owner, mediaPlaying = true)
                 android.util.Log.i(
                     "NQV-MediaPlayback",
                     "BACKGROUND_FGS_HANDOFF accepted=$mediaServiceActive foreground=${MediaPlaybackService.isForegroundActive()}"
+                )
+            } else if (MediaPlaybackService.isPlaybackBlockedByUserIntent ||
+                MediaPlaybackService.isPausedByPage
+            ) {
+                updateBackgroundPlaybackVisibilityRetention(owner, mediaPlaying = false)
+                android.util.Log.i(
+                    "NQV-MediaPlayback",
+                    "BACKGROUND_FGS_HANDOFF_SUPPRESSED generation=${MediaPlaybackService.currentPlaybackIntentGeneration()} " +
+                        "userIntentBlocked=${MediaPlaybackService.isPlaybackBlockedByUserIntent} pagePaused=${MediaPlaybackService.isPausedByPage}"
                 )
             }
         }
@@ -8609,7 +8766,8 @@ open class MainActivity : android.app.Activity() {
         pageTranslationEngine = null
         stopMediaMonitor()
         val retainedPlaybackWebView = if (!privateMode && mediaServiceActive &&
-            backgroundPlaybackEnabled()) mediaPlaybackTab?.webView else null
+            backgroundPlaybackEnabled() && !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+            !MediaPlaybackService.isPausedByPage) mediaPlaybackTab?.webView else null
         if (retainedPlaybackWebView == null) {
             if (mediaServiceActive) MediaPlaybackService.stop(this)
             else MediaPlaybackService.setActiveWebView(null)
@@ -8617,7 +8775,8 @@ open class MainActivity : android.app.Activity() {
             mediaPlaybackTab?.let {
                 updateBackgroundPlaybackVisibilityRetention(
                     it,
-                    mediaPlaying = !MediaPlaybackService.isPausedByUser && !MediaPlaybackService.isPausedByPage,
+                    mediaPlaying = !MediaPlaybackService.isPlaybackBlockedByUserIntent &&
+                        !MediaPlaybackService.isPausedByPage,
                     forceBackground = true
                 )
             }
