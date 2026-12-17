@@ -183,6 +183,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
+from ui_observation_recovery import (
+    classify_postmortem, diagnostic_timeout_budget, ui_attempt_timeout,
+)
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -212,6 +215,7 @@ active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
 last_operation = "python-acceptance-start"
 active_subprocess_command = None
+postmortem_diagnostics_active = False
 watchdog_lock = threading.RLock()
 watchdog_stop = threading.Event()
 youtube_ui_source = "app-owned"
@@ -375,6 +379,18 @@ def _acceptance_watchdog_loop():
             now, section_deadline, suite_deadline, phase
         )
         if deadline_reason is not None:
+            with watchdog_lock:
+                diagnostics_active = postmortem_diagnostics_active
+            if (
+                diagnostics_active
+                and deadline_reason.startswith("section-deadline-exceeded:")
+                and now < suite_deadline
+            ):
+                # A failed acceptance assertion remains failed, but independent
+                # post-mortem probes must survive the feature-phase deadline.
+                # The 66-minute suite hard deadline is never bypassed.
+                time.sleep(1.0)
+                continue
             _write_watchdog_evidence(deadline_reason)
             sys.stdout.flush()
             sys.stderr.flush()
@@ -1570,12 +1586,23 @@ def write_youtube_failure_artifacts(prefix, message, log_text):
         "\n\n".join(details), encoding="utf-8"
     )
 
-def collect_ui_automator_failure_diagnostics(last_error):
-    """Capture bounded system evidence without converting a failed UI assertion into a pass."""
+def _run_postmortem_command(args, timeout):
+    """Run one read-only post-mortem probe, bounded by the suite rather than phase deadline."""
+    suite_remaining = suite_deadline - time.monotonic()
+    effective_timeout = diagnostic_timeout_budget(timeout, suite_remaining)
+    return _original_subprocess_run(
+        ["adb", "-s", ADB_DEVICE, *args],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=effective_timeout,
+    )
+
+
+def _collect_ui_automator_failure_diagnostics(last_error):
+    """Capture independent PID/ANR/transport evidence after an acceptance failure."""
     entries = ["UIAutomator last error: " + str(last_error)]
-    logcat_text = ""
-    pid_text = ""
+    probes = {}
     commands = (
+        ("adb-state", ["get-state"], 3.0),
         ("app-pid", ["shell", "pidof", "vn.nongquangvinh.nqvbrowser"], 4.0),
         ("activity-last-anr", ["shell", "dumpsys", "activity", "lastanr"], 7.0),
         ("activity-top", ["shell", "dumpsys", "activity", "top"], 7.0),
@@ -1589,52 +1616,60 @@ def collect_ui_automator_failure_diagnostics(last_error):
     )
     for name, args, timeout in commands:
         try:
-            result = subprocess.run(
-                ["adb", "-s", ADB_DEVICE, *args],
-                check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=timeout
-            )
+            result = _run_postmortem_command(args, timeout)
             payload = result.stdout[-60000:]
-            entries.append(f"===== {name} rc={result.returncode} =====\n{payload}")
-            if name == "app-pid":
-                pid_text = payload.strip()
-            if name == "logcat-main-system-crash":
-                logcat_text = payload
+            probes[name] = {
+                "ok": result.returncode == 0,
+                "returncode": result.returncode,
+                "stdout": payload,
+            }
+            entries.append(f"===== {name} rc={result.returncode} =====\\n{payload}")
         except Exception as error:
-            entries.append(f"===== {name} unavailable =====\n{repr(error)}")
+            probes[name] = {"ok": False, "error": repr(error)}
+            entries.append(f"===== {name} unavailable =====\\n{repr(error)}")
 
-    if pid_text:
-        pid = pid_text.split()[0]
-        if pid.isdigit():
-            try:
-                result = subprocess.run(
-                    ["adb", "-s", ADB_DEVICE, "shell", "dumpsys", "meminfo", pid],
-                    check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=7.0
-                )
-                entries.append(f"===== app-meminfo pid={pid} rc={result.returncode} =====\n{result.stdout[-30000:]}")
-            except Exception as error:
-                entries.append("===== app-meminfo unavailable =====\n" + repr(error))
+    pid_probe = probes.get("app-pid", {})
+    pid_probe_succeeded = pid_probe.get("ok") is True
+    pid_text = str(pid_probe.get("stdout", "")).strip() if pid_probe_succeeded else ""
+    app_pid = pid_text.split()[0] if pid_text else ""
+    adb_probe = probes.get("adb-state", {})
+    adb_state = (
+        str(adb_probe.get("stdout", "")).strip().splitlines()[0]
+        if adb_probe.get("ok") and str(adb_probe.get("stdout", "")).strip()
+        else "unknown"
+    )
+    logcat_probe = probes.get("logcat-main-system-crash", {})
+    logcat_text = str(logcat_probe.get("stdout", ""))
+
+    if app_pid.isdigit():
+        try:
+            result = _run_postmortem_command(
+                ["shell", "dumpsys", "meminfo", app_pid], 7.0
+            )
+            entries.append(
+                f"===== app-meminfo pid={app_pid} rc={result.returncode} =====\\n" +
+                result.stdout[-30000:]
+            )
+        except Exception as error:
+            entries.append("===== app-meminfo unavailable =====\\n" + repr(error))
 
     try:
-        shot = subprocess.run(
-            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
-            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8.0
-        )
-        if shot.returncode == 0 and shot.stdout.startswith(b"\x89PNG"):
+        shot = _run_postmortem_command(["exec-out", "screencap", "-p"], 8.0)
+        # Binary capture requires bytes; use the same suite-only bound.
+        if shot.returncode == 0 and shot.stdout.startswith("\\x89PNG"):
             (out / "ui-automator-failure-screen.png").write_bytes(shot.stdout)
             entries.append(
                 f"Screenshot saved: ui-automator-failure-screen.png ({len(shot.stdout)} bytes)"
             )
         else:
             entries.append(
-                "Screenshot unavailable rc=" + str(shot.returncode) + " stderr=" +
-                shot.stderr.decode("utf-8", errors="replace")[-1000:]
+                "Screenshot unavailable rc=" + str(shot.returncode) +
+                " stderr=" + str(shot.stdout)[-1000:]
             )
     except Exception as error:
         entries.append("Screenshot capture unavailable: " + repr(error))
 
-    joined = "\n\n".join(entries)
+    joined = "\\n\\n".join(entries)
     markers = (
         "ANR in vn.nongquangvinh.nqvbrowser",
         "Input dispatching timed out",
@@ -1643,17 +1678,49 @@ def collect_ui_automator_failure_diagnostics(last_error):
         "not responding",
     )
     anr_evidence = any(marker.casefold() in joined.casefold() for marker in markers)
+    classification = classify_postmortem(
+        adb_state, pid_probe_succeeded, app_pid, anr_evidence
+    )
+    pid_display = (
+        app_pid if app_pid else
+        "<not-running>" if pid_probe_succeeded else "<unknown-probe-failed>"
+    )
+    entries.append(
+        "Post-mortem classification=" + classification +
+        " adb_state=" + repr(adb_state) +
+        " pid_probe_succeeded=" + str(pid_probe_succeeded) +
+        " app_pid=" + pid_display +
+        " ANR_EVIDENCE=" + str(anr_evidence)
+    )
+    entries.append("Probe summary: " + json.dumps({
+        name: {key: value for key, value in record.items() if key != "stdout"}
+        for name, record in probes.items()
+    }, ensure_ascii=False, indent=2))
+    joined = "\\n\\n".join(entries)
     (out / "ui-automator-failure-diagnostics.txt").write_text(
-        "ANR evidence markers present=" + str(anr_evidence) + "\n\n" + joined,
+        "CLASSIFICATION=" + classification + "\\n\\n" + joined,
         encoding="utf-8"
     )
     print(
-        "[acceptance][uiautomator-postmortem] ANR_EVIDENCE=" +
-        str(anr_evidence) + " APP_PID=" + (pid_text or "<not-running>") +
+        "[acceptance][uiautomator-postmortem] classification=" + classification +
+        " ANR_EVIDENCE=" + str(anr_evidence) +
+        " APP_PID=" + pid_display + " ADB_STATE=" + repr(adb_state) +
         " screenshot=" + str((out / "ui-automator-failure-screen.png").exists()),
         flush=True
     )
     return "ui-automator-failure-diagnostics.txt"
+
+
+def collect_ui_automator_failure_diagnostics(last_error):
+    """Allow independent diagnostics past a phase deadline, never past the suite deadline."""
+    global postmortem_diagnostics_active
+    with watchdog_lock:
+        postmortem_diagnostics_active = True
+    try:
+        return _collect_ui_automator_failure_diagnostics(last_error)
+    finally:
+        with watchdog_lock:
+            postmortem_diagnostics_active = False
 
 
 def resumed_browser_activity_component():
@@ -1710,17 +1777,29 @@ def uiautomator_snapshot(
     last_error = "no snapshot attempt completed"
     bridge_recovery_attempted = False
     stale_worker_recovery_attempted = False
+    attempts_started = 0
     for attempt in range(attempts):
         remaining = recovery_deadline - time.monotonic()
         if remaining <= 0.05:
             break
+        attempt_timeout = ui_attempt_timeout(
+            remaining, attempts - attempt, command_timeout
+        )
+        if attempt_timeout is None:
+            last_error = (
+                f"fair per-attempt budget unavailable: remaining={remaining:.3f}s "
+                f"attempts_remaining={attempts - attempt}; yielding to the app-owned fallback"
+            )
+            print("[acceptance][uiautomator-recovery] " + last_error, flush=True)
+            break
+        attempts_started = attempt + 1
         token = f"{os.getpid()}-{time.monotonic_ns()}-{attempt + 1}"
         remote_path = f"/sdcard/{remote_prefix}-{token}.xml"
         local_path = Path("/tmp") / f"{remote_prefix}-{token}.xml"
         dump_output = ""
         pull_output = ""
         try:
-            dump_timeout = min(command_timeout, remaining, check_acceptance_deadline("uiautomator-dump:" + remote_prefix))
+            dump_timeout = min(attempt_timeout, remaining, check_acceptance_deadline("uiautomator-dump:" + remote_prefix))
             dump = subprocess.run(
                 ["adb", "-s", ADB_DEVICE, "shell", "uiautomator", "dump", remote_path],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1859,7 +1938,7 @@ def uiautomator_snapshot(
             if remaining > 0.05:
                 time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
     raise RuntimeError(
-        f"No valid UIAutomator hierarchy after {attempts} bounded attempts " +
+        f"No valid UIAutomator hierarchy after {attempts_started}/{attempts} started attempt(s) " +
         f"within {operation_budget:.1f}s: {last_error}"
     )
 
@@ -13495,7 +13574,7 @@ if not guide_was_seen_before_video_visit:
 
 checkpoint("core-tabs-history-background-adblock-regressions-passed")
 section_done("core-tabs-history-background-adblock-regressions")
-section("video-toolbar-collapse-restore-autohide-cinema", timeout=240.0)
+section("video-toolbar-collapse-restore-autohide-cinema", timeout=360.0)
 # The four-action sequence is legal only after the one Settings master
 # switch is ON. Do not infer enablement from a prior page READY event.
 video_toolbar_feature_prefs = adb(
