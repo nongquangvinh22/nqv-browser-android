@@ -4107,13 +4107,14 @@ def open_tabs_grid():
     print("[acceptance] open top-toolbar tab grid through live accessibility bounds", flush=True)
     tap("Mở trình quản lý tab")
 
-def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
+def locate_visible(needle, allow_explicit_hidden=False, exact_only=False, root=None):
     # WebView accessibility can expose off-screen DOM descendants. By default,
     # only accept a control whose own node is visible-to-user and fully inside
     # the display. For the CSS-fixed mini-player only, an explicit false flag
     # may be stale after compositing; physical bounds are still mandatory and
     # a fresh screenshot plus the JS ACTIVE marker are captured before lookup.
-    root = ui_tree()
+    if root is None:
+        root = ui_tree()
     size_text = adb("shell", "wm", "size")
     # Android may report both an override and physical panel size. UIAutomator
     # uses physical screen coordinates, so use the largest reported dimensions
@@ -4158,20 +4159,201 @@ def locate_visible(needle, allow_explicit_hidden=False, exact_only=False):
     return ((x1 + x2) // 2, (y1 + y2) // 2), ui_text(root), ET.tostring(root, encoding="unicode")
 
 
+def _scroll_scope_state(root, scroll_container_description=None):
+    """Hash the actual scroll viewport, not unrelated Activity chrome or byte count."""
+    scope = root
+    container_found = True
+    if scroll_container_description:
+        scope = next((
+            node for node in root.iter("node")
+            if node.attrib.get("class", "") == "android.widget.ScrollView"
+            and node.attrib.get("content-desc", "").strip() == scroll_container_description
+            and node.attrib.get("scrollable", "").casefold() == "true"
+        ), None)
+        container_found = scope is not None
+        if scope is None:
+            scope = root
+    raw = ET.tostring(scope, encoding="utf-8")
+    labels = []
+    for child in scope.iter("node"):
+        label = (
+            child.attrib.get("text", "").strip()
+            or child.attrib.get("content-desc", "").strip()
+        )
+        bounds = [int(v) for v in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
+        if label and len(bounds) == 4:
+            labels.append({
+                "label": label,
+                "bounds": bounds,
+                "visible": child.attrib.get("visible-to-user", ""),
+                "scrollable": child.attrib.get("scrollable", ""),
+            })
+    return {
+        "containerFound": container_found,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "xml": raw.decode("utf-8", errors="replace"),
+        "bounds": scope.attrib.get("bounds", "") if container_found else "",
+        "visibleChildren": labels[-20:],
+    }
+
+
+def _scroll_progress_update(previous_signature, current_signature, stagnant_count, threshold=2):
+    """Return a per-direction no-progress streak; movement resets the streak."""
+    changed = previous_signature != current_signature
+    next_stagnant = 0 if changed else stagnant_count + 1
+    return changed, next_stagnant, next_stagnant >= threshold
+
+
+def _test_scroll_progress_fixtures():
+    same_before = (
+        '<node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
+        'bounds="[10,100][500,900]"><node text="PHÁT NỀN" bounds="[20,120][450,180]" /></node>'
+    )
+    same_after = same_before
+    moved_after = (
+        '<node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
+        'bounds="[10,100][500,900]"><node text="GIAO DIỆN" bounds="[20,120][450,180]" /></node>'
+    )
+    before_sig = hashlib.sha256(ET.tostring(ET.fromstring(same_before), encoding="utf-8")).hexdigest()
+    same_sig = hashlib.sha256(ET.tostring(ET.fromstring(same_after), encoding="utf-8")).hexdigest()
+    moved_sig = hashlib.sha256(ET.tostring(ET.fromstring(moved_after), encoding="utf-8")).hexdigest()
+    changed, stagnant, edge = _scroll_progress_update(before_sig, same_sig, 0)
+    if changed or stagnant != 1 or edge:
+        raise AssertionError("One identical post-swipe tree must be recorded but not yet classified as an edge")
+    changed, stagnant, edge = _scroll_progress_update(before_sig, same_sig, stagnant)
+    if changed or stagnant != 2 or not edge:
+        raise AssertionError("Two consecutive identical post-swipe trees must identify a scroll edge")
+    changed, stagnant, edge = _scroll_progress_update(before_sig, moved_sig, stagnant)
+    if not changed or stagnant != 0 or edge:
+        raise AssertionError("A changed viewport signature must reset the no-progress streak")
+    (out / "scroll-progress-fixtures.txt").write_text(
+        "PASS: identical ScrollView XML is stagnant after two swipes; changed child/bounds "
+        "resets the streak; signatures are SHA-256 of the measured ScrollView subtree.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][scroll-progress-fixtures] PASS identical-tree=2 changed-tree=resets "
+        "scope=measured-scrollview sha256",
+        flush=True,
+    )
+
+
 def scroll_until_visible(
     needle, max_swipes=10, exact_only=False, scroll_container_description=None
 ):
     # Every target remains mandatory and is re-resolved from a fresh hierarchy.
-    # Dock-page screens (including Settings) swipe inside their measured
-    # ScrollView bounds rather than using stale full-screen coordinates.
+    # A measured viewport that does not change after two swipes is treated as an
+    # edge for that direction, not as a reason to spend all remaining retries.
+    # The opposite direction is still searched before a missing target fails.
     directions = ("down", "up")
     total_swipes = 0
     last_visible_text = ""
     last_xml_text = ""
     trace = []
+    edge_reports = []
+    stagnant_threshold = 2
+    target_slug = re.sub(r"[^a-z0-9-]+", "-", needle.casefold()).strip("-")[:56]
+    if not target_slug:
+        target_slug = hashlib.sha256(needle.encode("utf-8")).hexdigest()[:12]
+    scroll_started = time.monotonic()
+    target_deadline_candidates = [suite_deadline, scroll_started + 180.0]
+    if active_section_deadline is not None:
+        target_deadline_candidates.append(active_section_deadline)
+    scroll_deadline = min(target_deadline_candidates)
+    pending_root = None
+
+    def persist_scroll_failure(reason, direction=None, before_state=None, after_state=None):
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        diagnostic = {
+            "reason": reason,
+            "target": needle,
+            "exactOnly": exact_only,
+            "expectedScrollContainer": scroll_container_description,
+            "section": active_section,
+            "checkpoint": last_checkpoint,
+            "directions": directions,
+            "totalSwipes": total_swipes,
+            "direction": direction,
+            "scrollDeadlineRemainingSeconds": round(max(0.0, scroll_deadline - time.monotonic()), 3),
+            "before": None if before_state is None else {
+                key: before_state.get(key) for key in ("sha256", "bytes", "bounds", "visibleChildren")
+            },
+            "after": None if after_state is None else {
+                key: after_state.get(key) for key in ("sha256", "bytes", "bounds", "visibleChildren")
+            },
+            "edgeReports": edge_reports,
+            "screenshot": "scroll-target-no-progress-" + target_slug + ".png",
+            "uiText": last_visible_text,
+        }
+        (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
+            json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+            encoding="utf-8",
+        )
+        (out / ("scroll-target-no-progress-" + target_slug + ".txt")).write_text(
+            json.dumps(diagnostic, ensure_ascii=False, indent=2) +
+            "\\n\\nVISIBLE UI TEXT:\\n" + last_visible_text +
+            "\\n\\nACCESSIBILITY XML:\\n" + last_xml_text,
+            encoding="utf-8",
+        )
+        if before_state is not None:
+            (out / ("scroll-target-no-progress-" + target_slug + "-before.xml")).write_text(
+                before_state.get("xml", ""), encoding="utf-8"
+            )
+        if after_state is not None:
+            (out / ("scroll-target-no-progress-" + target_slug + "-after.xml")).write_text(
+                after_state.get("xml", ""), encoding="utf-8"
+            )
+        try:
+            capture("scroll-target-no-progress-" + target_slug + ".png")
+            diagnostic["screenshotCaptured"] = True
+            (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
+                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+                encoding="utf-8",
+            )
+        except Exception as screenshot_error:
+            diagnostic["screenshotCaptured"] = False
+            diagnostic["screenshotError"] = repr(screenshot_error)
+            (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
+                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+                encoding="utf-8",
+            )
+        return diagnostic
+
+    def check_scroll_deadline(operation, direction=None, before_state=None, after_state=None):
+        check_acceptance_deadline("scroll-target:" + needle + ":" + operation)
+        if time.monotonic() >= scroll_deadline:
+            persist_scroll_failure(
+                "per-target-scroll-deadline-expired:" + operation,
+                direction, before_state, after_state,
+            )
+            raise TimeoutError(
+                "Scroll target deadline expired after " + str(total_swipes) +
+                " swipe(s): target=" + repr(needle) +
+                "; direction=" + repr(direction) +
+                "; section=" + repr(active_section)
+            )
+
+    checkpoint("scroll-target:" + needle + ":start")
+    print(
+        "[acceptance][scroll][start] " +
+        f"target={needle!r} exactOnly={exact_only} maxSwipesPerDirection={max_swipes} " +
+        f"container={scroll_container_description!r} section={active_section!r}",
+        flush=True,
+    )
+
     for direction in directions:
+        stagnant_count = 0
+        direction_last_signature = None
+        direction_last_before = None
+        direction_last_after = None
+        direction_stagnant_records = []
         for attempt in range(max_swipes + 1):
-            point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
+            check_scroll_deadline("before-observation", direction)
+            point, visible_text, xml_text = locate_visible(
+                needle, exact_only=exact_only, root=pending_root
+            )
+            pending_root = None
             last_visible_text, last_xml_text = visible_text, xml_text
             if point is not None:
                 trace.append(
@@ -4180,18 +4362,25 @@ def scroll_until_visible(
                 )
                 (out / "scroll-target-visible.txt").write_text(
                     f"{needle} visible at {point} after {total_swipes} swipe(s); "
-                    f"direction={direction}, direction_attempt={attempt}\n" + visible_text,
+                    f"direction={direction}, direction_attempt={attempt}\\n" + visible_text,
                     encoding="utf-8"
                 )
                 (out / "scroll-target-scroll-trace.txt").write_text(
-                    "\n".join(trace) + "\n", encoding="utf-8"
+                    "\\n".join(trace) + "\\n", encoding="utf-8"
+                )
+                checkpoint("scroll-target:" + needle + ":visible")
+                print(
+                    "[acceptance][scroll][pass] " +
+                    f"target={needle!r} point={point} swipes={total_swipes} direction={direction}",
+                    flush=True,
                 )
                 return point
             if attempt == max_swipes:
                 break
 
+            live_root = ET.fromstring(xml_text)
+            scroll_view = None
             if scroll_container_description:
-                live_root = ui_tree()
                 scroll_view = next((
                     node for node in live_root.iter("node")
                     if node.attrib.get("class", "") == "android.widget.ScrollView"
@@ -4204,30 +4393,27 @@ def scroll_until_visible(
                             "class": node.attrib.get("class", ""),
                             "description": node.attrib.get("content-desc", ""),
                             "scrollable": node.attrib.get("scrollable", ""),
-                            "bounds": node.attrib.get("bounds", "")
+                            "bounds": node.attrib.get("bounds", ""),
                         }
                         for node in live_root.iter("node")
                         if node.attrib.get("class", "").endswith("ScrollView")
                     ]
                     diagnostic = (
                         f"target={needle!r} expected_scroll_container={scroll_container_description!r} "
-                        f"candidates={candidates!r}\n{ui_text(live_root)}\n" +
+                        f"candidates={candidates!r}\\n{visible_text}\\n" +
                         ET.tostring(live_root, encoding="unicode")
                     )
-                    (out / "scroll-target-container-missing.txt").write_text(diagnostic, encoding="utf-8")
+                    (out / "scroll-target-container-missing.txt").write_text(
+                        diagnostic, encoding="utf-8"
+                    )
                     raise RuntimeError(
                         "The exact measured ScrollView is absent/not scrollable: " +
                         scroll_container_description + "; candidates=" + repr(candidates)
                     )
+
                 bounds_text = scroll_view.attrib.get("bounds", "")
-                # UIAutomator format is e.g. "[76,263][1004,2112]". Parse the
-                # four comma-delimited integers directly; do not let regex
-                # escaping silently turn a valid measured rectangle into [].
                 bounds_parts = (
-                    bounds_text.replace("[", " ")
-                    .replace("]", " ")
-                    .replace(",", " ")
-                    .split()
+                    bounds_text.replace("[", " ").replace("]", " ").replace(",", " ").split()
                 )
                 try:
                     bounds = [int(value) for value in bounds_parts]
@@ -4251,42 +4437,157 @@ def scroll_until_visible(
                 end_y = top + vertical_inset if direction == "down" else bottom - vertical_inset
                 if abs(start_y - end_y) < 300:
                     raise RuntimeError("ScrollView has no safe vertical gesture span: " + repr(bounds))
-                visible_children = []
-                for child in scroll_view.iter("node"):
-                    label = (child.attrib.get("text", "") or child.attrib.get("content-desc", "")).strip()
-                    child_bounds = [int(v) for v in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
-                    if label and len(child_bounds) == 4:
-                        visible_children.append((label, child_bounds[1], child_bounds[3]))
-                trace.append(
-                    f"attempt={attempt} direction={direction} target={needle!r} "
-                    f"scroll_bounds={bounds} swipe=({x},{start_y})->({x},{end_y}) "
-                    f"visible_children={visible_children[-10:]}"
-                )
-                (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
-                adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
+                swipe_args = ("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
             else:
+                bounds = None
                 start_y, end_y = (1600, 950) if direction == "down" else (950, 1600)
-                trace.append(
-                    f"attempt={attempt} direction={direction} target={needle!r} "
-                    f"swipe=(540,{start_y})->(540,{end_y}) legacy_screen_coordinates=true"
+                swipe_args = ("shell", "input", "swipe", "540", str(start_y), "540", str(end_y), "500")
+
+            before_state = _scroll_scope_state(live_root, scroll_container_description)
+            if not before_state["containerFound"]:
+                raise RuntimeError(
+                    "Measured ScrollView disappeared before swipe: " +
+                    repr(scroll_container_description)
                 )
-                (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
-                adb("shell", "input", "swipe", "540", str(start_y), "540", str(end_y), "500")
+            checkpoint(
+                "scroll-target:" + needle + ":swipe-" + str(total_swipes + 1) +
+                ":" + direction + ":before"
+            )
+            adb(*swipe_args)
             total_swipes += 1
             time.sleep(0.7)
+            check_scroll_deadline("after-swipe", direction, before_state, direction_last_after)
+
+            after_root = ui_tree()
+            after_state = _scroll_scope_state(after_root, scroll_container_description)
+            if not after_state["containerFound"]:
+                last_visible_text = ui_text(after_root)
+                last_xml_text = ET.tostring(after_root, encoding="unicode")
+                persist_scroll_failure(
+                    "measured-scroll-container-disappeared-after-swipe",
+                    direction, before_state, after_state,
+                )
+                raise RuntimeError(
+                    "The measured ScrollView disappeared after swipe: " +
+                    repr(scroll_container_description)
+                )
+
+            changed, stagnant_count, at_edge = _scroll_progress_update(
+                before_state["sha256"], after_state["sha256"], stagnant_count,
+                threshold=stagnant_threshold,
+            )
+            direction_last_signature = after_state["sha256"]
+            direction_last_before = before_state
+            direction_last_after = after_state
+            last_visible_text = ui_text(after_root)
+            last_xml_text = ET.tostring(after_root, encoding="unicode")
+            direction_stagnant_records.append({
+                "swipe": total_swipes,
+                "direction": direction,
+                "beforeSha256": before_state["sha256"],
+                "afterSha256": after_state["sha256"],
+                "beforeBytes": before_state["bytes"],
+                "afterBytes": after_state["bytes"],
+                "scrollBoundsBefore": before_state["bounds"],
+                "scrollBoundsAfter": after_state["bounds"],
+                "changed": changed,
+                "stagnantCount": stagnant_count,
+            })
+            trace.append(
+                f"attempt={attempt} direction={direction} target={needle!r} "
+                f"scroll_bounds={before_state['bounds']!r} "
+                f"swipe={swipe_args[3:7]!r} "
+                f"before_sha256={before_state['sha256']} after_sha256={after_state['sha256']} "
+                f"before_bytes={before_state['bytes']} after_bytes={after_state['bytes']} "
+                f"changed={changed} stagnant={stagnant_count}/{stagnant_threshold} "
+                f"visible_children={before_state['visibleChildren'][-10:]!r}"
+            )
+            (out / "scroll-target-scroll-trace.txt").write_text(
+                "\\n".join(trace) + "\\n", encoding="utf-8"
+            )
+            print(
+                "[acceptance][scroll][swipe] " +
+                f"target={needle!r} direction={direction} attempt={attempt + 1} "
+                f"total={total_swipes} before={before_state['sha256'][:12]} "
+                f"after={after_state['sha256'][:12]} changed={changed} "
+                f"stagnant={stagnant_count}/{stagnant_threshold}",
+                flush=True,
+            )
+            checkpoint(
+                "scroll-target:" + needle + ":swipe-" + str(total_swipes) +
+                ":" + direction + (":progress" if changed else ":stagnant-" + str(stagnant_count))
+            )
+            pending_root = after_root
+
+            if at_edge:
+                edge_report = {
+                    "direction": direction,
+                    "target": needle,
+                    "stagnantSwipes": direction_stagnant_records[-stagnant_threshold:],
+                    "scrollBounds": after_state["bounds"],
+                    "sha256": after_state["sha256"],
+                    "bytes": after_state["bytes"],
+                    "visibleChildren": after_state["visibleChildren"][-20:],
+                }
+                edge_reports.append(edge_report)
+                (out / ("scroll-target-edge-" + target_slug + "-" + direction + ".json")).write_text(
+                    json.dumps(edge_report, ensure_ascii=False, indent=2) + "\\n",
+                    encoding="utf-8",
+                )
+                try:
+                    capture("scroll-target-edge-" + target_slug + "-" + direction + ".png")
+                except Exception as screenshot_error:
+                    edge_report["screenshotError"] = repr(screenshot_error)
+                print(
+                    "[acceptance][scroll][edge] " +
+                    f"target={needle!r} direction={direction} "
+                    f"stagnantSwipes={stagnant_count} sha256={after_state['sha256']} "
+                    f"bounds={after_state['bounds']!r}; reversing direction",
+                    flush=True,
+                )
+                checkpoint("scroll-target:" + needle + ":edge-" + direction + "-reverse")
+                break
+
+    if len(edge_reports) == len(directions):
+        persist_scroll_failure(
+            "no-scroll-progress-in-either-direction",
+            directions[-1], direction_last_before, direction_last_after,
+        )
+        (out / "scroll-target-not-visible.txt").write_text(
+            last_visible_text + "\\n" + last_xml_text, encoding="utf-8"
+        )
+        raise RuntimeError(
+            "Scroll target remained invisible and the measured viewport did not move in either "
+            f"direction after {total_swipes} swipe(s): target={needle!r}; "
+            f"container={scroll_container_description!r}; edges={edge_reports!r}"
+        )
 
     (out / "scroll-target-not-visible.txt").write_text(
-        last_visible_text + "\n" + last_xml_text, encoding="utf-8"
+        last_visible_text + "\\n" + last_xml_text, encoding="utf-8"
     )
     trace.append(
         f"FAIL target={needle!r} total_swipes={total_swipes} "
-        f"expected_scroll_container={scroll_container_description!r} directions={directions!r}"
+        f"expected_scroll_container={scroll_container_description!r} directions={directions!r} "
+        f"edge_reports={edge_reports!r}"
     )
-    (out / "scroll-target-scroll-trace.txt").write_text("\n".join(trace) + "\n", encoding="utf-8")
+    (out / "scroll-target-scroll-trace.txt").write_text(
+        "\\n".join(trace) + "\\n", encoding="utf-8"
+    )
+    try:
+        capture("scroll-target-not-visible-" + target_slug + ".png")
+    except Exception as screenshot_error:
+        print(
+            "[acceptance][scroll][capture-error] target=" + repr(needle) +
+            " error=" + repr(screenshot_error),
+            flush=True,
+        )
     raise RuntimeError(
         "Could not scroll control into visible viewport in either direction: " + needle +
-        "; container=" + repr(scroll_container_description) + "; trace=" + repr(trace[-6:])
+        "; container=" + repr(scroll_container_description) +
+        "; swipes=" + str(total_swipes) + "; edges=" + repr(edge_reports) +
+        "; trace=" + repr(trace[-6:])
     )
+
 
 def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
     """Scroll the actual menu ScrollView with measured bounds until its requested row is visible."""
@@ -5526,7 +5827,7 @@ def _test_navigation_attempt_reader_fixtures():
 
 
 _test_navigation_attempt_reader_fixtures()
-
+_test_scroll_progress_fixtures()
 
 
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
