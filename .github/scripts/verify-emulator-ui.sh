@@ -7,7 +7,7 @@ DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-andr
 
 # Fail fast before touching ADB or waiting for device operations. Every app source
 # read by a static acceptance contract must use a valid package path and exist.
-python3 - <<'PY'
+python3 - <<'NQV_APP_SOURCE_PREFLIGHT'
 from pathlib import Path
 import re
 
@@ -55,7 +55,7 @@ print(
     + str(len(app_source_paths))
     + " literal Path(...).read_text() app-source paths exist; Java package segments use slash-separated directories"
 )
-PY
+NQV_APP_SOURCE_PREFLIGHT
 
 
 # Keep the emulator serial explicit and recover ADB before every shell-level
