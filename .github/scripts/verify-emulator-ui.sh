@@ -12031,7 +12031,58 @@ adb("logcat", "-c")
 relaunch_output = adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
 if "Status: ok" not in relaunch_output:
     raise AssertionError("MainActivity did not report a successful cold relaunch: " + relaunch_output)
-time.sleep(1)
+# ActivityManager's "Status: ok" only proves that MainActivity was launched;
+# the Activity still schedules its first-frame resume work on the UI queue.
+# Wait for the measured onResume completion before issuing a UI snapshot/navigation
+# request. This prevents a cold-start race while preserving the snapshot's own
+# 2.2s main-queue start deadline and all foreground/cache assertions.
+relaunch_timing = wait_log(
+    "MAIN_PHASE|phase=onResume-total",
+    timeout=18.0,
+    tag="NQV-StartupTiming:I"
+)
+if (
+    "MAIN_PHASE|phase=onCreate-total" not in relaunch_timing
+    or "MAIN_PHASE|phase=onResume-total" not in relaunch_timing
+):
+    startup_log = adb(
+        "logcat", "-d", "-v", "time", "-s",
+        "NQV-StartupTiming:I", "NQV-NavigationState:I",
+        "NQV-MediaPlayback:I", check=False
+    )
+    activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
+    window_dump = adb("shell", "dumpsys", "window", "windows", check=False)
+    (out / "09-cold-relaunch-readiness-failed.txt").write_text(
+        "MainActivity did not complete measured onCreate/onResume before the "
+        "navigation acceptance request.\\n"
+        + "am start output:\\n" + relaunch_output
+        + "\\nStartup/navigation/media log:\\n" + startup_log
+        + "\\nActivity dump:\\n" + activity_dump[-12000:]
+        + "\\nWindow dump:\\n" + window_dump[-8000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Cold relaunch did not reach MAIN_PHASE onResume-total before the "
+        "navigation snapshot; refusing to race the Activity's first-frame work. "
+        + startup_log[-5000:]
+    )
+slow_dispatches = [
+    int(value) for value in re.findall(
+        r"MAIN_LOOPER_SLOW_DISPATCH\\|durationMs=(\\d+)",
+        relaunch_timing
+    )
+]
+if any(duration >= 2200 for duration in slow_dispatches):
+    raise AssertionError(
+        "Cold relaunch recorded a main-looper dispatch >= the snapshot start "
+        "deadline: " + repr(slow_dispatches)
+    )
+(out / "09-cold-relaunch-readiness.txt").write_text(
+    "PASS: MainActivity onCreate and first-frame onResume work completed before "
+    "the browser navigation acceptance request.\\n" + relaunch_timing,
+    encoding="utf-8"
+)
+time.sleep(0.25)
 enter_url(COOKIE_URL)
 normal_cookie = assert_tab_title("COOKIE_PRESENT", "COSMETIC_PASS", attempts=35, screenshot="09-cookie-persisted-grid.png")
 capture("09-cookie-persisted.png")
