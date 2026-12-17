@@ -4961,6 +4961,35 @@ open class MainActivity : android.app.Activity() {
                 var positionRunning=false;
                 var nativeBoundsKey='';
                 var nativeToolbarBoundsKey='';
+                // Keep every video/surface/document reveal listener reversible while
+                // the single Settings master switch is OFF. Re-enable rebinds them.
+                var videoToolsTouchBindings=[];
+                var videoToolsTouchBoundNodes=[];
+                function trackVideoToolsTouchListener(target,type,handler,options){
+                  if(!target)return;
+                  var listenerOptions=options===undefined?false:options;
+                  var capture=typeof listenerOptions==='boolean'
+                    ?listenerOptions:!!(listenerOptions&&listenerOptions.capture);
+                  target.addEventListener(type,handler,listenerOptions);
+                  videoToolsTouchBindings.push({target:target,type:type,handler:handler,capture:capture});
+                  if(videoToolsTouchBoundNodes.indexOf(target)<0)videoToolsTouchBoundNodes.push(target);
+                }
+                function removeVideoToolsTouchListeners(){
+                  var removed=videoToolsTouchBindings.length;
+                  videoToolsTouchBindings.forEach(function(binding){
+                    try{binding.target.removeEventListener(binding.type,binding.handler,binding.capture);}catch(ignore){}
+                  });
+                  videoToolsTouchBoundNodes.forEach(function(node){
+                    try{
+                      node.__nqvToolsTapBound=false;
+                      node.__nqvToolsVideoTapBound=false;
+                    }catch(ignore){}
+                  });
+                  videoToolsTouchBindings=[];
+                  videoToolsTouchBoundNodes=[];
+                  window.__nqvVideoToolsDocumentRevealBound=false;
+                  return removed;
+                }
                 function clearNativeVideoToolbarBounds(){
                   if(nativeToolbarBoundsKey!=='clear'){
                     nativeToolbarBoundsKey='clear';
@@ -5274,7 +5303,7 @@ open class MainActivity : android.app.Activity() {
                   if(tapTarget && !tapTarget.__nqvToolsTapBound){
                     tapTarget.__nqvToolsTapBound=true;
                     ['pointerdown','pointerup','click','touchstart','touchend'].forEach(function(type){
-                      tapTarget.addEventListener(type,function(){showTools('surface-'+type,true);},{capture:true,passive:true});
+                      trackVideoToolsTouchListener(tapTarget,type,function(){showTools('surface-'+type,true);},{capture:true,passive:true});
                     });
                   }
                   // Native media controls can consume/retarget pointer events, so
@@ -5284,7 +5313,7 @@ open class MainActivity : android.app.Activity() {
                   if(v && !v.__nqvToolsVideoTapBound){
                     v.__nqvToolsVideoTapBound=true;
                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
-                      v.addEventListener(type,function(){showTools('video-'+type,true);},{capture:true,passive:true});
+                      trackVideoToolsTouchListener(v,type,function(){showTools('video-'+type,true);},{capture:true,passive:true});
                     });
                   }
                   // WebView media controls may retarget events through the
@@ -5302,8 +5331,10 @@ open class MainActivity : android.app.Activity() {
                       if(hit)showTools('document-'+e.type,true);
                     }
                     ['pointerdown','touchstart','click'].forEach(function(type){
-                      document.addEventListener(type,revealFromDocumentEvent,true);
+                      trackVideoToolsTouchListener(document,type,revealFromDocumentEvent,true);
                     });
+                  }
+                    console.log('NQV_VIDEO_TOOLS_REVEAL_LISTENERS_ATTACHED|count='+videoToolsTouchBindings.length);
                   }
                   if(!initSent){
                     initSent=true;
@@ -5352,6 +5383,7 @@ open class MainActivity : android.app.Activity() {
                   }
                   window.removeEventListener('scroll',position);
                   window.removeEventListener('resize',position);
+                  var removedTouchListeners=removeVideoToolsTouchListeners();
                   if(bar){
                     bar.setAttribute('aria-hidden','true');
                     bar.setAttribute('inert','');
@@ -5367,7 +5399,10 @@ open class MainActivity : android.app.Activity() {
                   }
                   clearNativeVideoBounds();
                   clearNativeVideoToolbarBounds();
-                  console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|userHiddenPreserved='+userHidden);
+                  console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|userHiddenPreserved='+userHidden+
+                    '|removedTouchListeners='+removedTouchListeners+
+                    '|documentRevealBound='+!!window.__nqvVideoToolsDocumentRevealBound+
+                    '|trackedRemaining='+videoToolsTouchBindings.length);
                 }
                 window.__nqvVideoToolsController={
                   refresh:function(config){
