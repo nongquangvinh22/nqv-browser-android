@@ -1096,14 +1096,20 @@ def _classify_navigation_dispatch_observation(
             return "snapshot-published-awaiting-receipt"
         if state == "write-failed":
             return "snapshot-write-failed"
-        if state in ("queued", "started"):
-            return "receiver-processing"
         if state == "activity-instance-changed":
             return "activity-instance-changed"
+    # A dead receiver process is terminal evidence even if an ingress or queued/started
+    # progress marker exists. Do not classify a process that has exited as "processing".
+    if process_alive is False:
+        return (
+            "receiver-process-dead-after-entry"
+            if matching(ingress) or matching(progress)
+            else "receiver-process-dead-before-entry"
+        )
+    if matching(progress) and str(progress.get("state", "")) in ("queued", "started"):
+        return "receiver-processing"
     if matching(ingress):
         return "receiver-processing"
-    if process_alive is False:
-        return "receiver-process-dead-after-entry" if ingress else "receiver-process-dead-before-entry"
     if process_alive is True:
         return "receiver-not-entered-retryable"
     return "dispatch-outcome-unobservable"
