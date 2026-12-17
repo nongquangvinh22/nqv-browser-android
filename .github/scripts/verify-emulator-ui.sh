@@ -4951,6 +4951,8 @@ def _test_cold_start_navigation_main_looper_contract():
         raise AssertionError("Cold-start Activity replacement fixture was accepted: " + repr(changed))
 
     main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
+    readiness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
     required_contract = (
         "dispatchAcceptanceSnapshotToMain(",
         "postAtFrontOfQueue(mainTask)",
@@ -4966,6 +4968,38 @@ def _test_cold_start_navigation_main_looper_contract():
     missing = [token for token in required_contract if token not in main_source]
     if missing:
         raise AssertionError("Main-Looper priority/watchdog contract is incomplete: " + repr(missing))
+
+    focus_owner_contract = (
+        "internal object AcceptanceSnapshotFocusOwnerContract",
+        "if (modalKinds.isNotEmpty())",
+        'ownerModalKind.isBlank() || ownerModalKind != modalKinds.lastOrNull()',
+        "ownerInstanceId != modalInstanceIds.lastOrNull()",
+        "return failures",
+        'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+        'if (!webViewHasFocus) failures += "webview-not-focused"',
+        'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
+    )
+    missing_focus_owner = [token for token in focus_owner_contract if token not in focus_owner_source]
+    modal_branch = focus_owner_source.find("if (modalKinds.isNotEmpty())")
+    modal_return = focus_owner_source.find("return failures", modal_branch)
+    non_modal_branch = focus_owner_source.find("when {", modal_return)
+    webview_focus_gate = focus_owner_source.find('if (!webViewHasFocus)', non_modal_branch)
+    if missing_focus_owner or not (0 <= modal_branch < modal_return < non_modal_branch < webview_focus_gate):
+        raise AssertionError(
+            "Focus-owner contract must validate the exact topmost modal first and only gate WebView focus for a no-modal WebView owner: "
+            + repr(missing_focus_owner)
+        )
+    readiness_owner_contract = (
+        'if (!activityResumed) failures += "activity-not-resumed"',
+        'if (!activityForeground) failures += "activity-not-foreground"',
+        'if (!windowHasFocus) failures += "window-not-focused"',
+        'if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"',
+        'else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"',
+        'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
+    )
+    missing_readiness_owner = [token for token in readiness_owner_contract if token not in readiness_source]
+    if missing_readiness_owner:
+        raise AssertionError("Readiness lost foreground/window/tab/page/UI revision invariants: " + repr(missing_readiness_owner))
 
     cache_contract = (
         "publishCachedNavigationSnapshot(",
@@ -5035,7 +5069,14 @@ def _test_cold_start_navigation_main_looper_contract():
         )),
         ("validation", validation_block, (
             'parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision',
-            "navigationAcceptanceWindowHasFocus &&",
+            'parsed.optInt("activityInstanceId", 0) == identity',
+            'parsed.optInt("processId", 0) == pid',
+            'parsed.optString("processName") == processName',
+            'parsed.optString("processInstanceId") == NQVBApplication.processInstanceId',
+            'parsed.optBoolean("activityResumed", false)',
+            'parsed.optBoolean("activityForeground", false)',
+            'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
+            "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
             'parsed.has("webViewUrl")',
             'parsed.has("webViewTitle")',
         )),
@@ -5121,19 +5162,72 @@ def _test_cold_start_navigation_main_looper_contract():
     if claim["callbackExecuted"]:
         raise AssertionError("Late main-Looper callback executed after watchdog claimed the request")
 
-    # Deterministic cold-start: Activity may be resumed before window/WebView focus.
+    # Deterministic cold-start: without a modal the Activity and WebView own focus;
+    # when a modal is topmost, its own Window/instance is valid while the covered
+    # Activity window and WebView are intentionally unfocused.
+    def webview_owner_sample(window_focus, web_focus):
+        return {
+            "activityInstanceId": 1001,
+            "windowHasFocus": window_focus,
+            "activityWindowHasFocus": window_focus,
+            "modalWindowHasFocus": False,
+            "focusOwnerKind": "webview",
+            "focusOwnerInstanceId": 7001,
+            "focusOwnerHasFocus": web_focus,
+            "focusOwnerHasWindowFocus": web_focus,
+            "focusOwnerModalKind": "",
+            "modalKinds": [],
+            "modalInstanceIds": [],
+            "webViewHasFocus": web_focus,
+            "webViewHasWindowFocus": web_focus,
+            "addressInputHasFocus": False,
+            "imeVisible": False,
+            "suggestionPopupVisible": False,
+            "dockPageVisible": False,
+        }
     focus_samples = [
-        {"activityInstanceId": 1001, "windowHasFocus": False, "webViewHasFocus": False},
-        {"activityInstanceId": 1001, "windowHasFocus": True, "webViewHasFocus": False},
-        {"activityInstanceId": 1001, "windowHasFocus": True, "webViewHasFocus": True},
+        webview_owner_sample(False, False),
+        webview_owner_sample(True, False),
+        webview_owner_sample(True, True),
     ]
     ready_at = next((i for i, item in enumerate(focus_samples, 1)
                      if item["activityInstanceId"] == 1001
-                     and item["windowHasFocus"] and item["webViewHasFocus"]), None)
+                     and not _validate_acceptance_snapshot_focus_owner(item, item["modalKinds"])), None)
     if ready_at != 3:
-        raise AssertionError("Cold-start cache retry did not wait for the focused WebView cache")
-    no_focus = [{"windowHasFocus": False, "webViewHasFocus": False}] * 4
-    if any(item["windowHasFocus"] and item["webViewHasFocus"] for item in no_focus):
+        raise AssertionError("No-modal cold-start must wait for actual Activity/WebView focus ownership")
+
+    modal_focus_sample = {
+        "windowHasFocus": True,
+        "activityWindowHasFocus": False,
+        "modalWindowHasFocus": True,
+        "focusOwnerKind": "modal",
+        "focusOwnerInstanceId": 99202,
+        "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True,
+        "focusOwnerModalKind": "tabs",
+        "modalKinds": ["tabs"],
+        "modalInstanceIds": [99202],
+        "webViewHasFocus": False,
+        "webViewHasWindowFocus": False,
+        "addressInputHasFocus": False,
+        "imeVisible": False,
+        "suggestionPopupVisible": False,
+        "dockPageVisible": False,
+    }
+    if _validate_acceptance_snapshot_focus_owner(modal_focus_sample, modal_focus_sample["modalKinds"]):
+        raise AssertionError("A valid topmost modal must own the cache without covered Activity/WebView focus")
+    wrong_modal_instance = {**modal_focus_sample, "focusOwnerInstanceId": 99201}
+    if "focus-owner-modal-instance-mismatch" not in _validate_acceptance_snapshot_focus_owner(
+        wrong_modal_instance, wrong_modal_instance["modalKinds"]
+    ):
+        raise AssertionError("A stale/covered modal instance was accepted as focus owner")
+    invalid_webview_owner = {**focus_samples[-1], "webViewHasFocus": False}
+    if "webview-not-focused" not in _validate_acceptance_snapshot_focus_owner(
+        invalid_webview_owner, invalid_webview_owner["modalKinds"]
+    ):
+        raise AssertionError("A no-modal WebView owner without WebView focus was accepted")
+    no_focus = [webview_owner_sample(False, False)] * 4
+    if any(not _validate_acceptance_snapshot_focus_owner(item, item["modalKinds"]) for item in no_focus):
         raise AssertionError("No-cache cold-start fixture must remain fail-closed")
 
     # Cache capture is ordered after WebView.onResume and before media-monitor work.
@@ -5161,16 +5255,36 @@ def _test_cold_start_navigation_main_looper_contract():
     if focus_method_start < 0 or focus_method_end <= focus_method_start:
         raise AssertionError("Focused navigation-cache refresh method is missing")
     focus_method = main_source[focus_method_start:focus_method_end]
-    focus_gate = focus_method.find(
-        "navigationAcceptanceWindowHasFocus && activityWindowFocus &&"
-    )
-    focus_gate_tail = focus_method.find("webViewFocus && webViewWindowFocus")
+    focus_owner_capture = focus_method.find("val focusOwnerKind = when {")
+    focus_owner_validation = focus_method.find("AcceptanceSnapshotFocusOwnerContract.validate(")
+    focus_ready = focus_method.find("val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()")
     cache_capture = focus_method.find("emitNavigationAcceptanceSnapshot(")
-    if not (0 <= focus_gate < focus_gate_tail < cache_capture):
-        raise AssertionError("Immutable cache writer can run before Activity/window/WebView focus is confirmed")
+    if not (0 <= focus_owner_capture < focus_owner_validation < focus_ready < cache_capture):
+        raise AssertionError("Immutable cache capture must follow live focus-owner classification, validation and focusReady")
+    focus_state_markers = (
+        "val userOwnedOverlay = modalEntry != null || suggestionsVisible",
+        'modalEntry != null -> "modal"',
+        'suggestionsVisible -> "suggestion"',
+        'imeVisible -> "ime"',
+        'dockPageVisible -> "dock-page"',
+        'addressFocused -> "address"',
+        'else -> "webview"',
+        "val effectiveWindowFocus = when (focusOwnerKind)",
+        "ownerModalKind = modalEntry?.value.orEmpty()",
+        "modalKinds = currentModalKinds",
+        "modalInstanceIds = currentModalIds",
+        "suggestionPopupVisible = suggestionsVisible",
+        "dockPageVisible = dockPageVisible",
+        "if (geometryReady && focusReady)",
+    )
+    missing_focus_state = [token for token in focus_state_markers if token not in focus_method]
+    if missing_focus_state:
+        raise AssertionError("Cache refresh lost live focus-owner/modal/window state: " + repr(missing_focus_state))
     normal_focus_attempt = focus_method.find("attemptNormalNavigationSnapshotFocusRecovery(")
-    if normal_focus_attempt < 0 or not (normal_focus_attempt < focus_gate):
-        raise AssertionError("Normal MainActivity must attempt exact-owner WebView focus before the strict cache readiness gate")
+    if normal_focus_attempt < 0 or not (normal_focus_attempt < focus_owner_capture):
+        raise AssertionError("Normal WebView recovery must run before classifying a no-overlay WebView owner")
+    if "!privateMode && geometryReady && !userOwnedOverlay" not in focus_method:
+        raise AssertionError("Normal WebView recovery must not steal focus from modal/address/IME/suggestion/dock owners")
     normal_close_start = main_source.find("private fun closeDockPage(): Boolean")
     normal_close_end = main_source.find("private fun showSettings()", normal_close_start)
     if normal_close_start < 0 or normal_close_end <= normal_close_start:
@@ -5192,7 +5306,9 @@ def _test_cold_start_navigation_main_looper_contract():
     ):
         raise AssertionError("Navigation cache does not refresh on final URL/title transitions")
 
-    # Old cache: previous process generation, stale and unfocused.
+    # Old cache: previous process/Activity generation, stale revision, old tab/page
+    # and invalid owner. A fresh no-modal snapshot proves WebView focus; a modal
+    # snapshot proves the exact topmost dialog while the covered WebView stays unfocused.
     cold_now = 40_000
     max_cache_age = 15_000
     stale_cache = {
@@ -5201,26 +5317,55 @@ def _test_cold_start_navigation_main_looper_contract():
         "activityInstanceId": 224853646,
         "processId": 12266,
         "processInstanceId": "old-process-generation-1",
+        "activityResumed": True,
+        "activityForeground": True,
+        "uiStateRevision": 12,
+        "expectedUiStateRevision": 13,
+        "tabId": "tab-old",
+        "expectedTabId": "tab-current",
+        "pageKind": "website",
+        "expectedPageKind": "website",
         "windowHasFocus": False,
+        "activityWindowHasFocus": False,
+        "modalWindowHasFocus": False,
+        "focusOwnerKind": "webview",
+        "focusOwnerInstanceId": 7001,
+        "focusOwnerHasFocus": False,
+        "focusOwnerHasWindowFocus": False,
+        "focusOwnerModalKind": "",
+        "modalCount": 0,
+        "modalKinds": [],
+        "modalInstanceIds": [],
         "webViewHasFocus": False,
         "webViewHasWindowFocus": False,
+        "addressInputHasFocus": False,
+        "imeVisible": False,
+        "suggestionPopupVisible": False,
+        "dockPageVisible": False,
         "url": "https://example.test/old",
         "title": "Old background page",
     }
     def cache_is_fresh(value):
+        modal_kinds = value.get("modalKinds")
         return (
             0 <= cold_now - value["capturedAt"] <= max_cache_age
             and value["revision"] == 8
             and value["activityInstanceId"] == 224853646
             and value["processId"] == 12266
             and value["processInstanceId"] == "cold-relaunch-process-generation-2"
-            and value["windowHasFocus"] and value["webViewHasFocus"]
-            and value["webViewHasWindowFocus"]
+            and value.get("activityResumed") is True
+            and value.get("activityForeground") is True
+            and value.get("uiStateRevision") == value.get("expectedUiStateRevision")
+            and value.get("tabId") == value.get("expectedTabId") == "tab-current"
+            and value.get("pageKind") == value.get("expectedPageKind") == "website"
+            and isinstance(modal_kinds, list)
+            and value.get("modalCount") == len(modal_kinds)
+            and not _validate_acceptance_snapshot_focus_owner(value, modal_kinds)
             and value["url"] == "https://example.test/recovered"
             and value["title"] == "Background recovery ready"
         )
     if cache_is_fresh(stale_cache):
-        raise AssertionError("A stale pre-relaunch/unfocused cache must be rejected")
+        raise AssertionError("Stale process/Activity/revision/tab/page/owner cache was accepted")
 
     refreshed_cache = {
         "capturedAt": cold_now,
@@ -5228,12 +5373,63 @@ def _test_cold_start_navigation_main_looper_contract():
         "activityInstanceId": 224853646,
         "processId": 12266,
         "processInstanceId": "cold-relaunch-process-generation-2",
+        "activityResumed": True,
+        "activityForeground": True,
+        "uiStateRevision": 13,
+        "expectedUiStateRevision": 13,
+        "tabId": "tab-current",
+        "expectedTabId": "tab-current",
+        "pageKind": "website",
+        "expectedPageKind": "website",
         "windowHasFocus": True,
+        "activityWindowHasFocus": True,
+        "modalWindowHasFocus": False,
+        "focusOwnerKind": "webview",
+        "focusOwnerInstanceId": 7002,
+        "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True,
+        "focusOwnerModalKind": "",
+        "modalCount": 0,
+        "modalKinds": [],
+        "modalInstanceIds": [],
         "webViewHasFocus": True,
         "webViewHasWindowFocus": True,
+        "addressInputHasFocus": False,
+        "imeVisible": False,
+        "suggestionPopupVisible": False,
+        "dockPageVisible": False,
         "url": "https://example.test/recovered",
         "title": "Background recovery ready",
     }
+    if not cache_is_fresh(refreshed_cache):
+        raise AssertionError("Fresh no-modal WebView-owner cache was rejected")
+
+    modal_cache = {
+        **refreshed_cache,
+        "uiStateRevision": 14,
+        "expectedUiStateRevision": 14,
+        "windowHasFocus": True,
+        "activityWindowHasFocus": False,
+        "modalWindowHasFocus": True,
+        "focusOwnerKind": "modal",
+        "focusOwnerInstanceId": 99202,
+        "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True,
+        "focusOwnerModalKind": "tabs",
+        "modalCount": 1,
+        "modalKinds": ["tabs"],
+        "modalInstanceIds": [99202],
+        "webViewHasFocus": False,
+        "webViewHasWindowFocus": False,
+    }
+    if not cache_is_fresh(modal_cache):
+        raise AssertionError("Topmost-modal cache must be valid without covered WebView focus")
+    wrong_modal_cache = {**modal_cache, "focusOwnerInstanceId": 99201}
+    if cache_is_fresh(wrong_modal_cache):
+        raise AssertionError("A stale modal instance was accepted as current focus owner")
+    invalid_webview_cache = {**refreshed_cache, "webViewHasFocus": False}
+    if cache_is_fresh(invalid_webview_cache):
+        raise AssertionError("A no-modal cache without WebView focus was accepted")
     main_looper_busy = True
     request_nonce = "fixture-background-recovery-a1"
     progress = [
@@ -5254,7 +5450,7 @@ def _test_cold_start_navigation_main_looper_contract():
         "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
         "delayed-queued-started-published; queued-receipt-old-progress-nonce-then-current-published; "
         "published-receipt-terminal-wrong-nonce-fail-closed; stale-progress-waits-to-deadline; "
-        "stuck-queue-watchdog-terminal-with-Main-stack; receiver-cache-warmup-waits-for-window-and-WebView-focus; " +
+        "stuck-queue-watchdog-terminal-with-Main-stack; receiver-cache-warmup-waits-for-valid-focus-owner; " +
         "background-recovery-stale-cache-rejected-then-fresh-cache-published-while-main-busy; " +
         "no-cache-remains-fail-closed; normal-WebView-focus-recovery-owner-overlay-IME-gated; "
         "immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
@@ -5272,8 +5468,8 @@ def _test_cold_start_navigation_main_looper_contract():
         "visible attached focusable WebView and unobstructed surface; focus request outcomes and evidence-IO timing are recorded.\n"
         "PASS: immutable cached navigation revision 42 publishes while the main Looper is busy; "
         "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n"
-        "PASS: cold background recovery rejects the old process' stale/unfocused cache, then publishes "
-        "the fresh nonce-bound URL/title/focus snapshot from the receiver Looper while Main is busy.\n",
+        "PASS: cold background recovery rejects old process/Activity/revision/tab/page/owner state, then publishes "
+        "the fresh nonce-bound URL/title/focus-owner snapshot; a topmost modal is valid without covered WebView focus.\n",
         encoding="utf-8",
     )
 

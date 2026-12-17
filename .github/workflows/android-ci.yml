@@ -84,7 +84,7 @@ jobs:
               "override fun onWindowFocusChanged(hasFocus: Boolean)",
               "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
               "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
-              "navigationAcceptanceWindowHasFocus &&",
+              "val effectiveWindowFocus = when (focusOwnerKind)",
               "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
               "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
               'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
