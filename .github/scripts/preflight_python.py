@@ -18,6 +18,62 @@ PYTHON_COMMAND = re.compile(r"(?<![A-Za-z0-9_])python(?:[0-9]+(?:\.[0-9]+)*)?(?!
 HEREDOC_MARKER = re.compile(r"<<-?\s*(?P<quote>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)")
 INLINE_COMMAND = re.compile(r"(?:^|\s)-c\s+(?P<quote>['\"])(?P<code>.*?)(?P=quote)")
 
+EMULATOR_HARNESS_SOURCE_PATH = Path(".github/scripts/verify-emulator-ui.sh")
+APP_SOURCE_READ = re.compile(r"""Path\(\s*([\'"])([^\'"]+)\1\s*\)\s*\.read_text\s*\(""")
+REQUIRED_EMULATOR_APP_SOURCES = {
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt",
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt",
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt",
+    "app/src/debug/assets/nqv-browser-fixture.html",
+}
+
+
+def emulator_app_source_path_errors(harness_path):
+    """Validate literal app-source Path(...).read_text() references before emulator setup."""
+    try:
+        harness_text = harness_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"{harness_path}: unable to inspect emulator harness: {error}"]
+
+    app_paths = sorted({
+        match.group(2)
+        for match in APP_SOURCE_READ.finditer(harness_text)
+        if match.group(2).startswith("app/src/")
+    })
+    errors = []
+    missing_references = sorted(REQUIRED_EMULATOR_APP_SOURCES - set(app_paths))
+    if missing_references:
+        errors.append(
+            f"{harness_path}: required app-source reads are missing from static contracts: {missing_references!r}"
+        )
+
+    java_root = Path("app/src/main/java")
+    for raw_path in app_paths:
+        source_path = Path(raw_path)
+        if raw_path.startswith("app/src/main/java/"):
+            try:
+                package_parts = source_path.parent.relative_to(java_root).parts
+            except ValueError:
+                errors.append(f"{harness_path}: invalid Java source root in {raw_path!r}")
+            else:
+                dotted_parts = [part for part in package_parts if "." in part]
+                if dotted_parts:
+                    errors.append(
+                        f"{harness_path}: Java package path must use slash-separated directories: "
+                        f"{raw_path!r} has dotted segment(s) {dotted_parts!r}"
+                    )
+        if not source_path.is_file():
+            errors.append(f"{harness_path}: app source referenced by Path.read_text() does not exist: {raw_path}")
+
+    if not errors:
+        print(
+            "[preflight][emulator-app-source-paths] PASS "
+            f"{len(app_paths)} literal app-source Path(...).read_text() path(s) exist; "
+            "Java package directories are slash-separated."
+        )
+    return errors
+
+
 
 @dataclass(frozen=True)
 class Snippet:
@@ -235,6 +291,12 @@ def main():
             found, extraction_errors = extract_snippets(path)
             snippets.extend(found)
             errors.extend(extraction_errors)
+
+    # This runs in the workflow preflight stage, before Android SDK installation
+    # and before the emulator is launched. Keep the harness-level guard as a
+    # second line of defence for manual/local execution of the shell harness.
+    if any(Path(raw_path) == EMULATOR_HARNESS_SOURCE_PATH for raw_path in args.paths):
+        errors.extend(emulator_app_source_path_errors(EMULATOR_HARNESS_SOURCE_PATH))
 
     if not snippets:
         errors.append("No embedded Python heredoc or inline payloads were discovered")
