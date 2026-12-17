@@ -1984,6 +1984,75 @@ def _validate_dispatch_result_data(
     return validation
 
 
+def _dispatch_identity_mismatch_has_evidence(candidate_receipt, validation):
+    """
+    Missing delivery evidence is not an identity mismatch.
+
+    A receipt-less timeout produces synthetic nonce-mismatch:None diagnostics
+    from the fail-closed validator. Only classify this as an identity mismatch
+    when a nonce-bound sidecar or non-empty parsed owner fields were actually read.
+    """
+    if not isinstance(candidate_receipt, dict) and not validation.get("fields"):
+        return False
+    problems = " ".join(validation.get("problems", []))
+    return any(
+        marker in problems
+        for marker in (
+            "nonce-mismatch",
+            "kind-mismatch",
+            "activity-owner-mismatch",
+            "activity-process-mismatch",
+            "receiver-process-mismatch",
+        )
+    )
+
+
+def _test_dispatch_identity_observation_fixtures():
+    no_delivery = {
+        "accepted": False,
+        "problems": [
+            "result-code-missing",
+            "nonce-mismatch:None",
+            "kind-mismatch:None",
+            "activity-owner-mismatch:None",
+            "activity-process-mismatch:None",
+            "receiver-process-mismatch:None",
+        ],
+        "fields": {},
+    }
+    if _dispatch_identity_mismatch_has_evidence(None, no_delivery):
+        raise AssertionError(
+            "Missing receipt/result fields must classify as unobservable delivery, not identity mismatch"
+        )
+
+    actual_result_fields = {
+        "accepted": False,
+        "problems": ["nonce-mismatch:'other-request'"],
+        "fields": {"activity": "MainActivity", "process": "vn.nongquangvinh.nqvbrowser"},
+    }
+    if not _dispatch_identity_mismatch_has_evidence(None, actual_result_fields):
+        raise AssertionError(
+            "A parsed ordered-broadcast owner payload with a wrong nonce must remain an identity mismatch"
+        )
+
+    actual_sidecar = {"requestId": "other-request", "kind": "navigation"}
+    if not _dispatch_identity_mismatch_has_evidence(actual_sidecar, no_delivery):
+        raise AssertionError(
+            "A present but mismatched nonce-bound receipt must remain an identity mismatch"
+        )
+    (out / "navigation-dispatch-observation-fixtures.txt").write_text(
+        "PASS: absent receipt plus absent parsed fields is unobservable delivery; "
+        "parsed wrong nonce and present wrong-nonce receipt remain fail-closed identity mismatches."
+        "\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][navigation-dispatch-observation-fixtures] PASS "
+        "missing-evidence!=identity-mismatch; wrong-nonce=fail-closed",
+        flush=True,
+    )
+
+
 def _validate_dispatch_delivery(
     receipt, result_code, expected_request_id, expected_kind,
     expected_activity, expected_process, broadcast_output="",
@@ -5828,6 +5897,7 @@ def _test_navigation_attempt_reader_fixtures():
 
 _test_navigation_attempt_reader_fixtures()
 _test_scroll_progress_fixtures()
+_test_dispatch_identity_observation_fixtures()
 
 
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
@@ -6397,10 +6467,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 f"request={request_id}; owner={owner_kind}:{owner_line}; "
                 f"receipt={candidate_receipt!r}; attempts={dispatch_attempts!r}"
             )
-        if dispatch_validation.get("problems") and any(
-            marker in " ".join(dispatch_validation["problems"])
-            for marker in ("nonce-mismatch", "kind-mismatch", "activity-owner-mismatch",
-                           "activity-process-mismatch", "receiver-process-mismatch")
+        if _dispatch_identity_mismatch_has_evidence(
+            candidate_receipt, dispatch_validation
         ):
             raise RuntimeError(
                 "navigation-dispatch-receipt-mismatch: "
