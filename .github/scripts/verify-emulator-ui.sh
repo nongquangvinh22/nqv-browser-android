@@ -5433,6 +5433,67 @@ def _test_navigation_attempt_reader_fixtures():
     if single_timeout["attempts"][0]["elapsedMs"] != single_timeout["attempts"][0]["budgetMs"]:
         raise AssertionError("slow-cat fixture did not record the timeout latency boundary")
 
+    # Exercise every individual sidecar path under a slow-but-successful cat and
+    # a timed-out cat. Each lifecycle observation must issue exactly one command;
+    # the caller, not an inline retry loop, owns the next observation window.
+    slow_cat_timings = {}
+    for index, (key, file_path) in enumerate(names.items()):
+        slow_clock = _FakeCatClock()
+        slow_calls = []
+        simulated_delay = 0.12 + index * 0.01
+
+        def _slow_success(timeout_seconds, delay=simulated_delay, target=file_path):
+            slow_calls.append(timeout_seconds)
+            slow_clock.advance(delay)
+            return subprocess.CompletedProcess(
+                ["adb", "shell", "run-as", package, "cat", target],
+                0,
+                stdout=json.dumps({"requestId": "734-a1", "file": key}),
+            )
+
+        slow_result = _read_navigation_cat_with_retry(
+            key, file_path, _slow_success,
+            deadline=2.0, samples=[], clock=slow_clock,
+            sleeper=slow_clock.sleep, max_attempts=1,
+        )
+        expected_delay_ms = int(simulated_delay * 1000)
+        if (
+            slow_result["state"] != "present"
+            or len(slow_calls) != 1
+            or len(slow_result["attempts"]) != 1
+            or slow_result["attempts"][0]["elapsedMs"] != expected_delay_ms
+        ):
+            raise AssertionError(
+                f"slow successful cat fixture failed for {key}: {slow_result!r}; calls={slow_calls!r}"
+            )
+
+        timeout_clock = _FakeCatClock()
+        timeout_calls = []
+
+        def _slow_timeout(timeout_seconds):
+            timeout_calls.append(timeout_seconds)
+            timeout_clock.advance(timeout_seconds)
+            raise BoundedAdbCommandTimeout("fixture slow " + key + " cat")
+
+        timeout_result = _read_navigation_cat_with_retry(
+            key, file_path, _slow_timeout,
+            deadline=2.0, samples=[], clock=timeout_clock,
+            sleeper=timeout_clock.sleep, max_attempts=1,
+        )
+        if (
+            timeout_result["state"] != "timeout"
+            or len(timeout_calls) != 1
+            or len(timeout_result["attempts"]) != 1
+            or timeout_result["attempts"][0]["outcome"] != "timeout"
+        ):
+            raise AssertionError(
+                f"slow timeout cat fixture retried or lost state for {key}: {timeout_result!r}"
+            )
+        slow_cat_timings[key] = {
+            "successElapsedMs": slow_result["attempts"][0]["elapsedMs"],
+            "timeoutElapsedMs": timeout_result["attempts"][0]["elapsedMs"],
+        }
+
     for key, path in names.items():
         expected_args = ("shell", "run-as", package, "cat", path)
         actual_args = _navigation_attempt_file_cat_args(package, path)
@@ -5448,7 +5509,8 @@ def _test_navigation_attempt_reader_fixtures():
         "PASS: ingress/receipt/progress/snapshot/error; missing vs empty; "
         "percent/quotes/multiline/delimiter round-trip; successful cat error-looking payload; "
         "permission error; directory/non-regular; unknown output fail-closed; "
-        "cat timeout then success; repeated timeout to deadline; one cat per observation; delayed progress; "
+        "cat timeout then success; repeated timeout to deadline; one cat per observation; "
+        "slow success and timeout for each lifecycle file; delayed progress; "
         "terminal-first snapshot/receipt polling skips absent error; receipt/snapshot mismatch fail-closed; "
         "published snapshot while progress cat is slow; direct argv has no shell program.\n",
         encoding="utf-8",
@@ -5457,7 +5519,8 @@ def _test_navigation_attempt_reader_fixtures():
         "[acceptance][navigation-reader-fixtures] PASS "
         "ingress receipt progress snapshot error missing empty special-payload "
         "cat-read-error not-regular unknown-output one-cat-per-observation "
-        "terminal-first-poll receipt-snapshot-mismatch-fail-closed direct-argv",
+        "slow-each-sidecar delayed-progress terminal-first-poll "
+        "receipt-snapshot-mismatch-fail-closed direct-argv",
         flush=True,
     )
 
