@@ -1363,7 +1363,7 @@ def _classify_navigation_dispatch_observation(
 
 
 def _queued_main_looper_start_deadline_seconds(progress):
-    """Return only the app-declared start deadline for a current queued/started snapshot."""
+    """Return only the app-declared start deadline for a current queued snapshot."""
     if not isinstance(progress, dict):
         return None
     if str(progress.get("state", "")).casefold() != "queued":
