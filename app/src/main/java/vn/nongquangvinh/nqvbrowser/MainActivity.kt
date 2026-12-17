@@ -559,13 +559,16 @@ open class MainActivity : android.app.Activity() {
                         }
                     }
                 },
-                discardStale = {
+                discardStale = { revisionBefore, revisionAfter, reason ->
                     // AtomicFile.delete() removes the base file and its .bak sidecar.
                     android.util.AtomicFile(snapshotFile).delete()
                     android.util.Log.w(
                         "NQV-NavigationState",
                         "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=" + requestId +
                             "|path=" + snapshotFile.absolutePath +
+                            "|revisionBefore=" + revisionBefore +
+                            "|revisionAfter=" + revisionAfter +
+                            "|reason=" + reason +
                             "|owner=" + activity.javaClass.simpleName +
                             "|instance=" + identity + "|pid=" + pid
                     )
@@ -579,9 +582,7 @@ open class MainActivity : android.app.Activity() {
                     .replace('|', '/')
                     .replace('\n', ' ')
                     .replace('\r', ' ')
-                    .take(220)
                 val causeChain = generateSequence(failure) { it.cause }
-                    .take(5)
                     .joinToString(" > ") {
                         it.javaClass.name + ":" + safe(it.message.orEmpty())
                     }

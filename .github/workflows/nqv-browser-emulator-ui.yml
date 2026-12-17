@@ -328,7 +328,7 @@ jobs:
               "ConfirmationState.OWNER_CHANGED",
               "atomic-file-write-failed",
               "cache-revision-unstable",
-              "discardStale()",
+              "discardStale(candidate.revision, confirmation.observedRevision",
           )
           missing_publisher = [item for item in publisher_contract if item not in publisher_source]
           if missing_publisher:

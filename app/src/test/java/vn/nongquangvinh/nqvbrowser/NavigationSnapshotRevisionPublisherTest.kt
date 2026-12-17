@@ -64,7 +64,12 @@ class NavigationSnapshotRevisionPublisherTest {
                 }
                 checked
             },
-            discardStale = { removedRevisions += 41L }
+            discardStale = { revisionBefore, revisionAfter, reason ->
+                removedRevisions += revisionBefore
+                assertEquals(41L, revisionBefore)
+                assertEquals(42L, revisionAfter)
+                assertEquals("revision-changed", reason)
+            }
         )
 
         assertTrue("the latest stable revision must publish", result.published)
@@ -106,7 +111,7 @@ class NavigationSnapshotRevisionPublisherTest {
                     NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE, 8L
                 )
             },
-            discardStale = { error("AtomicFile failure is not a revision race") }
+            discardStale = { _, _, _ -> error("AtomicFile failure is not a revision race") }
         )
 
         assertFalse(result.published)
@@ -147,7 +152,11 @@ class NavigationSnapshotRevisionPublisherTest {
                     latest.revision
                 )
             },
-            discardStale = { discards++ }
+            discardStale = { revisionBefore, revisionAfter, reason ->
+                discards++
+                assertTrue("revision must advance", revisionAfter > revisionBefore)
+                assertEquals("revision-changed", reason)
+            }
         )
         transitions += "write-failed"
 
@@ -172,7 +181,7 @@ class NavigationSnapshotRevisionPublisherTest {
             isUsable = { it.value.requestId == nonce && it.value.focused },
             write = { _, _ -> error("unfocused cache must not reach AtomicFile") },
             confirm = { _, _ -> error("unfocused cache must not reach confirmation") },
-            discardStale = { error("unfocused cache must not reach discard") }
+            discardStale = { _, _, _ -> error("unfocused cache must not reach discard") }
         )
         assertFalse(result.published)
         assertEquals("candidate-not-usable", result.reason)

@@ -33,7 +33,7 @@ internal object NavigationSnapshotRevisionPublisher {
         isUsable: (VersionedSnapshot<T>) -> Boolean,
         write: (VersionedSnapshot<T>, attempt: Int) -> Unit,
         confirm: (VersionedSnapshot<T>, attempt: Int) -> Confirmation,
-        discardStale: () -> Unit
+        discardStale: (revisionBefore: Long, revisionAfter: Long, reason: String) -> Unit
     ): Result<T> {
         require(maxAttempts in 1..4) { "maxAttempts must be between 1 and 4" }
         var lastBefore: Long? = null
@@ -74,7 +74,7 @@ internal object NavigationSnapshotRevisionPublisher {
                     return Result(true, candidate, attempt, "published", lastBefore, lastAfter)
                 ConfirmationState.OWNER_CHANGED -> {
                     return try {
-                        discardStale()
+                        discardStale(candidate.revision, confirmation.observedRevision, "owner-changed")
                         Result(false, null, attempt, "owner-changed-during-publish", lastBefore, lastAfter)
                     } catch (failure: Throwable) {
                         Result(false, null, attempt, "stale-snapshot-discard-failed", lastBefore, lastAfter, failure)
@@ -82,7 +82,7 @@ internal object NavigationSnapshotRevisionPublisher {
                 }
                 ConfirmationState.SNAPSHOT_INVALID -> {
                     return try {
-                        discardStale()
+                        discardStale(candidate.revision, confirmation.observedRevision, "snapshot-invalid")
                         Result(false, null, attempt, "snapshot-invalid-at-publication", lastBefore, lastAfter)
                     } catch (failure: Throwable) {
                         Result(false, null, attempt, "stale-snapshot-discard-failed", lastBefore, lastAfter, failure)
@@ -90,7 +90,7 @@ internal object NavigationSnapshotRevisionPublisher {
                 }
                 ConfirmationState.REVISION_CHANGED -> {
                     try {
-                        discardStale()
+                        discardStale(candidate.revision, confirmation.observedRevision, "revision-changed")
                     } catch (failure: Throwable) {
                         return Result(false, null, attempt, "stale-snapshot-discard-failed", lastBefore, lastAfter, failure)
                     }
