@@ -4914,6 +4914,9 @@ def _read_navigation_cat_with_retry(
                 "budgetMs": budget_ms,
                 "remainingMs": max(0, int((deadline - clock()) * 1000)),
             })
+            # A timeout is a censored lower-bound latency sample. The next
+            # observation window (not this loop) can size its one cat attempt from it.
+            samples.append(elapsed_ms)
             previous_budget_ms = budget_ms
             if attempt_number >= max_attempts:
                 break
@@ -4957,11 +4960,7 @@ def _parse_navigation_attempt_file_results(results, names, label):
                 "output": str(record.get("output", ""))[-500:],
             }
             continue
-        if state == "timeout":
-            parsed[key] = None
-            raw_values[key] = ""
-            continue
-        if state == "missing":
+        if state in ("timeout", "missing", "not-read"):
             parsed[key] = None
             raw_values[key] = ""
             continue
@@ -5013,6 +5012,9 @@ def _parse_navigation_attempt_file_results(results, names, label):
         key: record for key, record in results.items()
         if record.get("state") == "timeout"
     }
+    # Keep the raw per-key observation records so later polling can read only the
+    # missing terminal sidecar without re-reading immutable files or losing timing.
+    parsed["_records"] = dict(results)
     parsed["_catStats"] = {
         "sampleCount": len(_NAVIGATION_CAT_LATENCY_SAMPLES_MS),
         "p50Ms": _navigation_cat_percentile(_NAVIGATION_CAT_LATENCY_SAMPLES_MS, 0.50),
@@ -5020,6 +5022,44 @@ def _parse_navigation_attempt_file_results(results, names, label):
         "maxMs": max(_NAVIGATION_CAT_LATENCY_SAMPLES_MS) if _NAVIGATION_CAT_LATENCY_SAMPLES_MS else None,
     }
     return parsed
+
+
+def _navigation_attempt_poll_read_keys(records):
+    """
+    Choose the smallest safe next read for one nonce.
+
+    A persisted snapshot or dispatch receipt is terminal evidence. Once either
+    exists, do not spend the remaining request deadline polling optional ingress,
+    progress, or the usually-absent error file. Read only its missing counterpart.
+    When neither terminal sidecar exists, progress may still arrive asynchronously.
+    """
+    records = records or {}
+    snapshot_present = records.get("snapshot", {}).get("state") == "present"
+    receipt_present = records.get("receipt", {}).get("state") == "present"
+    if snapshot_present and receipt_present:
+        return ()
+    if snapshot_present:
+        return ("receipt",)
+    if receipt_present:
+        return ("snapshot",)
+    progress_record = records.get("progress", {})
+    progress = None
+    if progress_record.get("state") == "present":
+        try:
+            progress = json.loads(progress_record.get("raw", ""))
+        except Exception:
+            progress = None
+    status = ""
+    if isinstance(progress, dict):
+        status = str(
+            progress.get("state", progress.get("status", progress.get("outcome", "")))
+        ).casefold()
+        if progress.get("error"):
+            status = "error"
+    keys = ["snapshot", "receipt", "progress"]
+    if status in ("error", "failed", "failure", "rejected", "exception"):
+        keys.append("error")
+    return tuple(keys)
 
 
 def _run_navigation_attempt_reader_fixture(nonce, files=None, failures=None, unknown_output=None):
@@ -5289,6 +5329,68 @@ def _test_navigation_attempt_reader_fixtures():
     if "progress" not in mixed_read["_catTimeouts"]:
         raise AssertionError("progress cat timeout was not preserved as a distinct pending observation")
 
+    terminal_pair = {
+        "snapshot": {"state": "present", "raw": '{"requestId":"733-a1","ready":true}'},
+        "receipt": {"state": "present", "raw": '{"requestId":"733-a1","kind":"navigation","outcome":"published"}'},
+        "error": {"state": "not-read", "raw": ""},
+    }
+    if _navigation_attempt_poll_read_keys(terminal_pair) != ():
+        raise AssertionError("terminal snapshot+receipt must not poll absent error/progress files")
+    snapshot_only = {
+        "snapshot": {"state": "present", "raw": published_snapshot_json},
+        "receipt": {"state": "timeout", "raw": ""},
+        "error": {"state": "not-read", "raw": ""},
+    }
+    if _navigation_attempt_poll_read_keys(snapshot_only) != ("receipt",):
+        raise AssertionError("published snapshot must poll only its missing receipt")
+    receipt_only = {
+        "snapshot": {"state": "missing", "raw": ""},
+        "receipt": {"state": "present", "raw": '{"requestId":"733-a1","outcome":"published"}'},
+    }
+    if _navigation_attempt_poll_read_keys(receipt_only) != ("snapshot",):
+        raise AssertionError("terminal receipt must poll only its missing snapshot")
+    pending_progress = {
+        "snapshot": {"state": "missing", "raw": ""},
+        "receipt": {"state": "missing", "raw": ""},
+        "progress": {"state": "present", "raw": '{"requestId":"733-a1","state":"processing"}'},
+    }
+    if _navigation_attempt_poll_read_keys(pending_progress) != ("snapshot", "receipt", "progress"):
+        raise AssertionError("delayed progress fixture did not preserve same-nonce terminal polling")
+    failed_progress = {
+        "snapshot": {"state": "missing", "raw": ""},
+        "receipt": {"state": "missing", "raw": ""},
+        "progress": {"state": "present", "raw": '{"requestId":"733-a1","state":"failed"}'},
+    }
+    if _navigation_attempt_poll_read_keys(failed_progress) != ("snapshot", "receipt", "progress", "error"):
+        raise AssertionError("error sidecar must only be read after explicit progress failure")
+
+    # A receipt/snapshot nonce disagreement remains visible to the existing
+    # fail-closed validator; the read plan must never normalize or overwrite it.
+    mismatched_pair = {
+        "snapshot": {"state": "present", "raw": '{"requestId":"733-other","ready":true}'},
+        "receipt": {"state": "present", "raw": '{"requestId":"733-a1","kind":"navigation","outcome":"published"}'},
+    }
+    if _navigation_attempt_poll_read_keys(mismatched_pair) != ():
+        raise AssertionError("mismatched terminal pair was hidden by optional-file polling")
+    if json.loads(mismatched_pair["snapshot"]["raw"])["requestId"] == json.loads(mismatched_pair["receipt"]["raw"])["requestId"]:
+        raise AssertionError("receipt/snapshot mismatch fixture accidentally matched")
+
+    single_timeout_clock = _FakeCatClock()
+    single_timeout_calls = []
+    def _single_timeout(timeout_seconds):
+        single_timeout_calls.append(timeout_seconds)
+        single_timeout_clock.advance(timeout_seconds)
+        raise BoundedAdbCommandTimeout("fixture delayed single cat")
+    single_timeout = _read_navigation_cat_with_retry(
+        "receipt", names["receipt"], _single_timeout,
+        deadline=1.5, samples=[], clock=single_timeout_clock,
+        sleeper=single_timeout_clock.sleep, max_attempts=1,
+    )
+    if single_timeout["state"] != "timeout" or len(single_timeout["attempts"]) != 1 or len(single_timeout_calls) != 1:
+        raise AssertionError("one lifecycle observation retried a timed-out cat inline")
+    if single_timeout["attempts"][0]["elapsedMs"] != single_timeout["attempts"][0]["budgetMs"]:
+        raise AssertionError("slow-cat fixture did not record the timeout latency boundary")
+
     for key, path in names.items():
         expected_args = ("shell", "run-as", package, "cat", path)
         actual_args = _navigation_attempt_file_cat_args(package, path)
@@ -5304,14 +5406,16 @@ def _test_navigation_attempt_reader_fixtures():
         "PASS: ingress/receipt/progress/snapshot/error; missing vs empty; "
         "percent/quotes/multiline/delimiter round-trip; successful cat error-looking payload; "
         "permission error; directory/non-regular; unknown output fail-closed; "
-        "cat timeout then success; repeated timeout to deadline; delayed progress; "
+        "cat timeout then success; repeated timeout to deadline; one cat per observation; delayed progress; "
+        "terminal-first snapshot/receipt polling skips absent error; receipt/snapshot mismatch preserved; "
         "published snapshot while progress cat is slow; direct argv has no shell program.\n",
         encoding="utf-8",
     )
     print(
         "[acceptance][navigation-reader-fixtures] PASS "
         "ingress receipt progress snapshot error missing empty special-payload "
-        "cat-read-error not-regular unknown-output direct-argv",
+        "cat-read-error not-regular unknown-output one-cat-per-observation "
+        "terminal-first-poll receipt-snapshot-mismatch direct-argv",
         flush=True,
     )
 
@@ -5427,8 +5531,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     orphaned_request_ids = []
     dispatch_deadline = request_deadline
 
-    def read_navigation_file(nonce, key, label, cap=1.0, deadline=None):
-        """Read one lifecycle file with measured, adaptive cat retries and a shared deadline."""
+    def read_navigation_file(nonce, key, label, cap=1.0, deadline=None, max_attempts=1):
+        """Read one lifecycle file once; phase-level polling owns retries for the same nonce."""
         names = _navigation_attempt_file_paths(nonce)
         if key not in names:
             raise ValueError("unknown lifecycle key: " + repr(key))
@@ -5456,6 +5560,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             execute,
             read_deadline,
             samples=_NAVIGATION_CAT_LATENCY_SAMPLES_MS,
+            max_attempts=max_attempts,
         )
         attempts = record.get("attempts", [])
         for event in attempts:
@@ -5469,11 +5574,20 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         return record
 
-    def read_navigation_attempt_files(nonce, label, cap=2.4, deadline=None):
-        """Read all nonce-bound lifecycle files under one deadline; retry only timed-out cats."""
+    def read_navigation_attempt_files(
+        nonce, label, cap=2.4, deadline=None, read_keys=None, previous=None
+    ):
+        """
+        Read terminal state first, then only the evidence needed for this lifecycle phase.
+
+        Live ADB cat calls are single-shot. A timeout is an unknown observation, not
+        a reason to retry that same path inline and starve later terminal evidence.
+        The caller polls the same nonce in a new observation window, adaptively
+        increasing only the next call's timeout from measured p95/censored timeout data.
+        """
         names = _navigation_attempt_file_paths(nonce)
         started = time.monotonic()
-        # Reserve 550ms for independent PID and resumed-owner checks after a cat timeout.
+        # Retain the existing independent PID/resumed-owner verification reserve.
         limits = [request_deadline, started + cap - 0.55]
         if deadline is not None:
             limits.append(deadline)
@@ -5482,26 +5596,82 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "navigation-lifecycle-reader:" + label
             ) - 0.55)
         reader_deadline = min(limits)
-        results = {}
-        # Read snapshot/receipt sidecars before progress: a slow progress cat must
-        # not starve the payload that can prove a publish already happened.
-        read_order = ("ingress", "receipt", "snapshot", "error", "progress")
-        for key in read_order:
-            if time.monotonic() >= reader_deadline:
-                results[key] = {
-                    "state": "timeout",
-                    "raw": "",
-                    "output": "shared navigation lifecycle reader deadline expired",
-                    "attempts": [],
-                }
-                continue
-            results[key] = read_navigation_file(
-                nonce,
-                key,
-                label,
-                cap=max(0.001, reader_deadline - time.monotonic()),
-                deadline=reader_deadline,
+
+        if isinstance(previous, dict) and isinstance(previous.get("_records"), dict):
+            results = dict(previous["_records"])
+        else:
+            results = {}
+        for key in names:
+            results.setdefault(key, {
+                "state": "not-read",
+                "raw": "",
+                "output": "not observed in this lifecycle phase",
+                "attempts": [],
+            })
+
+        explicit_keys = read_keys is not None
+        keys_to_read = tuple(read_keys) if explicit_keys else ("snapshot", "receipt")
+        unknown_keys = [key for key in keys_to_read if key not in names]
+        if unknown_keys or len(set(keys_to_read)) != len(keys_to_read):
+            raise ValueError(
+                "invalid navigation lifecycle read plan: "
+                f"unknown={unknown_keys!r}; keys={keys_to_read!r}"
             )
+
+        def read_keys_now(keys):
+            for key in keys:
+                if time.monotonic() >= reader_deadline:
+                    results[key] = {
+                        "state": "timeout",
+                        "raw": "",
+                        "output": "shared navigation lifecycle reader deadline expired",
+                        "attempts": [],
+                    }
+                    continue
+                old_attempts = list(results.get(key, {}).get("attempts", []))
+                record = read_navigation_file(
+                    nonce,
+                    key,
+                    label,
+                    cap=max(0.001, reader_deadline - time.monotonic()),
+                    deadline=reader_deadline,
+                    max_attempts=1,
+                )
+                record["attempts"] = old_attempts + list(record.get("attempts", []))
+                results[key] = record
+
+        read_keys_now(keys_to_read)
+
+        # If either terminal sidecar exists, its counterpart is the only useful
+        # follow-up. Do not read the error file (normally absent), ingress, or progress.
+        if not explicit_keys:
+            terminal_seen = any(
+                results[key].get("state") == "present"
+                for key in ("snapshot", "receipt")
+            )
+            if not terminal_seen:
+                read_keys_now(("ingress", "progress"))
+                progress_record = results.get("progress", {})
+                progress = None
+                if progress_record.get("state") == "present":
+                    try:
+                        progress = json.loads(progress_record.get("raw", ""))
+                    except Exception:
+                        progress = None
+                progress_status = ""
+                if isinstance(progress, dict):
+                    progress_status = str(
+                        progress.get("state", progress.get("status", progress.get("outcome", "")))
+                    ).casefold()
+                    if progress.get("error"):
+                        progress_status = "error"
+                ingress_present = results.get("ingress", {}).get("state") == "present"
+                if (
+                    progress_status in ("error", "failed", "failure", "rejected", "exception")
+                    or (ingress_present and results.get("progress", {}).get("state") == "missing")
+                ):
+                    read_keys_now(("error",))
+
         parsed = _parse_navigation_attempt_file_results(results, names, label)
         if parsed["_catReads"]:
             print(
@@ -5511,7 +5681,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 f"p50Ms={parsed['_catStats']['p50Ms']} "
                 f"p95Ms={parsed['_catStats']['p95Ms']} "
                 f"maxMs={parsed['_catStats']['maxMs']} "
-                f"timeouts={len(parsed['_catTimeouts'])}",
+                f"timeouts={len(parsed['_catTimeouts'])} "
+                f"observed={','.join(key for key in names if results[key].get('state') != 'not-read')}",
                 flush=True,
             )
         return parsed
@@ -5522,9 +5693,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         probe = read_navigation_attempt_files(
             probe_nonce, "navigation-reader-mksh-preflight", cap=1.5
         )
-        if any(state != "missing" for state in probe["_states"].values()):
+        required_missing = ("ingress", "receipt", "progress", "snapshot")
+        if (
+            any(probe["_states"][key] != "missing" for key in required_missing)
+            or probe["_states"]["error"] not in ("missing", "not-read")
+        ):
             raise RuntimeError(
-                "navigation-reader-mksh-preflight expected five nonce-isolated missing files; "
+                "navigation-reader-mksh-preflight expected nonce-isolated missing primary files; "
                 f"observed={probe['_states']!r}"
             )
         _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = True
@@ -5606,11 +5781,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             time.sleep(min(0.06, max(0.0, poll_deadline - time.monotonic())))
             try:
                 remaining_poll = max(0.001, poll_deadline - time.monotonic())
+                poll_keys = _navigation_attempt_poll_read_keys(
+                    observation_files.get("_records", {})
+                )
+                if not poll_keys:
+                    break
                 observation_files = read_navigation_attempt_files(
                     request_id,
                     "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
                     cap=min(1.45, remaining_poll),
                     deadline=poll_deadline,
+                    read_keys=poll_keys,
+                    previous=observation_files,
                 )
                 candidate_receipt = observation_files.get("receipt")
             except Exception as error:
