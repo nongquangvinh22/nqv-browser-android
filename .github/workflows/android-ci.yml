@@ -59,7 +59,14 @@ jobs:
 
           navigation_contract = (
               "navigationAcceptanceActivityResumed = true",
+              "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
+              "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
+              "ACCEPTANCE_ACTIVITY_STATE|state=",
+              "nqv-acceptance-activity-main.json",
+              "nqv-acceptance-activity-private.json",
+              '.put("processInstanceId", NQVBApplication.processInstanceId)',
+              '.put("applicationToActivityStateMs",',
               "SNAPSHOT_PROGRESS|kind=",
               "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=",
               "UI_TREE_DISPATCH_EXECUTED|id=",
@@ -82,6 +89,14 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed-Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          for method_name in ("fun requestNavigationAcceptanceSnapshot(", "fun requestAcceptanceUiTreeSnapshot("):
+              method_start = source.find(method_name)
+              execute_start = source.find("fun executeSnapshot", method_start)
+              if method_start < 0 or execute_start <= method_start:
+                  raise SystemExit("Acceptance snapshot method has no main-looper execution boundary: " + method_name)
+              off_main_gate = source[method_start:execute_start]
+              if "activity.isFinishing" in off_main_gate or "activity.isDestroyed" in off_main_gate:
+                  raise SystemExit("Off-main receiver path reads Activity finishing/destroyed state before posting to the UI looper")
 
           main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
           private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
@@ -92,8 +107,16 @@ jobs:
                   "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
                   "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
                   "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
-                  "if (!beginDispatch(context, requestId, \"navigation\")) return",
-                  "if (!beginDispatch(context, requestId, \"ui-tree\")) return",
+                  "if (!beginDispatch(context, requestId, \"navigation\", intent.action.orEmpty())) return",
+                  "if (!beginDispatch(context, requestId, \"ui-tree\", intent.action.orEmpty())) return",
+                  "private fun beginDispatch(context: Context, requestId: String, kind: String, action: String): Boolean",
+                  '.put("action", action)',
+                  '.put("processInstanceId", NQVBApplication.processInstanceId)',
+                  '.put("receiverThread", Thread.currentThread().name)',
+                  'val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind',
+                  '"|processInstanceId=" + NQVBApplication.processInstanceId',
+                  '"|receiverThread=" + Thread.currentThread().name',
+                  '"|receiverInstanceId=" + System.identityHashCode(this)',
                   'nqv-$kind-ingress-$requestId.json',
                   '.put("state", "receiver-entered")',
                   "duplicate-request-incomplete",
@@ -112,16 +135,57 @@ jobs:
               ):
                   if contract not in receiver_source:
                       raise SystemExit(receiver_name + " Debug receiver lacks dispatch contract: " + contract)
-          private_receiver_start = debug_manifest.find('android:name=".PrivateNavigationAcceptanceTestReceiver"')
-          private_receiver_end = debug_manifest.find("</receiver>", private_receiver_start)
-          private_receiver_block = debug_manifest[private_receiver_start:private_receiver_end]
-          if 'android:process=":private"' not in private_receiver_block or "DEBUG_UI_TREE_SNAPSHOT" not in private_receiver_block:
-              raise SystemExit("Private receiver must be process-local and declare both navigation/UI-tree snapshot broadcasts")
+          application = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NQVBApplication.kt").read_text(encoding="utf-8")
+          if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' in debug_manifest or 'android:name=".NavigationAcceptanceTestReceiver"' in debug_manifest:
+              raise SystemExit("Navigation acceptance receivers must not be statically dispatched on the UI main looper")
+          application_contract = (
+              "registerAcceptanceReceiver(processName, isPrivateProcess)",
+              "HandlerThread(threadName)",
+              "handler, Context.RECEIVER_EXPORTED",
+              "acceptanceReceiverThread = thread",
+              "ACCEPTANCE_RECEIVER_READY",
+              "nqv-acceptance-receiver-ready-main.json",
+              "nqv-acceptance-receiver-ready-private.json",
+              "processInstanceId = UUID.randomUUID().toString()",
+              "Class.forName(receiverClassName)",
+              "NavigationAcceptanceTestReceiver",
+              "PrivateNavigationAcceptanceTestReceiver",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+          )
+          missing_application = [item for item in application_contract if item not in application]
+          if missing_application:
+              raise SystemExit("Application receiver HandlerThread/readiness contract mismatch: " + repr(missing_application))
+          receiver_registration = application.find("registerAcceptanceReceiver(processName, isPrivateProcess)")
+          private_suffix = application.find('WebView.setDataDirectorySuffix("nqv_private")')
+          cookie_manager = application.find("CookieManager.getInstance()")
+          native_initialization = application.find("NativeAdBlockManager.initialize(this)")
+          if receiver_registration < 0 or private_suffix < 0 or cookie_manager < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < cookie_manager and receiver_registration < native_initialization):
+              raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
+          if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:
+              raise SystemExit("Private process must use distinct private-only acceptance actions")
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
               "foreground-owner-unavailable",
               "navigation-dispatch-rejected",
+              "_validate_acceptance_readiness",
+              "_validate_dispatch_against_readiness",
+              "_test_cold_start_receiver_readiness_fixtures",
+              "readiness-processInstanceId-mismatch",
+              "readiness-receiverPid-mismatch",
+              "readiness-receiverInstanceId-mismatch",
+              "readiness-activityInstanceId-mismatch",
+              "receiver-pid-invalid",
+              "receiver-detail-pid-mismatch",
+              "wait_for_acceptance_channel_ready(",
+              "acceptance-channel-not-ready",
+              "acceptance-ready:",
+              "applicationToReceiverReadyMs=",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
               "_classify_debug_receiver_delivery",
               "_parse_dispatch_detail",
               're.split(r"[|;]"',
@@ -235,6 +299,10 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness does not classify missing dispatch/file states: " + repr(missing_harness))
+          if harness.count("wait_for_acceptance_channel_ready(") < 5:
+              raise SystemExit("Every navigation, input and app-owned UI-tree broadcast must wait for live receiver/Activity readiness")
+          if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:
+              raise SystemExit("Harness still targets static navigation receivers instead of process-scoped dynamic actions")
           reader_start = harness.find("def _navigation_attempt_file_cat_args(")
           reader_end = harness.find("def request_app_navigation_snapshot(", reader_start)
           if reader_start < 0 or reader_end <= reader_start:
@@ -262,7 +330,7 @@ jobs:
               raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
-          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          print('PASS: Debug UI snapshot publishes process-bound HandlerThread receiver readiness and preserves UI-thread WebView snapshot behavior')
           PY
 
       - name: Validate translation WebView JavaScript
