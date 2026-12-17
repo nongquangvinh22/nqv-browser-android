@@ -1640,15 +1640,21 @@ def _collect_ui_automator_failure_diagnostics(last_error):
             entries.append(f"===== {name} unavailable =====\n{repr(error)}")
 
     pid_probe = probes.get("app-pid", {})
-    pid_probe_succeeded = pid_probe.get("ok") is True
-    pid_text = str(pid_probe.get("stdout", "")).strip() if pid_probe_succeeded else ""
+    pid_output = str(pid_probe.get("stdout", "")).strip()
+    # Android pidof returns status 1 and empty stdout when the package has no
+    # process; this is a successful negative lookup, unlike an ADB error.
+    pid_probe_succeeded = (
+        pid_probe.get("ok") is True
+        or (
+            pid_probe.get("returncode") == 1
+            and not pid_output
+        )
+    )
+    pid_text = pid_output if pid_probe_succeeded else ""
     app_pid = pid_text.split()[0] if pid_text else ""
     adb_probe = probes.get("adb-state", {})
-    adb_state = (
-        str(adb_probe.get("stdout", "")).strip().splitlines()[0]
-        if adb_probe.get("ok") and str(adb_probe.get("stdout", "")).strip()
-        else "unknown"
-    )
+    adb_state_output = str(adb_probe.get("stdout", "")).strip()
+    adb_state = adb_state_output.splitlines()[0] if adb_state_output else "unknown"
     logcat_probe = probes.get("logcat-main-system-crash", {})
 
     if app_pid.isdigit():
