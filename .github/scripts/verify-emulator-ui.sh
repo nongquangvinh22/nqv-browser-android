@@ -2966,6 +2966,18 @@ def _validate_dispatch_receipt(
     }
 
 
+def _classify_navigation_progress_read_failure(read_error):
+    """Keep a missing progress file distinct from an ADB cat that never completed."""
+    message = str(read_error or "")
+    if "BoundedAdbCommandTimeout" in message:
+        return "navigation-progress-read-incomplete"
+    if "FileNotFoundError" in message or "No such file" in message:
+        return "navigation-progress-missing"
+    if message:
+        return "navigation-progress-invalid"
+    return "navigation-progress-missing"
+
+
 def _classify_snapshot_progress(progress, expected_request_id, payload=None, max_elapsed_ms=None):
     """Classify the request lifecycle without guessing from a missing payload alone."""
     if not isinstance(progress, dict):
@@ -7453,6 +7465,15 @@ def _test_navigation_attempt_reader_fixtures():
     ) != "published-payload-unobserved":
         raise AssertionError("published progress with unread snapshot was mislabeled as mismatch")
 
+    if _classify_navigation_progress_read_failure(
+        'BoundedAdbCommandTimeout("350ms progress cat")'
+    ) != "navigation-progress-read-incomplete":
+        raise AssertionError("missing-progress timeout was not classified as read-incomplete")
+    if _classify_navigation_progress_read_failure("FileNotFoundError(progress)") != "navigation-progress-missing":
+        raise AssertionError("confirmed missing progress AtomicFile was not distinguished from timeout")
+    if _classify_navigation_progress_read_failure("invalid progress JSON") != "navigation-progress-invalid":
+        raise AssertionError("invalid progress payload was not classified separately")
+
     adaptive_timeout_samples = [356]
     adaptive_next_budget = _navigation_cat_next_budget_ms(
         [19] * 263 + [134], None, 1200, timeout_samples=adaptive_timeout_samples
@@ -8413,15 +8434,11 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "navigation-snapshot-activity-not-foreground: request=" + request_id +
                 "; payload=" + repr(snapshot)
             )
-        if progress is None and dispatch_validation.get("published"):
-            progress_failure = (
-                "navigation-progress-read-incomplete"
-                if "BoundedAdbCommandTimeout" in progress_read_error
-                else "navigation-progress-missing"
-            )
+        if progress is None:
+            progress_failure = _classify_navigation_progress_read_failure(progress_read_error)
             raise RuntimeError(
-                progress_failure + ": receiver returned published but its nonce-bound " +
-                "progress AtomicFile could not be read; request=" + request_id +
+                progress_failure + ": accepted receiver dispatch did not yield a readable " +
+                "terminal progress AtomicFile; request=" + request_id +
                 "; progressReadError=" + repr(progress_read_error) +
                 "; receipt=" + repr(dispatch_receipt)
             )
