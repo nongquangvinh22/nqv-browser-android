@@ -5029,7 +5029,7 @@ def _test_navigation_attempt_reader_fixtures():
         raise AssertionError("empty-file fixture was conflated with a genuinely missing file")
 
     unusual_text = (
-        "percent=%s %n 100%; single='quote'; double=\\"quote\\"; "
+        "percent=%s %n 100%; single='quote'; double=\"quote\"; "
         "line-one\nline-two; delimiter=__NQV_FILE__receipt; "
         "other-delimiter=__NQV_FILE__snapshot"
     )
