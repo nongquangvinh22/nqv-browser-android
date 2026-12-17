@@ -5551,16 +5551,22 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # First read is immediate. If the receiver entered, keep polling its exact
         # nonce until its final ACK appears or the caller's existing deadline expires.
         observation_files = read_navigation_attempt_files(
-            request_id, "read-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
+            request_id,
+            "read-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
+            cap=2.4,
         )
         candidate_receipt = observation_files.get("receipt")
         receipt_read_error = ""
+        observation_cat_timeouts = observation_files.get("_catTimeouts") or {}
         receiver_entered = (
             isinstance(observation_files.get("ingress"), dict)
             or isinstance(observation_files.get("progress"), dict)
             or isinstance(observation_files.get("snapshot"), dict)
+            or bool(observation_cat_timeouts)
         )
-        poll_window = 0.52 if receiver_entered else 0.10
+        # Cat timeouts are unknown delivery evidence, not "no receiver entered".
+        # Preserve the same nonce for a bounded second observation window.
+        poll_window = 0.85 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
         poll_deadline = min(
             dispatch_deadline,
             time.monotonic() + (poll_window if broadcast_timeout is not None else 0.12),
@@ -5569,14 +5575,19 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             ingress_present = isinstance(observation_files.get("ingress"), dict)
             progress_present = isinstance(observation_files.get("progress"), dict)
             snapshot_present = isinstance(observation_files.get("snapshot"), dict)
-            if broadcast_timeout is None and not (ingress_present or progress_present or snapshot_present):
+            timed_out_reads = bool(observation_files.get("_catTimeouts"))
+            if broadcast_timeout is None and not (
+                ingress_present or progress_present or snapshot_present or timed_out_reads
+            ):
                 break
-            time.sleep(min(0.09, max(0.0, poll_deadline - time.monotonic())))
+            time.sleep(min(0.06, max(0.0, poll_deadline - time.monotonic())))
             try:
+                remaining_poll = max(0.001, poll_deadline - time.monotonic())
                 observation_files = read_navigation_attempt_files(
                     request_id,
                     "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
-                    cap=0.36,
+                    cap=min(0.95, remaining_poll),
+                    deadline=poll_deadline,
                 )
                 candidate_receipt = observation_files.get("receipt")
             except Exception as error:
@@ -5585,13 +5596,47 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
         process_alive = None
         process_output = ""
-        if broadcast_timeout is not None and candidate_receipt is None:
+        if (
+            candidate_receipt is None
+            and (broadcast_timeout is not None or observation_files.get("_catTimeouts"))
+        ):
             try:
                 process_alive, process_output = process_is_alive(
                     "inspect-receiver-process-" + str(dispatch_attempt)
                 )
             except Exception as error:
                 process_output = "process-check-failed:" + repr(error)
+            if observation_files.get("_catTimeouts") and broadcast_timeout is None:
+                if process_alive is False:
+                    raise RuntimeError(
+                        "navigation-lifecycle-read-process-dead: a lifecycle cat timed out "
+                        "and the receiver PID is no longer alive; "
+                        f"request={request_id}; pid={expected_process}; "
+                        f"catTimeouts={observation_files.get('_catTimeouts')!r}; "
+                        f"catReads={observation_files.get('_catReads')!r}"
+                    )
+                owner_after_cat_timeout = snapshot_adb_once(
+                    ("shell", "dumpsys", "activity", "activities"),
+                    0.25, "verify-owner-after-lifecycle-cat-timeout-" + str(dispatch_attempt),
+                )
+                owner_after_cat_kind, owner_after_cat_line = activity_owner(owner_after_cat_timeout)
+                if owner_after_cat_kind != owner_kind:
+                    raise RuntimeError(
+                        "navigation-foreground-owner-changed-during-lifecycle-read: "
+                        f"request={request_id}; expectedOwner={owner_kind}; "
+                        f"actualOwner={owner_after_cat_kind!r}; "
+                        f"catTimeouts={observation_files.get('_catTimeouts')!r}; "
+                        f"owner={owner_after_cat_line!r}"
+                    )
+                print(
+                    "[acceptance][navigation-reader-cat-timeout] "
+                    f"requestId={request_id} processAlive={process_alive} "
+                    f"process={process_output!r} owner={owner_after_cat_line!r} "
+                    f"catTimeouts={observation_files.get('_catTimeouts')!r}; "
+                    "retaining same nonce; no rebroadcast",
+                    flush=True,
+                )
+        if broadcast_timeout is not None and candidate_receipt is None:
             observation_class = _classify_navigation_dispatch_observation(
                 observation_files.get("ingress"),
                 candidate_receipt,
