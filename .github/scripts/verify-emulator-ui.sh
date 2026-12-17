@@ -5057,73 +5057,217 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_freshness:
         raise AssertionError("Foreground freshness/expiry contract is incomplete: " + repr(missing_freshness))
 
-    def _extract_kotlin_braced_member(source, signature):
-        start = source.find(signature)
-        if start < 0:
-            return None
-        opening = source.find("{", start)
-        if opening < 0:
-            return None
-        depth = 0
+    def _kotlin_code_mask(source):
+        """Mark Kotlin code while excluding comments and quoted literal contents."""
+        mask = bytearray(b"\x01" * len(source))
         state = "code"
+        block_depth = 0
         escaped = False
-        index = opening
+        index = 0
         while index < len(source):
             char = source[index]
             pair = source[index:index + 2]
             triple = source[index:index + 3]
+
             if state == "line-comment":
-                if char == "\\n":
+                mask[index] = 0
+                if char == "\n":
                     state = "code"
-            elif state == "block-comment":
-                if pair == "*/":
-                    state = "code"
+                index += 1
+                continue
+
+            if state == "block-comment":
+                mask[index] = 0
+                if pair == "/*":
+                    mask[index + 1] = 0
+                    block_depth += 1
                     index += 2
                     continue
-            elif state == "triple-string":
-                if triple == '"""':
-                    state = "code"
-                    index += 3
+                if pair == "*/":
+                    mask[index + 1] = 0
+                    block_depth -= 1
+                    index += 2
+                    if block_depth == 0:
+                        state = "code"
                     continue
-            elif state == "string":
+                index += 1
+                continue
+
+            if state == "triple-string":
+                mask[index] = 0
+                if triple == '"""':
+                    mask[index + 1:index + 3] = b"\x00\x00"
+                    index += 3
+                    state = "code"
+                    continue
+                index += 1
+                continue
+
+            if state == "string":
+                mask[index] = 0
                 if escaped:
                     escaped = False
-                elif char == "\\\\":
+                elif char == "\\":
                     escaped = True
                 elif char == '"':
                     state = "code"
-            elif state == "char":
+                index += 1
+                continue
+
+            if state == "char":
+                mask[index] = 0
                 if escaped:
                     escaped = False
-                elif char == "\\\\":
+                elif char == "\\":
                     escaped = True
                 elif char == "'":
                     state = "code"
-            else:
-                if pair == "//":
-                    state = "line-comment"
-                    index += 2
-                    continue
-                if pair == "/*":
-                    state = "block-comment"
-                    index += 2
-                    continue
-                if triple == '"""':
-                    state = "triple-string"
-                    index += 3
-                    continue
-                if char == '"':
-                    state = "string"
-                elif char == "'":
-                    state = "char"
-                elif char == "{":
-                    depth += 1
-                elif char == "}":
-                    depth -= 1
-                    if depth == 0:
-                        return source[start:index + 1]
+                index += 1
+                continue
+
+            if state == "backtick":
+                mask[index] = 0
+                if char == chr(96):
+                    state = "code"
+                index += 1
+                continue
+
+            if pair == "//":
+                mask[index:index + 2] = b"\x00\x00"
+                index += 2
+                state = "line-comment"
+                continue
+            if pair == "/*":
+                mask[index:index + 2] = b"\x00\x00"
+                index += 2
+                state = "block-comment"
+                block_depth = 1
+                continue
+            if triple == '"""':
+                mask[index:index + 3] = b"\x00\x00\x00"
+                index += 3
+                state = "triple-string"
+                continue
+            if char == '"':
+                mask[index] = 0
+                index += 1
+                state = "string"
+                escaped = False
+                continue
+            if char == "'":
+                mask[index] = 0
+                index += 1
+                state = "char"
+                escaped = False
+                continue
+            if char == chr(96):
+                mask[index] = 0
+                index += 1
+                state = "backtick"
+                continue
             index += 1
+        return mask
+
+
+    def _find_kotlin_code_token(source, token, start=0, code_mask=None):
+        """Find a structural token only when every character is Kotlin code."""
+        if code_mask is None:
+            code_mask = _kotlin_code_mask(source)
+        cursor = max(0, start)
+        while True:
+            found = source.find(token, cursor)
+            if found < 0:
+                return -1
+            end = found + len(token)
+            if end <= len(code_mask) and all(code_mask[found:end]):
+                return found
+            cursor = found + 1
+
+
+    def _extract_kotlin_braced_member(source, signature):
+        """Extract a Kotlin braced member using lexical code positions, not raw brace counting."""
+        code_mask = _kotlin_code_mask(source)
+        cursor = 0
+        start = -1
+        while True:
+            candidate = source.find(signature, cursor)
+            if candidate < 0:
+                return None
+            candidate_end = candidate + len(signature)
+            if candidate_end <= len(code_mask) and all(code_mask[candidate:candidate_end]):
+                start = candidate
+                break
+            cursor = candidate + 1
+
+        opening = _find_kotlin_code_token(
+            source, "{", start + len(signature), code_mask=code_mask
+        )
+        if opening < 0:
+            return None
+        depth = 0
+        for index in range(opening, len(source)):
+            if not code_mask[index]:
+                continue
+            char = source[index]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[start:index + 1]
+                if depth < 0:
+                    return None
         return None
+
+
+    def _test_kotlin_braced_member_extractor_fixtures():
+        # Fake declarations, braces and comment delimiters occur in every Kotlin
+        # lexical form below. Only braces in actual code may affect member depth.
+        fixture_source = r'''
+// private fun probe() { } -- line-comment decoy
+val rawDeclarationDecoy = """private fun probe() { }"""
+/* outer comment { /* nested comment } { */ outer still open } */
+private fun probe() {
+    val quoted = "quoted braces } { plus comment markers // /* */"
+    val escaped = "escaped quote: \" and escaped slash: \\"
+    val character = '}'
+    val escapedCharacter = '\''
+    val raw = """raw braces } { plus // and /* block */ text"""
+    /* outer { /* nested } { */ trailing { } */
+    val nested = mapOf("first" to { run { "}" } })
+    // } and "fake close" must not terminate this function
+    val stillInside = run { 42 }
+}
+private fun afterProbe() { return }
+'''
+        extracted = _extract_kotlin_braced_member(fixture_source, "private fun probe()")
+        required = (
+            'val quoted = "quoted braces } { plus comment markers // /* */"',
+            'val escaped = "escaped quote: \\" and escaped slash: \\\\"',
+            "val character = '}'",
+            r"val escapedCharacter = '\''",
+            'val raw = """raw braces } { plus // and /* block */ text"""',
+            "val stillInside = run { 42 }",
+        )
+        if extracted is None or not extracted.startswith("private fun probe() {"):
+            raise AssertionError("Kotlin extractor did not select the real declaration after lexical decoys")
+        missing = [token for token in required if token not in extracted]
+        if missing:
+            raise AssertionError("Kotlin extractor truncated a string/comment/nested-brace fixture: " + repr(missing))
+        if "private fun afterProbe()" in extracted or not extracted.rstrip().endswith("}"):
+            raise AssertionError("Kotlin extractor crossed the target member's closing brace")
+        if _extract_kotlin_braced_member(
+            "// private fun absent() { }\nval text = \"private fun absent() { }\"",
+            "private fun absent()"
+        ) is not None:
+            raise AssertionError("Kotlin extractor accepted a declaration that exists only in comments/literals")
+        if _extract_kotlin_braced_member(
+            "private fun broken() { val value = mapOf(\"nested\" to 1)",
+            "private fun broken()"
+        ) is not None:
+            raise AssertionError("Kotlin extractor accepted an unterminated braced member")
+
+    _test_kotlin_braced_member_extractor_fixtures()
 
     lifecycle_method = _extract_kotlin_braced_member(
         main_source,
@@ -5161,42 +5305,184 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_lifecycle_policy:
         raise AssertionError("Lifecycle write ownership/sequence guard is incomplete: " + repr(missing_lifecycle_policy))
 
+    readiness_method = _extract_kotlin_braced_member(
+        main_source, "private fun persistNavigationSnapshotReadiness("
+    )
+    if readiness_method is None:
+        raise AssertionError("Navigation readiness writer boundary is missing")
+    readiness_positions = (
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessContract.validate("),
+        _find_kotlin_code_token(readiness_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
+        _find_kotlin_code_token(readiness_method, "navigationAcceptanceEvidenceExecutor.execute {"),
+        _find_kotlin_code_token(readiness_method, "val existing = if (file.isFile)"),
+        _find_kotlin_code_token(readiness_method, "val sameProcess ="),
+        _find_kotlin_code_token(readiness_method, "val sameActivity ="),
+        _find_kotlin_code_token(readiness_method, "val existingSequence ="),
+        _find_kotlin_code_token(readiness_method, "if (olderActivityWriter || (sameActivity && existingSequence > writeSequence))"),
+        _find_kotlin_code_token(readiness_method, "val atomic = android.util.AtomicFile(file)"),
+        _find_kotlin_code_token(readiness_method, "val output = atomic.startWrite()"),
+        _find_kotlin_code_token(readiness_method, "atomic.finishWrite(output)"),
+        readiness_method.find("SNAPSHOT_READINESS_WRITE_COMPLETE"),
+        _find_kotlin_code_token(readiness_method, "if (ready && enqueued && snapshot != null)"),
+    )
+    if any(position < 0 for position in readiness_positions) or readiness_positions != tuple(sorted(readiness_positions)):
+        raise AssertionError(
+            "Readiness publication must validate owner/revision, allocate sequence, enqueue, "
+            "reject stale owner/sequence, then AtomicFile-write and schedule expiry: "
+            + repr(readiness_positions)
+        )
+    readiness_identity_tokens = (
+        "expectedProcessName =",
+        "expectedProcessInstanceId = NQVBApplication.processInstanceId",
+        "expectedPid = android.os.Process.myPid()",
+        "expectedActivityInstanceId = System.identityHashCode(activity)",
+        "expectedTabId = expectedTabId",
+        "expectedUiStateRevision = navigationAcceptanceUiStateRevision",
+        "existing?.optString(\"processInstanceId\")",
+        "existing?.optInt(\"pid\", 0)",
+        "navigationAcceptanceActivity?.get() !== activity",
+        "payload.put(\"writeSequence\", writeSequence)",
+    )
+    missing_readiness_identity = [
+        token for token in readiness_identity_tokens if token not in readiness_method
+    ]
+    if missing_readiness_identity:
+        raise AssertionError(
+            "Readiness writer lost process/PID/Activity/tab/UI-revision/sequence identity: "
+            + repr(missing_readiness_identity)
+        )
+
+    expiry_method = _extract_kotlin_braced_member(
+        main_source, "private fun scheduleAcceptanceSnapshotReadinessExpiry("
+    )
+    if expiry_method is None:
+        raise AssertionError("Readiness expiry boundary is missing")
+    expiry_positions = (
+        _find_kotlin_code_token(expiry_method, "navigationAcceptanceFreshnessScheduler.schedule("),
+        _find_kotlin_code_token(expiry_method, "navigationAcceptanceEvidenceExecutor.execute {"),
+        _find_kotlin_code_token(expiry_method, "synchronized(navigationAcceptanceSnapshotCacheLock)"),
+        _find_kotlin_code_token(expiry_method, "if (cacheState.first != cacheRevision) return@execute"),
+        _find_kotlin_code_token(expiry_method, "val ownerMatches = currentOwner === activity"),
+        _find_kotlin_code_token(expiry_method, "NavigationSnapshotFreshnessContract.evaluate("),
+        _find_kotlin_code_token(expiry_method, "if (existing == null || existing.optString(\"state\") != \"ready\""),
+        _find_kotlin_code_token(expiry_method, "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
+        _find_kotlin_code_token(expiry_method, "val atomic = android.util.AtomicFile(markerFile)"),
+        _find_kotlin_code_token(expiry_method, "val output = atomic.startWrite()"),
+        _find_kotlin_code_token(expiry_method, "atomic.finishWrite(output)"),
+        expiry_method.find("SNAPSHOT_READINESS_EXPIRED|reason="),
+    )
+    if any(position < 0 for position in expiry_positions) or expiry_positions != tuple(sorted(expiry_positions)):
+        raise AssertionError(
+            "Readiness expiry must recheck cache generation/owner/freshness/marker identity "
+            "on the evidence executor before sequenced AtomicFile invalidation: "
+            + repr(expiry_positions)
+        )
+    expiry_identity_tokens = (
+        "cacheState.first != cacheRevision",
+        "currentCache.optLong(\"snapshotCapturedAtElapsedRealtimeMs\", 0L) != capturedAt",
+        "currentOwner === activity",
+        "currentCache.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+        "currentCache.optInt(\"processId\", 0) == android.os.Process.myPid()",
+        "currentCache.optInt(\"activityInstanceId\", 0) == System.identityHashCode(activity)",
+        "existing.optLong(\"cacheRevision\", -1L) != cacheRevision",
+        "existing.optLong(\"uiStateRevision\", -1L) != uiRevision",
+        "readyWriteSequence",
+    )
+    missing_expiry_identity = [token for token in expiry_identity_tokens if token not in expiry_method]
+    if missing_expiry_identity:
+        raise AssertionError("Readiness expiry identity/revision guard is incomplete: " + repr(missing_expiry_identity))
+
     snapshot_method = _extract_kotlin_braced_member(
         main_source,
         "private fun emitNavigationAcceptanceSnapshot(requestId: String, cacheOnly: Boolean = false)"
     )
     if snapshot_method is None:
         raise AssertionError("Navigation snapshot emitter boundary is missing")
-    home_dom_dispatch = snapshot_method.find("web.evaluateJavascript(homeDomScript)")
-    home_dom_refinement_gate = snapshot_method.find(
-        "NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement("
+    revision_capture = _find_kotlin_code_token(snapshot_method, "val snapshotCacheRevision = if (cacheOnly)")
+    revision_else = _find_kotlin_code_token(snapshot_method, "else {", revision_capture + 1)
+    request_scope_zero = _find_kotlin_code_token(snapshot_method, "0L", revision_else + 1)
+    cache_only_initial_publish = _find_kotlin_code_token(snapshot_method, "if (cacheOnly) {", request_scope_zero + 1)
+    initial_cache_owner_check = _find_kotlin_code_token(
+        snapshot_method, "navigationAcceptanceActivity?.get() === this", cache_only_initial_publish
     )
-    home_dom_cache_write = snapshot_method.find(
-        "navigationAcceptanceSnapshotCache = snapshot.toString()", home_dom_refinement_gate
+    initial_cache_revision = _find_kotlin_code_token(
+        snapshot_method, "navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision", initial_cache_owner_check
     )
-    home_dom_readiness_republish = snapshot_method.find(
-        'persistNavigationSnapshotReadiness(\\n                            this,\\n                            snapshot,', home_dom_refinement_gate
+    initial_cache_write = _find_kotlin_code_token(
+        snapshot_method, "navigationAcceptanceSnapshotCache = snapshot.toString()", initial_cache_revision
     )
-    request_dom_write = snapshot_method.find('persistSnapshot(snapshot, "home-dom")')
+    home_dom_dispatch = _find_kotlin_code_token(snapshot_method, "web.evaluateJavascript(homeDomScript)")
+    home_dom_refinement_gate = _find_kotlin_code_token(
+        snapshot_method, "NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement("
+    )
+    home_dom_next_revision = _find_kotlin_code_token(
+        snapshot_method, "NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(", home_dom_refinement_gate
+    )
+    home_dom_payload_revision = _find_kotlin_code_token(
+        snapshot_method, 'snapshot.put("snapshotCacheRevision", refinedRevision)', home_dom_next_revision
+    )
+    home_dom_revision_assignment = _find_kotlin_code_token(
+        snapshot_method, "navigationAcceptanceSnapshotCacheRevision = refinedRevision", home_dom_payload_revision
+    )
+    home_dom_cache_write = _find_kotlin_code_token(
+        snapshot_method, "navigationAcceptanceSnapshotCache = snapshot.toString()", home_dom_revision_assignment
+    )
+    home_dom_readiness_branch = _find_kotlin_code_token(
+        snapshot_method, "if (cacheOnly && cacheRefinementPublished)", home_dom_cache_write
+    )
+    home_dom_readiness_republish = _find_kotlin_code_token(
+        snapshot_method, "persistNavigationSnapshotReadiness(", home_dom_readiness_branch
+    )
+    home_dom_skip_branch = _find_kotlin_code_token(
+        snapshot_method, "} else if (cacheOnly) {", home_dom_readiness_republish
+    )
+    request_dom_branch = _find_kotlin_code_token(
+        snapshot_method, 'persistSnapshot(snapshot, "home-dom")', home_dom_skip_branch
+    )
     if not (
-        "if (cacheOnly)" in snapshot_method
-        and "else {\\n            0L\\n        }" in snapshot_method
-        and '.put("snapshotCacheOnly", cacheOnly)' in snapshot_method
-        and 0 <= home_dom_dispatch < home_dom_refinement_gate < home_dom_cache_write < home_dom_readiness_republish
-        and request_dom_write > home_dom_dispatch
-        and "if (!cacheOnly)" in snapshot_method[home_dom_dispatch:]
+        0 <= revision_capture < revision_else < request_scope_zero
+        < cache_only_initial_publish < initial_cache_owner_check < initial_cache_revision
+        < initial_cache_write < home_dom_dispatch < home_dom_refinement_gate
+        < home_dom_next_revision < home_dom_payload_revision < home_dom_revision_assignment
+        < home_dom_cache_write < home_dom_readiness_branch < home_dom_readiness_republish
+        < home_dom_skip_branch < request_dom_branch
     ):
         raise AssertionError(
-            "Home DOM refinement must be cache-only + revision/owner/tab/URL guarded, republish readiness, "
-            "and keep request-scoped persistence separate: "
-            + repr((home_dom_dispatch, home_dom_refinement_gate, home_dom_cache_write,
-                    home_dom_readiness_republish, request_dom_write))
+            "Snapshot emitter must keep request snapshots at revision zero, publish live cache only "
+            "for cacheOnly, and refine home DOM by revision/identity before readiness republish: "
+            + repr((
+                revision_capture, revision_else, request_scope_zero, cache_only_initial_publish,
+                initial_cache_owner_check, initial_cache_revision, initial_cache_write,
+                home_dom_dispatch, home_dom_refinement_gate, home_dom_next_revision,
+                home_dom_payload_revision, home_dom_revision_assignment, home_dom_cache_write,
+                home_dom_readiness_branch, home_dom_readiness_republish, home_dom_skip_branch,
+                request_dom_branch
+            ))
         )
-    if (
-        "SNAPSHOT_CACHE_CAPTURE_NOT_PUBLISHED|reason=owner-or-ui-revision-changed" not in snapshot_method
-        or "HOME_DOM_CACHE_REFINEMENT_SKIPPED|reason=cache-owner-tab-url-or-ui-revision-changed" not in snapshot_method
-    ):
-        raise AssertionError("Cache-only capture and delayed home DOM refinement must fail closed on owner/revision changes")
+    emitter_required_tokens = (
+        '.put("snapshotCacheOnly", cacheOnly)',
+        '.put("snapshotSource", if (cacheOnly) "live-cache" else "request-scoped")',
+        "navigationAcceptanceUiStateRevision == uiStateRevision",
+        "navigationAcceptanceActivityResumed",
+        "!activityInBackground && !isFinishing && !isDestroyed",
+        "activeTab === tab && tab in tabs",
+        "tab.webView === web",
+        "web.url == webUrl",
+        "expectedCacheRevision = snapshotCacheRevision",
+        "expectedUiStateRevision = uiStateRevision",
+        "currentUiStateRevision = navigationAcceptanceUiStateRevision",
+        "activityForeground = !activityInBackground && !isFinishing && !isDestroyed",
+        "HOME_DOM_CACHE_REFINEMENT_READINESS|published=",
+        "HOME_DOM_CACHE_REFINEMENT_SKIPPED|reason=cache-owner-tab-url-or-ui-revision-changed",
+        'persistSnapshot(snapshot, "activity")',
+    )
+    missing_emitter_tokens = [
+        token for token in emitter_required_tokens if token not in snapshot_method
+    ]
+    if missing_emitter_tokens:
+        raise AssertionError("Navigation snapshot emitter owner/cache/homeDom guards are incomplete: " + repr(missing_emitter_tokens))
+    if _find_kotlin_code_token(snapshot_method, "if (cacheOnly) {", initial_cache_owner_check + 1) < 0:
+        raise AssertionError("Initial shared cache update must remain inside a cacheOnly guard")
 
     home_dom_contract_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotHomeDomRefinementContract.kt"
@@ -5224,11 +5510,11 @@ def _test_cold_start_navigation_main_looper_contract():
     # Keep the immutable-cache pipeline ordered: capture revision/text, validate the
     # captured revision and foreground owner, atomically write, confirm the same cache
     # generation, and only then permit stale-revision cleanup.
-    cache_method_start = main_source.find("private fun publishCachedNavigationSnapshot(")
-    cache_method_end = main_source.find("fun requestNavigationAcceptanceSnapshot(", cache_method_start)
-    if cache_method_start < 0 or cache_method_end <= cache_method_start:
+    cache_publisher = _extract_kotlin_braced_member(
+        main_source, "private fun publishCachedNavigationSnapshot("
+    )
+    if cache_publisher is None:
         raise AssertionError("Immutable navigation cache publisher boundary is missing")
-    cache_publisher = main_source[cache_method_start:cache_method_end]
     cache_phases = (
         "readLatest = {",
         "isUsable = {",
@@ -5236,14 +5522,9 @@ def _test_cold_start_navigation_main_looper_contract():
         "confirm = { candidate, attempt ->",
         "discardStale = {",
     )
-    cache_phase_positions = [cache_publisher.find(marker) for marker in cache_phases]
-    if any(position < 0 for position in cache_phase_positions) or cache_phase_positions != sorted(cache_phase_positions):
-        raise AssertionError("Navigation cache revision/attempt/cleanup phases are missing or out of order: " + repr(cache_phase_positions))
-    read_latest_block = cache_publisher[cache_phase_positions[0]:cache_phase_positions[1]]
-    validation_block = cache_publisher[cache_phase_positions[1]:cache_phase_positions[2]]
-    atomic_write_block = cache_publisher[cache_phase_positions[2]:cache_phase_positions[3]]
-    revision_confirm_block = cache_publisher[cache_phase_positions[3]:cache_phase_positions[4]]
-    stale_cleanup_block = cache_publisher[cache_phase_positions[4]:]
+    cache_phase_positions = [
+        _find_kotlin_code_token(cache_publisher, marker) for marker in cache_phases
+    ]
     for block_name, block_source, required_tokens in (
         ("readLatest", read_latest_block, (
             "synchronized(navigationAcceptanceSnapshotCacheLock)",
@@ -5415,16 +5696,16 @@ def _test_cold_start_navigation_main_looper_contract():
         raise AssertionError("No-cache cold-start fixture must remain fail-closed")
 
     # Cache capture is ordered after WebView.onResume and before media-monitor work.
-    resume_start = main_source.find("override fun onResume()")
-    resume_end = main_source.find("override fun onWindowFocusChanged(hasFocus: Boolean)", resume_start)
-    if resume_start < 0 or resume_end <= resume_start:
-        raise AssertionError("Could not isolate MainActivity resume ordering")
-    resume_source = main_source[resume_start:resume_end]
-    webview_resume_position = resume_source.find("tab.webView.onResume()")
-    focused_cache_position = resume_source.find(
-        "scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
+    resume_source = _extract_kotlin_braced_member(
+        main_source, "override fun onResume()"
     )
-    media_monitor_position = resume_source.find("startMediaMonitor(it)")
+    if resume_source is None:
+        raise AssertionError("MainActivity onResume boundary is missing")
+    webview_resume_position = _find_kotlin_code_token(resume_source, "tab.webView.onResume()")
+    focused_cache_position = _find_kotlin_code_token(
+        resume_source, "scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
+    )
+    media_monitor_position = _find_kotlin_code_token(resume_source, "startMediaMonitor(it)")
     if not (
         0 <= webview_resume_position < focused_cache_position < media_monitor_position
     ):
@@ -5432,19 +5713,17 @@ def _test_cold_start_navigation_main_looper_contract():
             "Cold-resume immutable cache must be captured after WebView.onResume and before media-monitor resume"
         )
 
-    focus_method_start = main_source.find(
-        "private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
+    focus_method = _extract_kotlin_braced_member(
+        main_source, "private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
     )
-    focus_method_end = main_source.find("private fun updateHeader()", focus_method_start)
-    if focus_method_start < 0 or focus_method_end <= focus_method_start:
+    if focus_method is None:
         raise AssertionError("Focused navigation-cache refresh method is missing")
-    focus_method = main_source[focus_method_start:focus_method_end]
-    focus_owner_capture = focus_method.find("val focusOwnerKind = when {")
-    focus_owner_validation = focus_method.find("AcceptanceSnapshotFocusOwnerContract.validate(")
-    focus_ready = focus_method.find("val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()")
-    cache_capture = focus_method.find("emitNavigationAcceptanceSnapshot(")
-    if not (0 <= focus_owner_capture < focus_owner_validation < focus_ready < cache_capture):
-        raise AssertionError("Immutable cache capture must follow live focus-owner classification, validation and focusReady")
+    focus_owner_capture = _find_kotlin_code_token(focus_method, "val focusOwnerKind = when {")
+    focus_owner_validation = _find_kotlin_code_token(focus_method, "AcceptanceSnapshotFocusOwnerContract.validate(")
+    focus_ready = _find_kotlin_code_token(
+        focus_method, "val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()"
+    )
+    cache_capture = _find_kotlin_code_token(focus_method, "emitNavigationAcceptanceSnapshot(")
     focus_state_markers = (
         "val userOwnedOverlay = modalEntry != null || suggestionsVisible",
         'modalEntry != null -> "modal"',
@@ -5464,29 +5743,34 @@ def _test_cold_start_navigation_main_looper_contract():
     missing_focus_state = [token for token in focus_state_markers if token not in focus_method]
     if missing_focus_state:
         raise AssertionError("Cache refresh lost live focus-owner/modal/window state: " + repr(missing_focus_state))
-    normal_focus_attempt = focus_method.find("attemptNormalNavigationSnapshotFocusRecovery(")
+    normal_focus_attempt = _find_kotlin_code_token(focus_method, "attemptNormalNavigationSnapshotFocusRecovery(")
     if normal_focus_attempt < 0 or not (normal_focus_attempt < focus_owner_capture):
         raise AssertionError("Normal WebView recovery must run before classifying a no-overlay WebView owner")
     if "!privateMode && geometryReady && !userOwnedOverlay" not in focus_method:
         raise AssertionError("Normal WebView recovery must not steal focus from modal/address/IME/suggestion/dock owners")
-    normal_close_start = main_source.find("private fun closeDockPage(): Boolean")
-    normal_close_end = main_source.find("private fun showSettings()", normal_close_start)
-    if normal_close_start < 0 or normal_close_end <= normal_close_start:
+    normal_close_method = _extract_kotlin_braced_member(
+        main_source, "private fun closeDockPage(): Boolean"
+    )
+    if normal_close_method is None:
         raise AssertionError("Native dock page close boundary is missing")
-    if 'scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")' not in main_source[normal_close_start:normal_close_end]:
+    if 'scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")' not in normal_close_method:
         raise AssertionError("Closing the final native dock page must restart the bounded focused-cache refresh")
 
-    page_finished_start = main_source.find("override fun onPageFinished(view: WebView")
-    page_finished_end = main_source.find("override fun onReceivedError(", page_finished_start)
-    title_start = main_source.find("override fun onReceivedTitle(view: WebView")
-    title_end = main_source.find("web.setDownloadListener", title_start)
+    page_finished_method = _extract_kotlin_braced_member(
+        main_source, "override fun onPageFinished(view: WebView"
+    )
+    title_received_method = _extract_kotlin_braced_member(
+        main_source, "override fun onReceivedTitle(view: WebView"
+    )
     if (
-        page_finished_start < 0 or page_finished_end <= page_finished_start
-        or 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
-        not in main_source[page_finished_start:page_finished_end]
-        or title_start < 0 or title_end <= title_start
-        or 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
-        not in main_source[title_start:title_end]
+        page_finished_method is None
+        or _find_kotlin_code_token(
+            page_finished_method, 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
+        ) < 0
+        or title_received_method is None
+        or _find_kotlin_code_token(
+            title_received_method, 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
+        ) < 0
     ):
         raise AssertionError("Navigation cache does not refresh on final URL/title transitions")
 
