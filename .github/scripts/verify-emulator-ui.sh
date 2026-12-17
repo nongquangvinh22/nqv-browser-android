@@ -11526,6 +11526,13 @@ time.sleep(0.35)
 video_toolbar_enabled_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
 if not shared_pref_boolean_is_true(video_toolbar_enabled_prefs, "video_toolbar_enabled"):
     raise AssertionError("Enabling the Settings switch did not persist video_toolbar_enabled=true")
+
+# A READY event on the still-active fixture can surface the first-use guide above Settings.
+# Acknowledge the real dialog if it appears before closing the dock page.
+if not video_guide_seen:
+    dismiss_video_toolbar_guide_if_present(
+        timeout=2.0, required=False, origin="Settings-master-switch-enabled"
+    )
 video_toolbar_enabled_tree = ui_tree()
 video_toolbar_enabled_nodes = [
     node for node in video_toolbar_enabled_tree.iter("node")
@@ -11533,7 +11540,6 @@ video_toolbar_enabled_nodes = [
 ]
 if len(video_toolbar_enabled_nodes) != 1 or video_toolbar_enabled_nodes[0].attrib.get("checked", "false").lower() != "true":
     raise AssertionError("The single Settings master switch did not visibly remain ON: " + ui_text(video_toolbar_enabled_tree))
-capture("49-settings-video-toolbar-on.png")
 
 # Close Settings before the first enabled navigation so the real WebView and
 # native first-run guide are in the foreground. The exact READY nonce is only
@@ -11541,7 +11547,6 @@ capture("49-settings-video-toolbar-on.png")
 tap("Xong")
 first_enabled_nonce = "first-enabled-203"
 first_enabled_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + first_enabled_nonce
-adb("logcat", "-c")
 enter_url(first_enabled_url)
 first_enabled_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=" + first_enabled_nonce
 first_enabled_ready = wait_log(first_enabled_ready_marker, timeout=20.0)
@@ -11608,6 +11613,17 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=5)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
+scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
+video_toolbar_enabled_tree = ui_tree()
+video_toolbar_enabled_nodes = [
+    node for node in video_toolbar_enabled_tree.iter("node")
+    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
+]
+if len(video_toolbar_enabled_nodes) != 1 or video_toolbar_enabled_nodes[0].attrib.get("checked", "false").lower() != "true":
+    raise AssertionError("The single Settings master switch did not visibly remain ON: " + ui_text(video_toolbar_enabled_tree))
+capture("49-settings-video-toolbar-on.png")
+scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
+require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
 # Re-resolve and verify the Light/Dark control in its own live viewport before
