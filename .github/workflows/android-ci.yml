@@ -23,6 +23,17 @@ jobs:
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
+      - name: Preflight all embedded Python (compile + undefined names)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nqv-python-preflight"
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" -m pip install --disable-pip-version-check --quiet pyflakes==3.4.0
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" .github/scripts/preflight_python.py --paths \
+            .github/scripts/verify-emulator-ui.sh \
+            .github/scripts/private_profile_restore.py \
+            .github/workflows/android-ci.yml \
+            .github/workflows/nqv-browser-emulator-ui.yml \
+            .github/scripts/preflight_python.py
+
       - name: Test private profile restore fixtures
         run: python3 .github/scripts/private_profile_restore.py
 

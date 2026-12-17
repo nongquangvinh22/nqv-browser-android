@@ -126,9 +126,9 @@ import threading
 import faulthandler
 import traceback as traceback_module
 import xml.etree.ElementTree as ET
+from pathlib import Path
 sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
-from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 if hasattr(sys.stdout, "reconfigure"):
