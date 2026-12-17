@@ -5372,8 +5372,29 @@ def _test_navigation_attempt_reader_fixtures():
     }
     if _navigation_attempt_poll_read_keys(mismatched_pair) != ():
         raise AssertionError("mismatched terminal pair was hidden by optional-file polling")
-    if json.loads(mismatched_pair["snapshot"]["raw"])["requestId"] == json.loads(mismatched_pair["receipt"]["raw"])["requestId"]:
+    mismatched_snapshot = json.loads(mismatched_pair["snapshot"]["raw"])
+    mismatched_receipt = {
+        "requestId": "733-a1",
+        "kind": "navigation",
+        "outcome": "published",
+        "accepted": True,
+        "queued": False,
+        "published": True,
+        "detail": "published|activity=MainActivity|process=vn.nongquangvinh.nqvbrowser|pid=100|instance=321",
+        "receiverProcess": "vn.nongquangvinh.nqvbrowser",
+        "receiverPid": 100,
+    }
+    mismatch_validation = _validate_dispatch_delivery(
+        mismatched_receipt, None, "733-a1", "navigation",
+        "MainActivity", "vn.nongquangvinh.nqvbrowser",
+        allow_missing_result_code=True,
+    )
+    if not mismatch_validation["accepted"]:
+        raise AssertionError("valid terminal receipt fixture should pass before payload cross-check")
+    if mismatched_snapshot.get("requestId") == mismatch_validation["fields"].get("requestId", "733-a1"):
         raise AssertionError("receipt/snapshot mismatch fixture accidentally matched")
+    if mismatched_snapshot.get("requestId") == "733-a1":
+        raise AssertionError("snapshot nonce mismatch fixture was not preserved for fail-closed payload validation")
 
     single_timeout_clock = _FakeCatClock()
     single_timeout_calls = []
@@ -5407,7 +5428,7 @@ def _test_navigation_attempt_reader_fixtures():
         "percent/quotes/multiline/delimiter round-trip; successful cat error-looking payload; "
         "permission error; directory/non-regular; unknown output fail-closed; "
         "cat timeout then success; repeated timeout to deadline; one cat per observation; delayed progress; "
-        "terminal-first snapshot/receipt polling skips absent error; receipt/snapshot mismatch preserved; "
+        "terminal-first snapshot/receipt polling skips absent error; receipt/snapshot mismatch fail-closed; "
         "published snapshot while progress cat is slow; direct argv has no shell program.\n",
         encoding="utf-8",
     )
@@ -5415,7 +5436,7 @@ def _test_navigation_attempt_reader_fixtures():
         "[acceptance][navigation-reader-fixtures] PASS "
         "ingress receipt progress snapshot error missing empty special-payload "
         "cat-read-error not-regular unknown-output one-cat-per-observation "
-        "terminal-first-poll receipt-snapshot-mismatch direct-argv",
+        "terminal-first-poll receipt-snapshot-mismatch-fail-closed direct-argv",
         flush=True,
     )
 
@@ -6102,8 +6123,11 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 progress_read_error = "progress-file-invalid:" + progress_output[-500:]
         else:
             try:
+                # A "published" receipt is written only after the progress AtomicFile
+                # is finished. Missing here is a protocol failure, not a reason to poll
+                # an absent file repeatedly after the terminal ACK.
                 progress_output = read_cache_json(
-                    progress_path, "read-navigation-progress", 1.35, retry_missing=True
+                    progress_path, "read-navigation-progress", 1.35, retry_missing=False
                 )
                 progress = parse_progress(progress_output)
                 if progress is None:
@@ -6120,8 +6144,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
         else:
             try:
+                # The published receipt follows the snapshot AtomicFile. A missing
+                # payload after that ACK must fail closed instead of spending six retries.
                 snapshot_output = read_cache_json(
-                    cache_path, "read-published-navigation-snapshot", 1.25, retry_missing=True
+                    cache_path, "read-published-navigation-snapshot", 1.25, retry_missing=False
                 )
                 snapshot = parse_progress(snapshot_output)
                 if snapshot is None:
