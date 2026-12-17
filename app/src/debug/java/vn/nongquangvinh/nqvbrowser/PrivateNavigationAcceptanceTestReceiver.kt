@@ -42,8 +42,11 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
             }
             ACTION_SET_ACCEPTANCE_INPUT -> {
                 val target = intent.getStringExtra(EXTRA_INPUT_TARGET).orEmpty()
+                val expectedTabId = intent.getStringExtra(EXTRA_INPUT_TAB_ID).orEmpty()
                 val encoded = intent.getStringExtra(EXTRA_INPUT_VALUE_B64).orEmpty()
-                if (encoded.isBlank() || encoded.length > 8192) {
+                if (expectedTabId.isBlank() || expectedTabId.length > 80 ||
+                    encoded.isBlank() || encoded.length > 8192
+                ) {
                     Log.w(TAG, "INPUT_REQUEST_REJECTED|id=$requestId|reason=invalid-payload")
                     return
                 }
@@ -53,10 +56,13 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
                     Log.w(TAG, "INPUT_REQUEST_REJECTED|id=$requestId|reason=invalid-base64")
                     return
                 }
-                val accepted = MainActivity.requestAcceptanceInput(context, requestId, target, value)
+                val accepted = MainActivity.requestAcceptanceInput(
+                    context, requestId, target, expectedTabId, value
+                )
                 Log.i(
                     TAG,
-                    "INPUT_REQUEST|id=$requestId|target=$target|length=${value.length}|accepted=$accepted"
+                    "INPUT_REQUEST|id=$requestId|target=$target|expectedTabId=$expectedTabId|" +
+                        "length=${value.length}|accepted=$accepted"
                 )
             }
         }
@@ -223,6 +229,7 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
         const val ACTION_SET_ACCEPTANCE_INPUT =
             "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT"
         const val EXTRA_INPUT_TARGET = "target"
+        const val EXTRA_INPUT_TAB_ID = "expectedTabId"
         const val EXTRA_INPUT_VALUE_B64 = "valueB64"
         private const val TAG = "NQV-NavigationState"
     }

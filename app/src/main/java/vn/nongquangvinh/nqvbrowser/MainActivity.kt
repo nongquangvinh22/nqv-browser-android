@@ -559,18 +559,20 @@ open class MainActivity : android.app.Activity() {
             context: Context,
             requestId: String,
             target: String,
+            expectedTabId: String,
             value: String
         ): Boolean {
             if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
                 requestId.isBlank() || requestId.length > 80 ||
                 target !in setOf("home", "omnibox") ||
+                expectedTabId.isBlank() || expectedTabId.length > 80 ||
                 value.isBlank() || value.length > 2048 ||
                 value.contains('\n') || value.contains('\r')
             ) return false
             val activity = navigationAcceptanceActivity?.get() ?: return false
             activity.uiHandler.post {
                 if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.applyAcceptanceInput(requestId, target, value)
+                    activity.applyAcceptanceInput(requestId, target, expectedTabId, value)
                 } else {
                     android.util.Log.w(
                         "NQV-AcceptanceInput",
@@ -1180,40 +1182,118 @@ open class MainActivity : android.app.Activity() {
      * Set the selected real browser input and prove its exact value in the same
      * focused native EditText or WebView DOM input before Enter submits it.
      */
-    private fun applyAcceptanceInput(requestId: String, target: String, expectedValue: String) {
+    private fun applyAcceptanceInput(
+        requestId: String,
+        target: String,
+        expectedTabId: String,
+        expectedValue: String
+    ) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
         val tab = activeTab
         if (tab == null) {
-            android.util.Log.w("NQV-AcceptanceInput",
-                "INPUT_SET|id=$requestId|target=$target|success=false|reason=no-active-tab")
+            android.util.Log.w(
+                "NQV-AcceptanceInput",
+                "INPUT_SET|id=$requestId|target=$target|success=false|focused=false|reason=no-active-tab"
+            )
             return
         }
-        fun report(success: Boolean, focused: Boolean, actualValue: String, reason: String) {
+
+        fun report(
+            bridgeSuccess: Boolean,
+            inputFocused: Boolean,
+            documentHasFocus: Boolean,
+            actualValue: String,
+            visibilityState: String,
+            addressInputShown: Boolean = false,
+            addressInputEnabled: Boolean = false,
+            reason: String
+        ) {
+            val currentTabMatches = activeTab === tab && tab.id == expectedTabId
+            val activityForeground = navigationAcceptanceActivity?.get() === this &&
+                navigationAcceptanceActivityResumed && !activityInBackground && !isFinishing && !isDestroyed
+            val windowHasFocus = window.decorView.hasWindowFocus()
+            val webViewHasFocus = tab.webView.hasFocus()
+            val webViewHasWindowFocus = tab.webView.hasWindowFocus()
+            val homeTarget = target == "home"
+            val targetFocused = if (homeTarget) {
+                inputFocused && documentHasFocus && webViewHasFocus && webViewHasWindowFocus
+            } else {
+                inputFocused && addressInput.hasFocus() && addressInput.isShown && addressInput.isEnabled
+            }
+            val inputValueExact = actualValue == expectedValue
+            val valueLength = actualValue.length
+            val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+            val imeAcceptingText = (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                ?.isAcceptingText == true
+            val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
+            val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
+            acceptanceModalDialogs.entries.removeAll { !it.key.isShowing }
+            val modalCount = acceptanceModalDialogs.size
+            val privateMode = this.privateMode
+            val success = bridgeSuccess && currentTabMatches && activityForeground &&
+                windowHasFocus && targetFocused && inputValueExact &&
+                valueLength == expectedValue.length && visibilityState == "visible" &&
+                modalCount == 0 &&
+                (!homeTarget || !suggestionsPopupShowing || !suggestionsPopupFocusable)
             val encoded = android.util.Base64.encodeToString(
                 actualValue.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
             )
             android.util.Log.i(
                 "NQV-AcceptanceInput",
-                "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$focused|" +
-                    "length=${actualValue.length}|valueB64=$encoded|reason=$reason"
+                "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$targetFocused|" +
+                    "length=$valueLength|valueB64=$encoded|reason=$reason|" +
+                    "activity=${javaClass.simpleName}|privateMode=$privateMode|tabId=${tab.id}|" +
+                    "currentTabMatches=$currentTabMatches|activityForeground=$activityForeground|" +
+                    "windowHasFocus=$windowHasFocus|webViewHasFocus=$webViewHasFocus|" +
+                    "webViewHasWindowFocus=$webViewHasWindowFocus|documentHasFocus=$documentHasFocus|" +
+                    "inputFocused=$inputFocused|inputValueExact=$inputValueExact|" +
+                    "visibilityState=$visibilityState|addressInputShown=$addressInputShown|" +
+                    "addressInputEnabled=$addressInputEnabled|modalCount=$modalCount|" +
+                    "homeSuggestionsPopupShowing=$suggestionsPopupShowing|" +
+                    "homeSuggestionsPopupFocusable=$suggestionsPopupFocusable|" +
+                    "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText|" +
+                    "windowCurrentFocusClass=${window.currentFocus?.javaClass?.name.orEmpty()}"
             )
         }
+
+        if (tab.id != expectedTabId || activeTab !== tab) {
+            report(
+                false, false, false, "", "hidden",
+                reason="active-tab-id-mismatch expected=$expectedTabId actual=${tab.id}"
+            )
+            return
+        }
+
         when (target) {
             "omnibox" -> {
                 val focused = addressInput.hasFocus() && addressInput.isShown && addressInput.isEnabled
                 if (!focused) {
-                    report(false, false, addressInput.text?.toString().orEmpty(), "omnibox-not-focused")
+                    report(
+                        false, false, false, addressInput.text?.toString().orEmpty(), "visible",
+                        addressInputShown=addressInput.isShown,
+                        addressInputEnabled=addressInput.isEnabled,
+                        reason="omnibox-not-focused"
+                    )
                     return
                 }
                 addressInput.setText(expectedValue)
                 addressInput.setSelection(addressInput.text?.length ?: 0)
                 val actual = addressInput.text?.toString().orEmpty()
-                report(actual == expectedValue, addressInput.hasFocus(), actual,
-                    if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
+                report(
+                    actual == expectedValue,
+                    addressInput.hasFocus(),
+                    false,
+                    actual,
+                    if (addressInput.isShown) "visible" else "hidden",
+                    addressInputShown=addressInput.isShown,
+                    addressInputEnabled=addressInput.isEnabled,
+                    reason=if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch"
+                )
             }
             "home" -> {
                 if (!isHomeSearchTab(tab)) {
-                    report(false, false, "", "active-tab-is-not-home")
+                    report(false, false, false, "", "hidden", reason="active-tab-is-not-home")
                     return
                 }
                 val expectedJson = JSONObject.quote(expectedValue)
@@ -1221,16 +1301,19 @@ open class MainActivity : android.app.Activity() {
                     (function(){
                       try {
                         var input=document.getElementById('q');
-                        if(!input) return JSON.stringify({ok:false,focused:false,value:'',reason:'home-input-not-found'});
+                        if(!input) return JSON.stringify({ok:false,focused:false,documentHasFocus:false,value:'',length:0,visibilityState:'hidden',reason:'home-input-not-found'});
                         var focusedBefore=document.activeElement===input;
                         var alreadyExact=input.value===$expectedJson;
                         if(!alreadyExact){
                           var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
                           if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
                           else input.value=$expectedJson;
+                          // The home page consumes the input event for Google Suggest.
+                          // A synthetic change event is unnecessary and could notify
+                          // unrelated native/DOM observers before the immediate Enter.
                           input.dispatchEvent(new Event('input',{bubbles:true}));
-                          input.dispatchEvent(new Event('change',{bubbles:true}));
                         }
+                        var style=window.getComputedStyle(input);
                         return JSON.stringify({
                           ok:input.value===$expectedJson,
                           focused:focusedBefore && document.activeElement===input,
@@ -1239,16 +1322,18 @@ open class MainActivity : android.app.Activity() {
                           alreadyExact:alreadyExact,
                           value:input.value,
                           length:input.value.length,
+                          visibilityState:(input.getBoundingClientRect().width>0 && input.getBoundingClientRect().height>0 &&
+                            style.display!=='none' && style.visibility!=='hidden')?'visible':'hidden',
                           reason:focusedBefore?(alreadyExact?'exact-dom-readback-unchanged':'exact-dom-value-readback'):'home-input-not-focused'
                         });
                       } catch(e) {
-                        return JSON.stringify({ok:false,focused:false,value:'',reason:String(e)});
+                        return JSON.stringify({ok:false,focused:false,documentHasFocus:false,value:'',length:0,visibilityState:'hidden',reason:String(e)});
                       }
                     })()
                 """.trimIndent()
                 tab.webView.evaluateJavascript(script) { rawResult ->
-                    if (activeTab !== tab || isFinishing || isDestroyed) {
-                        report(false, false, "", "active-tab-changed-before-readback")
+                    if (activeTab !== tab || tab.id != expectedTabId || isFinishing || isDestroyed) {
+                        report(false, false, false, "", "hidden", reason="active-tab-changed-before-readback")
                         return@evaluateJavascript
                     }
                     val result = runCatching {
@@ -1261,12 +1346,20 @@ open class MainActivity : android.app.Activity() {
                     }.getOrDefault(JSONObject())
                     val actual = result.optString("value", "")
                     val focused = result.optBoolean("focused", false)
-                    val success = result.optBoolean("ok", false) && focused && actual == expectedValue
+                    val documentHasFocus = result.optBoolean("documentHasFocus", false)
+                    val domInputFocused = result.optBoolean("inputFocused", false)
+                    val exactLength = result.optInt("length", -1) == expectedValue.length &&
+                        actual.length == expectedValue.length
+                    val bridgeSuccess = result.optBoolean("ok", false) &&
+                        focused && documentHasFocus && domInputFocused &&
+                        actual == expectedValue && exactLength
                     report(
-                        success,
-                        focused,
+                        bridgeSuccess,
+                        domInputFocused,
+                        documentHasFocus,
                         actual,
-                        result.optString("reason", if (success) "exact-dom-value-readback" else "dom-value-mismatch")
+                        result.optString("visibilityState", "hidden"),
+                        reason=result.optString("reason", if (bridgeSuccess) "exact-dom-value-and-focus-readback" else "dom-value-focus-or-length-mismatch")
                     )
                 }
             }

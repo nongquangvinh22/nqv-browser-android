@@ -129,6 +129,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
+from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -8995,7 +8996,7 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
 
 
 
-def set_focused_browser_input_exact(url, target, selected_state, private_mode=False):
+def set_focused_browser_input_exact(url, target, selected_state, private_mode=False, expected_tab_id=""):
     """
     Write the exact URL into the already tapped/focused real browser input.
     The Debug-only Activity bridge reads the value back from the DOM/EditText;
@@ -9003,6 +9004,8 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
     """
     if target not in ("home", "omnibox"):
         raise ValueError("Unsupported browser input target: " + repr(target))
+    if not expected_tab_id:
+        raise ValueError("Input bridge requires the expected active tab id")
     request_id = str(time.monotonic_ns())
     expected_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
     action = (
@@ -9027,6 +9030,7 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         "shell", "am", "broadcast", "-a", action, "-p", "vn.nongquangvinh.nqvbrowser",
         "--es", "requestId", request_id,
         "--es", "target", target,
+        "--es", "expectedTabId", expected_tab_id,
         "--es", "valueB64", expected_b64,
         timeout=12
     )
@@ -9069,16 +9073,56 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
             success = False
     else:
         success = False
+    def field_bool(name):
+        return fields.get(name, "").lower() == "true"
+
+    state = {
+        "activity": fields.get("activity"),
+        "privateMode": field_bool("privateMode"),
+        "activityForeground": field_bool("activityForeground"),
+        "tabId": fields.get("tabId"),
+        "pageKind": "home" if target == "home" else "website",
+        "windowHasFocus": field_bool("windowHasFocus"),
+        "webViewHasFocus": field_bool("webViewHasFocus"),
+        "webViewHasWindowFocus": field_bool("webViewHasWindowFocus"),
+        "documentHasFocus": field_bool("documentHasFocus"),
+        "inputFocused": field_bool("inputFocused"),
+        "inputValueExact": field_bool("inputValueExact") and actual_value == url,
+        "inputValueLength": actual_length,
+        "visibilityState": fields.get("visibilityState", ""),
+        "modalCount": int(fields.get("modalCount", "-1") or -1),
+        "homeSuggestionsPopupShowing": field_bool("homeSuggestionsPopupShowing"),
+        "homeSuggestionsPopupFocusable": field_bool("homeSuggestionsPopupFocusable") if "homeSuggestionsPopupFocusable" in fields else None,
+        "imeVisible": field_bool("imeVisible"),
+        "imeAcceptingText": field_bool("imeAcceptingText"),
+        "addressInputShown": field_bool("addressInputShown"),
+        "addressInputEnabled": field_bool("addressInputEnabled"),
+        "windowCurrentFocusClass": fields.get("windowCurrentFocusClass", ""),
+    }
+    if target == "home":
+        rejection_reasons = home_input_rejection_reasons(
+            state, expected_activity="PrivateActivity" if private_mode else "MainActivity",
+            expected_private_mode=private_mode, expected_tab_id=expected_tab_id, expected_length=len(url),
+        )
+    else:
+        rejection_reasons = native_omnibox_rejection_reasons(
+            state, expected_activity="PrivateActivity" if private_mode else "MainActivity",
+            expected_private_mode=private_mode, expected_tab_id=expected_tab_id, expected_length=len(url),
+        )
     success = (
-        success and focused and actual_length == len(url) and
-        actual_b64 == expected_b64 and actual_value == url
+        success and focused and actual_length == len(url) and len(actual_value) == len(url) and
+        actual_b64 == expected_b64 and actual_value == url and not rejection_reasons
     )
 
     evidence = (
-        "Debug-only browser input bridge exact read-back\n"
+        "Debug-only browser input bridge atomic read-back and focus state\n"
         f"target={target}\nstate={selected_state}\nrequest_id={request_id}\n"
-        f"expected_length={len(url)}\nactual_length={len(actual_value)}\n"
+        f"expected_tab_id={expected_tab_id}\nexpected_length={len(url)}\n"
+        f"actual_length_field={actual_length}\nactual_length_decoded={len(actual_value)}\n"
         f"focused={focused}\nsuccess={success}\nreason={reason}\n"
+        f"rejection_reasons={rejection_reasons!r}\nstate={state!r}\n"
+        f"imeVisible={state.get('imeVisible')} (diagnostic only)\n"
+        f"imeAcceptingText={state.get('imeAcceptingText')} (diagnostic only)\n"
         f"expected_base64={expected_b64}\nactual_base64={actual_b64}\n"
         f"broadcast={broadcast_output}\nmatching_readback={input_match or '<none>'}\n"
         f"captured_input_log={input_log}\n"
@@ -9095,9 +9139,12 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         )
         capture("01-url-input-exact-readback-failed.png")
         raise AssertionError(
-            "Browser input bridge did not prove exact focused-field content before Enter: "
-            f"target={target}, state={selected_state}, focused={focused}, "
-            f"expected_length={len(url)}, actual_length={len(actual_value)}, reason={reason}. "
+            "Browser input bridge did not atomically prove exact input, expected tab, and focus before Enter: "
+            f"target={target}, state={selected_state}, expected_tab={expected_tab_id!r}, "
+            f"actual_tab={state.get('tabId')!r}, focused={focused}, "
+            f"expected_length={len(url)}, actual_length_field={actual_length}, "
+            f"actual_length_decoded={len(actual_value)}, imeVisible={state.get('imeVisible')} (diagnostic only), "
+            f"rejection_reasons={rejection_reasons!r}, reason={reason}. "
             f"readback={input_match!r}; UI={visible[-1800:]}"
         )
     return input_match, evidence
@@ -9466,7 +9513,8 @@ def enter_url(url):
         url=url,
         target=input_target,
         selected_state=selected_state,
-        private_mode=private_mode
+        private_mode=private_mode,
+        expected_tab_id=expected_tab_id
     )
     enter_attempt_evidence = []
     home_focus_snapshot = None
@@ -9495,66 +9543,15 @@ def enter_url(url):
             "modalCount": (snapshot or {}).get("modalCount"),
         }
 
-    def home_input_ready(snapshot):
-        state = home_input_state(snapshot)
-        return (
-            state["activity"] == ("PrivateActivity" if private_mode else "MainActivity")
-            and state["privateMode"] is private_mode
-            and state["activityForeground"] is True
-            and state["tabId"] == expected_tab_id
-            and state["pageKind"] == "home"
-            and state["windowHasFocus"] is True
-            and state["webViewHasFocus"] is True
-            and state["webViewHasWindowFocus"] is True
-            and state["documentHasFocus"] is True
-            and state["inputFocused"] is True
-            and state["inputValueExact"] is True
-            and state["visibilityState"] == "visible"
-            # The home Suggest PopupWindow is deliberately non-focusable so it
-            # cannot steal Enter from the WebView search input. A visible popup is
-            # compatible with submission only when the app confirms focusable=false;
-            # all Activity/WebView/DOM focus checks above remain mandatory.
-            and (
-                state["homeSuggestionsPopupShowing"] is not True
-                or state["homeSuggestionsPopupFocusable"] is False
-            )
-            and state["modalCount"] == 0
-        )
-
+    # The input bridge has just returned one atomic proof for the expected Activity/process/tab,
+    # Window/WebView/DOM focus, exact value and length. Do not request another Activity snapshot
+    # between that proof and the real Enter key: snapshot DOM enrichment is asynchronous.
     if selected_home:
-        ready_deadline = time.monotonic() + 7.0
-        ready_attempt = 0
-        while time.monotonic() < ready_deadline:
-            ready_attempt += 1
-            home_focus_snapshot = request_app_navigation_snapshot(timeout=3.0)
-            focus_state = home_input_state(home_focus_snapshot)
-            enter_attempt_evidence.append(
-                f"pre-enter-focus-probe={ready_attempt}|state={focus_state!r}"
-            )
-            if home_input_ready(home_focus_snapshot):
-                print(
-                    "[acceptance][url-submit] HOME_INPUT_READY " +
-                    f"attempt={ready_attempt} state={focus_state!r}",
-                    flush=True
-                )
-                break
-            # Do not tap the WebView input again merely to dismiss its
-            # non-focusable Suggest overlay. If native/DOM focus is not ready,
-            # keep observing the Activity state until it is ready or the original
-            # deadline expires; the exact input value is never rewritten.
-            time.sleep(0.2)
-        else:
-            (out / "01-url-navigation-started.txt").write_text(
-                "NavigationStarted=False\nReason=home-input-native-focus-not-ready-before-Enter\n" +
-                "\n".join(enter_attempt_evidence),
-                encoding="utf-8"
-            )
-            capture("01-home-search-focus-not-ready.png")
-            raise AssertionError(
-                "Exact DOM value was present but Activity/window/WebView focus was not ready; Enter was not sent. " +
-                repr(home_input_state(home_focus_snapshot))
-            )
-
+        print(
+            "[acceptance][url-submit] HOME_INPUT_READY from atomic focused bridge; " +
+            f"tab={expected_tab_id} chars={len(url)} imeVisible=diagnostic-only",
+            flush=True,
+        )
     print(
         f"[acceptance][url-submit] exact-input-focused target={input_target} " +
         f"tab={expected_tab_id} chars={len(url)}; dispatching Enter attempt=1",
@@ -9612,10 +9609,12 @@ def enter_url(url):
             retry_proof = (
                 retry_snapshot.get("activity") == ("PrivateActivity" if private_mode else "MainActivity")
                 and retry_snapshot.get("tabId") == expected_tab_id
-                and retry_snapshot.get("privateMode") is private_mode
+                and retry_snapshot.get("privateMode") == private_mode
                 and retry_snapshot.get("activityForeground") is True
                 and retry_snapshot.get("pageKind") == "home"
-                and retry_state["inputValueExact"] is True
+                and retry_snapshot.get("windowHasFocus") is True
+                and retry_snapshot.get("webViewHasFocus") is True
+                and retry_snapshot.get("webViewHasWindowFocus") is True
                 and retry_state["documentHasFocus"] is True
                 and retry_state["inputFocused"] is True
                 and retry_state["modalCount"] == 0
@@ -9635,36 +9634,25 @@ def enter_url(url):
             )
             no_submit_observed = not (retry_keydown or retry_form or retry_submit or retry_requested)
             enter_attempt_evidence.append(
-                f"enter-retry-proof|sameActivityTabExactInput={retry_proof}|noEnterOrSubmitEvents={no_submit_observed}|" +
+                f"enter-retry-proof|sameActivityTabFocus={retry_proof}|noEnterOrSubmitEvents={no_submit_observed}|" +
                 f"state={retry_state!r}"
             )
             if retry_proof and no_submit_observed:
-                refocus_snapshot = retry_snapshot
-                if not home_input_ready(refocus_snapshot):
-                    # Re-observe the same Activity/input instead of tapping
-                    # through the non-focusable Suggest overlay and risking a
-                    # second focus transition.
-                    refocus_deadline = time.monotonic() + 5.0
-                    while time.monotonic() < refocus_deadline:
-                        refocus_snapshot = request_app_navigation_snapshot(timeout=3.0)
-                        if home_input_ready(refocus_snapshot):
-                            break
-                        time.sleep(0.2)
-                if home_input_ready(refocus_snapshot):
+                try:
+                    retry_input_log, retry_input_evidence = set_focused_browser_input_exact(
+                        url=url, target="home", selected_state=selected_state,
+                        private_mode=private_mode, expected_tab_id=expected_tab_id,
+                    )
+                    enter_attempt_evidence.append("retry-input-bridge=PASS|" + retry_input_evidence)
                     print(
                         "[acceptance][url-submit] first Enter had no keydown/form/submit; " +
-                        "same tab and exact input focus re-proved; sending one retry",
-                        flush=True
+                        "same tab/focus re-proved and exact input re-established atomically; sending one retry",
+                        flush=True,
                     )
                     adb("shell", "input", "keyevent", "66")
-                    enter_attempt_evidence.append(
-                        "enter-attempt=2|reason=first-key-not-delivered-same-input-and-focus-proven"
-                    )
-                else:
-                    enter_attempt_evidence.append(
-                        "enter-retry-suppressed|reason=native-focus-not-restored|state=" +
-                        repr(home_input_state(refocus_snapshot))
-                    )
+                    enter_attempt_evidence.append("enter-attempt=2|reason=exact-input-and-focus-reproved-by-bridge")
+                except Exception as retry_error:
+                    enter_attempt_evidence.append("enter-retry-suppressed|reason=input-bridge-failed|" + repr(retry_error))
             else:
                 enter_attempt_evidence.append(
                     "enter-retry-suppressed|reason=first-key-or-submit-event-observed"
@@ -14879,6 +14867,13 @@ home_search_accessibility = ui_text()
 if "NQV Browser home search field" not in home_search_accessibility:
     capture("71-google-suggestions-home-input-missing.png")
     raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
+home_suggest_snapshot = request_app_navigation_snapshot(timeout=3.0)
+home_suggest_expected_tab_id = str(home_suggest_snapshot.get("tabId") or "")
+if (home_suggest_snapshot.get("pageKind") != "home" or
+        home_suggest_snapshot.get("privateMode") is not False or
+        home_suggest_snapshot.get("activity") != "MainActivity" or
+        home_suggest_snapshot.get("activityForeground") is not True or not home_suggest_expected_tab_id):
+    raise AssertionError("Google Suggest home input owner is not a verified normal MainActivity home tab: " + repr(home_suggest_snapshot))
 tap("NQV Browser home search field")
 # Set the focused home field once through the debug-only exact input bridge.
 # Shell keyboard synthesis emits intermediate queries (2/5/6 chars) whose
@@ -14886,7 +14881,8 @@ tap("NQV Browser home search field")
 # Exact DOM read-back plus one input event makes this acceptance query stable.
 adb("shell", "logcat", "-c")
 home_suggest_input_match, home_suggest_input_evidence = set_focused_browser_input_exact(
-    "youtube", "home", "home-google-suggest-exact-input"
+    "youtube", "home", "home-google-suggest-exact-input",
+    expected_tab_id=home_suggest_expected_tab_id
 )
 (out / "71-google-suggestions-home-input.txt").write_text(
     home_suggest_input_evidence + "\nmatching_readback=" + str(home_suggest_input_match),
@@ -15141,12 +15137,21 @@ if not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_sug
 tap("Trang chủ")
 time.sleep(1.2)
 enter_url(FIXTURE_URL)
+# Capture active tab identity before focusing the native EditText.
+omnibox_preinput_snapshot = request_app_navigation_snapshot(timeout=3.0)
+omnibox_expected_tab_id = str(omnibox_preinput_snapshot.get("tabId") or "")
+if (omnibox_preinput_snapshot.get("pageKind") != "website" or
+        omnibox_preinput_snapshot.get("privateMode") is not False or
+        omnibox_preinput_snapshot.get("activity") != "MainActivity" or
+        omnibox_preinput_snapshot.get("activityForeground") is not True or not omnibox_expected_tab_id):
+    raise AssertionError("Google Suggest omnibox owner is not a verified normal MainActivity website tab: " + repr(omnibox_preinput_snapshot))
 tap("Thanh địa chỉ và tìm kiếm")
 # Use the same query whose live provider response was verified from the home search.
 # The debug bridge replaces the focused EditText value exactly; no duplicate
 # keyboard append/retry is allowed to mutate the query under test.
 omnibox_input_match, omnibox_input_evidence = set_focused_browser_input_exact(
-    "youtube", "omnibox", "native-omnibox-live-EditText"
+    "youtube", "omnibox", "native-omnibox-live-EditText",
+    expected_tab_id=omnibox_expected_tab_id
 )
 (out / "71-google-suggestions-omnibox-input.txt").write_text(
     omnibox_input_evidence + "\nmatching_readback=" + str(omnibox_input_match),

@@ -30,9 +30,13 @@ jobs:
           "$RUNNER_TEMP/nqv-python-preflight/bin/python" .github/scripts/preflight_python.py --paths \
             .github/scripts/verify-emulator-ui.sh \
             .github/scripts/private_profile_restore.py \
+            .github/scripts/home_input_contract.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py
+
+      - name: Test browser input focus/IME contract fixtures
+        run: python3 .github/scripts/home_input_contract.py
 
       - name: Test private profile restore fixtures
         run: python3 .github/scripts/private_profile_restore.py
@@ -308,6 +312,25 @@ jobs:
               raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
           if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:
               raise SystemExit("Private process must use distinct private-only acceptance actions")
+          input_receiver_contract = (
+              "val expectedTabId = intent.getStringExtra(EXTRA_INPUT_TAB_ID).orEmpty()",
+              "MainActivity.requestAcceptanceInput(",
+              "expectedTabId, value",
+              'const val EXTRA_INPUT_TAB_ID = "expectedTabId"',
+          )
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              missing_input_receiver = [item for item in input_receiver_contract if item not in receiver_source]
+              if missing_input_receiver:
+                  raise SystemExit(receiver_name + " acceptance input receiver must bind exact writes to the current tab: " + repr(missing_input_receiver))
+          input_bridge_contract = (
+              "expectedTabId: String",
+              "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
+              "inputValueExact=$inputValueExact",
+              "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
+          )
+          missing_input_bridge = [item for item in input_bridge_contract if item not in source]
+          if missing_input_bridge:
+              raise SystemExit("Exact input bridge must verify tab/value/focus and report IME visibility diagnostically: " + repr(missing_input_bridge))
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (

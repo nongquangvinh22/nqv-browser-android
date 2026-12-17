@@ -30,9 +30,13 @@ jobs:
           "$RUNNER_TEMP/nqv-python-preflight/bin/python" .github/scripts/preflight_python.py --paths \
             .github/scripts/verify-emulator-ui.sh \
             .github/scripts/private_profile_restore.py \
+            .github/scripts/home_input_contract.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py
+
+      - name: Test browser input focus/IME contract fixtures
+        run: python3 .github/scripts/home_input_contract.py
 
       - name: Test private profile restore fixtures
         run: python3 .github/scripts/private_profile_restore.py
@@ -209,6 +213,10 @@ jobs:
               receiver_contract = (
                   "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
                   "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
+                  "val expectedTabId = intent.getStringExtra(EXTRA_INPUT_TAB_ID).orEmpty()",
+                  "MainActivity.requestAcceptanceInput(",
+                  "expectedTabId, value",
+                  'const val EXTRA_INPUT_TAB_ID = "expectedTabId"',
                   "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
                   "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
                   "if (!beginDispatch(context, requestId, \"navigation\", intent.action.orEmpty())) return",
@@ -248,6 +256,9 @@ jobs:
               "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
               "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
               "navigationAcceptanceWindowHasFocus &&",
+              "inputValueExact=$inputValueExact",
+              "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
+              "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
               "snapshot.optBoolean(\"webViewHasFocus\", false)",
               "snapshot.optBoolean(\"webViewHasWindowFocus\", false)",
               "@Volatile private var activityInBackground = false",
