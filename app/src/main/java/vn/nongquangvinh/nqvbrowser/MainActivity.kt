@@ -2441,15 +2441,22 @@ open class MainActivity : android.app.Activity() {
             .map { (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L) }
         val uiStateRevision = navigationAcceptanceUiStateRevision
         val snapshotCapturedAt = android.os.SystemClock.elapsedRealtime()
-        // Reserve the next revision on the UI thread; publish revision and immutable
-        // text together below so readers cannot observe a mixed cache generation.
-        val snapshotCacheRevision = synchronized(navigationAcceptanceSnapshotCacheLock) {
-            navigationAcceptanceSnapshotCacheRevision + 1L
+        // Only the live readiness cache owns a cache revision. Request-scoped
+        // snapshots are written to their nonce AtomicFile and must never advance or
+        // replace the shared immutable cache generation.
+        val snapshotCacheRevision = if (cacheOnly) {
+            synchronized(navigationAcceptanceSnapshotCacheLock) {
+                navigationAcceptanceSnapshotCacheRevision + 1L
+            }
+        } else {
+            0L
         }
         val snapshot = JSONObject()
             .put("requestId", requestId)
             .put("snapshotCapturedAtElapsedRealtimeMs", snapshotCapturedAt)
             .put("snapshotCacheRevision", snapshotCacheRevision)
+            .put("snapshotCacheOnly", cacheOnly)
+            .put("snapshotSource", if (cacheOnly) "live-cache" else "request-scoped")
             .put("ready", true)
             .put("activity", javaClass.simpleName)
             .put("activityInstanceId", System.identityHashCode(this))
@@ -2536,10 +2543,28 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
-        synchronized(navigationAcceptanceSnapshotCacheLock) {
-            navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision
-            navigationAcceptanceSnapshotCache = snapshot.toString()
-            navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+        if (cacheOnly) {
+            synchronized(navigationAcceptanceSnapshotCacheLock) {
+                if (navigationAcceptanceActivity?.get() === this &&
+                    navigationAcceptanceUiStateRevision == uiStateRevision &&
+                    navigationAcceptanceActivityResumed &&
+                    !activityInBackground && !isFinishing && !isDestroyed
+                ) {
+                    navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision
+                    navigationAcceptanceSnapshotCache = snapshot.toString()
+                    navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_CAPTURE_NOT_PUBLISHED|reason=owner-or-ui-revision-changed" +
+                            "|requestId=" + requestId +
+                            "|revision=" + snapshotCacheRevision +
+                            "|uiStateRevision=" + uiStateRevision +
+                            "|currentUiStateRevision=" + navigationAcceptanceUiStateRevision +
+                            "|activityInstance=" + System.identityHashCode(this)
+                    )
+                }
+            }
         }
         val snapshotWritten = if (cacheOnly) true else persistSnapshot(snapshot, "activity")
         // Keep the readable log breadcrumb for manual diagnostics; acceptance
@@ -2599,18 +2624,71 @@ open class MainActivity : android.app.Activity() {
                             JSONObject().put("ready", false).put("reason", "invalid-home-dom-json")
                         }
                     snapshot.put("homeDom", homeDomSnapshot)
-                    synchronized(navigationAcceptanceSnapshotCacheLock) {
-                        if (navigationAcceptanceSnapshotCacheRevision == snapshotCacheRevision &&
-                            navigationAcceptanceActivity?.get() === this
-                        ) {
-                            val refinedRevision = snapshotCacheRevision + 1L
-                            snapshot.put("snapshotCacheRevision", refinedRevision)
-                            navigationAcceptanceSnapshotCacheRevision = refinedRevision
-                            navigationAcceptanceSnapshotCache = snapshot.toString()
-                            navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                    val cacheRefinementPublished = if (cacheOnly) {
+                        synchronized(navigationAcceptanceSnapshotCacheLock) {
+                            val liveOwnerMatches = navigationAcceptanceActivity?.get() === this &&
+                                navigationAcceptanceActivityResumed &&
+                                !activityInBackground && !isFinishing && !isDestroyed
+                            val liveTabMatches = activeTab === tab && tab in tabs
+                            val liveWebViewMatches = tab.webView === web
+                            val liveUrlMatches = web.url == webUrl
+                            val publishRefinement =
+                                NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement(
+                                    cacheOnly = true,
+                                    expectedCacheRevision = snapshotCacheRevision,
+                                    currentCacheRevision = navigationAcceptanceSnapshotCacheRevision,
+                                    expectedUiStateRevision = uiStateRevision,
+                                    currentUiStateRevision = navigationAcceptanceUiStateRevision,
+                                    ownerMatches = liveOwnerMatches,
+                                    activeTabMatches = liveTabMatches,
+                                    webViewMatches = liveWebViewMatches,
+                                    pageUrlMatches = liveUrlMatches,
+                                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed
+                                )
+                            if (publishRefinement) {
+                                val refinedRevision =
+                                    NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(
+                                        navigationAcceptanceSnapshotCacheRevision
+                                    )
+                                snapshot.put("snapshotCacheRevision", refinedRevision)
+                                navigationAcceptanceSnapshotCacheRevision = refinedRevision
+                                navigationAcceptanceSnapshotCache = snapshot.toString()
+                                navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                            }
+                            publishRefinement
                         }
+                    } else {
+                        false
                     }
-                    if (!cacheOnly) persistSnapshot(snapshot, "home-dom")
+                    if (cacheOnly && cacheRefinementPublished) {
+                        val readinessRepublished = persistNavigationSnapshotReadiness(
+                            this,
+                            snapshot,
+                            "focused-cache:home-dom-refined",
+                            true
+                        )
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_READINESS|published=" + readinessRepublished +
+                                "|revision=" + snapshot.optLong("snapshotCacheRevision", -1L) +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|tabId=" + tab.id +
+                                "|activityInstance=" + System.identityHashCode(this)
+                        )
+                    } else if (cacheOnly) {
+                        android.util.Log.w(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_SKIPPED|reason=cache-owner-tab-url-or-ui-revision-changed" +
+                                "|revision=" + snapshotCacheRevision +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|currentUiStateRevision=" + navigationAcceptanceUiStateRevision +
+                                "|tabId=" + tab.id
+                        )
+                    } else {
+                        // Request-scoped DOM enrichment updates only that request's
+                        // AtomicFile. It never mutates the shared readiness cache.
+                        persistSnapshot(snapshot, "home-dom")
+                    }
                     // Keep a concise breadcrumb for manual diagnostics only.
                     android.util.Log.i(
                         "NQV-NavigationState",

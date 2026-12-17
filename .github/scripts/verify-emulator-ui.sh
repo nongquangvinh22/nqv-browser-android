@@ -5057,19 +5057,101 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_freshness:
         raise AssertionError("Foreground freshness/expiry contract is incomplete: " + repr(missing_freshness))
 
-    lifecycle_method_start = main_source.find("fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)")
-    lifecycle_method_end = main_source.find("\\n    private val privateMode", lifecycle_method_start)
-    if lifecycle_method_start < 0 or lifecycle_method_end <= lifecycle_method_start:
+    def _extract_kotlin_braced_member(source, signature):
+        start = source.find(signature)
+        if start < 0:
+            return None
+        opening = source.find("{", start)
+        if opening < 0:
+            return None
+        depth = 0
+        state = "code"
+        escaped = False
+        index = opening
+        while index < len(source):
+            char = source[index]
+            pair = source[index:index + 2]
+            triple = source[index:index + 3]
+            if state == "line-comment":
+                if char == "\\n":
+                    state = "code"
+            elif state == "block-comment":
+                if pair == "*/":
+                    state = "code"
+                    index += 2
+                    continue
+            elif state == "triple-string":
+                if triple == '"""':
+                    state = "code"
+                    index += 3
+                    continue
+            elif state == "string":
+                if escaped:
+                    escaped = False
+                elif char == "\\\\":
+                    escaped = True
+                elif char == '"':
+                    state = "code"
+            elif state == "char":
+                if escaped:
+                    escaped = False
+                elif char == "\\\\":
+                    escaped = True
+                elif char == "'":
+                    state = "code"
+            else:
+                if pair == "//":
+                    state = "line-comment"
+                    index += 2
+                    continue
+                if pair == "/*":
+                    state = "block-comment"
+                    index += 2
+                    continue
+                if triple == '"""':
+                    state = "triple-string"
+                    index += 3
+                    continue
+                if char == '"':
+                    state = "string"
+                elif char == "'":
+                    state = "char"
+                elif char == "{":
+                    depth += 1
+                elif char == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return source[start:index + 1]
+            index += 1
+        return None
+
+    lifecycle_method = _extract_kotlin_braced_member(
+        main_source,
+        "fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)"
+    )
+    if lifecycle_method is None:
         raise AssertionError("Activity lifecycle sidecar writer boundary is missing")
-    lifecycle_method = main_source[lifecycle_method_start:lifecycle_method_end]
+    lifecycle_sequence = lifecycle_method.find("navigationAcceptanceEvidenceSequence.incrementAndGet()")
     lifecycle_dispatch = lifecycle_method.find("navigationAcceptanceEvidenceExecutor.execute")
-    lifecycle_atomic_write = lifecycle_method.find("atomic.startWrite()")
+    lifecycle_identity_guard = lifecycle_method.find("AcceptanceActivityLifecycleWriteContract.mayPublish(")
+    lifecycle_atomic_file = lifecycle_method.find("val atomic = android.util.AtomicFile(file)")
+    lifecycle_atomic_start = lifecycle_method.find("atomic.startWrite()")
+    lifecycle_enqueued_marker = lifecycle_method.find("ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED")
+    lifecycle_order = (
+        lifecycle_sequence, lifecycle_dispatch, lifecycle_identity_guard,
+        lifecycle_atomic_file, lifecycle_atomic_start, lifecycle_enqueued_marker,
+    )
     if (
-        lifecycle_dispatch < 0 or lifecycle_atomic_write <= lifecycle_dispatch
-        or "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED" not in lifecycle_method
-        or "AcceptanceActivityLifecycleWriteContract.mayPublish(" not in lifecycle_method
+        any(position < 0 for position in lifecycle_order)
+        or lifecycle_order != tuple(sorted(lifecycle_order))
+        or "candidateActivityInstanceId" not in lifecycle_method
+        or "currentActivityInstanceId" not in lifecycle_method
+        or "writeSequence" not in lifecycle_method
     ):
-        raise AssertionError("Lifecycle AtomicFile must be queued to the IO executor and guarded by Activity identity/sequence")
+        raise AssertionError(
+            "Lifecycle writer must enqueue first, check sequence + current Activity identity, then AtomicFile write: "
+            + repr(lifecycle_order)
+        )
     lifecycle_policy_contract = (
         "candidateSequence <= 0L",
         "currentActivityInstanceId != candidateActivityInstanceId",
@@ -5078,6 +5160,66 @@ def _test_cold_start_navigation_main_looper_contract():
     missing_lifecycle_policy = [token for token in lifecycle_policy_contract if token not in lifecycle_source]
     if missing_lifecycle_policy:
         raise AssertionError("Lifecycle write ownership/sequence guard is incomplete: " + repr(missing_lifecycle_policy))
+
+    snapshot_method = _extract_kotlin_braced_member(
+        main_source,
+        "private fun emitNavigationAcceptanceSnapshot(requestId: String, cacheOnly: Boolean = false)"
+    )
+    if snapshot_method is None:
+        raise AssertionError("Navigation snapshot emitter boundary is missing")
+    home_dom_dispatch = snapshot_method.find("web.evaluateJavascript(homeDomScript)")
+    home_dom_refinement_gate = snapshot_method.find(
+        "NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement("
+    )
+    home_dom_cache_write = snapshot_method.find(
+        "navigationAcceptanceSnapshotCache = snapshot.toString()", home_dom_refinement_gate
+    )
+    home_dom_readiness_republish = snapshot_method.find(
+        'persistNavigationSnapshotReadiness(\\n                            this,\\n                            snapshot,', home_dom_refinement_gate
+    )
+    request_dom_write = snapshot_method.find('persistSnapshot(snapshot, "home-dom")')
+    if not (
+        "if (cacheOnly)" in snapshot_method
+        and "else {\\n            0L\\n        }" in snapshot_method
+        and '.put("snapshotCacheOnly", cacheOnly)' in snapshot_method
+        and 0 <= home_dom_dispatch < home_dom_refinement_gate < home_dom_cache_write < home_dom_readiness_republish
+        and request_dom_write > home_dom_dispatch
+        and "if (!cacheOnly)" in snapshot_method[home_dom_dispatch:]
+    ):
+        raise AssertionError(
+            "Home DOM refinement must be cache-only + revision/owner/tab/URL guarded, republish readiness, "
+            "and keep request-scoped persistence separate: "
+            + repr((home_dom_dispatch, home_dom_refinement_gate, home_dom_cache_write,
+                    home_dom_readiness_republish, request_dom_write))
+        )
+    if (
+        "SNAPSHOT_CACHE_CAPTURE_NOT_PUBLISHED|reason=owner-or-ui-revision-changed" not in snapshot_method
+        or "HOME_DOM_CACHE_REFINEMENT_SKIPPED|reason=cache-owner-tab-url-or-ui-revision-changed" not in snapshot_method
+    ):
+        raise AssertionError("Cache-only capture and delayed home DOM refinement must fail closed on owner/revision changes")
+
+    home_dom_contract_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotHomeDomRefinementContract.kt"
+    ).read_text(encoding="utf-8")
+    home_dom_contract_tokens = (
+        "cacheOnly &&",
+        "expectedCacheRevision == currentCacheRevision",
+        "expectedUiStateRevision == currentUiStateRevision",
+        "ownerMatches",
+        "activeTabMatches",
+        "webViewMatches",
+        "pageUrlMatches",
+        "activityForeground",
+        "nextCacheRevision",
+    )
+    missing_home_dom_policy = [
+        token for token in home_dom_contract_tokens if token not in home_dom_contract_source
+    ]
+    if missing_home_dom_policy:
+        raise AssertionError(
+            "Home DOM refinement policy omitted cache/revision/owner/tab/WebView/URL/foreground checks: "
+            + repr(missing_home_dom_policy)
+        )
 
     # Keep the immutable-cache pipeline ordered: capture revision/text, validate the
     # captured revision and foreground owner, atomically write, confirm the same cache
