@@ -31,6 +31,7 @@ jobs:
             .github/scripts/verify-emulator-ui.sh \
             .github/scripts/private_profile_restore.py \
             .github/scripts/home_input_contract.py \
+            .github/scripts/ui_observation_recovery.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py
@@ -40,6 +41,9 @@ jobs:
 
       - name: Test private profile restore fixtures
         run: python3 .github/scripts/private_profile_restore.py
+
+      - name: Test bounded UI observation recovery fixtures
+        run: python3 .github/scripts/ui_observation_recovery.py
 
       - name: Validate live Debug UI snapshot contract
         run: |
