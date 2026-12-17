@@ -5395,6 +5395,17 @@ def _test_navigation_attempt_reader_fixtures():
         raise AssertionError("receipt/snapshot mismatch fixture accidentally matched")
     if mismatched_snapshot.get("requestId") == "733-a1":
         raise AssertionError("snapshot nonce mismatch fixture was not preserved for fail-closed payload validation")
+    mismatch_progress = {
+        "requestId": "733-a1",
+        "state": "published",
+        "startedAtElapsedRealtimeMs": 10,
+        "finishedAtElapsedRealtimeMs": 20,
+    }
+    mismatch_class = _classify_snapshot_progress(
+        mismatch_progress, "733-a1", mismatched_snapshot, max_elapsed_ms=1500
+    )
+    if mismatch_class != "published-mismatch":
+        raise AssertionError("receipt/snapshot nonce mismatch was not rejected by the published-payload validator")
 
     single_timeout_clock = _FakeCatClock()
     single_timeout_calls = []
