@@ -4424,7 +4424,9 @@ def scroll_until_visible(
         return diagnostic
 
     def check_scroll_deadline(operation, direction=None, before_state=None, after_state=None):
-        check_acceptance_deadline("scroll-target:" + needle + ":" + operation)
+        # Persist phase/target deadline evidence before the generic phase guard
+        # raises. Screenshot capture may be denied after expiry, but the JSON,
+        # UI text and before/after XML are already durable at that point.
         if time.monotonic() >= scroll_deadline:
             persist_scroll_failure(
                 "per-target-scroll-deadline-expired:" + operation,
@@ -4436,6 +4438,7 @@ def scroll_until_visible(
                 "; direction=" + repr(direction) +
                 "; section=" + repr(active_section)
             )
+        check_acceptance_deadline("scroll-target:" + needle + ":" + operation)
 
     checkpoint("scroll-target:" + needle + ":start")
     print(
