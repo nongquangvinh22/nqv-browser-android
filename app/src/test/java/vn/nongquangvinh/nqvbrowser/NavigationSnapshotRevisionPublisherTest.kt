@@ -188,4 +188,144 @@ class NavigationSnapshotRevisionPublisherTest {
         assertEquals(1, result.attempts) // inspected the first candidate; no AtomicFile write was attempted.
         assertNull(result.snapshot)
     }
+
+    @Test
+    fun coldRelaunchBackgroundRecoveryPublishesFreshCacheWhileMainLooperIsBusy() {
+        data class RecoveryCache(
+            val cacheRequestId: String,
+            val capturedAtElapsedRealtimeMs: Long,
+            val revision: Long,
+            val activityInstanceId: Int,
+            val processId: Int,
+            val processName: String,
+            val processInstanceId: String,
+            val activityResumed: Boolean,
+            val activityForeground: Boolean,
+            val windowHasFocus: Boolean,
+            val webViewHasFocus: Boolean,
+            val webViewHasWindowFocus: Boolean,
+            val url: String,
+            val title: String
+        )
+
+        val maxAgeMs = 15_000L
+        val now = 40_000L
+        val expectedActivity = 224_853_646
+        val expectedPid = 12_266
+        val expectedProcess = "vn.nongquangvinh.nqvbrowser"
+        val expectedProcessInstance = "cold-relaunch-process-generation-2"
+        val requestNonce = "fixture-background-recovery-a1"
+        val receiverThread = "NQV-Acceptance-main"
+        var mainLooperBusy = true
+
+        fun usable(cache: RecoveryCache, revision: Long): Boolean {
+            val age = now - cache.capturedAtElapsedRealtimeMs
+            return cache.cacheRequestId == "nqv-live-navigation-cache" &&
+                age in 0L..maxAgeMs &&
+                cache.revision == revision &&
+                cache.activityInstanceId == expectedActivity &&
+                cache.processId == expectedPid &&
+                cache.processName == expectedProcess &&
+                cache.processInstanceId == expectedProcessInstance &&
+                cache.activityResumed && cache.activityForeground &&
+                cache.windowHasFocus && cache.webViewHasFocus && cache.webViewHasWindowFocus &&
+                cache.url == "https://example.test/recovered" &&
+                cache.title == "Background recovery ready"
+        }
+
+        var latest = NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+            7L,
+            RecoveryCache(
+                cacheRequestId = "nqv-live-navigation-cache",
+                capturedAtElapsedRealtimeMs = now - maxAgeMs - 1L,
+                revision = 7L,
+                activityInstanceId = expectedActivity,
+                processId = expectedPid,
+                processName = expectedProcess,
+                processInstanceId = "old-process-generation-1",
+                activityResumed = true,
+                activityForeground = true,
+                windowHasFocus = false,
+                webViewHasFocus = false,
+                webViewHasWindowFocus = false,
+                url = "https://example.test/old",
+                title = "Old background page"
+            )
+        )
+        val stale = NavigationSnapshotRevisionPublisher.publishStable(
+            maxAttempts = 1,
+            readLatest = { latest },
+            isUsable = { usable(it.value, it.revision) },
+            write = { _, _ -> error("stale cache must not be written") },
+            confirm = { _, _ -> error("stale cache must not be confirmed") },
+            discardStale = { _, _, _ -> error("stale cache is not a revision race") }
+        )
+        assertFalse(stale.published)
+        assertEquals("candidate-not-usable", stale.reason)
+
+        // A fresh immutable revision is available after WebView.onResume and focus regain.
+        latest = NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+            8L,
+            RecoveryCache(
+                cacheRequestId = "nqv-live-navigation-cache",
+                capturedAtElapsedRealtimeMs = now,
+                revision = 8L,
+                activityInstanceId = expectedActivity,
+                processId = expectedPid,
+                processName = expectedProcess,
+                processInstanceId = expectedProcessInstance,
+                activityResumed = true,
+                activityForeground = true,
+                windowHasFocus = true,
+                webViewHasFocus = true,
+                webViewHasWindowFocus = true,
+                url = "https://example.test/recovered",
+                title = "Background recovery ready"
+            )
+        )
+
+        val transitions = mutableListOf("queued")
+        var publishedRequest: RecoveryCache? = null
+        var publisherThread = ""
+        val result = NavigationSnapshotRevisionPublisher.publishStable(
+            maxAttempts = 1,
+            readLatest = { latest },
+            isUsable = { usable(it.value, it.revision) },
+            write = { candidate, _ ->
+                assertTrue("receiver publication must not wait for Main Looper", mainLooperBusy)
+                publisherThread = receiverThread
+                transitions += "started"
+                publishedRequest = candidate.value.copy(
+                    cacheRequestId = requestNonce,
+                    revision = candidate.revision
+                )
+            },
+            confirm = { candidate, _ ->
+                val stable = latest.revision == candidate.revision &&
+                    latest.value == candidate.value && usable(latest.value, latest.revision)
+                if (stable) transitions += "published"
+                NavigationSnapshotRevisionPublisher.Confirmation(
+                    if (stable) NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE
+                    else NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                    latest.revision
+                )
+            },
+            discardStale = { _, _, _ -> error("stable background-recovery cache must not be discarded") }
+        )
+
+        assertTrue(result.published)
+        assertEquals(listOf("queued", "started", "published"), transitions)
+        assertEquals(receiverThread, publisherThread)
+        assertTrue("Main Looper remains busy throughout receiver-side publish", mainLooperBusy)
+        assertEquals(requestNonce, publishedRequest?.cacheRequestId)
+        assertEquals(expectedActivity, publishedRequest?.activityInstanceId)
+        assertEquals(expectedPid, publishedRequest?.processId)
+        assertEquals(expectedProcessInstance, publishedRequest?.processInstanceId)
+        assertEquals("https://example.test/recovered", publishedRequest?.url)
+        assertEquals("Background recovery ready", publishedRequest?.title)
+        assertTrue(publishedRequest?.windowHasFocus == true)
+        assertTrue(publishedRequest?.webViewHasFocus == true)
+        assertTrue(publishedRequest?.webViewHasWindowFocus == true)
+    }
+
 }

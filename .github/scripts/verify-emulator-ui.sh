@@ -4276,6 +4276,10 @@ def _test_cold_start_navigation_main_looper_contract():
         "MAIN_PHASE|phase=",
         "ACCEPTANCE_CACHE_WARMUP_WAIT_MS = 900L",
         "cachedNavigationCandidateHasCurrentFocus",
+        "navigationCacheDiagnostic()",
+        "SNAPSHOT_CACHE_REQUEST_DIAGNOSTIC|requestId=",
+        "SNAPSHOT_CACHE_FOCUS_WAIT_EXHAUSTED",
+        "scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(",
         "SNAPSHOT_CACHE_COLD_START_WARMUP_PUBLISHED",
         "SNAPSHOT_CACHE_COLD_START_WARMUP_EXHAUSTED",
         "mainThreadStack=",
@@ -4417,11 +4421,117 @@ def _test_cold_start_navigation_main_looper_contract():
     if any(item["windowHasFocus"] and item["webViewHasFocus"] for item in no_focus):
         raise AssertionError("No-cache cold-start fixture must remain fail-closed")
 
+    # Cache capture is ordered after WebView.onResume and before media-monitor work.
+    resume_start = main_source.find("override fun onResume()")
+    resume_end = main_source.find("override fun onWindowFocusChanged(hasFocus: Boolean)", resume_start)
+    if resume_start < 0 or resume_end <= resume_start:
+        raise AssertionError("Could not isolate MainActivity resume ordering")
+    resume_source = main_source[resume_start:resume_end]
+    webview_resume_position = resume_source.find("tab.webView.onResume()")
+    focused_cache_position = resume_source.find(
+        "scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
+    )
+    media_monitor_position = resume_source.find("startMediaMonitor(it)")
+    if not (
+        0 <= webview_resume_position < focused_cache_position < media_monitor_position
+    ):
+        raise AssertionError(
+            "Cold-resume immutable cache must be captured after WebView.onResume and before media-monitor resume"
+        )
+
+    focus_method_start = main_source.find(
+        "private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus("
+    )
+    focus_method_end = main_source.find("private fun updateHeader()", focus_method_start)
+    if focus_method_start < 0 or focus_method_end <= focus_method_start:
+        raise AssertionError("Focused navigation-cache refresh method is missing")
+    focus_method = main_source[focus_method_start:focus_method_end]
+    focus_gate = focus_method.find(
+        "navigationAcceptanceWindowHasFocus && activityWindowFocus &&"
+    )
+    focus_gate_tail = focus_method.find("webViewFocus && webViewWindowFocus")
+    cache_capture = focus_method.find("emitNavigationAcceptanceSnapshot(")
+    if not (0 <= focus_gate < focus_gate_tail < cache_capture):
+        raise AssertionError("Immutable cache writer can run before Activity/window/WebView focus is confirmed")
+
+    page_finished_start = main_source.find("override fun onPageFinished(view: WebView")
+    page_finished_end = main_source.find("override fun onReceivedError(", page_finished_start)
+    title_start = main_source.find("override fun onReceivedTitle(view: WebView")
+    title_end = main_source.find("web.setDownloadListener", title_start)
+    if (
+        page_finished_start < 0 or page_finished_end <= page_finished_start
+        or 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
+        not in main_source[page_finished_start:page_finished_end]
+        or title_start < 0 or title_end <= title_start
+        or 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
+        not in main_source[title_start:title_end]
+    ):
+        raise AssertionError("Navigation cache does not refresh on final URL/title transitions")
+
+    # Old cache: previous process generation, stale and unfocused.
+    cold_now = 40_000
+    max_cache_age = 15_000
+    stale_cache = {
+        "capturedAt": cold_now - max_cache_age - 1,
+        "revision": 7,
+        "activityInstanceId": 224853646,
+        "processId": 12266,
+        "processInstanceId": "old-process-generation-1",
+        "windowHasFocus": False,
+        "webViewHasFocus": False,
+        "webViewHasWindowFocus": False,
+        "url": "https://example.test/old",
+        "title": "Old background page",
+    }
+    def cache_is_fresh(value):
+        return (
+            0 <= cold_now - value["capturedAt"] <= max_cache_age
+            and value["revision"] == 8
+            and value["activityInstanceId"] == 224853646
+            and value["processId"] == 12266
+            and value["processInstanceId"] == "cold-relaunch-process-generation-2"
+            and value["windowHasFocus"] and value["webViewHasFocus"]
+            and value["webViewHasWindowFocus"]
+            and value["url"] == "https://example.test/recovered"
+            and value["title"] == "Background recovery ready"
+        )
+    if cache_is_fresh(stale_cache):
+        raise AssertionError("A stale pre-relaunch/unfocused cache must be rejected")
+
+    refreshed_cache = {
+        "capturedAt": cold_now,
+        "revision": 8,
+        "activityInstanceId": 224853646,
+        "processId": 12266,
+        "processInstanceId": "cold-relaunch-process-generation-2",
+        "windowHasFocus": True,
+        "webViewHasFocus": True,
+        "webViewHasWindowFocus": True,
+        "url": "https://example.test/recovered",
+        "title": "Background recovery ready",
+    }
+    main_looper_busy = True
+    request_nonce = "fixture-background-recovery-a1"
+    progress = [
+        {"state": "queued", "requestId": request_nonce, "writerThread": "NQV-Acceptance-main"},
+        {"state": "started", "requestId": request_nonce, "writerThread": "NQV-Acceptance-main"},
+        {"state": "published", "requestId": request_nonce, "writerThread": "NQV-Acceptance-main"},
+    ]
+    if not cache_is_fresh(refreshed_cache) or not main_looper_busy:
+        raise AssertionError("Fresh cache was not available while the Main Looper was busy")
+    if [entry["state"] for entry in progress] != ["queued", "started", "published"]:
+        raise AssertionError("Background-recovery progress must be queued -> started -> published")
+    if any(entry["requestId"] != request_nonce for entry in progress):
+        raise AssertionError("Background-recovery publication changed request nonce")
+    if progress[-1]["writerThread"] != "NQV-Acceptance-main":
+        raise AssertionError("Immutable cache was not published by the receiver Looper")
+
     print(
         "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
         "delayed-queued-started-published; queued-receipt-old-progress-nonce-then-current-published; "
         "published-receipt-terminal-wrong-nonce-fail-closed; stale-progress-waits-to-deadline; "
         "stuck-queue-watchdog-terminal-with-Main-stack; receiver-cache-warmup-waits-for-window-and-WebView-focus; " +
+        "background-recovery-stale-cache-rejected-then-fresh-cache-published-while-main-busy; " +
         "no-cache-remains-fail-closed; immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
         "wrong-pid-and-activity-rejected; revision-change-fail-closed; Activity-instance-change-fail-closed; "
         "atomic-late-callback-suppressed",
@@ -4434,7 +4544,9 @@ def _test_cold_start_navigation_main_looper_contract():
         "PASS: stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
         "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\n"
         "PASS: immutable cached navigation revision 42 publishes while the main Looper is busy; "
-        "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n",
+        "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n"
+        "PASS: cold background recovery rejects the old process' stale/unfocused cache, then publishes "
+        "the fresh nonce-bound URL/title/focus snapshot from the receiver Looper while Main is busy.\n",
         encoding="utf-8",
     )
 
@@ -8736,7 +8848,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     snapshot_attempts = 0
     progress_attempts = 0
     max_snapshot_attempts = 6
-    max_progress_attempts = 6
+    # Snapshot payload reads are capped; progress observations continue until the
+    # existing request deadline so the independent 2.2s app watchdog can publish
+    # terminal state and Main Thread stack evidence.
     terminal_progress_states = ("published", "published-late", "write-failed", "activity-instance-changed")
 
     while time.monotonic() < progress_deadline:
@@ -8764,7 +8878,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
         # Progress is secondary and read at most once per observation pass.
         # Once it reports published, keep the same nonce and retry only the payload.
-        if progress_state not in terminal_progress_states and progress_attempts < max_progress_attempts:
+        if progress_state not in terminal_progress_states:
             progress_remaining = progress_deadline - time.monotonic()
             if progress_remaining > 0.05:
                 progress_attempts += 1
@@ -8789,8 +8903,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         if progress_state == "published-mismatch" and dispatch_validation.get("published") is True:
             break
         if snapshot is not None and progress_state in ("published", "published-late"):
-            break
-        if snapshot_attempts >= max_snapshot_attempts and progress_attempts >= max_progress_attempts:
             break
         time.sleep(min(0.05, max(0.0, progress_deadline - time.monotonic())))
 

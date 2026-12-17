@@ -704,6 +704,40 @@ open class MainActivity : android.app.Activity() {
             fun ownerDetail(status: String) =
                 "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
 
+            fun navigationCacheDiagnostic(): String =
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val cachedText = navigationAcceptanceSnapshotCache
+                        ?: return@synchronized "cache=missing|revision=$navigationAcceptanceSnapshotCacheRevision"
+                    val snapshot = runCatching { JSONObject(cachedText) }.getOrNull()
+                        ?: return@synchronized "cache=invalid-json|revision=$navigationAcceptanceSnapshotCacheRevision"
+                    fun clean(value: String): String =
+                        value.replace('|', '/').replace('\n', ' ').replace('\r', ' ').take(180)
+                    val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+                    val age = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    "cacheAgeMs=" + age +
+                        "|revision=" + navigationAcceptanceSnapshotCacheRevision +
+                        "|payloadRevision=" + snapshot.optLong("snapshotCacheRevision", -1L) +
+                        "|capturedAt=" + capturedAt +
+                        "|ready=" + snapshot.optBoolean("ready", false) +
+                        "|activityInstanceId=" + snapshot.optInt("activityInstanceId", 0) +
+                        "|processId=" + snapshot.optInt("processId", 0) +
+                        "|processName=" + clean(snapshot.optString("processName")) +
+                        "|processInstanceId=" + clean(snapshot.optString("processInstanceId")) +
+                        "|activityResumed=" + snapshot.optBoolean("activityResumed", false) +
+                        "|activityForeground=" + snapshot.optBoolean("activityForeground", false) +
+                        "|windowFocus=" + snapshot.optBoolean("windowHasFocus", false) +
+                        "|webViewFocus=" + snapshot.optBoolean("webViewHasFocus", false) +
+                        "|webViewWindowFocus=" + snapshot.optBoolean("webViewHasWindowFocus", false) +
+                        "|url=" + clean(snapshot.optString("webViewUrl")) +
+                        "|title=" + clean(snapshot.optString("webViewTitle"))
+                }
+
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_CACHE_REQUEST_DIAGNOSTIC|requestId=" + requestId +
+                    "|" + navigationCacheDiagnostic()
+            )
+
             fun cachedNavigationCandidateHasCurrentFocus(): Boolean =
                 synchronized(navigationAcceptanceSnapshotCacheLock) {
                     val cachedText = navigationAcceptanceSnapshotCache ?: return@synchronized false
@@ -778,6 +812,7 @@ open class MainActivity : android.app.Activity() {
                         "|attempts=" + warmupAttempts +
                         "|waitMs=" + (android.os.SystemClock.elapsedRealtime() - warmupStartedAt) +
                         "|cacheReady=" + cachedNavigationCandidateHasCurrentFocus() +
+                        "|cacheDiagnostic=" + navigationCacheDiagnostic() +
                         "|fallback=priority-post-main-looper"
                 )
             }
@@ -1016,6 +1051,7 @@ open class MainActivity : android.app.Activity() {
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
     private var navigationAcceptanceCacheRefreshRunnable: Runnable? = null
+    private var navigationAcceptanceFocusRefreshRunnable: Runnable? = null
     private var navigationAcceptanceCacheRefreshAttempts = 0
     private var activityResumeGeneration = 0L
     private val mediaHandler = Handler(Looper.getMainLooper())
@@ -3097,6 +3133,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                if (activeTab === tab) scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")
                 normalizeYoutubeDesktopViewport(view, url)
                 if (!isInternalStart(url)) installBottomDockSafePadding(view)
                 installMediaPlaybackHooks(view)
@@ -3391,7 +3428,10 @@ open class MainActivity : android.app.Activity() {
                         )
                     }
                     tab.title = title
-                    if (activeTab === tab) updateHeader()
+                    if (activeTab === tab) {
+                        updateHeader()
+                        scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
+                    }
                 }
             }
         }
@@ -6790,23 +6830,20 @@ open class MainActivity : android.app.Activity() {
                             if (navigationAcceptanceCacheRefreshAttempts <= 5) {
                                 scheduleNavigationAcceptanceSnapshotCacheRefresh(reason + "-layout-retry")
                             } else {
-                                android.util.Log.w("NQV-NavigationState", "SNAPSHOT_CACHE_NOT_READY|reason=" + reason +
-                                    "|width=" + root.width + "|height=" + root.height + "|attempts=" + navigationAcceptanceCacheRefreshAttempts)
+                                android.util.Log.w(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_CACHE_NOT_READY|reason=" + reason +
+                                        "|width=" + root.width + "|height=" + root.height +
+                                        "|attempts=" + navigationAcceptanceCacheRefreshAttempts
+                                )
                             }
                         } else {
                             navigationAcceptanceCacheRefreshAttempts = 0
-                            val startedAt = android.os.SystemClock.elapsedRealtime()
-                            val captured = runCatching {
-                                emitNavigationAcceptanceSnapshot(NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true)
-                            }.getOrElse { error ->
-                                android.util.Log.e("NQV-NavigationState", "SNAPSHOT_CACHE_CAPTURE_FAILED|reason=" + reason, error)
-                                false
-                            }
-                            val elapsed = (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-                            android.util.Log.i("NQV-NavigationState", "SNAPSHOT_CACHE_REFRESH|reason=" + reason +
-                                "|captured=" + captured + "|elapsedMs=" + elapsed +
-                                "|revision=" + navigationAcceptanceSnapshotCacheRevision +
-                                "|instance=" + System.identityHashCode(this))
+                            // Never replace a valid foreground cache with an unfocused
+                            // WebView sample. Wait for the exact Activity and WebView focus.
+                            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                                reason, activityResumeGeneration
+                            )
                         }
                     }
                 }
@@ -6815,6 +6852,164 @@ open class MainActivity : android.app.Activity() {
         }
         navigationAcceptanceCacheRefreshRunnable = refresh
         uiHandler.postDelayed(refresh, 140L)
+    }
+
+    /**
+     * Maintain a receiver-publishable immutable snapshot before later UI work can occupy
+     * the Main Looper. Focus/geometry settling is asynchronous; no cache write occurs
+     * until the Activity window and the active WebView all report real focus.
+     */
+    private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+        reason: String,
+        resumeGeneration: Long = activityResumeGeneration
+    ) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+
+        navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
+        val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
+        val refresh = object : Runnable {
+            private var attempts = 0
+
+            override fun run() {
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed
+                ) {
+                    if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                        this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                    }
+                    return
+                }
+
+                val tab = activeTab
+                val web = tab?.webView
+                val activityWindowFocus = window.decorView.hasWindowFocus()
+                val webViewFocus = web?.hasFocus() == true
+                val webViewWindowFocus = web?.hasWindowFocus() == true
+                val geometryReady = root.width > 0 && root.height > 0
+                val focusReady = navigationAcceptanceWindowHasFocus && activityWindowFocus &&
+                    webViewFocus && webViewWindowFocus && web != null && tab != null
+
+                if (geometryReady && focusReady) {
+                    val captured = runCatching {
+                        emitNavigationAcceptanceSnapshot(
+                            NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true
+                        )
+                    }.getOrElse { failure ->
+                        android.util.Log.e(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_FOCUS_CAPTURE_FAILED|reason=" + reason,
+                            failure
+                        )
+                        false
+                    }
+
+                    val cachedText = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        navigationAcceptanceSnapshotCache
+                    }
+                    val cached = runCatching {
+                        cachedText?.let { org.json.JSONObject(it) }
+                    }.getOrNull()
+                    val capturedAt = cached?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+                    val cacheAgeMs = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    val revision = navigationAcceptanceSnapshotCacheRevision
+                    val payloadRevision = cached?.optLong("snapshotCacheRevision", -1L) ?: -1L
+                    val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        android.app.Application.getProcessName()
+                    } else packageName
+                    val expectedUrl = web?.url?.takeIf { it.isNotBlank() } ?: tab?.url.orEmpty()
+                    val expectedTitle = tab?.title.orEmpty()
+                    val cacheReady = captured && cached != null &&
+                        capturedAt > 0L && cacheAgeMs in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        payloadRevision == revision &&
+                        cached.optBoolean("ready", false) &&
+                        cached.optInt("activityInstanceId", 0) == System.identityHashCode(this@MainActivity) &&
+                        cached.optInt("processId", 0) == android.os.Process.myPid() &&
+                        cached.optString("processName") == processName &&
+                        cached.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        cached.optBoolean("activityResumed", false) &&
+                        cached.optBoolean("activityForeground", false) &&
+                        cached.optBoolean("windowHasFocus", false) &&
+                        cached.optBoolean("webViewHasFocus", false) &&
+                        cached.optBoolean("webViewHasWindowFocus", false) &&
+                        cached.optString("tabId") == tab?.id &&
+                        cached.optString("webViewUrl") == expectedUrl &&
+                        expectedTitle.isNotBlank() &&
+                        cached.optString("webViewTitle") == expectedTitle
+
+                    fun clean(value: String): String =
+                        value.replace('|', '/').replace('\n', ' ').replace('\r', ' ').take(180)
+
+                    val detail =
+                        "reason=" + reason +
+                        "|attempts=" + attempts +
+                        "|elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - refreshStartedAt).coerceAtLeast(0L) +
+                        "|cacheAgeMs=" + cacheAgeMs +
+                        "|revision=" + revision +
+                        "|payloadRevision=" + payloadRevision +
+                        "|windowFocus=" + activityWindowFocus +
+                        "|webViewFocus=" + webViewFocus +
+                        "|webViewWindowFocus=" + webViewWindowFocus +
+                        "|urlMatches=" + (cached?.optString("webViewUrl") == expectedUrl) +
+                        "|titleMatches=" + (cached?.optString("webViewTitle") == expectedTitle) +
+                        "|url=" + clean(expectedUrl) +
+                        "|title=" + clean(expectedTitle) +
+                        "|instance=" + System.identityHashCode(this@MainActivity) +
+                        "|pid=" + android.os.Process.myPid()
+
+                    if (reason.startsWith("activity-resumed")) {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_RESUME_ENTRY|captured=" + cacheReady + "|" + detail
+                        )
+                    }
+                    if (reason == "window-focus") {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=" + cacheReady + "|" + detail
+                        )
+                    }
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_REFRESH|reason=" + reason +
+                            "|captured=" + cacheReady + "|" + detail
+                    )
+                    if (cacheReady) {
+                        if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                            this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                        }
+                        return
+                    }
+                }
+
+                attempts += 1
+                if (attempts < 60) {
+                    uiHandler.postDelayed(this, 50L)
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_FOCUS_WAIT_EXHAUSTED|reason=" + reason +
+                            "|attempts=" + attempts +
+                            "|elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - refreshStartedAt).coerceAtLeast(0L) +
+                            "|geometryReady=" + geometryReady +
+                            "|windowFocus=" + activityWindowFocus +
+                            "|webViewFocus=" + webViewFocus +
+                            "|webViewWindowFocus=" + webViewWindowFocus +
+                            "|revision=" + navigationAcceptanceSnapshotCacheRevision +
+                            "|instance=" + System.identityHashCode(this@MainActivity)
+                    )
+                    if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                        this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                    }
+                }
+            }
+        }
+        navigationAcceptanceFocusRefreshRunnable = refresh
+        // Attempt immediately, before the rest of the resumed Activity work.
+        refresh.run()
     }
 
     private fun updateHeader() {
@@ -10243,10 +10438,8 @@ open class MainActivity : android.app.Activity() {
                 "|instance=" + System.identityHashCode(this))
         }
 
-        // Let the first resumed frame lay out native chrome before touching WebView
-        // renderers or probing/recovering the foreground media service. Capture the
-        // immutable navigation state first so the receiver can publish while later
-        // WebView/media callbacks are busy on the main Looper.
+        // Let the first resumed frame lay out native chrome, resume the WebViews,
+        // then capture a focused immutable navigation cache before media-monitor work.
         val resumeAfterFirstFrame = object : Runnable {
             private var frameAttempts = 0
             override fun run() {
@@ -10259,18 +10452,13 @@ open class MainActivity : android.app.Activity() {
                     root.postOnAnimation(this)
                     return
                 }
-                if (geometryReady && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-                    measureMainThreadPhase("navigation-cache-resume-entry") {
-                        val captured = runCatching {
-                            emitNavigationAcceptanceSnapshot(NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true)
-                        }.getOrDefault(false)
-                        android.util.Log.i("NQV-NavigationState", "SNAPSHOT_CACHE_RESUME_ENTRY|captured=" + captured +
-                            "|width=" + root.width + "|height=" + root.height + "|instance=" + System.identityHashCode(this@MainActivity))
-                    }
-                } else if (!geometryReady) {
-                    android.util.Log.w("NQV-NavigationState", "SNAPSHOT_CACHE_RESUME_GEOMETRY_UNAVAILABLE|attempts=" + frameAttempts +
-                        "|width=" + root.width + "|height=" + root.height + "|instance=" + System.identityHashCode(this@MainActivity))
-                    scheduleNavigationAcceptanceSnapshotCacheRefresh("activity-resumed-geometry-unavailable")
+                if (!geometryReady && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_RESUME_GEOMETRY_UNAVAILABLE|attempts=" + frameAttempts +
+                            "|width=" + root.width + "|height=" + root.height +
+                            "|instance=" + System.identityHashCode(this@MainActivity)
+                    )
                 }
 
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
@@ -10285,6 +10473,12 @@ open class MainActivity : android.app.Activity() {
                         (tab.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, "activity-resumed")
                         runCatching { tab.webView.onResume() }
                     }
+                }
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    // Capture only after WebView.onResume has restored its focus state.
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "activity-resumed-webview-ready", resumeGeneration
+                    )
                 }
                 measureMainThreadPhase("media-monitor-resume") { activeTab?.let { startMediaMonitor(it) } }
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
@@ -10308,46 +10502,17 @@ open class MainActivity : android.app.Activity() {
         )
         if (!hasFocus || activityInBackground || isFinishing || isDestroyed || !::root.isInitialized) return
 
-        val resumeGeneration = activityResumeGeneration
-        val refreshAfterWindowFocus = object : Runnable {
-            private var attempts = 0
-            override fun run() {
-                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
-                    isFinishing || isDestroyed || navigationAcceptanceActivity?.get() !== this@MainActivity ||
-                    !navigationAcceptanceActivityResumed || !window.decorView.hasWindowFocus()
-                ) return
-
-                val webViewHasWindowFocus = activeTab?.webView?.hasWindowFocus() == true
-                val webViewHasFocus = activeTab?.webView?.hasFocus() == true
-                if ((!webViewHasWindowFocus || !webViewHasFocus) && attempts < 6) {
-                    attempts += 1
-                    root.postOnAnimation(this)
-                    return
-                }
-                if (!webViewHasWindowFocus || !webViewHasFocus) {
-                    android.util.Log.w(
-                        "NQV-NavigationState",
-                        "SNAPSHOT_CACHE_WINDOW_FOCUS_DEFERRED|webViewHasWindowFocus=$webViewHasWindowFocus|" +
-                            "webViewHasFocus=$webViewHasFocus|attempts=$attempts|instance=${System.identityHashCode(this@MainActivity)}"
-                    )
-                    return
-                }
-
-                val captured = runCatching {
-                    emitNavigationAcceptanceSnapshot(NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true)
-                }.getOrDefault(false)
-                android.util.Log.i(
-                    "NQV-NavigationState",
-                    "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=$captured|attempts=$attempts|" +
-                        "revision=$navigationAcceptanceSnapshotCacheRevision|instance=${System.identityHashCode(this@MainActivity)}"
-                )
-            }
-        }
-        root.postOnAnimation(refreshAfterWindowFocus)
+        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+            "window-focus", activityResumeGeneration
+        )
     }
 
     override fun onPause() {
         activityResumeGeneration += 1L
+        navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFocusRefreshRunnable = null
+        navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceCacheRefreshRunnable = null
         activityInBackground = true
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivityResumed = false
