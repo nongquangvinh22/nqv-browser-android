@@ -10370,11 +10370,11 @@ while time.monotonic() < private_profile_deadline:
         "logcat", "-d", "-s", "NQV-PrivateProfile:I", check=False
     )
     private_profile_cookie_cleared = re.search(
-        r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\\|thread=",
+        r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\|thread=",
         private_profile_log,
     )
     private_profile_activity_gate = re.search(
-        r"PRIVATE_ACTIVITY_GATE\\|state=ready\\|cookieReset=callback-complete\\|.*\\|process=.*:private",
+        r"PRIVATE_ACTIVITY_GATE\|state=ready\|cookieReset=callback-complete\|.*\|process=.*:private",
         private_profile_log,
     )
     if (
@@ -10386,11 +10386,11 @@ while time.monotonic() < private_profile_deadline:
         break
     time.sleep(0.25)
 private_profile_cookie_cleared = re.search(
-    r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\\|thread=",
+    r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\|thread=",
     private_profile_log,
 )
 private_profile_activity_gate = re.search(
-    r"PRIVATE_ACTIVITY_GATE\\|state=ready\\|cookieReset=callback-complete\\|.*\\|process=.*:private",
+    r"PRIVATE_ACTIVITY_GATE\|state=ready\|cookieReset=callback-complete\|.*\|process=.*:private",
     private_profile_log,
 )
 if not (
