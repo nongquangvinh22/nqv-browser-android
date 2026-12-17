@@ -158,25 +158,28 @@ jobs:
           cookie_manager = application.find("CookieManager.getInstance()")
           native_initialization = application.find("NativeAdBlockManager.initializeAsync(this)")
           if receiver_registration < 0 or private_suffix < 0 or cookie_manager < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < cookie_manager and receiver_registration < native_initialization) or "NativeAdBlockManager.initialize(this)" in application:
-              raise SystemExit("iver_registration < 0 or private_suffix < 0 or cookie_manager < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < cookie_manager and receiver_registration < native_initialization) or "NativeAdBlockManager.initialize(this)" in application")
+              raise SystemExit("Debug acceptance receiver must register in Application before cookie/ad-block startup, after selecting the private WebView suffix")
           private_directory_cleanup = application.find("private-webview-directory-cleanup")
+          private_cookie_start = application.find("startPrivateCookieReset(processName)")
           private_cookie_thread = application.find('HandlerThread("NQV-Private-Cookie-Init")')
           private_cookie_remove = application.find("privateCookies.removeAllCookies { removed ->")
           private_cookie_callback_ready = application.find("privateProfileCookieResetGate.markReady()")
           private_cookie_failure = application.find("privateProfileCookieResetGate.markFailed(failure)")
-          if not (0 <= private_suffix < private_directory_cleanup < private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_callback_ready):
-              raise SystemExit("Private profile order must be suffix -> directory cleanup -> CookieManager Looper -> removeAllCookies callback -> gate ready")
-          if private_cookie_failure < private_cookie_remove or "Thread({" in application[private_directory_cleanup:private_cookie_thread]:
-              raise SystemExit("Private CookieManager reset must use a Looper and preserve reset failures")
+          if not (0 <= private_suffix < private_directory_cleanup < private_cookie_start):
+              raise SystemExit("Private profile call order must select suffix and remove old directory before scheduling cookie reset")
+          if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_callback_ready < private_cookie_failure):
+              raise SystemExit("Private CookieManager must use a Looper, complete its callback, and preserve callback failure")
+          if "Could not clear startup private cookies" in application or "Thread({" in application[application.find("privateCookies.removeAllCookies"):]:
+              raise SystemExit("Private CookieManager reset failure must not be swallowed or run on a plain Thread")
           private_gate = source.find("awaitPrivateProfileCookieReset()")
           on_create = source.find("override fun onCreate(savedInstanceState: Bundle?)")
           initial_private_webview = source.find("createTab(initialUrl = intent?.data?.toString())", on_create)
           if not (on_create >= 0 and 0 <= private_gate < initial_private_webview):
               raise SystemExit("PrivateActivity must await the CookieManager callback before first WebView creation/navigation")
-          for required in ('requireMainLooper("createTab/WebView constructor")', 'requireMainLooper("configureWebView/CookieManager")', 'requireMainLooper("downloadFile/CookieManager")', 'HandlerThread("NQV-Cookie-Flush")'):
+          for required in ('requireMainLooper("MainActivity.onCreate")', 'requireMainLooper("createTab/WebView constructor")', 'requireMainLooper("configureWebView/CookieManager")', 'requireMainLooper("renderer-recovery/WebView constructor")', 'requireMainLooper("downloadFile/CookieManager")', 'requireMainLooper("onDestroy/WebView/CookieManager")', 'HandlerThread("NQV-Cookie-Flush")'):
               if required not in source:
                   raise SystemExit("WebView/CookieManager Looper guard missing: " + required)
-          if 'Thread {\\n            runCatching { CookieManager.getInstance().flush() }' in source:
+          if "Thread {" + chr(10) + "            runCatching { CookieManager.getInstance().flush() }" in source:
               raise SystemExit("CookieManager.flush must not run on a plain background Thread")
               raise SystemExit("Debug acceptance receiver must register in Application before cookie/ad-block startup, after selecting the private WebView suffix")
           if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:

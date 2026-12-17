@@ -10362,24 +10362,46 @@ if (
 # Prove the private WebView directory/cookie reset really belongs to the
 # isolated :private process; do not infer cookie isolation from the tab label.
 private_profile_log = ""
+private_profile_cookie_cleared = None
+private_profile_activity_gate = None
 private_profile_deadline = time.monotonic() + 8.0
 while time.monotonic() < private_profile_deadline:
     private_profile_log = adb(
         "logcat", "-d", "-s", "NQV-PrivateProfile:I", check=False
     )
+    private_profile_cookie_cleared = re.search(
+        r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\\|thread=",
+        private_profile_log,
+    )
+    private_profile_activity_gate = re.search(
+        r"PRIVATE_ACTIVITY_GATE\\|state=ready\\|cookieReset=callback-complete\\|.*\\|process=.*:private",
+        private_profile_log,
+    )
     if (
         re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
-        and re.search(r"STARTUP_COOKIES_CLEARED=(?:true|false) process=.*:private", private_profile_log)
+        and private_profile_cookie_cleared
+        and private_profile_activity_gate
+        and private_profile_cookie_cleared.start() < private_profile_activity_gate.start()
     ):
         break
     time.sleep(0.25)
+private_profile_cookie_cleared = re.search(
+    r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\\|thread=",
+    private_profile_log,
+)
+private_profile_activity_gate = re.search(
+    r"PRIVATE_ACTIVITY_GATE\\|state=ready\\|cookieReset=callback-complete\\|.*\\|process=.*:private",
+    private_profile_log,
+)
 if not (
     re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
-    and re.search(r"STARTUP_COOKIES_CLEARED=(?:true|false) process=.*:private", private_profile_log)
+    and private_profile_cookie_cleared
+    and private_profile_activity_gate
+    and private_profile_cookie_cleared.start() < private_profile_activity_gate.start()
 ):
     capture("00-early-public-site-private-profile-failed.png")
     (out / "00-early-public-site-private-profile-failed.txt").write_text(
-        "Expected the dedicated nqv_private WebView directory cleanup and CookieManager clear callback.\n" +
+        "Expected suffix + directory cleanup + CookieManager callback + PrivateActivity gate completion in that order.\n" +
         private_profile_log[-8000:],
         encoding="utf-8"
     )

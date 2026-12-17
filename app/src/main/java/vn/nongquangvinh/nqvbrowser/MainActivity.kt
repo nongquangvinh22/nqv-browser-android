@@ -2847,6 +2847,7 @@ open class MainActivity : android.app.Activity() {
 
                 if (isFinishing || isDestroyed || tab !in tabs) return true
 
+                requireMainLooper("renderer-recovery/WebView constructor")
                 val replacement = NqvMediaWebView(this@MainActivity)
                 tab.webView = replacement
                 val safeParams = oldParams ?: FrameLayout.LayoutParams(

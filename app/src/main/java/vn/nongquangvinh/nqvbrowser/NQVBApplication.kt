@@ -40,7 +40,7 @@ class NQVBApplication : Application() {
             "NQV-PrivateProfile",
             "PRIVATE_ACTIVITY_GATE|state=ready|cookieReset=callback-complete|" +
                 "waitMs=" + (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L) +
-                "|thread=" + Thread.currentThread().name
+                "|thread=" + Thread.currentThread().name + "|process=" + Application.getProcessName()
         )
     }
 
