@@ -5777,6 +5777,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "receipt": dispatch_receipt,
             "receiptSource": dispatch_validation.get("source"),
             "receiptReadError": receipt_read_error,
+            "catReads": observation_files.get("_catReads", {}),
+            "catTimeouts": observation_files.get("_catTimeouts", {}),
             "broadcastTimeout": repr(broadcast_timeout) if broadcast_timeout else None,
             "broadcastElapsedMs": broadcast_elapsed_ms,
             "validation": dispatch_validation,
