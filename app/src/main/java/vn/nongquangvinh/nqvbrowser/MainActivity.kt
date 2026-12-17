@@ -5333,7 +5333,6 @@ open class MainActivity : android.app.Activity() {
                     ['pointerdown','touchstart','click'].forEach(function(type){
                       trackVideoToolsTouchListener(document,type,revealFromDocumentEvent,true);
                     });
-                  }
                     console.log('NQV_VIDEO_TOOLS_REVEAL_LISTENERS_ATTACHED|count='+videoToolsTouchBindings.length);
                   }
                   if(!initSent){
