@@ -1639,7 +1639,7 @@ def uiautomator_snapshot(
 
 
 def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activity, expected_process):
-    """Require both readiness records to match the exact live process instance."""
+    """Require fresh receiver/Activity records from the same live process generation."""
     problems = []
     receiver = receiver if isinstance(receiver, dict) else {}
     activity = activity if isinstance(activity, dict) else {}
@@ -1651,6 +1651,8 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
         problems.append("receiver-expected-Activity-mismatch")
     if activity.get("processName") != expected_process:
         problems.append("activity-process-mismatch")
+    if activity.get("activity") != expected_activity:
+        problems.append("activity-owner-mismatch")
     try:
         receiver_pid = int(receiver.get("pid"))
     except (TypeError, ValueError):
@@ -1665,7 +1667,7 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
         problems.append("activity-pid-not-live")
     if receiver_pid != activity_pid:
         problems.append("receiver-activity-pid-mismatch")
-    if activity.get("state") != "resumed" or activity.get("activity") != expected_activity:
+    if activity.get("state") != "resumed":
         problems.append("activity-not-resumed")
     if activity.get("activityResumed") is not True or activity.get("activityForeground") is not True:
         problems.append("activity-not-foreground")
@@ -1690,6 +1692,30 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
         problems.append("receiver-instance-invalid")
     if activity_instance == 0:
         problems.append("activity-instance-invalid")
+
+    # Both sidecars expose device elapsedRealtime values. Matching application
+    # start times + receiver-before-resume ordering proves they belong to the
+    # current process generation, rather than a leftover cache record.
+    def positive_elapsed(record, key):
+        try:
+            value = int(record.get(key))
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    receiver_app_start = positive_elapsed(receiver, "applicationOnCreateElapsedRealtimeMs")
+    activity_app_start = positive_elapsed(activity, "applicationOnCreateElapsedRealtimeMs")
+    receiver_ready_at = positive_elapsed(receiver, "receiverReadyElapsedRealtimeMs")
+    activity_state_at = positive_elapsed(activity, "activityLifecycleElapsedRealtimeMs")
+    if receiver_app_start is None or activity_app_start is None:
+        problems.append("application-start-time-missing")
+    elif receiver_app_start != activity_app_start:
+        problems.append("application-start-generation-mismatch")
+    if receiver_ready_at is None or receiver_app_start is None or receiver_ready_at < receiver_app_start:
+        problems.append("receiver-ready-time-invalid")
+    if activity_state_at is None or receiver_ready_at is None or activity_state_at < receiver_ready_at:
+        problems.append("activity-marker-not-fresh-for-receiver-generation")
+
     return {
         "accepted": not problems,
         "problems": problems,
@@ -1700,6 +1726,9 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
         "receiverThread": receiver.get("receiverThread"),
         "receiverInstanceId": receiver_instance,
         "activityInstanceId": activity_instance,
+        "applicationOnCreateElapsedRealtimeMs": receiver_app_start,
+        "receiverReadyElapsedRealtimeMs": receiver_ready_at,
+        "activityLifecycleElapsedRealtimeMs": activity_state_at,
     }
 
 
@@ -1714,6 +1743,8 @@ def _test_cold_start_receiver_readiness_fixtures():
         "receiverInstanceId": 601,
         "receiverThread": "NQV-Acceptance-main",
         "applicationToReceiverReadyMs": 34,
+        "applicationOnCreateElapsedRealtimeMs": 1000,
+        "receiverReadyElapsedRealtimeMs": 1034,
     }
     activity = {
         "state": "resumed",
@@ -1725,6 +1756,8 @@ def _test_cold_start_receiver_readiness_fixtures():
         "pid": 5101,
         "processInstanceId": "cold-process-a",
         "applicationToActivityStateMs": 811,
+        "applicationOnCreateElapsedRealtimeMs": 1000,
+        "activityLifecycleElapsedRealtimeMs": 1811,
     }
     def validate(r, a, pids=(5101,)):
         return _validate_acceptance_readiness(
@@ -1739,6 +1772,10 @@ def _test_cold_start_receiver_readiness_fixtures():
         raise AssertionError("Activity before onResume passed readiness")
     if validate(receiver, {**activity, "processInstanceId": "old-process"})["accepted"]:
         raise AssertionError("Activity marker from an old process instance was accepted")
+    if validate(receiver, {**activity, "applicationOnCreateElapsedRealtimeMs": 999})["accepted"]:
+        raise AssertionError("Activity marker from an older process generation was accepted")
+    if validate(receiver, {**activity, "activityLifecycleElapsedRealtimeMs": 1020})["accepted"]:
+        raise AssertionError("Activity marker older than receiver registration was accepted")
     wrong_owner = {**activity, "activity": "PrivateActivity", "processName": "vn.nongquangvinh.nqvbrowser:private"}
     if validate(receiver, wrong_owner)["accepted"]:
         raise AssertionError("Cross-process Main/Private owner mismatch was accepted")
@@ -1810,73 +1847,294 @@ def _test_cold_start_receiver_readiness_fixtures():
     print("[acceptance][cold-start-readiness-fixtures] PASS stale-pid pre-resume process-instance owner late-ingress late-receipt", flush=True)
 
 
-def wait_for_acceptance_channel_ready(owner_kind, expected_activity, expected_process, runner=None, timeout=0.85, label="navigation"):
-    """Wait for current-process receiver registration and a resumed Activity, not stale cache state."""
-    # Previous guest preflight sidecar reads measured p50=15ms and p95=23ms.
-    # Each 180ms read cap is 7.8x that p95; 850ms bounds the three-read handshake
-    # and short scheduling races. This readiness gate does not extend dispatch deadlines.
+def wait_for_acceptance_channel_ready(
+    owner_kind, expected_activity, expected_process, runner=None, timeout=8.0,
+    label="navigation", clock=time.monotonic, sleeper=time.sleep, external_deadline=None,
+):
+    """Poll single-shot ADB observations until fresh receiver + resumed Activity agree.
+
+    Do not call adb(), which hides 2-second transport backoffs inside a 180ms
+    caller budget. Each observation below is one bounded subprocess invocation;
+    the outer poll owns retries and the full measured recovery window.
+    """
     package = "vn.nongquangvinh.nqvbrowser"
     private = owner_kind == "private"
     suffix = "private" if private else "main"
     ready_path = "cache/nqv-acceptance-receiver-ready-" + suffix + ".json"
     activity_path = "cache/nqv-acceptance-activity-" + suffix + ".json"
-    started = time.monotonic()
-    phase_limit = active_section_deadline if active_section_deadline is not None else suite_deadline
-    deadline = min(started + timeout, phase_limit, suite_deadline)
-    last = {"pidof": "", "receiver": "", "activity": "", "validation": None}
+    started = clock()
+    limits = [started + timeout, suite_deadline]
+    if active_section_deadline is not None:
+        limits.append(active_section_deadline)
+    if external_deadline is not None:
+        limits.append(external_deadline)
+    deadline = min(limits)
+    last = {
+        "pidof": "", "receiver": "", "activity": "",
+        "pidofState": "not-read", "receiverState": "not-read",
+        "activityState": "not-read", "validation": None,
+        "attempts": 0, "lastError": None,
+    }
+    hard_owner_problems = {
+        "receiver-process-mismatch",
+        "receiver-expected-Activity-mismatch",
+        "activity-process-mismatch",
+        "activity-owner-mismatch",
+        "receiver-thread-mismatch",
+        "receiver-class-mismatch",
+    }
 
     def execute(args, cap, stage):
-        remaining = deadline - time.monotonic()
+        remaining = deadline - clock()
         if remaining <= 0.01:
             raise TimeoutError("acceptance readiness deadline expired at " + stage)
         bounded_cap = min(cap, remaining)
         if runner is not None:
-            return runner(tuple(args), bounded_cap, "acceptance-ready:" + stage)
-        return adb(*args, check=False, timeout=bounded_cap)
+            # Test-only/explicit injected runners must perform exactly one read.
+            result = runner(tuple(args), bounded_cap, "acceptance-ready:" + stage)
+            if isinstance(result, str):
+                return result
+            return str(getattr(result, "stdout", "") or "")
+        result = bounded_adb_command(
+            list(args), timeout=bounded_cap, check=False, return_result=True
+        )
+        return result.stdout if isinstance(result.stdout, str) else ""
 
-    while time.monotonic() < deadline:
+    def parse_marker(raw, key):
+        if not str(raw or "").strip():
+            return None, "empty"
         try:
-            last["pidof"] = execute(("shell", "pidof", expected_process), 0.18, "pidof")
-            live_pids = [int(value) for value in re.findall(r"\b[0-9]+\b", last["pidof"])]
-            if live_pids:
-                last["receiver"] = execute(("shell", "run-as", package, "cat", ready_path), 0.18, "receiver-marker")
-                last["activity"] = execute(("shell", "run-as", package, "cat", activity_path), 0.18, "activity-marker")
-                try:
-                    receiver = json.loads(last["receiver"])
-                except Exception:
-                    receiver = None
-                try:
-                    activity = json.loads(last["activity"])
-                except Exception:
-                    activity = None
-                validation = _validate_acceptance_readiness(
-                    receiver, activity, live_pids, expected_activity, expected_process
-                )
-                last["validation"] = validation
-                if validation["accepted"]:
-                    host_wait_ms = int((time.monotonic() - started) * 1000)
-                    print(
-                        "[acceptance][receiver-ready] "
-                        f"label={label} owner={owner_kind} pid={validation['pid']} "
-                        f"hostWaitMs={host_wait_ms} "
-                        f"applicationToReceiverReadyMs={validation['receiverReadyMs']} "
-                        f"applicationToActivityResumedMs={validation['activityResumedMs']} "
-                        f"processInstance={validation['processInstanceId']} "
-                        f"receiverThread={validation['receiverThread']}",
-                        flush=True,
-                    )
-                    validation["hostWaitMs"] = host_wait_ms
-                    return validation
+            value = json.loads(raw)
         except Exception as error:
-            last["lastError"] = repr(error)
-        remaining = deadline - time.monotonic()
+            return None, "malformed:" + type(error).__name__
+        if not isinstance(value, dict):
+            return None, "not-an-object"
+        return value, "present"
+
+    while clock() < deadline:
+        last["attempts"] += 1
+        try:
+            last["pidof"] = execute(
+                ("shell", "pidof", expected_process), 0.90, "pidof"
+            )
+            live_pids = [
+                int(value) for value in re.findall(r"\\b[0-9]+\\b", last["pidof"])
+            ]
+            last["pidofState"] = "live" if live_pids else "no-live-pid"
+        except Exception as error:
+            last["pidofState"] = "transport-or-command-error"
+            last["lastError"] = "pidof: " + repr(error)
+            print(
+                "[acceptance][receiver-readiness-poll] "
+                f"label={label} owner={owner_kind} attempt={last['attempts']} "
+                f"pidof=retryable-error remainingMs={max(0, int((deadline-clock())*1000))} "
+                f"error={type(error).__name__}",
+                flush=True,
+            )
+            remaining = deadline - clock()
+            if remaining > 0:
+                sleeper(min(0.14, remaining))
+            continue
+
+        if not live_pids:
+            last["receiverState"] = "not-read-no-live-process"
+            last["activityState"] = "not-read-no-live-process"
+            remaining = deadline - clock()
+            if remaining > 0:
+                sleeper(min(0.14, remaining))
+            continue
+
+        marker_values = {}
+        for key, marker_path in (("receiver", ready_path), ("activity", activity_path)):
+            try:
+                raw = execute(
+                    ("shell", "run-as", package, "cat", marker_path),
+                    0.75,
+                    key + "-marker",
+                )
+                last[key] = raw
+                marker_values[key], last[key + "State"] = parse_marker(raw, key)
+            except Exception as error:
+                marker_values[key] = None
+                last[key + "State"] = "transport-or-read-error"
+                last["lastError"] = key + ": " + repr(error)
+
+        receiver = marker_values.get("receiver")
+        activity = marker_values.get("activity")
+        if receiver is not None and activity is not None:
+            validation = _validate_acceptance_readiness(
+                receiver, activity, live_pids, expected_activity, expected_process
+            )
+            last["validation"] = validation
+            if validation["accepted"]:
+                host_wait_ms = int((clock() - started) * 1000)
+                print(
+                    "[acceptance][receiver-ready] "
+                    f"label={label} owner={owner_kind} pid={validation['pid']} "
+                    f"hostWaitMs={host_wait_ms} "
+                    f"applicationToReceiverReadyMs={validation['receiverReadyMs']} "
+                    f"applicationToActivityResumedMs={validation['activityResumedMs']} "
+                    f"processInstance={validation['processInstanceId']} "
+                    f"receiverInstance={validation['receiverInstanceId']} "
+                    f"activityInstance={validation['activityInstanceId']} "
+                    f"receiverThread={validation['receiverThread']} "
+                    f"attempts={last['attempts']}",
+                    flush=True,
+                )
+                validation["hostWaitMs"] = host_wait_ms
+                validation["readinessAttempts"] = last["attempts"]
+                return validation
+            hard = sorted(hard_owner_problems.intersection(validation["problems"]))
+            if hard:
+                raise RuntimeError(
+                    "acceptance-channel-wrong-owner: refusing dispatch on a valid marker "
+                    f"for another process/Activity; owner={owner_kind}; hardProblems={hard!r}; "
+                    f"validation={validation!r}"
+                )
+            last["lastError"] = "identity-not-yet-consistent:" + repr(validation["problems"])
+
+        print(
+            "[acceptance][receiver-readiness-poll] "
+            f"label={label} owner={owner_kind} attempt={last['attempts']} "
+            f"pidof={last['pidofState']} receiver={last['receiverState']} "
+            f"activity={last['activityState']} "
+            f"remainingMs={max(0, int((deadline-clock())*1000))}",
+            flush=True,
+        )
+        remaining = deadline - clock()
         if remaining > 0:
-            time.sleep(min(0.035, remaining))
+            sleeper(min(0.14, remaining))
+
     raise RuntimeError(
-        "acceptance-channel-not-ready: refusing dispatch until current receiver and resumed Activity are observed; "
+        "acceptance-channel-not-ready: refusing dispatch until a fresh current-process "
+        "receiver marker and resumed Activity marker are both observed; "
         f"owner={owner_kind}; expectedActivity={expected_activity}; expectedProcess={expected_process}; "
         f"timeoutMs={int(timeout * 1000)}; observed={last!r}"
     )
+
+
+def _test_acceptance_channel_readiness_retry_fixtures():
+    """Exercise empty-then-ready, transient ADB loss, permanent loss and wrong-owner failure."""
+    package = "vn.nongquangvinh.nqvbrowser"
+    process = package
+    receiver = {
+        "state": "ready",
+        "processName": process,
+        "pid": 5101,
+        "processInstanceId": "readiness-fixture-process",
+        "expectedActivity": "MainActivity",
+        "receiverClass": package + ".NavigationAcceptanceTestReceiver",
+        "receiverInstanceId": 601,
+        "receiverThread": "NQV-Acceptance-main",
+        "applicationOnCreateElapsedRealtimeMs": 1000,
+        "receiverReadyElapsedRealtimeMs": 1034,
+        "applicationToReceiverReadyMs": 34,
+    }
+    activity = {
+        "state": "resumed",
+        "activity": "MainActivity",
+        "activityInstanceId": 701,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processName": process,
+        "pid": 5101,
+        "processInstanceId": "readiness-fixture-process",
+        "applicationOnCreateElapsedRealtimeMs": 1000,
+        "activityLifecycleElapsedRealtimeMs": 1811,
+        "applicationToActivityStateMs": 811,
+    }
+
+    def scenario(name, respond, expect_success, timeout=1.0):
+        now = [time.monotonic()]
+        def clock():
+            return now[0]
+        def sleeper(delay):
+            now[0] += delay
+        try:
+            result = wait_for_acceptance_channel_ready(
+                "normal", "MainActivity", process,
+                runner=respond, timeout=timeout, label="fixture-" + name,
+                clock=clock, sleeper=sleeper,
+            )
+            if not expect_success:
+                raise AssertionError(name + " unexpectedly passed readiness")
+            return result
+        except RuntimeError as error:
+            if expect_success:
+                raise
+            if "acceptance-channel-wrong-owner" not in str(error) and "acceptance-channel-not-ready" not in str(error):
+                raise AssertionError(name + " failed with an unrelated error: " + repr(error))
+            return str(error)
+
+    empty_then_state = {"receiverReads": 0}
+    def empty_then_appears(args, cap, stage):
+        if args[1:3] == ("pidof", process):
+            return "5101\\n"
+        if args[-1] == "cache/nqv-acceptance-receiver-ready-main.json":
+            empty_then_state["receiverReads"] += 1
+            return "" if empty_then_state["receiverReads"] == 1 else json.dumps(receiver)
+        if args[-1] == "cache/nqv-acceptance-activity-main.json":
+            return json.dumps(activity)
+        raise AssertionError("Unexpected readiness fixture command: " + repr(args))
+    recovered = scenario("empty-then-ready", empty_then_appears, True)
+    if recovered["pid"] != 5101 or recovered["readinessAttempts"] < 2:
+        raise AssertionError("Empty receiver marker was not polled until its current file appeared: " + repr(recovered))
+
+    transport_state = {"failures": 0}
+    def pidof_transport_recovers(args, cap, stage):
+        if args[1:3] == ("pidof", process):
+            if transport_state["failures"] == 0:
+                transport_state["failures"] += 1
+                raise TimeoutError("simulated ADB transport timeout")
+            return "5101\\n"
+        if args[-1] == "cache/nqv-acceptance-receiver-ready-main.json":
+            return json.dumps(receiver)
+        if args[-1] == "cache/nqv-acceptance-activity-main.json":
+            return json.dumps(activity)
+        raise AssertionError("Unexpected readiness fixture command: " + repr(args))
+    recovered_transport = scenario("pidof-transport-recovery", pidof_transport_recovers, True)
+    if transport_state["failures"] != 1 or recovered_transport["pid"] != 5101:
+        raise AssertionError("Transient pidof transport failure did not recover: " + repr(recovered_transport))
+
+    def marker_missing(args, cap, stage):
+        if args[1:3] == ("pidof", process):
+            return "5101\\n"
+        if args[-1].endswith("receiver-ready-main.json"):
+            return ""
+        if args[-1].endswith("activity-main.json"):
+            return ""
+        raise AssertionError("Unexpected readiness fixture command: " + repr(args))
+    missing = scenario("markers-missing-permanently", marker_missing, False, timeout=0.56)
+    if "receiverState" not in missing or "activityState" not in missing:
+        raise AssertionError("Permanent marker loss did not retain fail-closed evidence: " + missing)
+
+    wrong_receiver = {**receiver, "expectedActivity": "PrivateActivity"}
+    def wrong_owner(args, cap, stage):
+        if args[1:3] == ("pidof", process):
+            return "5101\\n"
+        if args[-1].endswith("receiver-ready-main.json"):
+            return json.dumps(wrong_receiver)
+        if args[-1].endswith("activity-main.json"):
+            return json.dumps(activity)
+        raise AssertionError("Unexpected readiness fixture command: " + repr(args))
+    wrong = scenario("wrong-owner", wrong_owner, False)
+    if "acceptance-channel-wrong-owner" not in wrong:
+        raise AssertionError("Wrong-owner marker did not fail closed immediately: " + wrong)
+
+    print(
+        "[acceptance][receiver-readiness-fixtures] PASS empty-then-present pidof-transport-recovery "
+        "permanent-marker-loss wrong-owner process-pid-instance-freshness",
+        flush=True,
+    )
+    (out / "receiver-readiness-retry-fixtures.txt").write_text(
+        "PASS: temporary empty marker then present; transient pidof ADB transport failure then recovery; "
+        "permanent marker loss fails closed; wrong Activity owner fails closed; matching live PID, process "
+        "instance, receiver/Activity instance IDs, and elapsedRealtime process-generation ordering required.\\n",
+        encoding="utf-8",
+    )
+
+
+_test_acceptance_channel_readiness_retry_fixtures()
 
 
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
@@ -1920,7 +2178,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     )
     readiness = wait_for_acceptance_channel_ready(
         owner_kind, expected_activity, expected_process,
-        timeout=0.85, label="uiautomator-app-snapshot",
+        timeout=8.0, label="uiautomator-app-snapshot", external_deadline=deadline,
     )
     request_id = "nqv-view-" + str(time.monotonic_ns())
     filename = "nqv-ui-tree-" + request_id + ".json"
@@ -3253,8 +3511,8 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
 
     readiness = wait_for_acceptance_channel_ready(
         "private" if private_active else "normal",
-        expected_activity, expected_process, runner=run_bounded,
-        timeout=0.85, label="visual-ui-tree",
+        expected_activity, expected_process,
+        timeout=8.0, label="visual-ui-tree", external_deadline=operation_deadline,
     )
     ready = None
     last_file_read = ""
@@ -6736,14 +6994,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     # this request, and the 550ms reserve remains for PID/foreground checks.
     dispatch_phase_started = time.monotonic()
     request_deadline = dispatch_phase_started + float(timeout)
-    print(
-        "[acceptance][navigation-deadline] "
-        f"ownerElapsedMs={owner_phase_elapsed_ms} "
-        f"ownerBudgetMs={int(owner_phase_budget * 1000)} "
-        f"dispatchBudgetMs={int(timeout * 1000)} "
-        f"section={active_section!r}",
-        flush=True,
-    )
+    # This provisional deadline bounds only the one-time reader preflight below.
+    # The dispatch deadline is restarted after receiver readiness is revalidated.
 
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
@@ -6944,7 +7196,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
     readiness = wait_for_acceptance_channel_ready(
         owner_kind, expected_activity, expected_process,
-        runner=snapshot_adb_once, timeout=0.85, label="navigation-snapshot",
+        timeout=8.0, label="navigation-snapshot",
+    )
+    dispatch_phase_started = time.monotonic()
+    request_deadline = dispatch_phase_started + float(timeout)
+    print(
+        "[acceptance][navigation-deadline] "
+        f"ownerElapsedMs={owner_phase_elapsed_ms} "
+        f"readinessHostWaitMs={readiness['hostWaitMs']} "
+        f"dispatchBudgetMs={int(timeout * 1000)} "
+        f"section={active_section!r}",
+        flush=True,
     )
 
     def process_is_alive(label):
@@ -8170,7 +8432,7 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         "private" if private_mode else "normal",
         "PrivateActivity" if private_mode else "MainActivity",
         "vn.nongquangvinh.nqvbrowser" + (":private" if private_mode else ""),
-        timeout=0.85, label="acceptance-input",
+        timeout=8.0, label="acceptance-input",
     )
     print(
         f"[acceptance][url-input] exact bridge target={target} chars={len(url)} "
