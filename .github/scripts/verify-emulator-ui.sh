@@ -3395,12 +3395,28 @@ def _test_video_toolbar_master_switch_contract():
         "if(!window.__nqvVideoToolsSettingEnabled)return;",
         "nqv_toolbar_master_off_probe",
         "NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_DONE",
+        "function trackVideoToolsTouchListener(",
+        "function removeVideoToolsTouchListeners()",
+        "binding.target.removeEventListener(binding.type,binding.handler,binding.capture)",
+        "window.__nqvVideoToolsDocumentRevealBound=false",
+        "removeVideoToolsTouchListeners()",
+        "NQV_VIDEO_TOOLS_REVEAL_LISTENERS_ATTACHED|count=",
+        "|removedTouchListeners=",
+        "|trackedRemaining=",
     )
     missing = [item for item in required if item not in main_source + policy_source + fixture_source]
     if missing:
         raise AssertionError("Video toolbar master-switch shutdown/re-enable contract missing: " + repr(missing))
     if main_source.count('contentDescription = "Bật hoặc tắt thanh công cụ video"') != 1:
         raise AssertionError("The Settings screen must retain exactly one video-toolbar master switch")
+    untracked_reveal_bindings = (
+        "tapTarget.addEventListener(type",
+        "v.addEventListener(type",
+        "document.addEventListener(type,revealFromDocumentEvent",
+    )
+    stale_bindings = [item for item in untracked_reveal_bindings if item in main_source]
+    if stale_bindings:
+        raise AssertionError("Video reveal listeners bypass the reversible binding registry: " + repr(stale_bindings))
     print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off; explicit-saved-value-preserved; " +
           "single-switch; OFF-disconnects-observers-clears-interval; OFF-guards-media-and-touch-callbacks; " +
           "real-media-DOM-touch-reload-new-tab-restart-negative-probe; ON-reinstalls-observers",
@@ -13521,11 +13537,29 @@ off_switch_nodes = [
 ]
 if len(off_switch_nodes) != 1 or off_switch_nodes[0].attrib.get("checked", "false").lower() != "true":
     raise AssertionError("Expected one currently-enabled video master switch before OFF test: " + ui_text(off_switch_tree))
+adb("logcat", "-c")
 tap("Bật hoặc tắt thanh công cụ video")
-time.sleep(0.3)
+time.sleep(0.8)
 video_toolbar_off_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
 if 'name="video_toolbar_enabled" value="false"' not in video_toolbar_off_prefs:
     raise AssertionError("Turning OFF did not persist video_toolbar_enabled=false")
+controller_off_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+controller_off_listener_counts = [
+    int(value) for value in re.findall(
+        r"NQV_VIDEO_TOOLS_MASTER_DISABLED\\|userHiddenPreserved=(?:true|false)\\|removedTouchListeners=(\\d+)\\|documentRevealBound=false\\|trackedRemaining=0",
+        controller_off_log
+    )
+]
+if not controller_off_listener_counts or max(controller_off_listener_counts) < 13:
+    raise AssertionError(
+        "Master OFF did not remove all 13 video/surface/document reveal listeners from the live video WebView: " +
+        repr(controller_off_listener_counts) + "\\n" + controller_off_log[-5000:]
+    )
+(out / "50-video-toolbar-master-off-listeners.txt").write_text(
+    "PASS: Settings master OFF removed video, surface and document reveal listeners; " +
+    "removed counts=" + repr(controller_off_listener_counts) + "\\n" + controller_off_log[-6000:],
+    encoding="utf-8"
+)
 capture("50-settings-video-toolbar-master-off.png")
 tap("Xong")
 
