@@ -176,7 +176,7 @@ class NavigationSnapshotRevisionPublisherTest {
         )
         assertFalse(result.published)
         assertEquals("candidate-not-usable", result.reason)
-        assertEquals(0, result.attempts)
+        assertEquals(1, result.attempts) // inspected the first candidate; no AtomicFile write was attempted.
         assertNull(result.snapshot)
     }
 }
