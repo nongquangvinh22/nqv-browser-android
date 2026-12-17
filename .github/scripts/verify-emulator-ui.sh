@@ -2326,13 +2326,99 @@ def wait_for_acceptance_snapshot_ready(
         )
     except Exception as error:
         watchdog_evidence = "watchdog-sidecar-read-failed:" + repr(error)
+
+    private_focus_evidence = ""
+    if owner_kind == "private":
+        try:
+            private_focus_evidence = bounded_adb_command(
+                ["shell", "run-as", package, "cat", "cache/nqv-acceptance-private-focus-recovery.jsonl"],
+                timeout=0.7, check=False
+            )
+        except Exception as error:
+            private_focus_evidence = "private-focus-sidecar-read-failed:" + repr(error)
+
+    app_logcat = ""
+    try:
+        app_logcat = bounded_adb_command(
+            [
+                "shell", "logcat", "-d", "-v", "threadtime", "-t", "1400",
+                "NQV-NavigationState:I", "NQV-StartupTiming:I", "NQV-Acceptance:I", "*:S"
+            ],
+            timeout=1.5, check=False
+        )
+    except Exception as error:
+        app_logcat = "app-logcat-read-failed:" + repr(error)
+
+    focus_log_lines = [
+        line for line in app_logcat.splitlines()
+        if any(token in line for token in (
+            "PRIVATE_FOCUS_EVIDENCE", "PRIVATE_SNAPSHOT_FOCUS_RECOVERY",
+            "SNAPSHOT_READINESS", "SNAPSHOT_CACHE", "ACCEPTANCE_WINDOW_FOCUS",
+            "ACCEPTANCE_ACTIVITY_LIFECYCLE", "MAIN_PHASE", "MAIN_LOOPER_SLOW_DISPATCH"
+        ))
+    ][-160:]
+
+    window_dump = ""
+    input_method_dump = ""
+    try:
+        window_dump = bounded_adb_command(
+            ["shell", "dumpsys", "window", "windows"], timeout=0.9, check=False
+        )
+    except Exception as error:
+        window_dump = "window-dump-failed:" + repr(error)
+    try:
+        input_method_dump = bounded_adb_command(
+            ["shell", "dumpsys", "input_method"], timeout=0.9, check=False
+        )
+    except Exception as error:
+        input_method_dump = "input-method-dump-failed:" + repr(error)
+
+    def selected_diagnostic_lines(source, tokens, limit=80):
+        selected = [
+            line for line in source.splitlines()
+            if any(token.casefold() in line.casefold() for token in tokens)
+        ]
+        return "\n".join(selected[-limit:])
+
+    window_focus_lines = selected_diagnostic_lines(
+        window_dump,
+        ("mCurrentFocus", "mFocusedApp", "mFocusedWindow", "imeControlTarget", "mInputMethodTarget")
+    )
+    input_method_focus_lines = selected_diagnostic_lines(
+        input_method_dump,
+        ("mServedView", "mNextServedView", "mCurFocusedWindow", "mShowRequested", "mInputShown")
+    )
+
+    runtime_evidence = {
+        "owner": owner_kind,
+        "expectedActivity": expected_activity,
+        "expectedProcess": expected_process,
+        "receiverReadiness": readiness,
+        "readinessMarker": last_marker,
+        "readinessValidation": last_validation,
+        "deviceUptime": last_uptime,
+        "watchdogSidecar": watchdog_evidence,
+        "privateFocusSidecar": private_focus_evidence,
+        "focusLogLines": focus_log_lines,
+        "windowFocusLines": window_focus_lines,
+        "inputMethodFocusLines": input_method_focus_lines,
+    }
+    (out / (owner_kind + "-focus-readiness-runtime-evidence.json")).write_text(
+        json.dumps(runtime_evidence, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    for line in focus_log_lines[-80:]:
+        print("[acceptance][private-focus-log] " + line[-1600:], flush=True)
+
     raise RuntimeError(
         "acceptance-snapshot-not-ready: receiver/Activity readiness is insufficient; "
         "refusing navigation dispatch until a focused immutable cache for the current "
         "process/Activity/tab/page/modal state is published. "
         f"owner={owner_kind}; readiness={readiness!r}; path={ready_path}; marker={last_marker!r}; "
         f"validation={last_validation!r}; uptime={last_uptime!r}; lastError={last_error!r}; "
-        f"watchdogEvidence={watchdog_evidence!r}; waitMs={int(timeout*1000)}"
+        f"watchdogEvidence={watchdog_evidence!r}; privateFocusEvidence={private_focus_evidence[-12000:]!r}; "
+        f"focusLogLines={focus_log_lines[-50:]!r}; windowFocus={window_focus_lines!r}; "
+        f"inputMethodFocus={input_method_focus_lines!r}; waitMs={int(timeout*1000)}"
     )
 
 

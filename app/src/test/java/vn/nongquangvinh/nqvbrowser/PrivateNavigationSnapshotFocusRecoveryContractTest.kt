@@ -161,6 +161,68 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
     }
 
     @Test
+    fun requestFocusReturnTrueWithoutWindowFocusStillRequiresTouchFallback() {
+        assertTrue(
+            PrivateNavigationSnapshotFocusRecoveryContract.needsTouchFocusFallback(
+                webViewHasFocus = true,
+                webViewHasWindowFocus = false
+            )
+        )
+        assertTrue(
+            PrivateNavigationSnapshotFocusRecoveryContract.needsTouchFocusFallback(
+                webViewHasFocus = false,
+                webViewHasWindowFocus = true
+            )
+        )
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.needsTouchFocusFallback(
+                webViewHasFocus = true,
+                webViewHasWindowFocus = true
+            )
+        )
+    }
+
+    @Test
+    fun rootLayoutBeforeWebViewAttachIsRetryableNotARejectedOwner() {
+        val owner = privateOwner()
+        val state = resumedPrivateRootLayout(activeTabMatches = false)
+            .copy(webViewAttached = false, webViewVisible = false)
+        assertTrue(PrivateNavigationSnapshotFocusRecoveryContract.shouldRetryForViewReadiness(owner, state))
+        assertFalse(PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, state))
+    }
+
+    @Test
+    fun addressOrDockViewWithoutImeDoesNotSuppressWebViewHandoff() {
+        val owner = privateOwner()
+        val addressWithoutIme = resumedPrivateRootLayout(addressInputHasFocus = true, imeVisible = false)
+        assertTrue(PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, addressWithoutIme))
+        assertFalse(PrivateNavigationSnapshotFocusRecoveryContract.shouldRetryForViewReadiness(owner, addressWithoutIme))
+    }
+
+    @Test
+    fun nonPrivateOrStaleOwnerCannotUseHandlerRecovery() {
+        val state = resumedPrivateRootLayout()
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                privateOwner(processName = "vn.nongquangvinh22.nqvbrowser:private"),
+                state
+            )
+        )
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                privateOwner(activityName = "MainActivity"),
+                state
+            )
+        )
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                privateOwner(processInstanceId = "", expectedProcessInstanceId = ""),
+                state
+            )
+        )
+    }
+
+    @Test
     fun modalAndVisibleAddressImeKeepTheirOwnFocus() {
         val owner = privateOwner()
         assertFalse(

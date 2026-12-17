@@ -61,6 +61,16 @@ internal object PrivateNavigationSnapshotFocusRecoveryContract {
             owner.activityInstanceId > 0 &&
             owner.activityInstanceId == owner.expectedActivityInstanceId
 
+    fun shouldRetryForViewReadiness(owner: Owner, state: ViewState): Boolean =
+        isExactPrivateOwner(owner) &&
+            state.activityResumed &&
+            state.activityForeground &&
+            (!state.windowHasFocus || !state.rootAttached || !state.rootLaidOut ||
+                !state.webViewAttached || !state.webViewVisible || !state.activeTabMatches)
+
+    fun needsTouchFocusFallback(webViewHasFocus: Boolean, webViewHasWindowFocus: Boolean): Boolean =
+        !webViewHasFocus || !webViewHasWindowFocus
+
     fun shouldRequestWebViewFocus(owner: Owner, state: ViewState): Boolean =
         isExactPrivateOwner(owner) &&
             state.activityResumed &&
