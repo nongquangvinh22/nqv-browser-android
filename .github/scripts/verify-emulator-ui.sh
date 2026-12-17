@@ -4835,6 +4835,101 @@ def _classify_navigation_attempt_cat_result(key, path, result):
     return {"state": "read-error", "raw": "", "output": output}
 
 
+_NAVIGATION_CAT_LATENCY_SAMPLES_MS = []
+
+
+def _navigation_cat_percentile(samples, percentile):
+    values = sorted(int(value) for value in samples if int(value) >= 0)
+    if not values:
+        return None
+    index = min(len(values) - 1, max(0, int(math.ceil(percentile * len(values))) - 1))
+    return values[index]
+
+
+def _navigation_cat_next_budget_ms(samples, previous_budget_ms, remaining_ms):
+    """Derive a bounded next attempt from observed cat p95 and the last timed-out budget."""
+    p95 = _navigation_cat_percentile(samples, 0.95)
+    measured_budget = int(math.ceil(p95 * 2.0 + 50)) if p95 is not None else 350
+    target = max(350, measured_budget)
+    if previous_budget_ms is not None:
+        target = max(target, int(previous_budget_ms) * 2)
+    return max(1, min(int(target), max(1, int(remaining_ms))))
+
+
+def _read_navigation_cat_with_retry(
+    key,
+    path,
+    read_command,
+    deadline,
+    samples=None,
+    clock=time.monotonic,
+    sleeper=time.sleep,
+    max_attempts=4,
+    backoff_seconds=0.04,
+):
+    """
+    Retry only timed-out read-only cat calls. One monotonic deadline bounds every
+    attempt; each returned record includes per-attempt timings and observed samples.
+    """
+    samples = samples if samples is not None else []
+    attempts = []
+    previous_budget_ms = None
+    last_output = ""
+    last_timeout = None
+
+    for attempt_number in range(1, max_attempts + 1):
+        remaining_ms = int((deadline - clock()) * 1000)
+        if remaining_ms <= 0:
+            break
+        budget_ms = _navigation_cat_next_budget_ms(
+            samples, previous_budget_ms, remaining_ms
+        )
+        started = clock()
+        try:
+            result = read_command(budget_ms / 1000.0)
+            elapsed_ms = max(0, int((clock() - started) * 1000))
+            classified = _classify_navigation_attempt_cat_result(key, path, result)
+            event = {
+                "attempt": attempt_number,
+                "outcome": classified["state"],
+                "elapsedMs": elapsed_ms,
+                "budgetMs": budget_ms,
+                "remainingMs": max(0, int((deadline - clock()) * 1000)),
+            }
+            attempts.append(event)
+            if classified["state"] in ("present", "missing"):
+                samples.append(elapsed_ms)
+            classified["attempts"] = attempts
+            classified["lastTimeout"] = repr(last_timeout) if last_timeout else ""
+            return classified
+        except BoundedAdbCommandTimeout as error:
+            elapsed_ms = max(0, int((clock() - started) * 1000))
+            last_output = str(error)
+            last_timeout = error
+            attempts.append({
+                "attempt": attempt_number,
+                "outcome": "timeout",
+                "elapsedMs": elapsed_ms,
+                "budgetMs": budget_ms,
+                "remainingMs": max(0, int((deadline - clock()) * 1000)),
+            })
+            previous_budget_ms = budget_ms
+            if attempt_number >= max_attempts:
+                break
+            remaining_seconds = deadline - clock()
+            if remaining_seconds <= 0:
+                break
+            sleeper(min(backoff_seconds, remaining_seconds))
+
+    return {
+        "state": "timeout",
+        "raw": "",
+        "output": last_output,
+        "attempts": attempts,
+        "lastTimeout": repr(last_timeout) if last_timeout else "",
+    }
+
+
 def _parse_navigation_attempt_file_results(results, names, label):
     """Require one result per path and distinguish missing, empty, and read failure."""
     missing_markers = [key for key in names if key not in results]
@@ -4860,6 +4955,10 @@ def _parse_navigation_attempt_file_results(results, names, label):
                 "path": path,
                 "output": str(record.get("output", ""))[-500:],
             }
+            continue
+        if state == "timeout":
+            parsed[key] = None
+            raw_values[key] = ""
             continue
         if state == "missing":
             parsed[key] = None
@@ -4904,6 +5003,21 @@ def _parse_navigation_attempt_file_results(results, names, label):
     parsed["_raw"] = raw_values
     parsed["_paths"] = names
     parsed["_states"] = states
+    parsed["_catReads"] = {
+        key: list(record.get("attempts", []))
+        for key, record in results.items()
+        if record.get("attempts")
+    }
+    parsed["_catTimeouts"] = {
+        key: record for key, record in results.items()
+        if record.get("state") == "timeout"
+    }
+    parsed["_catStats"] = {
+        "sampleCount": len(_NAVIGATION_CAT_LATENCY_SAMPLES_MS),
+        "p50Ms": _navigation_cat_percentile(_NAVIGATION_CAT_LATENCY_SAMPLES_MS, 0.50),
+        "p95Ms": _navigation_cat_percentile(_NAVIGATION_CAT_LATENCY_SAMPLES_MS, 0.95),
+        "maxMs": max(_NAVIGATION_CAT_LATENCY_SAMPLES_MS) if _NAVIGATION_CAT_LATENCY_SAMPLES_MS else None,
+    }
     return parsed
 
 
