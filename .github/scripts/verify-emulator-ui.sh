@@ -5943,7 +5943,12 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     bounded = bounded or active_section in (
         "gemini-light-visual-evidence", "gemini-dark-visual-evidence"
     )
-    request_deadline = time.monotonic() + timeout
+    owner_phase_started = time.monotonic()
+    owner_phase_budget = max(0.05, min(float(timeout), 1.2))
+    owner_deadline = owner_phase_started + owner_phase_budget
+    # The first deadline is only for resolving the foreground Activity. It must
+    # not consume the separate request/dispatch observation budget below.
+    request_deadline = owner_deadline
     package = "vn.nongquangvinh.nqvbrowser"
 
     def snapshot_adb(args, cap, label):
@@ -6007,7 +6012,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     owner_kind = None
     owner_line = ""
     owner_observations = []
-    while time.monotonic() < request_deadline:
+    while time.monotonic() < owner_deadline:
         activity_dump = snapshot_adb(
             ("shell", "dumpsys", "activity", "activities"), 1.2, "activity-owner"
         )
@@ -6015,12 +6020,27 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         owner_observations.append(owner_line)
         if owner_kind is not None:
             break
-        time.sleep(min(0.12, max(0.0, request_deadline - time.monotonic())))
+        time.sleep(min(0.12, max(0.0, owner_deadline - time.monotonic())))
     if owner_kind is None:
         raise RuntimeError(
             "foreground-owner-unavailable: no resumed NQV MainActivity/PrivateActivity; "
             f"observed={owner_observations[-8:]!r}; activityDump={activity_dump[-2500:]}"
         )
+
+    owner_phase_elapsed_ms = int((time.monotonic() - owner_phase_started) * 1000)
+    # Once the exact resumed Activity/process is established, start a fresh,
+    # bounded dispatch lifecycle budget. The section/suite deadline still caps
+    # this request, and the 550ms reserve remains for PID/foreground checks.
+    dispatch_phase_started = time.monotonic()
+    request_deadline = dispatch_phase_started + float(timeout)
+    print(
+        "[acceptance][navigation-deadline] "
+        f"ownerElapsedMs={owner_phase_elapsed_ms} "
+        f"ownerBudgetMs={int(owner_phase_budget * 1000)} "
+        f"dispatchBudgetMs={int(timeout * 1000)} "
+        f"section={active_section!r}",
+        flush=True,
+    )
 
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
