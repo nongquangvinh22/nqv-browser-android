@@ -266,6 +266,13 @@ jobs:
               raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
           if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_callback_ready < private_cookie_failure):
               raise SystemExit("Private CookieManager must use a Looper, complete its callback, and preserve callback failure")
+          private_reset_helper_start = application.find("private fun startPrivateCookieReset(processName: String)")
+          private_reset_helper_end = application.find("override fun onCreate()", private_reset_helper_start)
+          if private_reset_helper_start < 0 or private_reset_helper_end <= private_reset_helper_start:
+              raise SystemExit("Dedicated private cookie reset helper boundary is missing")
+          private_reset_helper = application[private_reset_helper_start:private_reset_helper_end]
+          if "Could not clear startup private cookies" in private_reset_helper or "Thread({" in private_reset_helper:
+              raise SystemExit("Private CookieManager reset must not swallow failures or use a plain Thread")
           if "Could not clear startup private cookies" in application or "Thread({" in application[application.find("privateCookies.removeAllCookies"):]:
               raise SystemExit("Private CookieManager reset failure must not be swallowed or run on a plain Thread")
           private_gate = source.find("awaitPrivateProfileCookieReset()")
