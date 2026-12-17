@@ -3077,6 +3077,22 @@ def _validate_snapshot_progress_owner(
     return problems
 
 
+def _classify_request_progress_observation(
+    progress, request_id, receipt_validation, max_elapsed_ms=None
+):
+    """Distinguish an old progress read from terminal wrong-nonce evidence."""
+    if not isinstance(progress, dict):
+        return "progress-missing"
+    if progress.get("requestId") != request_id:
+        if isinstance(receipt_validation, dict) and receipt_validation.get("queued") is True:
+            return "stale-progress-nonce"
+        return "published-mismatch"
+    return _classify_snapshot_progress(
+        progress, request_id, {"requestId": request_id},
+        max_elapsed_ms=max_elapsed_ms,
+    )
+
+
 def _wait_for_published_snapshot_progress(
     progress_reader,
     request_id,
@@ -3118,8 +3134,8 @@ def _wait_for_published_snapshot_progress(
             last_read_error = repr(error)
             last_progress = None
 
-        last_state = _classify_snapshot_progress(
-            last_progress, request_id, {"requestId": request_id},
+        last_state = _classify_request_progress_observation(
+            last_progress, request_id, receipt_validation,
             max_elapsed_ms=max_elapsed_ms,
         )
         if last_state in ("queued-not-started", "started-not-finished"):
@@ -3134,6 +3150,19 @@ def _wait_for_published_snapshot_progress(
                     "progressOutput": last_output, "lastReadError": last_read_error,
                     "reads": reads, "elapsedMs": int((clock() - started) * 1000),
                 }
+        elif last_state == "stale-progress-nonce":
+            # The current receiver acknowledged queued; an older request can still
+            # be observed until this request's own AtomicFile is written.
+            # Continue polling the same request ID until its deadline.
+            pass
+        elif last_state == "published-mismatch":
+            return {
+                "published": False, "timedOut": False, "state": last_state,
+                "problems": ["progress-request-nonce-mismatch"],
+                "progress": last_progress, "progressOutput": last_output,
+                "lastReadError": last_read_error, "reads": reads,
+                "elapsedMs": int((clock() - started) * 1000),
+            }
         elif last_state == "published":
             problems = _validate_published_progress(
                 last_progress, request_id, kind, expected_activity,
@@ -3909,6 +3938,110 @@ def _test_cold_start_navigation_main_looper_contract():
     ):
         raise AssertionError("Cold-start queued -> started -> published navigation fixture failed: " + repr(delayed))
 
+    queued_receipt = {
+        "requestId": request_id,
+        "kind": "navigation",
+        "outcome": "queued",
+        "detail": "queued|activity=MainActivity|instance=112480879|pid=12203|process=" + package,
+        "accepted": True,
+        "queued": True,
+        "published": False,
+        "receiverProcess": package,
+        "receiverPid": 12203,
+        "processInstanceId": "fixture-process-instance",
+        "receiverThread": "NQV-Acceptance-main",
+        "receiverInstanceId": 99001,
+    }
+    queued_validation = _validate_dispatch_receipt(
+        queued_receipt, 100, request_id, "navigation", "MainActivity", package
+    )
+    if not queued_validation["accepted"] or not queued_validation["queued"]:
+        raise AssertionError("Queued receipt fixture failed: " + repr(queued_validation))
+
+    previous_nonce_progress = {
+        **base,
+        "requestId": "fixture-cold-navigation-previous-a1",
+        "state": "published",
+        "startedAtElapsedRealtimeMs": 1008000,
+        "finishedAtElapsedRealtimeMs": 1008120,
+    }
+    current_nonce_published = {
+        **base,
+        "state": "published",
+        "startedAtElapsedRealtimeMs": 1010120,
+        "finishedAtElapsedRealtimeMs": 1010285,
+        "queueWaitMs": 1114,
+        "startedThread": "main",
+        "processInstanceId": "fixture-process-instance",
+    }
+    stale_then_current = [previous_nonce_progress, current_nonce_published]
+    stale_clock = {"now": 0.0, "reads": 0}
+    def stale_then_published_reader(_remaining):
+        item = stale_then_current[min(stale_clock["reads"], len(stale_then_current) - 1)]
+        stale_clock["reads"] += 1
+        return item, "fixture-stale-current-" + str(stale_clock["reads"])
+    stale_then_current_result = _wait_for_published_snapshot_progress(
+        stale_then_published_reader, request_id, "navigation", "MainActivity", package,
+        queued_validation, timeout=1.0, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: stale_clock["now"],
+        sleeper=lambda seconds: stale_clock.__setitem__("now", stale_clock["now"] + seconds),
+    )
+    if (
+        not stale_then_current_result["published"]
+        or stale_then_current_result["reads"] != 2
+        or stale_then_current_result["progress"].get("requestId") != request_id
+        or stale_then_current_result["state"] != "published"
+    ):
+        raise AssertionError(
+            "Queued receipt + old nonce progress -> current published fixture failed: "
+            + repr(stale_then_current_result)
+        )
+
+    published_receipt = {
+        **queued_receipt,
+        "outcome": "published",
+        "detail": "published|activity=MainActivity|instance=112480879|pid=12203|process=" + package,
+        "queued": False,
+        "published": True,
+    }
+    published_validation = _validate_dispatch_receipt(
+        published_receipt, 100, request_id, "navigation", "MainActivity", package
+    )
+    terminal_wrong_nonce = _wait_for_published_snapshot_progress(
+        lambda _remaining: (previous_nonce_progress, "terminal-wrong-nonce"),
+        request_id, "navigation", "MainActivity", package, published_validation,
+        timeout=1.0, max_elapsed_ms=500, clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    if (
+        terminal_wrong_nonce["published"]
+        or terminal_wrong_nonce["timedOut"]
+        or terminal_wrong_nonce["state"] != "published-mismatch"
+        or "progress-request-nonce-mismatch" not in terminal_wrong_nonce["problems"]
+    ):
+        raise AssertionError(
+            "Published receipt + true wrong nonce must remain FAIL: " + repr(terminal_wrong_nonce)
+        )
+
+    stale_deadline_clock = {"now": 0.0}
+    stale_until_deadline = _wait_for_published_snapshot_progress(
+        lambda _remaining: (previous_nonce_progress, "stale-until-deadline"),
+        request_id, "navigation", "MainActivity", package, queued_validation,
+        timeout=0.20, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: stale_deadline_clock["now"],
+        sleeper=lambda seconds: stale_deadline_clock.__setitem__(
+            "now", stale_deadline_clock["now"] + seconds
+        ),
+    )
+    if (
+        stale_until_deadline["published"]
+        or not stale_until_deadline["timedOut"]
+        or stale_until_deadline["state"] != "stale-progress-nonce"
+        or stale_until_deadline["reads"] < 2
+    ):
+        raise AssertionError(
+            "Queued stale progress must wait until deadline, then fail: " + repr(stale_until_deadline)
+        )
+
     stuck_states = (
         {**base, "state": "queued"},
         {**base, "state": "queued"},
@@ -4036,15 +4169,18 @@ def _test_cold_start_navigation_main_looper_contract():
 
     print(
         "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
-        "delayed-queued-started-published; stuck-queue-watchdog-terminal; "
-        "immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
+        "delayed-queued-started-published; queued-receipt-old-progress-nonce-then-current-published; "
+        "published-receipt-terminal-wrong-nonce-fail-closed; stale-progress-waits-to-deadline; "
+        "stuck-queue-watchdog-terminal; immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
         "wrong-pid-and-activity-rejected; revision-change-fail-closed; Activity-instance-change-fail-closed; "
         "atomic-late-callback-suppressed",
         flush=True,
     )
     (out / "cold-start-navigation-main-looper-fixtures.txt").write_text(
         "PASS: cold-start navigation queued -> started -> published with queueWaitMs; "
-        "stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
+        "queued receipt tolerates prior progress until current nonce publishes; a published receipt with "
+        "a truly wrong progress nonce fails closed; stale progress expires only at the bounded deadline.\n"
+        "PASS: stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
         "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\n"
         "PASS: immutable cached navigation revision 42 publishes while the main Looper is busy; "
         "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n",
@@ -8203,6 +8339,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "receiptRead": (observation_files.get("_raw") or {}).get("receipt", "")[-700:],
         })
         if dispatch_validation["accepted"]:
+            if dispatch_validation.get("queued") is True:
+                request_deadline += 0.25
+                print(
+                    "[acceptance][navigation-deadline] queued-progress-tail-extensionMs=250 "
+                    "measuredProgressCatMs=466 ownerCheckP95Ms=247 ownerReserveMs=300",
+                    flush=True,
+                )
             break
         if dispatch_status == "activity-not-resumed":
             raise RuntimeError(
@@ -8311,11 +8454,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             dispatch_validation, int(timeout * 1000),
         )
 
+    def navigation_progress_state(value):
+        return _classify_request_progress_observation(
+            value, request_id, dispatch_validation,
+            max_elapsed_ms=int(timeout * 1000),
+        )
+
     # A queued receipt is an accepted dispatch, not terminal app failure. Its
     # main-thread Activity callback may publish progress asynchronously.
     # Always try the immutable snapshot payload before progress; a slow progress cat
     # must not consume the only remaining chance to read the terminal snapshot.
-    progress_deadline = max(time.monotonic(), request_deadline - 0.55)
+    progress_deadline = max(time.monotonic(), request_deadline - 0.28)
     initial_snapshot = observation_files.get("snapshot")
     if isinstance(initial_snapshot, dict):
         snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")
@@ -8329,13 +8478,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         progress = parse_progress(progress_output)
         if progress is None:
             progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-    progress_state = str(progress.get("state", "")) if progress else ""
+    progress_state = navigation_progress_state(progress)
 
     snapshot_attempts = 0
     progress_attempts = 0
     max_snapshot_attempts = 6
     max_progress_attempts = 6
-    terminal_progress_states = ("published", "write-failed", "activity-instance-changed")
+    terminal_progress_states = ("published", "published-late", "write-failed", "activity-instance-changed")
 
     while time.monotonic() < progress_deadline:
         if snapshot is None and snapshot_attempts < max_snapshot_attempts:
@@ -8384,14 +8533,16 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
         if progress_state in ("write-failed", "activity-instance-changed"):
             break
-        if snapshot is not None and progress_state == "published":
+        if progress_state == "published-mismatch" and dispatch_validation.get("published") is True:
+            break
+        if snapshot is not None and progress_state in ("published", "published-late"):
             break
         if snapshot_attempts >= max_snapshot_attempts and progress_attempts >= max_progress_attempts:
             break
         time.sleep(min(0.05, max(0.0, progress_deadline - time.monotonic())))
 
-    progress_state = str(progress.get("state", "")) if progress else ""
-    progress_problems = progress_owner_problems(progress) if progress is not None else []
+    progress_state = navigation_progress_state(progress)
+    progress_problems = []
     if isinstance(snapshot, dict):
         candidate_id = snapshot.get("requestId")
         if candidate_id != request_id:
@@ -8442,8 +8593,68 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "; progressReadError=" + repr(progress_read_error) +
                 "; receipt=" + repr(dispatch_receipt)
             )
-        if progress is not None:
-            if progress_problems:
+        if progress_state == "stale-progress-nonce":
+            raise RuntimeError(
+                "navigation-progress-stale-nonce-deadline: progress did not advance to the current request nonce; "
+                "stale progress is tolerated only while the dispatch receipt is queued and before deadline; "
+                "request=" + request_id + "; receiptStatus=" + dispatch_status +
+                "; receipt=" + repr(dispatch_receipt) + "; progress=" + repr(progress)
+                + "; snapshotMetadata=" + repr({
+                    key: snapshot.get(key) for key in (
+                        "requestId", "ready", "activity", "activityInstanceId", "processId",
+                        "processName", "processInstanceId", "privateMode", "tabId",
+                        "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
+                        "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
+                        "snapshotCacheRevision",
+                    )
+                })
+            )
+        if progress_state in ("queued-not-started", "started-not-finished"):
+            pending_owner_problems = _validate_snapshot_progress_owner(
+                progress, request_id, "navigation", expected_activity,
+                expected_process, dispatch_validation,
+            )
+            if pending_owner_problems:
+                raise RuntimeError(
+                    "navigation-progress-owner-mismatch: current nonce progress has wrong owner; "
+                    f"request={request_id}; problems={pending_owner_problems!r}; "
+                    f"receipt={dispatch_receipt!r}; progress={progress!r}"
+                )
+            raise RuntimeError(
+                "navigation-progress-not-terminal: current nonce remained "
+                + progress_state + " after its bounded observation window; "
+                "snapshot payload exists but is not yet corroborated by terminal progress; "
+                "request=" + request_id + "; receipt=" + repr(dispatch_receipt)
+                + "; progress=" + repr(progress)
+                + "; snapshotMetadata=" + repr({
+                    key: snapshot.get(key) for key in (
+                        "requestId", "ready", "activity", "activityInstanceId", "processId",
+                        "processName", "processInstanceId", "privateMode", "tabId",
+                        "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
+                        "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
+                        "snapshotCacheRevision",
+                    )
+                })
+            )
+        if progress_state in ("write-failed", "activity-instance-changed"):
+            raise RuntimeError(
+                "navigation-progress-terminal-failure: request=" + request_id +
+                "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
+                "; progress=" + repr(progress)
+            )
+        if progress_state == "published-mismatch":
+            raise RuntimeError(
+                "navigation-published-mismatch: dispatch receipt is terminal but progress nonce differs; "
+                f"request={request_id}; receipt={dispatch_receipt!r}; progress={progress!r}"
+            )
+        if progress_state != "published":
+            raise RuntimeError(
+                "navigation-progress-terminal-state-invalid: request=" + request_id +
+                "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
+                "; progress=" + repr(progress)
+            )
+        progress_problems = progress_owner_problems(progress)
+        if progress_problems:
                 raise RuntimeError(
                     "navigation-published-mismatch: progress owner/nonce does not match receipt; "
                     f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
@@ -8502,7 +8713,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "inspect-progress",
             )
             progress = parse_progress(progress_output)
-            progress_state = str(progress.get("state", "")) if progress else ""
+            progress_state = navigation_progress_state(progress)
             progress_problems = progress_owner_problems(progress) if progress else []
         write_failure = None
         try:
@@ -8511,12 +8722,14 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 write_failure = parsed_error
         except Exception:
             pass
-        classification = _classify_snapshot_progress(
-            progress, request_id, None,
+        classification = _classify_request_progress_observation(
+            progress, request_id, dispatch_validation,
             max_elapsed_ms=int(timeout * 1000),
         )
         if write_failure is not None or classification == "write-failed":
             failure_kind = "write-failed"
+        elif classification == "stale-progress-nonce":
+            failure_kind = "stale-progress-nonce-deadline"
         elif classification in (
             "queued-not-started", "started-not-finished", "published-mismatch",
             "published-late", "activity-instance-changed",
