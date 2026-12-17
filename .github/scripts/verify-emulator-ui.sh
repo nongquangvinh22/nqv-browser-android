@@ -4963,6 +4963,25 @@ def _test_navigation_attempt_reader_fixtures():
     if any(ingress_missing["_states"][key] != "present" for key in ("receipt", "progress", "snapshot", "error")):
         raise AssertionError("ingress-missing fixture lost a present lifecycle file")
 
+    for index, key in enumerate(names):
+        per_file_nonce = str(710 + index) + "-a1"
+        per_file_content = json.dumps({"lifecycleFile": key}, ensure_ascii=False)
+        present_case = _run_navigation_attempt_reader_fixture(
+            per_file_nonce, files={key: per_file_content}
+        )
+        if present_case["_states"][key] != "present" or present_case["_raw"][key] != per_file_content:
+            raise AssertionError("per-file present fixture failed for " + key)
+        if any(state != "missing" for other, state in present_case["_states"].items() if other != key):
+            raise AssertionError("per-file present fixture changed an unrelated missing path: " + key)
+
+        empty_case = _run_navigation_attempt_reader_fixture(
+            str(720 + index) + "-a1", files={key: ""}
+        )
+        if empty_case["_states"][key] != "present" or empty_case[key].get("_parseError") != "empty-file":
+            raise AssertionError("per-file empty fixture failed for " + key)
+        if any(state != "missing" for other, state in empty_case["_states"].items() if other != key):
+            raise AssertionError("per-file empty fixture changed an unrelated missing path: " + key)
+
     all_missing = _run_navigation_attempt_reader_fixture(
         "701-a1", failures={key: "missing" for key in names}
     )
