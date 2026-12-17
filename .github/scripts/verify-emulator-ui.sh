@@ -5589,7 +5589,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         )
         # Cat timeouts are unknown delivery evidence, not "no receiver entered".
         # Preserve the same nonce for a bounded second observation window.
-        poll_window = 0.85 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
+        poll_window = 1.30 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
         poll_deadline = min(
             dispatch_deadline,
             time.monotonic() + (poll_window if broadcast_timeout is not None else 0.12),
@@ -5609,7 +5609,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 observation_files = read_navigation_attempt_files(
                     request_id,
                     "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
-                    cap=min(0.95, remaining_poll),
+                    cap=min(1.45, remaining_poll),
                     deadline=poll_deadline,
                 )
                 candidate_receipt = observation_files.get("receipt")
@@ -5692,6 +5692,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "activityDump": activity_after_timeout[-700:],
                     "retryUsesFreshNonce": True,
                     "receiptReadError": receipt_read_error,
+                    "catReads": observation_files.get("_catReads", {}),
+                    "catTimeouts": observation_files.get("_catTimeouts", {}),
                 })
                 if owner_after_timeout != owner_kind:
                     raise RuntimeError(
