@@ -5810,8 +5810,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # Apply the measured lifecycle window after BOTH broadcast success and timeout.
         # A valid ACK does not make a timed-out cat result final; a terminal sidecar
         # may be arriving concurrently and must be observed under the same nonce.
+        # Keep the 550ms PID/owner verification reserve intact when polling
+        # consumes the same request deadline.
         poll_deadline = min(
-            dispatch_deadline,
+            dispatch_deadline - 0.55,
             time.monotonic() + poll_window,
         )
         while candidate_receipt is None and time.monotonic() < poll_deadline:
