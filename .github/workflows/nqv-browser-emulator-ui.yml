@@ -214,6 +214,7 @@ jobs:
               "navigation-receiver-processing-timeout",
               "navigation-receiver-not-entered-after-bounded-retry",
               "read_navigation_attempt_files",
+              "navigation-dispatch-observation-read-incomplete",
               "orphanedSnapshotRequests",
               "[acceptance][navigation-dispatch]",
               "broadcastElapsedMs",

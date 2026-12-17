@@ -4903,6 +4903,16 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             ("shell", "run-as", package, "sh", "-c", "; ".join(commands)),
             cap, label,
         )
+        missing_markers = [
+            key for key in names
+            if "__NQV_FILE__" + key not in raw
+        ]
+        if missing_markers:
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-incomplete: "
+                f"label={label}; missingMarkers={missing_markers!r}; "
+                f"raw={raw[-900:]!r}"
+            )
         raw_values = {}
         for block in raw.split("__NQV_FILE__")[1:]:
             key, separator, value = block.partition("\n")
