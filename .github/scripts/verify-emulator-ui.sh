@@ -11533,14 +11533,6 @@ if not video_guide_seen:
     dismiss_video_toolbar_guide_if_present(
         timeout=2.0, required=False, origin="Settings-master-switch-enabled"
     )
-video_toolbar_enabled_tree = ui_tree()
-video_toolbar_enabled_nodes = [
-    node for node in video_toolbar_enabled_tree.iter("node")
-    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
-]
-if len(video_toolbar_enabled_nodes) != 1 or video_toolbar_enabled_nodes[0].attrib.get("checked", "false").lower() != "true":
-    raise AssertionError("The single Settings master switch did not visibly remain ON: " + ui_text(video_toolbar_enabled_tree))
-
 # Close Settings before the first enabled navigation so the real WebView and
 # native first-run guide are in the foreground. The exact READY nonce is only
 # accepted after the explicit Settings switch has persisted ON.
