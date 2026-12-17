@@ -380,7 +380,7 @@ open class MainActivity : android.app.Activity() {
             }
 
             return dispatchAcceptanceSnapshotToMain(
-                activity, "navigation", requestId, identity, pid, processName, ownerDetail
+                activity, "navigation", requestId, identity, pid, processName, ::ownerDetail
             ) {
                 executeSnapshot()
             }
@@ -492,7 +492,7 @@ open class MainActivity : android.app.Activity() {
             }
 
             return dispatchAcceptanceSnapshotToMain(
-                activity, "ui-tree", requestId, identity, pid, processName, ownerDetail
+                activity, "ui-tree", requestId, identity, pid, processName, ::ownerDetail
             ) {
                 executeSnapshot()
             }
