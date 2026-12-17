@@ -14610,28 +14610,98 @@ if not (youtube_desktop_watch_loaded and youtube_helper_injected and youtube_pla
 adb("shell", "input", "keyevent", "4")
 time.sleep(0.6)
 
-# The first BACK exits the WebChromeClient custom-view fullscreen surface. It
-# does not necessarily leave the document: the HTML5 fixture can keep rendering
-# video frames in the underlying WebView, preventing AOSP UiAutomation's
-# waitForIdle() from returning an accessibility root. The YouTube/helper
-# playback, mini-player, and fullscreen assertions above are already complete.
-# Leave that temporary media document with a bounded sequence of real BACK
-# actions, proving each transition through the Activity-owned navigation snapshot
-# before starting the separate menu/settings accessibility section.
-youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
-youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
-youtube_back_steps = 0
-for back_attempt in range(3):
-    if (
-        "youtube.com" not in youtube_exit_url.casefold()
-        and "nqv_youtube_helper_test=1" not in youtube_exit_url.casefold()
-    ):
-        break
-    adb("shell", "input", "keyevent", "4")
-    youtube_back_steps += 1
-    time.sleep(0.55)
+# Chromium may deliver onHideCustomView as soon as its native fullscreen
+# surface is restored. If that happens before this BACK, the key is a
+# page-level BACK. MainActivity intentionally moves to the background when
+# background playback owns a live foreground service. Verify that exact
+# handoff instead of treating the launcher as an app crash or ignoring it.
+youtube_exit_snapshot = None
+youtube_background_handoff = False
+youtube_back_steps = 1
+try:
     youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
+except RuntimeError as error:
+    if "foreground-owner-unavailable" not in str(error):
+        raise
+    background_activity_dump = adb("shell", "dumpsys", "activity", "activities")
+    background_service_dump = adb("shell", "dumpsys", "activity", "services")
+    resumed_line = next(
+        (line for line in background_activity_dump.splitlines()
+         if "topResumedActivity" in line),
+        ""
+    )
+    if not resumed_line:
+        resumed_line = next(
+            (line for line in background_activity_dump.splitlines()
+             if "mResumedActivity" in line),
+            ""
+        )
+    app_task_present = (
+        "vn.nongquangvinh.nqvbrowser" in background_activity_dump
+        and re.search(
+            r"Task\{[^\n]*type=standard A=\d+:vn\.nongquangvinh\.nqvbrowser",
+            background_activity_dump
+        ) is not None
+    )
+    service_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService"
+    service_index = background_service_dump.find(service_component)
+    service_record = (
+        background_service_dump[service_index:service_index + 3500]
+        if service_index >= 0 else ""
+    )
+    service_is_foreground = service_index >= 0 and "isForeground=true" in service_record
+    launcher_is_resumed = "com.google.android.apps.nexuslauncher" in resumed_line
+    if not (launcher_is_resumed and app_task_present and service_is_foreground):
+        raise RuntimeError(
+            "NQV Browser lost its resumed Activity without a verified background-media handoff. "
+            f"resumed={resumed_line!r} appTaskPresent={app_task_present} "
+            f"mediaServiceForeground={service_is_foreground} "
+            f"activityDump={background_activity_dump[-5000:]} "
+            f"serviceDump={service_record[-3500:]}"
+        ) from error
+
+    (out / "23-youtube-background-handoff.txt").write_text(
+        "PASS: BACK returned to the launcher while the NQV task remained in Recents "
+        "and MediaPlaybackService remained foreground. This is the app's explicit "
+        "background-playback behavior, not a process crash.\n"
+        + "Resumed launcher: " + resumed_line + "\n"
+        + "NQV task retained: " + str(app_task_present) + "\n"
+        + "Foreground service record:\n" + service_record,
+        encoding="utf-8"
+    )
+    adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+    time.sleep(0.55)
+    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
+    youtube_background_handoff = True
+    if youtube_exit_snapshot.get("activityForeground") is not True:
+        raise AssertionError(
+            "NQV Browser did not resume after a verified media background handoff: "
+            + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+        )
+
+youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+if youtube_exit_snapshot.get("chromeVisible") is not True:
+    raise AssertionError(
+        "Native fullscreen dismissal did not restore browser chrome before leaving YouTube: "
+        + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+    )
+
+# Leave the temporary YouTube media document via the native Menu -> Trang chủ
+# action. This avoids using a page-level BACK that intentionally backgrounds
+# the browser while its media foreground service is active.
+if (
+    "youtube.com" in youtube_exit_url.casefold()
+    or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
+):
+    tap("Trang chủ")
+    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
     youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+    if youtube_exit_snapshot.get("pageKind") != "home":
+        capture("23-youtube-media-document-exit-failed.png")
+        raise AssertionError(
+            "Menu -> Trang chủ did not leave the temporary YouTube media document: "
+            + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+        )
 
 if (
     "youtube.com" in youtube_exit_url.casefold()
@@ -14639,9 +14709,9 @@ if (
 ):
     capture("23-youtube-media-document-exit-failed.png")
     raise AssertionError(
-        "Completed YouTube/player acceptance did not leave the temporary active media document "
-        "after 3 bounded BACK transitions. "
-        f"steps={youtube_back_steps} snapshot={json.dumps(youtube_exit_snapshot, ensure_ascii=False)}"
+        "Completed YouTube/player acceptance did not leave the temporary active media document. "
+        f"steps={youtube_back_steps} backgroundHandoff={youtube_background_handoff} "
+        f"snapshot={json.dumps(youtube_exit_snapshot, ensure_ascii=False)}"
     )
 if youtube_exit_snapshot.get("activityForeground") is not True:
     raise AssertionError(
