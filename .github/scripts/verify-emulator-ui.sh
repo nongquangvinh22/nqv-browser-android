@@ -4244,12 +4244,14 @@ def _scroll_scope_state(root, scroll_container_description=None):
             scope = root
     raw = ET.tostring(scope, encoding="utf-8")
     labels = []
+    signature_nodes = []
     for child in scope.iter("node"):
         label = (
             child.attrib.get("text", "").strip()
             or child.attrib.get("content-desc", "").strip()
         )
-        bounds = [int(v) for v in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
+        bounds_text = child.attrib.get("bounds", "")
+        bounds = [int(v) for v in re.findall(r"-?\d+", bounds_text)]
         if label and len(bounds) == 4:
             labels.append({
                 "label": label,
@@ -4257,10 +4259,29 @@ def _scroll_scope_state(root, scroll_container_description=None):
                 "visible": child.attrib.get("visible-to-user", ""),
                 "scrollable": child.attrib.get("scrollable", ""),
             })
+        # Canonicalize only scroll-relevant semantics. Focus/selection/pressed
+        # flags and transient accessibility metadata may flicker after a swipe
+        # without moving the viewport; class, text, description, bounds and
+        # visibility preserve the actual scroll position and content.
+        signature_nodes.append({
+            "class": child.attrib.get("class", ""),
+            "text": child.attrib.get("text", "").strip(),
+            "contentDescription": child.attrib.get("content-desc", "").strip(),
+            "bounds": bounds_text,
+            "scrollable": child.attrib.get("scrollable", ""),
+            "visibleToUser": child.attrib.get("visible-to-user", ""),
+        })
+    signature_payload = json.dumps({
+        "containerClass": scope.attrib.get("class", ""),
+        "containerDescription": scope.attrib.get("content-desc", ""),
+        "containerBounds": scope.attrib.get("bounds", ""),
+        "nodes": signature_nodes,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {
         "containerFound": container_found,
-        "sha256": hashlib.sha256(raw).hexdigest(),
+        "sha256": hashlib.sha256(signature_payload).hexdigest(),
         "bytes": len(raw),
+        "signatureBytes": len(signature_payload),
         "xml": raw.decode("utf-8", errors="replace"),
         "bounds": scope.attrib.get("bounds", "") if container_found else "",
         "visibleChildren": labels[-20:],
@@ -4276,29 +4297,42 @@ def _scroll_progress_update(previous_signature, current_signature, stagnant_coun
 
 def _test_scroll_progress_fixtures():
     same_before = (
-        '<node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
-        'bounds="[10,100][500,900]"><node text="PHÁT NỀN" bounds="[20,120][450,180]" /></node>'
+        '<hierarchy><node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
+        'bounds="[10,100][500,900]" scrollable="true"><node class="android.widget.TextView" '
+        'text="PHÁT NỀN" bounds="[20,120][450,180]" focused="false" /></node></hierarchy>'
     )
-    same_after = same_before
+    same_after = same_before.replace('focused="false"', 'focused="true"')
     moved_after = (
-        '<node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
-        'bounds="[10,100][500,900]"><node text="GIAO DIỆN" bounds="[20,120][450,180]" /></node>'
+        '<hierarchy><node class="android.widget.ScrollView" content-desc="Danh sách cài đặt" '
+        'bounds="[10,100][500,900]" scrollable="true"><node class="android.widget.TextView" '
+        'text="GIAO DIỆN" bounds="[20,120][450,180]" focused="false" /></node></hierarchy>'
     )
-    before_sig = hashlib.sha256(ET.tostring(ET.fromstring(same_before), encoding="utf-8")).hexdigest()
-    same_sig = hashlib.sha256(ET.tostring(ET.fromstring(same_after), encoding="utf-8")).hexdigest()
-    moved_sig = hashlib.sha256(ET.tostring(ET.fromstring(moved_after), encoding="utf-8")).hexdigest()
+    before_state = _scroll_scope_state(ET.fromstring(same_before), "Danh sách cài đặt")
+    same_state = _scroll_scope_state(ET.fromstring(same_after), "Danh sách cài đặt")
+    moved_state = _scroll_scope_state(ET.fromstring(moved_after), "Danh sách cài đặt")
+    if before_state["sha256"] != same_state["sha256"]:
+        raise AssertionError("Transient focused/selected flags must not look like scroll progress")
+    if before_state["bytes"] == same_state["bytes"]:
+        raise AssertionError("The fixture must prove raw XML can change while its scroll semantics do not")
+    if before_state["sha256"] == moved_state["sha256"]:
+        raise AssertionError("Changed Settings row content must change the canonical scroll signature")
+    before_sig = before_state["sha256"]
+    same_sig = same_state["sha256"]
+    moved_sig = moved_state["sha256"]
+    if not before_state["containerFound"] or not before_state["visibleChildren"]:
+        raise AssertionError("Measured Settings ScrollView fixture did not yield visible children")
     changed, stagnant, edge = _scroll_progress_update(before_sig, same_sig, 0)
     if changed or stagnant != 1 or edge:
-        raise AssertionError("One identical post-swipe tree must be recorded but not yet classified as an edge")
+        raise AssertionError("One semantically identical post-swipe tree must be recorded but not yet classified as an edge")
     changed, stagnant, edge = _scroll_progress_update(before_sig, same_sig, stagnant)
     if changed or stagnant != 2 or not edge:
-        raise AssertionError("Two consecutive identical post-swipe trees must identify a scroll edge")
+        raise AssertionError("Two consecutive semantically identical post-swipe trees must identify a scroll edge")
     changed, stagnant, edge = _scroll_progress_update(before_sig, moved_sig, stagnant)
     if not changed or stagnant != 0 or edge:
         raise AssertionError("A changed viewport signature must reset the no-progress streak")
     (out / "scroll-progress-fixtures.txt").write_text(
-        "PASS: identical ScrollView XML is stagnant after two swipes; changed child/bounds "
-        "resets the streak; signatures are SHA-256 of the measured ScrollView subtree.\n",
+        "PASS: focused-only metadata changes do not count as movement; changed Settings row/bounds "
+        "changes the canonical signature; identical viewport is stagnant after two swipes.\n",
         encoding="utf-8",
     )
     print(
