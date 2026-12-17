@@ -116,6 +116,7 @@ import hashlib
 import json
 import base64
 import csv
+import math
 import os
 import re
 import subprocess
@@ -5296,29 +5297,90 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     orphaned_request_ids = []
     dispatch_deadline = request_deadline
 
-    def read_navigation_attempt_files(nonce, label, cap=1.5):
-        """Read each nonce-bound file via a standalone argv-only adb shell cat."""
+    def read_navigation_file(nonce, key, label, cap=1.0, deadline=None):
+        """Read one lifecycle file with measured, adaptive cat retries and a shared deadline."""
         names = _navigation_attempt_file_paths(nonce)
-        results = {}
-        for key, file_path in names.items():
-            remaining = request_deadline - time.monotonic()
-            if bounded:
-                remaining = min(
-                    remaining,
-                    check_acceptance_deadline("navigation-lifecycle-cat:" + key),
-                )
-            if remaining <= 0.05:
-                raise TimeoutError("Navigation lifecycle read budget expired at " + key)
-            command_args = _navigation_attempt_file_cat_args(package, file_path)
-            result = snapshot_adb_once_result(
+        if key not in names:
+            raise ValueError("unknown lifecycle key: " + repr(key))
+        started = time.monotonic()
+        limits = [request_deadline, started + cap]
+        if deadline is not None:
+            limits.append(deadline)
+        if bounded:
+            limits.append(started + check_acceptance_deadline(
+                "navigation-lifecycle-cat:" + key
+            ))
+        read_deadline = min(limits)
+        command_args = _navigation_attempt_file_cat_args(package, names[key])
+
+        def execute(timeout_seconds):
+            return snapshot_adb_once_result(
                 command_args,
-                min(0.35, remaining, cap),
+                min(timeout_seconds, max(0.001, read_deadline - time.monotonic())),
                 label + ":" + key,
             )
-            results[key] = _classify_navigation_attempt_cat_result(
-                key, file_path, result
+
+        record = _read_navigation_cat_with_retry(
+            key,
+            names[key],
+            execute,
+            read_deadline,
+            samples=_NAVIGATION_CAT_LATENCY_SAMPLES_MS,
+        )
+        attempts = record.get("attempts", [])
+        for event in attempts:
+            print(
+                "[acceptance][navigation-reader-cat] "
+                f"requestId={nonce} label={label} key={key} "
+                f"attempt={event['attempt']} outcome={event['outcome']} "
+                f"elapsedMs={event['elapsedMs']} budgetMs={event['budgetMs']} "
+                f"remainingMs={event['remainingMs']}",
+                flush=True,
             )
-        return _parse_navigation_attempt_file_results(results, names, label)
+        return record
+
+    def read_navigation_attempt_files(nonce, label, cap=2.4, deadline=None):
+        """Read all nonce-bound lifecycle files under one deadline; retry only timed-out cats."""
+        names = _navigation_attempt_file_paths(nonce)
+        started = time.monotonic()
+        limits = [request_deadline, started + cap - 0.30]
+        if deadline is not None:
+            limits.append(deadline)
+        if bounded:
+            limits.append(started + check_acceptance_deadline(
+                "navigation-lifecycle-reader:" + label
+            ) - 0.30)
+        reader_deadline = min(limits)
+        results = {}
+        for key in names:
+            if time.monotonic() >= reader_deadline:
+                results[key] = {
+                    "state": "timeout",
+                    "raw": "",
+                    "output": "shared navigation lifecycle reader deadline expired",
+                    "attempts": [],
+                }
+                continue
+            results[key] = read_navigation_file(
+                nonce,
+                key,
+                label,
+                cap=max(0.001, reader_deadline - time.monotonic()),
+                deadline=reader_deadline,
+            )
+        parsed = _parse_navigation_attempt_file_results(results, names, label)
+        if parsed["_catReads"]:
+            print(
+                "[acceptance][navigation-reader-summary] "
+                f"requestId={nonce} label={label} files={len(parsed['_catReads'])} "
+                f"sampleCount={parsed['_catStats']['sampleCount']} "
+                f"p50Ms={parsed['_catStats']['p50Ms']} "
+                f"p95Ms={parsed['_catStats']['p95Ms']} "
+                f"maxMs={parsed['_catStats']['maxMs']} "
+                f"timeouts={len(parsed['_catTimeouts'])}",
+                flush=True,
+            )
+        return parsed
 
     global _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE
     if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:
@@ -5594,9 +5656,31 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     progress_path = "cache/nqv-navigation-progress-" + request_id + ".json"
 
     def read_cache_json(path, label, cap=1.0):
-        return snapshot_adb(
-            ("shell", "run-as", package, "cat", path),
-            cap, label,
+        lifecycle_names = _navigation_attempt_file_paths(request_id)
+        matching_key = next(
+            (key for key, candidate_path in lifecycle_names.items() if candidate_path == path),
+            None,
+        )
+        if matching_key is None:
+            return snapshot_adb(
+                ("shell", "run-as", package, "cat", path),
+                cap, label,
+            )
+        record = read_navigation_file(
+            request_id, matching_key, label, cap=cap,
+        )
+        if record["state"] == "present":
+            return record["raw"]
+        if record["state"] == "missing":
+            raise FileNotFoundError(path)
+        if record["state"] == "timeout":
+            raise BoundedAdbCommandTimeout(
+                "navigation lifecycle cat exhausted deadline: "
+                f"request={request_id}; key={matching_key}; attempts={record.get('attempts', [])!r}"
+            )
+        raise RuntimeError(
+            "navigation-dispatch-observation-read-file-error: "
+            f"request={request_id}; key={matching_key}; record={record!r}"
         )
 
     progress = None
