@@ -2328,6 +2328,7 @@ def wait_for_acceptance_snapshot_ready(
         watchdog_evidence = "watchdog-sidecar-read-failed:" + repr(error)
 
     private_focus_evidence = ""
+    normal_focus_evidence = ""
     if owner_kind == "private":
         try:
             private_focus_evidence = bounded_adb_command(
@@ -2336,6 +2337,14 @@ def wait_for_acceptance_snapshot_ready(
             )
         except Exception as error:
             private_focus_evidence = "private-focus-sidecar-read-failed:" + repr(error)
+    else:
+        try:
+            normal_focus_evidence = bounded_adb_command(
+                ["shell", "run-as", package, "cat", "cache/nqv-acceptance-normal-focus-recovery.jsonl"],
+                timeout=0.7, check=False
+            )
+        except Exception as error:
+            normal_focus_evidence = "normal-focus-sidecar-read-failed:" + repr(error)
 
     app_logcat = ""
     try:
@@ -2353,6 +2362,7 @@ def wait_for_acceptance_snapshot_ready(
         line for line in app_logcat.splitlines()
         if any(token in line for token in (
             "PRIVATE_FOCUS_EVIDENCE", "PRIVATE_SNAPSHOT_FOCUS_RECOVERY",
+            "NORMAL_FOCUS_EVIDENCE", "NORMAL_SNAPSHOT_FOCUS_RECOVERY",
             "SNAPSHOT_READINESS", "SNAPSHOT_CACHE", "ACCEPTANCE_WINDOW_FOCUS",
             "ACCEPTANCE_ACTIVITY_LIFECYCLE", "MAIN_PHASE", "MAIN_LOOPER_SLOW_DISPATCH"
         ))
@@ -2399,6 +2409,7 @@ def wait_for_acceptance_snapshot_ready(
         "deviceUptime": last_uptime,
         "watchdogSidecar": watchdog_evidence,
         "privateFocusSidecar": private_focus_evidence,
+        "normalFocusSidecar": normal_focus_evidence,
         "focusLogLines": focus_log_lines,
         "windowFocusLines": window_focus_lines,
         "inputMethodFocusLines": input_method_focus_lines,
@@ -2417,7 +2428,8 @@ def wait_for_acceptance_snapshot_ready(
         f"owner={owner_kind}; readiness={readiness!r}; path={ready_path}; marker={last_marker!r}; "
         f"validation={last_validation!r}; uptime={last_uptime!r}; lastError={last_error!r}; "
         f"watchdogEvidence={watchdog_evidence!r}; privateFocusEvidence={private_focus_evidence[-12000:]!r}; "
-        f"focusLogLines={focus_log_lines[-50:]!r}; windowFocus={window_focus_lines!r}; "
+        f"normalFocusEvidence={normal_focus_evidence[-16000:]!r}; "
+        f"focusLogLines={focus_log_lines[-80:]!r}; windowFocus={window_focus_lines!r}; "
         f"inputMethodFocus={input_method_focus_lines!r}; waitMs={int(timeout*1000)}"
     )
 
@@ -4982,6 +4994,15 @@ def _test_cold_start_navigation_main_looper_contract():
     cache_capture = focus_method.find("emitNavigationAcceptanceSnapshot(")
     if not (0 <= focus_gate < focus_gate_tail < cache_capture):
         raise AssertionError("Immutable cache writer can run before Activity/window/WebView focus is confirmed")
+    normal_focus_attempt = focus_method.find("attemptNormalNavigationSnapshotFocusRecovery(")
+    if normal_focus_attempt < 0 or not (normal_focus_attempt < focus_gate):
+        raise AssertionError("Normal MainActivity must attempt exact-owner WebView focus before the strict cache readiness gate")
+    normal_close_start = main_source.find("private fun closeDockPage(): Boolean")
+    normal_close_end = main_source.find("private fun showSettings()", normal_close_start)
+    if normal_close_start < 0 or normal_close_end <= normal_close_start:
+        raise AssertionError("Native dock page close boundary is missing")
+    if 'scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")' not in main_source[normal_close_start:normal_close_end]:
+        raise AssertionError("Closing the final native dock page must restart the bounded focused-cache refresh")
 
     page_finished_start = main_source.find("override fun onPageFinished(view: WebView")
     page_finished_end = main_source.find("override fun onReceivedError(", page_finished_start)
@@ -5061,7 +5082,8 @@ def _test_cold_start_navigation_main_looper_contract():
         "published-receipt-terminal-wrong-nonce-fail-closed; stale-progress-waits-to-deadline; "
         "stuck-queue-watchdog-terminal-with-Main-stack; receiver-cache-warmup-waits-for-window-and-WebView-focus; " +
         "background-recovery-stale-cache-rejected-then-fresh-cache-published-while-main-busy; " +
-        "no-cache-remains-fail-closed; immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
+        "no-cache-remains-fail-closed; normal-WebView-focus-recovery-owner-overlay-IME-gated; "
+        "immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
         "wrong-pid-and-activity-rejected; revision-change-fail-closed; Activity-instance-change-fail-closed; "
         "atomic-late-callback-suppressed",
         flush=True,
@@ -5072,6 +5094,8 @@ def _test_cold_start_navigation_main_looper_contract():
         "a truly wrong progress nonce fails closed; stale progress expires only at the bounded deadline.\n"
         "PASS: stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
         "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\n"
+        "PASS: normal-profile WebView focus recovery is restricted to the exact resumed MainActivity, active tab, "
+        "visible attached focusable WebView and unobstructed surface; focus request outcomes and evidence-IO timing are recorded.\n"
         "PASS: immutable cached navigation revision 42 publishes while the main Looper is busy; "
         "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n"
         "PASS: cold background recovery rejects the old process' stale/unfocused cache, then publishes "

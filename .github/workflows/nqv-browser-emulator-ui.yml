@@ -53,6 +53,8 @@ jobs:
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
           dispatch_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotDispatchGate.kt").read_text(encoding="utf-8")
           readiness_contract_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
+          normal_focus_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContract.kt").read_text(encoding="utf-8")
+          normal_focus_test_source = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContractTest.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
@@ -395,6 +397,63 @@ jobs:
           missing_private_focus = [item for item in private_focus_contract if item not in source]
           if missing_private_focus:
               raise SystemExit("Private Activity focus recovery/runtime evidence contract mismatch: " + repr(missing_private_focus))
+
+          normal_focus_policy_contract = (
+              "class NavigationSnapshotFocusRecoveryContract",
+              "fun isExactNormalOwner(owner: Owner): Boolean",
+              "fun requestRejectionReasons(owner: Owner, state: ViewState): List<String>",
+              'if (state.dockPageVisible) failures += "dock-page-visible"',
+              'if (state.modalCount != 0) failures += "modal-present"',
+              'if (state.suggestionPopupVisible) failures += "suggestion-popup-visible"',
+              'if (state.imeVisible) failures += "ime-visible"',
+              "fun needsTouchFocusFallback(webViewHasFocus: Boolean, webViewHasWindowFocus: Boolean): Boolean",
+          )
+          missing_normal_focus_policy = [
+              item for item in normal_focus_policy_contract if item not in normal_focus_policy_source
+          ]
+          if missing_normal_focus_policy:
+              raise SystemExit("Normal focus-recovery policy contract mismatch: " + repr(missing_normal_focus_policy))
+          normal_focus_test_contract = (
+              "exactResumedMainActivityCanRecoverLostWebViewFocus",
+              "anonymousPrivateOrStaleOwnerCannotUseNormalRecovery",
+              "dockPageModalSuggestionPopupAndVisibleImeKeepTheirFocus",
+              "unattachedHiddenOrInactiveWebViewCannotReceiveFocus",
+              "requestFocusSuccessWithoutWindowFocusStillUsesTouchFallback",
+          )
+          missing_normal_focus_tests = [
+              item for item in normal_focus_test_contract if item not in normal_focus_test_source
+          ]
+          if missing_normal_focus_tests:
+              raise SystemExit("Normal focus-recovery regression fixtures missing: " + repr(missing_normal_focus_tests))
+
+          normal_focus_contract = (
+              "private fun recordNormalNavigationSnapshotFocusEvidence(",
+              "private fun attemptNormalNavigationSnapshotFocusRecovery(",
+              "NavigationSnapshotFocusRecoveryContract.requestRejectionReasons(owner, state)",
+              "isNormalActivity = !this@MainActivity.privateMode",
+              "this@MainActivity.javaClass.simpleName == \"MainActivity\"",
+              "navigationAcceptanceActivity?.get() === this@MainActivity",
+              "activeTab === tab && tab in tabs && tab.webView === web",
+              "attempt != 0 && attempt % 12 != 0",
+              "web.requestFocus(View.FOCUS_DOWN)",
+              "web.requestFocusFromTouch()",
+              "NORMAL_FOCUS_EVIDENCE|",
+              "NORMAL_SNAPSHOT_FOCUS_RECOVERY|stage=request-result",
+              "NORMAL_FOCUS_EVIDENCE_WRITE_COMPLETE|sequence=",
+              'scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")',
+          )
+          missing_normal_focus = [item for item in normal_focus_contract if item not in source]
+          if missing_normal_focus:
+              raise SystemExit("Normal MainActivity focus recovery contract mismatch: " + repr(missing_normal_focus))
+          normal_refresh_start = source.find("private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(")
+          normal_refresh_end = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(", normal_refresh_start)
+          if normal_refresh_start < 0 or normal_refresh_end <= normal_refresh_start:
+              raise SystemExit("Normal focused-cache refresh boundary is missing")
+          normal_refresh_source = source[normal_refresh_start:normal_refresh_end]
+          normal_focus_attempt = normal_refresh_source.find("attemptNormalNavigationSnapshotFocusRecovery(")
+          normal_focus_gate = normal_refresh_source.find("val focusReady =")
+          if normal_focus_attempt < 0 or normal_focus_gate <= normal_focus_attempt:
+              raise SystemExit("Normal WebView focus recovery must run before the unchanged strict cache focus gate")
           focus_recovery_start = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(")
           focus_recovery_end = source.find("private fun updateHeader()", focus_recovery_start)
           if focus_recovery_start < 0 or focus_recovery_end <= focus_recovery_start:
