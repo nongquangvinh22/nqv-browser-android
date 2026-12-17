@@ -74,7 +74,7 @@ open class MainActivity : android.app.Activity() {
         @Volatile private var recoveryProbeSuppressMediaBridge = false
         @Volatile private var navigationAcceptanceActivity: WeakReference<MainActivity>? = null
         @Volatile private var navigationAcceptanceActivityResumed = false
-        @Volatile private var navigationAcceptanceSnapshotCache: String? = null
+        @Volatile private var navigationAcceptanceWindowHasFocus = false        @Volatile private var navigationAcceptanceSnapshotCache: String? = null
         @Volatile private var navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = 0L
         @Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L
         @Volatile private var mainLooperDiagnosticsInstalled = false
@@ -382,7 +382,10 @@ open class MainActivity : android.app.Activity() {
                 snapshot.optString("processName") == processName &&
                 snapshot.optString("processInstanceId") == NQVBApplication.processInstanceId &&
                 snapshot.optBoolean("activityResumed", false) &&
-                snapshot.optBoolean("activityForeground", false)
+                snapshot.optBoolean("activityForeground", false) &&
+                navigationAcceptanceWindowHasFocus &&
+                snapshot.optBoolean("windowHasFocus", false) &&
+                snapshot.optBoolean("webViewHasWindowFocus", false)
             if (!ownerMatches) {
                 android.util.Log.w(
                     "NQV-NavigationState",
@@ -1006,6 +1009,7 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
             navigationAcceptanceActivityResumed = false
+            navigationAcceptanceWindowHasFocus = false
             installMainLooperDiagnostics()
             android.util.Log.i(
                 "NQV-NavigationState",
@@ -9686,6 +9690,11 @@ open class MainActivity : android.app.Activity() {
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
         measureMainThreadPhase("activity-super-onResume") { super.onResume() }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            navigationAcceptanceWindowHasFocus = window.decorView.hasWindowFocus()
+            android.util.Log.i("NQV-NavigationState", "ACCEPTANCE_WINDOW_FOCUS|event=resume-state|hasFocus=" + navigationAcceptanceWindowHasFocus +
+                "|instance=" + System.identityHashCode(this))
+        }
 
         // Let the first resumed frame lay out native chrome before touching WebView
         // renderers or probing/recovering the foreground media service. Capture the
@@ -9741,11 +9750,61 @@ open class MainActivity : android.app.Activity() {
         }
         root.postOnAnimation(resumeAfterFirstFrame)
     }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        navigationAcceptanceWindowHasFocus = hasFocus
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=$hasFocus|activity=${javaClass.simpleName}|" +
+                "instance=${System.identityHashCode(this)}|resumed=$navigationAcceptanceActivityResumed"
+        )
+        if (!hasFocus || activityInBackground || isFinishing || isDestroyed || !::root.isInitialized) return
+
+        val resumeGeneration = activityResumeGeneration
+        val refreshAfterWindowFocus = object : Runnable {
+            private var attempts = 0
+            override fun run() {
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed || navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed || !window.decorView.hasWindowFocus()
+                ) return
+
+                val webViewHasWindowFocus = activeTab?.webView?.hasWindowFocus() == true
+                val webViewHasFocus = activeTab?.webView?.hasFocus() == true
+                if ((!webViewHasWindowFocus || !webViewHasFocus) && attempts < 6) {
+                    attempts += 1
+                    root.postOnAnimation(this)
+                    return
+                }
+                if (!webViewHasWindowFocus || !webViewHasFocus) {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_WINDOW_FOCUS_DEFERRED|webViewHasWindowFocus=$webViewHasWindowFocus|" +
+                            "webViewHasFocus=$webViewHasFocus|attempts=$attempts|instance=${System.identityHashCode(this@MainActivity)}"
+                    )
+                    return
+                }
+
+                val captured = runCatching {
+                    emitNavigationAcceptanceSnapshot(NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true)
+                }.getOrDefault(false)
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=$captured|attempts=$attempts|" +
+                        "revision=$navigationAcceptanceSnapshotCacheRevision|instance=${System.identityHashCode(this@MainActivity)}"
+                )
+            }
+        }
+        root.postOnAnimation(refreshAfterWindowFocus)
+    }
+
     override fun onPause() {
         activityResumeGeneration += 1L
         activityInBackground = true
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivityResumed = false
+            navigationAcceptanceWindowHasFocus = false
             android.util.Log.i(
                 "NQV-NavigationState",
                 "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=paused|activity=${javaClass.simpleName}|" +
@@ -9859,6 +9918,7 @@ open class MainActivity : android.app.Activity() {
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivity = null
             navigationAcceptanceActivityResumed = false
+            navigationAcceptanceWindowHasFocus = false
         }
         android.util.Log.i(
             "NQV-NavigationState",

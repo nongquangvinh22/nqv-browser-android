@@ -23,6 +23,9 @@ jobs:
       - name: Lấy mã nguồn
         uses: actions/checkout@v4
 
+      - name: Test private profile restore fixtures
+        run: python3 .github/scripts/private_profile_restore.py
+
       - name: Validate live Debug UI snapshot contract
         run: |
           python3 - <<'PY'
@@ -59,6 +62,12 @@ jobs:
 
           navigation_contract = (
               "navigationAcceptanceActivityResumed = true",
+              "@Volatile private var navigationAcceptanceWindowHasFocus = false",
+              "override fun onWindowFocusChanged(hasFocus: Boolean)",
+              "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
+              "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
+              "navigationAcceptanceWindowHasFocus &&",
+              "snapshot.optBoolean(\"webViewHasWindowFocus\", false)",
               "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
               "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
