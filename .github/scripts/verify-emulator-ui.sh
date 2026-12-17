@@ -12541,10 +12541,14 @@ history_prefs = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
     "cat", "shared_prefs/nqv_browser.xml", check=False
 )
-# Three distinct HTTPS navigations are deliberately exercised before this point:
-# 1) the original fixture URL, 2) the same fixture with thumbnail/guide QA nonces,
-# and 3) the cookie-persistence URL. All three are expected history rows.
-expected_history_urls = (COOKIE_URL, FIXTURE_URL, first_guide_url)
+# Five distinct HTTPS URLs are deliberately exercised before this point:
+# 1) the base fixture, 2) fresh-install/default-OFF fixture with thumbnail QA nonce,
+# 3) the first fixture after Settings explicitly enabled the toolbar,
+# 4) the enabled guide-repeat probe, and 5) the cookie-persistence URL.
+# Repeated visits to COOKIE_URL must remain a single deduplicated history row.
+expected_history_urls = (
+    COOKIE_URL, FIXTURE_URL, default_off_url, first_enabled_url, guide_repeat_url
+)
 try:
     history_xml_root = ET.fromstring(history_prefs)
     history_node = history_xml_root.find("./string[@name='history']")
@@ -12631,7 +12635,7 @@ if duplicate_history_urls:
     )
 if len(persisted_history_rows) != len(expected_history_urls):
     raise AssertionError(
-        "History row count does not match the three distinct navigations deliberately exercised. " +
+        "History row count does not match the five distinct URLs deliberately exercised. " +
         f"expected={len(expected_history_urls)} actual={len(persisted_history_rows)}\n" +
         history_evidence[-5000:]
     )
