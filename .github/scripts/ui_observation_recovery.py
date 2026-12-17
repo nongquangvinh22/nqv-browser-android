@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import sys
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
