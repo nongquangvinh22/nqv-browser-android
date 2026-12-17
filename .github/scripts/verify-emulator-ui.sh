@@ -3383,6 +3383,7 @@ def _test_bottom_dock_order_contract():
 def _test_video_toolbar_master_switch_contract():
     main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
     policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
+    fixture_source = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
     required = (
         "const val DEFAULT_ENABLED = false",
         "controller.disable()",
@@ -3392,14 +3393,17 @@ def _test_video_toolbar_master_switch_contract():
         "window.__nqvVideoToolsObserver.disconnect()",
         "clearInterval(window.__nqvVideoToolsInterval)",
         "if(!window.__nqvVideoToolsSettingEnabled)return;",
+        "nqv_toolbar_master_off_probe",
+        "NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_DONE",
     )
-    missing = [item for item in required if item not in main_source + policy_source]
+    missing = [item for item in required if item not in main_source + policy_source + fixture_source]
     if missing:
         raise AssertionError("Video toolbar master-switch shutdown/re-enable contract missing: " + repr(missing))
     if main_source.count('contentDescription = "Bật hoặc tắt thanh công cụ video"') != 1:
         raise AssertionError("The Settings screen must retain exactly one video-toolbar master switch")
     print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off; explicit-saved-value-preserved; " +
-          "single-switch; OFF-disconnects-observers-clears-interval; OFF-guards-media-and-touch-callbacks; ON-reinstalls-observers",
+          "single-switch; OFF-disconnects-observers-clears-interval; OFF-guards-media-and-touch-callbacks; " +
+          "real-media-DOM-touch-reload-new-tab-restart-negative-probe; ON-reinstalls-observers",
           flush=True)
 
 
@@ -13485,7 +13489,122 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
 checkpoint("video-toolbar-cinema-toggle-passed")
+# Verify the Settings master switch OFF path against a real WebView document.
+# This probes media lifecycle events, MutationObserver pressure, user touch, page
+# reload/navigation, a new tab, and a cold app restart. The preference is global;
+# every existing/new WebView must obey the single persisted switch.
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=5)
+tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
+scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
+off_switch_tree = ui_tree()
+off_switch_nodes = [
+    node for node in off_switch_tree.iter("node")
+    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
+]
+if len(off_switch_nodes) != 1 or off_switch_nodes[0].attrib.get("checked", "false").lower() != "true":
+    raise AssertionError("Expected one currently-enabled video master switch before OFF test: " + ui_text(off_switch_tree))
+tap("Bật hoặc tắt thanh công cụ video")
+time.sleep(0.3)
+video_toolbar_off_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
+if 'name="video_toolbar_enabled" value="false"' not in video_toolbar_off_prefs:
+    raise AssertionError("Turning OFF did not persist video_toolbar_enabled=false")
+capture("50-settings-video-toolbar-master-off.png")
+tap("Xong")
+
+def assert_video_toolbar_master_off_probe(url, nonce):
+    adb("logcat", "-c")
+    enter_url(url)
+    marker = "NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_DONE|nonce=" + nonce
+    log = wait_log(marker, timeout=12.0)
+    if marker not in log:
+        raise AssertionError("OFF fixture did not dispatch its synthetic media/DOM lifecycle probe: " + log[-3500:])
+    tool_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
+    if "TOOLBAR_DISABLED_BY_SETTINGS" not in tool_log:
+        raise AssertionError("App did not take the Settings-disabled injection path for " + nonce + ": " + tool_log[-2500:])
+    tap_video_surface()
+    time.sleep(0.25)
+    combined = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    if "NQV_VIDEO_TOOLS_READY|nonce=" in combined or "NQV_VIDEO_TOOLS_SHOW|nonce=" in combined:
+        raise AssertionError("Video toolbar reappeared while the master switch was OFF after media events/touch: " + combined[-3500:])
+    tree = ui_tree()
+    visible_text = ui_text(tree)
+    forbidden = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh", "Công cụ video NQV Browser")
+    visible_forbidden = [label for label in forbidden if label.casefold() in visible_text.casefold()]
+    if visible_forbidden:
+        raise AssertionError("Video toolbar actions remained visible with master switch OFF: " + repr(visible_forbidden) + "; UI=" + visible_text[-2500:])
+    (out / ("50-video-toolbar-master-off-" + nonce + ".txt")).write_text(
+        "PASS: master switch persisted false; disabled injection path observed; " +
+        "media lifecycle events + DOM mutation + real player-surface tap did not restore controls.\n" +
+        "Probe marker=" + marker + "\n" + combined[-6000:] + "\n\nUI:\n" + visible_text,
+        encoding="utf-8"
+    )
+    capture("50-video-toolbar-master-off-" + nonce + ".png")
+    print("[acceptance][video-toolbar-master-off] PASS nonce=" + nonce, flush=True)
+
+video_toolbar_off_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_toolbar_master_off_probe=1&nqv_toolbar_master_off_nonce=initial"
+assert_video_toolbar_master_off_probe(video_toolbar_off_url, "initial")
+
+# Reload the same video page: the disabled setting must remain authoritative.
+adb("logcat", "-c")
+tap("Tải lại trang")
+reload_marker = "NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_DONE|nonce=initial"
+reload_probe_log = wait_log(reload_marker, timeout=12.0)
+if reload_marker not in reload_probe_log:
+    raise AssertionError("Reloaded page did not execute its OFF media/DOM probe: " + reload_probe_log[-3000:])
+reload_tool_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if "NQV_VIDEO_TOOLS_READY|nonce=" in reload_tool_log or "NQV_VIDEO_TOOLS_SHOW|nonce=" in reload_tool_log:
+    raise AssertionError("Toolbar reappeared after reload while Settings master switch remained OFF: " + reload_tool_log[-3000:])
+reload_tree = ui_tree()
+reload_ui = ui_text(reload_tree)
+if any(label.casefold() in reload_ui.casefold() for label in ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh")):
+    raise AssertionError("Reloaded video page displayed toolbar actions while master switch was OFF: " + reload_ui[-2500:])
+capture("50-video-toolbar-master-off-after-reload.png")
+
+# Create a new normal tab while OFF and verify its first media document is also disabled.
+tap("Menu")
+scroll_menu_until_visible("Tạo tab mới", max_swipes=6)
+tap("Tạo tab mới")
+time.sleep(0.35)
+tab_off_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_toolbar_master_off_probe=1&nqv_toolbar_master_off_nonce=new-tab"
+assert_video_toolbar_master_off_probe(tab_off_url, "new-tab")
+
+# A process restart must not restore the toolbar or rewrite the saved false value.
+adb("shell", "am", "force-stop", "vn.nongquangvinh.nqvbrowser")
+adb("logcat", "-c")
+restart_output = adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+if "Status: ok" not in restart_output:
+    raise AssertionError("NQV Browser did not report a successful relaunch during master-OFF persistence test: " + restart_output)
+time.sleep(0.8)
+restart_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
+if 'name="video_toolbar_enabled" value="false"' not in restart_prefs:
+    raise AssertionError("Cold app restart lost the persisted OFF master preference")
+restart_off_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_toolbar_master_off_probe=1&nqv_toolbar_master_off_nonce=restart"
+assert_video_toolbar_master_off_probe(restart_off_url, "restart")
+
+# Re-enable deliberately so the following media/fullscreen acceptance cases still
+# exercise the feature. Verify the persisted state before and after the one switch.
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=5)
+tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
+scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
+restart_switch_tree = ui_tree()
+restart_switch_nodes = [
+    node for node in restart_switch_tree.iter("node")
+    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
+]
+if len(restart_switch_nodes) != 1 or restart_switch_nodes[0].attrib.get("checked", "false").lower() != "false":
+    raise AssertionError("Settings did not restore exactly one OFF switch after process restart: " + ui_text(restart_switch_tree))
+tap("Bật hoặc tắt thanh công cụ video")
+time.sleep(0.3)
+video_toolbar_reenabled_prefs = adb("shell", "run-as", "vn.nongquangvinh22.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
+if 'name="video_toolbar_enabled" value="true"' not in video_toolbar_reenabled_prefs:
+    raise AssertionError("Re-enabling after restart did not persist video_toolbar_enabled=true")
+tap("Xong")
 section_done("video-toolbar-collapse-restore-autohide-cinema")
+
 section("html5-miniplayer-fullscreen", timeout=300.0)
 
 # Query the current accessibility tree for the actual visible button and
