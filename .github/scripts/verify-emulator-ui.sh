@@ -4797,6 +4797,301 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 
 
 
+
+
+def _navigation_attempt_file_paths(nonce):
+    """Return the exact, nonce-scoped lifecycle files read by the dispatcher."""
+    if not re.fullmatch(r"[0-9]+-a[12]", nonce):
+        raise ValueError("invalid navigation snapshot nonce for lifecycle reader: " + repr(nonce))
+    return {
+        "ingress": "cache/nqv-navigation-ingress-" + nonce + ".json",
+        "receipt": "cache/nqv-navigation-dispatch-" + nonce + ".json",
+        "progress": "cache/nqv-navigation-progress-" + nonce + ".json",
+        "snapshot": "cache/nqv-navigation-" + nonce + ".json",
+        "error": "cache/nqv-navigation-error-" + nonce + ".json",
+    }
+
+
+def _build_navigation_attempt_reader_command(nonce):
+    """
+    Build a POSIX-shell reader with an unambiguous, line-framed Base64 protocol.
+
+    Markers and states are emitted with printf's explicit %s format and at least
+    one argument. File payloads are Base64, so percent signs, quotes, newlines,
+    JSON delimiters, or strings resembling another marker cannot corrupt framing.
+    """
+    import shlex
+
+    names = _navigation_attempt_file_paths(nonce)
+    commands = []
+    for key, path in names.items():
+        quoted_path = shlex.quote(path)
+        marker = shlex.quote("__NQV_FILE__" + key)
+        commands.append(
+            "if [ ! -e " + quoted_path + " ]; then "
+            "printf '%s\\n' " + marker + " 'missing'; "
+            "elif [ ! -f " + quoted_path + " ]; then "
+            "printf '%s\\n' " + marker + " 'not-regular'; "
+            "elif encoded=$(base64 " + quoted_path + " 2>/dev/null); then "
+            "printf '%s\\n' " + marker + " 'present' \"$encoded\"; "
+            "else printf '%s\\n' " + marker + " 'read-error'; fi"
+        )
+    return "; ".join(commands)
+
+
+def _parse_navigation_attempt_file_output(raw, names, label):
+    """Validate every marker/state and decode each file without delimiter ambiguity."""
+    prefix = "__NQV_FILE__"
+    valid_states = {"present", "missing", "read-error", "not-regular"}
+    records = {}
+    active_key = None
+    active_state = None
+    active_payload = []
+
+    def finish_record():
+        nonlocal active_key, active_state, active_payload
+        if active_key is None:
+            return
+        if active_state not in valid_states:
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-incomplete: "
+                f"label={label}; key={active_key}; invalidState={active_state!r}"
+            )
+        if active_key in records:
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-incomplete: "
+                f"label={label}; duplicateMarker={active_key!r}"
+            )
+        records[active_key] = (active_state, list(active_payload))
+        active_key = None
+        active_state = None
+        active_payload = []
+
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith(prefix):
+            finish_record()
+            key = line[len(prefix):]
+            if key not in names:
+                raise RuntimeError(
+                    "navigation-dispatch-observation-read-incomplete: "
+                    f"label={label}; unexpectedMarker={key!r}"
+                )
+            active_key = key
+        elif active_key is None:
+            if line:
+                raise RuntimeError(
+                    "navigation-dispatch-observation-read-incomplete: "
+                    f"label={label}; unexpectedOutput={line[:240]!r}"
+                )
+        elif active_state is None:
+            active_state = line
+        else:
+            active_payload.append(line)
+    finish_record()
+
+    missing_markers = [key for key in names if key not in records]
+    if missing_markers:
+        raise RuntimeError(
+            "navigation-dispatch-observation-read-incomplete: "
+            f"label={label}; missingMarkers={missing_markers!r}; raw={raw[-900:]!r}"
+        )
+
+    reader_failures = {
+        key: state for key, (state, _payload) in records.items()
+        if state in ("read-error", "not-regular")
+    }
+    if reader_failures:
+        raise RuntimeError(
+            "navigation-dispatch-observation-read-file-error: "
+            f"label={label}; states={reader_failures!r}; "
+            "the lifecycle reader found an existing but unreadable/non-regular path"
+        )
+
+    parsed = {}
+    raw_values = {}
+    states = {}
+    for key in names:
+        state, payload_lines = records[key]
+        states[key] = state
+        if state == "missing":
+            if payload_lines:
+                raise RuntimeError(
+                    "navigation-dispatch-observation-read-incomplete: "
+                    f"label={label}; missing-file-has-payload={key!r}"
+                )
+            parsed[key] = None
+            raw_values[key] = ""
+            continue
+        if state != "present":
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-incomplete: "
+                f"label={label}; unsupportedState={state!r}; key={key!r}"
+            )
+        encoded = re.sub(r"\\s+", "", "".join(payload_lines))
+        try:
+            file_bytes = base64.b64decode(encoded, validate=True)
+            value = file_bytes.decode("utf-8")
+        except Exception as error:
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-decode-error: "
+                f"label={label}; key={key}; error={error!r}"
+            ) from error
+        raw_values[key] = value
+        if value == "":
+            parsed[key] = {
+                "_invalidJsonRaw": "",
+                "_parseError": "empty-file",
+            }
+            continue
+        try:
+            decoded = json.loads(value)
+            parsed[key] = decoded if isinstance(decoded, dict) else {
+                "_invalidJsonValue": repr(decoded)
+            }
+        except Exception as error:
+            parsed[key] = {
+                "_invalidJsonRaw": value[-700:],
+                "_parseError": repr(error),
+            }
+
+    parsed["_raw"] = raw_values
+    parsed["_paths"] = names
+    parsed["_states"] = states
+    return parsed
+
+
+def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False):
+    """Execute the exact production shell reader against a temporary fixture tree."""
+    import tempfile
+
+    names = _navigation_attempt_file_paths(nonce)
+    files = files or {}
+    with tempfile.TemporaryDirectory(prefix="nqv-navigation-reader-") as temporary:
+        root = Path(temporary)
+        for key, content in files.items():
+            target = root / names[key]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        environment = os.environ.copy()
+        if fail_base64:
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            failing_base64 = fake_bin / "base64"
+            failing_base64.write_text("#!/bin/sh\\nexit 23\\n", encoding="utf-8")
+            failing_base64.chmod(0o755)
+            environment["PATH"] = str(fake_bin) + os.pathsep + environment.get("PATH", "")
+        command = _build_navigation_attempt_reader_command(nonce)
+        completed = subprocess.run(
+            ["sh", "-c", command],
+            cwd=str(root),
+            env=environment,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        if completed.returncode != 0:
+            raise AssertionError(
+                "Navigation lifecycle shell fixture command failed: "
+                f"rc={completed.returncode}; stderr={completed.stderr!r}; "
+                f"stdout={completed.stdout!r}"
+            )
+        return _parse_navigation_attempt_file_output(
+            completed.stdout, names, "reader-fixture-" + nonce
+        )
+
+
+def _test_navigation_attempt_reader_fixtures():
+    """Run real shell/encoding/parser fixtures for absent, empty, and hostile payloads."""
+    names = _navigation_attempt_file_paths("700-a1")
+    ordinary = json.dumps({"state": "fixture"}, ensure_ascii=False).encode("utf-8")
+
+    ingress_missing_files = {
+        key: ordinary for key in ("receipt", "progress", "snapshot", "error")
+    }
+    ingress_missing = _run_navigation_attempt_reader_fixture(
+        "700-a1", ingress_missing_files
+    )
+    if ingress_missing["_states"]["ingress"] != "missing" or ingress_missing["ingress"] is not None:
+        raise AssertionError("ingress-missing fixture did not preserve explicit missing state")
+    if any(ingress_missing["_states"][key] != "present" for key in ingress_missing_files):
+        raise AssertionError("ingress-missing fixture lost another present lifecycle file")
+
+    all_missing = _run_navigation_attempt_reader_fixture("701-a1")
+    if any(state != "missing" for state in all_missing["_states"].values()):
+        raise AssertionError("all-files-missing fixture did not classify every path as missing")
+
+    empty_file = _run_navigation_attempt_reader_fixture(
+        "702-a1", {"ingress": b""}
+    )
+    if empty_file["_states"]["ingress"] != "present" or empty_file["ingress"].get("_parseError") != "empty-file":
+        raise AssertionError("empty-file fixture was conflated with a genuinely missing file")
+
+    unusual_text = (
+        "percent=%s %n 100%; single='quote'; double=\\"quote\\"; "
+        "line-one\\nline-two; delimiter=__NQV_FILE__receipt; "
+        "other-delimiter=__NQV_FILE__snapshot"
+    )
+    unusual_json = json.dumps(
+        {"message": unusual_text, "nested": {"line": "first\\nsecond"}},
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    unusual = _run_navigation_attempt_reader_fixture(
+        "703-a1", {"snapshot": unusual_json}
+    )
+    if unusual["_raw"]["snapshot"] != unusual_json.decode("utf-8"):
+        raise AssertionError("percent/quotes/newlines/delimiter fixture changed the exact file payload")
+    if unusual["snapshot"].get("message") != unusual_text:
+        raise AssertionError("special-character fixture did not decode as the original JSON object")
+
+    try:
+        _run_navigation_attempt_reader_fixture(
+            "704-a1", {"ingress": ordinary}, fail_base64=True
+        )
+    except RuntimeError as error:
+        if "navigation-dispatch-observation-read-file-error" not in str(error):
+            raise AssertionError("base64 read failure was misclassified: " + repr(error))
+        if "ingress" not in str(error):
+            raise AssertionError("base64 read failure omitted the affected path: " + repr(error))
+    else:
+        raise AssertionError("base64 read failure was silently treated as an absent file")
+
+    try:
+        _parse_navigation_attempt_file_output(
+            "__NQV_FILE__receipt\\nmissing\\n",
+            names,
+            "incomplete-marker-fixture",
+        )
+    except RuntimeError as error:
+        if "missingMarkers" not in str(error):
+            raise AssertionError("incomplete-marker fixture raised the wrong diagnostic: " + repr(error))
+    else:
+        raise AssertionError("incomplete-marker fixture did not fail closed")
+
+    command = _build_navigation_attempt_reader_command("705-a1")
+    if command.count("printf '%s\\\\n'") != len(names):
+        raise AssertionError("reader fixture found printf without the explicit format/argument contract")
+    if "base64 " not in command or command.count("__NQV_FILE__") != len(names):
+        raise AssertionError("reader command omitted Base64 payload framing or a lifecycle marker")
+
+    (out / "navigation-attempt-reader-fixtures.txt").write_text(
+        "PASS: ingress-missing; all-files-missing; present-empty; "
+        "percent/quotes/multiline/delimiter payload round-trip; Base64 read-error; "
+        "missing-marker fail-closed; one explicit marker per lifecycle file.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][navigation-reader-fixtures] PASS "
+        "ingress-missing all-files-missing empty-file special-payload read-error missing-marker",
+        flush=True,
+    )
+
+
+_test_navigation_attempt_reader_fixtures()
+
+
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
     Request a live snapshot only from the actually resumed MainActivity/PrivateActivity.
@@ -4891,59 +5186,14 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     dispatch_deadline = request_deadline
 
     def read_navigation_attempt_files(nonce, label, cap=0.48):
-        """Read every nonce-scoped lifecycle file in one read-only run-as shell."""
-        names = {
-            "ingress": "cache/nqv-navigation-ingress-" + nonce + ".json",
-            "receipt": "cache/nqv-navigation-dispatch-" + nonce + ".json",
-            "progress": "cache/nqv-navigation-progress-" + nonce + ".json",
-            "snapshot": "cache/nqv-navigation-" + nonce + ".json",
-            "error": "cache/nqv-navigation-error-" + nonce + ".json",
-        }
-        commands = []
-        for key, path in names.items():
-            commands.append(
-                "printf '__NQV_FILE__" + key + "\\n'; " +
-                "cat '" + path + "' 2>/dev/null || true"
-            )
+        """Read all lifecycle files using the fail-closed, Base64-framed protocol."""
+        names = _navigation_attempt_file_paths(nonce)
+        command = _build_navigation_attempt_reader_command(nonce)
         raw = snapshot_adb_once(
-            ("shell", "run-as", package, "sh", "-c", "; ".join(commands)),
+            ("shell", "run-as", package, "sh", "-c", command),
             cap, label,
         )
-        missing_markers = [
-            key for key in names
-            if "__NQV_FILE__" + key not in raw
-        ]
-        if missing_markers:
-            raise RuntimeError(
-                "navigation-dispatch-observation-read-incomplete: "
-                f"label={label}; missingMarkers={missing_markers!r}; "
-                f"raw={raw[-900:]!r}"
-            )
-        raw_values = {}
-        for block in raw.split("__NQV_FILE__")[1:]:
-            key, separator, value = block.partition("\n")
-            if separator:
-                raw_values[key.strip()] = value.strip()
-
-        parsed = {}
-        for key in names:
-            value = raw_values.get(key, "")
-            if not value:
-                parsed[key] = None
-                continue
-            try:
-                decoded = json.loads(value)
-                parsed[key] = decoded if isinstance(decoded, dict) else {
-                    "_invalidJsonValue": repr(decoded)
-                }
-            except Exception as error:
-                parsed[key] = {
-                    "_invalidJsonRaw": value[-700:],
-                    "_parseError": repr(error),
-                }
-        parsed["_raw"] = raw_values
-        parsed["_paths"] = names
-        return parsed
+        return _parse_navigation_attempt_file_output(raw, names, label)
 
     def process_is_alive(label):
         output = snapshot_adb_once(
