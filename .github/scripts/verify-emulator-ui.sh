@@ -1017,10 +1017,96 @@ def bounded_adb_command(args, timeout=4.0, check=True):
     return result.stdout
 
 
+class DuplicateNavigationBroadcastNonce(RuntimeError):
+    """A request-scoped snapshot nonce may be dispatched only once."""
+
+
+_NAVIGATION_BROADCAST_NONCES_SENT = set()
+
+
+def _navigation_request_id_from_args(args):
+    values = list(args)
+    for index in range(len(values) - 2):
+        if values[index] == "--es" and values[index + 1] == "requestId":
+            return str(values[index + 2])
+    return None
+
+
 def _run_navigation_broadcast_once(args, timeout, runner=None):
-    """A broadcast has side effects: dispatch once; never hide transport retries."""
+    """
+    Dispatch one read-only snapshot operation once per nonce. The Activity state is
+    only observed; each attempt writes its own request-scoped AtomicFile evidence.
+    A timed-out call may be retried with a NEW nonce, never with this same nonce.
+    """
+    request_id = _navigation_request_id_from_args(args)
+    if not request_id:
+        raise ValueError("Navigation snapshot broadcast requires an explicit requestId")
+    if request_id in _NAVIGATION_BROADCAST_NONCES_SENT:
+        raise DuplicateNavigationBroadcastNonce(
+            "Refusing duplicate navigation snapshot nonce: " + request_id
+        )
+    _NAVIGATION_BROADCAST_NONCES_SENT.add(request_id)
     execute = runner or bounded_adb_command
-    return execute(list(args), timeout=timeout, check=False)
+    started = time.monotonic()
+    try:
+        result = execute(list(args), timeout=timeout, check=False)
+    except BoundedAdbCommandTimeout as error:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(
+            f"[acceptance][navigation-dispatch] requestId={request_id} outcome=adb-timeout "
+            f"elapsedMs={elapsed_ms} budgetMs={int(timeout * 1000)} error={error}",
+            flush=True,
+        )
+        raise
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    result_code, _detail = _parse_broadcast_result(result)
+    print(
+        f"[acceptance][navigation-dispatch] requestId={request_id} "
+        f"outcome={'acknowledged' if result_code == 100 else 'completed-without-ack'} "
+        f"elapsedMs={elapsed_ms} budgetMs={int(timeout * 1000)} resultCode={result_code}",
+        flush=True,
+    )
+    return result
+
+
+def _classify_navigation_dispatch_observation(
+    ingress, receipt, progress, snapshot, error, process_alive,
+    expected_request_id, expected_kind="navigation",
+):
+    """Classify timeout evidence without treating a missing result as delivery failure."""
+    def matching(value):
+        return isinstance(value, dict) and value.get("requestId") == expected_request_id
+
+    if isinstance(receipt, dict):
+        if not matching(receipt):
+            return "dispatch-receipt-nonce-mismatch"
+        if receipt.get("kind") != expected_kind:
+            return "dispatch-receipt-kind-mismatch"
+        outcome = str(receipt.get("outcome", ""))
+        if outcome == "activity-not-resumed":
+            return "receiver-not-resumed"
+        if outcome in ("queued", "published") and receipt.get("accepted") is True:
+            return "dispatch-receipt-ready"
+        return "receiver-returned-refusal"
+    if matching(error):
+        return "snapshot-write-failed"
+    if matching(progress):
+        state = str(progress.get("state", ""))
+        if state == "published" and matching(snapshot):
+            return "snapshot-published-awaiting-receipt"
+        if state == "write-failed":
+            return "snapshot-write-failed"
+        if state in ("queued", "started"):
+            return "receiver-processing"
+        if state == "activity-instance-changed":
+            return "activity-instance-changed"
+    if matching(ingress):
+        return "receiver-processing"
+    if process_alive is False:
+        return "receiver-process-dead-after-entry" if ingress else "receiver-process-dead-before-entry"
+    if process_alive is True:
+        return "receiver-not-entered-retryable"
+    return "dispatch-outcome-unobservable"
 
 
 def _bounded_logcat_read_with_retry(
@@ -2182,19 +2268,103 @@ def _test_snapshot_dispatch_receipt_contract():
     if not_resumed_result["accepted"]:
         raise AssertionError("Not-resumed Activity result data was accepted")
 
+    # Timeout before receiver entry: no files is retryable only after the target
+    # process is confirmed alive. This is not an app-level not-resumed failure.
+    no_delivery = _classify_navigation_dispatch_observation(
+        None, None, None, None, None, True, "fixture-timeout"
+    )
+    if no_delivery != "receiver-not-entered-retryable":
+        raise AssertionError("ADB timeout/no-receipt fixture misclassified: " + no_delivery)
+
+    # A receipt may appear after the adb client timed out. Its exact nonce and owner
+    # remain authoritative even though the ordered result code was lost.
+    late_observation = _classify_navigation_dispatch_observation(
+        {"requestId": "fixture-1", "kind": "navigation", "state": "receiver-entered"},
+        published_receipt, None, None, None, True, "fixture-1"
+    )
+    if late_observation != "dispatch-receipt-ready":
+        raise AssertionError("Late receiver receipt fixture misclassified: " + late_observation)
+
+    # Receiver entered and the Activity published, but final receiver ACK is still
+    # being written: keep observing the same nonce; do not dispatch a duplicate.
+    processing_state = _classify_navigation_dispatch_observation(
+        {"requestId": "fixture-processing", "kind": "navigation", "state": "receiver-entered"},
+        None,
+        {"requestId": "fixture-processing", "kind": "navigation", "state": "started"},
+        None,
+        None,
+        True,
+        "fixture-processing",
+    )
+    if processing_state != "receiver-processing":
+        raise AssertionError("Receiver-entered/in-progress fixture misclassified: " + processing_state)
+
+    published_progress_fixture = {
+        "requestId": "fixture-published-late",
+        "kind": "navigation",
+        "activity": "MainActivity",
+        "activityInstanceId": 1234,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processId": 5678,
+        "processName": "vn.nongquangvinh.nqvbrowser",
+        "startedAtElapsedRealtimeMs": 100,
+        "finishedAtElapsedRealtimeMs": 120,
+        "state": "published",
+    }
+    published_snapshot_fixture = {"requestId": "fixture-published-late", "ready": True}
+    published_late_state = _classify_navigation_dispatch_observation(
+        {"requestId": "fixture-published-late", "kind": "navigation", "state": "receiver-entered"},
+        None, published_progress_fixture, published_snapshot_fixture, None,
+        True, "fixture-published-late",
+    )
+    if published_late_state != "snapshot-published-awaiting-receipt":
+        raise AssertionError("Late snapshot publication fixture misclassified: " + published_late_state)
+
+    process_dead_state = _classify_navigation_dispatch_observation(
+        {"requestId": "fixture-process-dead", "kind": "navigation", "state": "receiver-entered"},
+        None, None, None, None, False, "fixture-process-dead",
+    )
+    if process_dead_state != "receiver-process-dead-after-entry":
+        raise AssertionError("Receiver process death fixture misclassified: " + process_dead_state)
+
+    not_resumed_state = _classify_navigation_dispatch_observation(
+        None,
+        {
+            "requestId": "fixture-not-resumed", "kind": "navigation",
+            "outcome": "activity-not-resumed", "accepted": False,
+        },
+        None, None, None, True, "fixture-not-resumed",
+    )
+    if not_resumed_state != "receiver-not-resumed":
+        raise AssertionError("Not-resumed receiver fixture misclassified: " + not_resumed_state)
+
     duplicate_calls = []
-    def simulated_broadcast_timeout(args, timeout, check):
+    def simulated_broadcast_success(args, timeout, check):
         duplicate_calls.append((tuple(args), timeout, check))
-        raise BoundedAdbCommandTimeout("synthetic timeout after dispatch")
+        return (
+            'Broadcast completed: result=100, data="published|activity=MainActivity|'
+            'instance=1234|pid=5678|process=vn.nongquangvinh22.nqvbrowser|'
+            'requestId=fixture-duplicate-nonce|kind=navigation"'
+        )
+    duplicate_args = [
+        "shell", "am", "broadcast", "-n", "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
+        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "--es", "requestId", "fixture-duplicate-nonce",
+    ]
+    _run_navigation_broadcast_once(
+        duplicate_args, 0.1, runner=simulated_broadcast_success,
+    )
     try:
         _run_navigation_broadcast_once(
-            ["shell", "am", "broadcast", "--es", "requestId", "fixture-1"],
-            0.1, runner=simulated_broadcast_timeout,
+            duplicate_args, 0.1, runner=simulated_broadcast_success,
         )
-    except BoundedAdbCommandTimeout:
+    except DuplicateNavigationBroadcastNonce:
         pass
+    else:
+        raise AssertionError("Duplicate navigation nonce was dispatched a second time")
     if len(duplicate_calls) != 1:
-        raise AssertionError("Timed-out side-effecting broadcast was replayed: " + repr(duplicate_calls))
+        raise AssertionError("Duplicate nonce guard called the broadcast runner twice")
 
     progress_base = {
         "requestId": "fixture-1",
@@ -2323,8 +2493,9 @@ def _test_snapshot_dispatch_receipt_contract():
         if result["accepted"]:
             raise AssertionError("Invalid " + label + " receipt was accepted")
     print(
-        "[acceptance][dispatch-receipt-contract] PASS queued/published receipts and progress fixtures; " 
-        "distinguishes queued-not-started, started-not-finished, write-failed, published-mismatch and published-late",
+        "[acceptance][dispatch-receipt-contract] PASS sidecar/result/ingress timeout lifecycle; " 
+        "distinguishes receiver-not-entered, receiver-processing, snapshot-published-awaiting-receipt, " 
+        "receiver-process-dead, not-resumed, late-receipt and duplicate-nonce",
         flush=True,
     )
 
@@ -4647,6 +4818,20 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         return adb(*args, check=False, timeout=min(cap, remaining))
 
+    def snapshot_adb_once(args, cap, label):
+        """Bound one read-only observation without the generic adb retry/backoff loop."""
+        remaining = request_deadline - time.monotonic()
+        if bounded:
+            remaining = min(
+                remaining,
+                check_acceptance_deadline("navigation-snapshot-once:" + label),
+            )
+        if remaining <= 0.05:
+            raise TimeoutError("Navigation snapshot budget expired at " + label)
+        return bounded_adb_command(
+            list(args), timeout=min(cap, remaining), check=False
+        )
+
     def activity_owner(dump):
         lines = dump.splitlines()
         resumed = next((line for line in lines if "topResumedActivity" in line), "")
@@ -4696,12 +4881,70 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     dispatch_queued = False
     dispatch_outcome = ""
     dispatch_attempts = []
+    orphaned_request_ids = []
     dispatch_deadline = request_deadline
 
-    # Retry only an explicit, observable lifecycle refusal. A successful dispatch
-    # must be acknowledged with result code 100 and a same-nonce AtomicFile receipt.
-    for dispatch_attempt in range(1, 5):
-        if time.monotonic() >= dispatch_deadline:
+    def read_navigation_attempt_files(nonce, label, cap=0.48):
+        """Read every nonce-scoped lifecycle file in one read-only run-as shell."""
+        names = {
+            "ingress": "cache/nqv-navigation-ingress-" + nonce + ".json",
+            "receipt": "cache/nqv-navigation-dispatch-" + nonce + ".json",
+            "progress": "cache/nqv-navigation-progress-" + nonce + ".json",
+            "snapshot": "cache/nqv-navigation-" + nonce + ".json",
+            "error": "cache/nqv-navigation-error-" + nonce + ".json",
+        }
+        commands = []
+        for key, path in names.items():
+            commands.append(
+                "printf '__NQV_FILE__" + key + "\\n'; " +
+                "cat '" + path + "' 2>/dev/null || true"
+            )
+        raw = snapshot_adb_once(
+            ("shell", "run-as", package, "sh", "-c", "; ".join(commands)),
+            cap, label,
+        )
+        raw_values = {}
+        for block in raw.split("__NQV_FILE__")[1:]:
+            key, separator, value = block.partition("\n")
+            if separator:
+                raw_values[key.strip()] = value.strip()
+
+        parsed = {}
+        for key in names:
+            value = raw_values.get(key, "")
+            if not value:
+                parsed[key] = None
+                continue
+            try:
+                decoded = json.loads(value)
+                parsed[key] = decoded if isinstance(decoded, dict) else {
+                    "_invalidJsonValue": repr(decoded)
+                }
+            except Exception as error:
+                parsed[key] = {
+                    "_invalidJsonRaw": value[-700:],
+                    "_parseError": repr(error),
+                }
+        parsed["_raw"] = raw_values
+        parsed["_paths"] = names
+        return parsed
+
+    def process_is_alive(label):
+        output = snapshot_adb_once(
+            ("shell", "pidof", expected_process),
+            0.25, label,
+        )
+        lowered = output.casefold()
+        if any(marker in lowered for marker in ("not found", "permission denied", "inaccessible")):
+            return None, output.strip()
+        return bool(re.search(r"\b[0-9]+\b", output)), output.strip()
+
+    # Navigation snapshots are observational. Their only side effects are isolated,
+    # nonce-scoped AtomicFile/log evidence. Each retry MUST use a fresh nonce; an old
+    # timed-out delivery may finish later without overwriting the next attempt's files.
+    max_dispatch_attempts = 2
+    for dispatch_attempt in range(1, max_dispatch_attempts + 1):
+        if time.monotonic() >= dispatch_deadline - 0.08:
             break
         request_id = base_request_id + "-a" + str(dispatch_attempt)
         broadcast_timeout = None
@@ -4711,53 +4954,151 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "-a", package + ".action.DEBUG_NAVIGATION_SNAPSHOT",
             "--es", "requestId", request_id,
         )
+        broadcast_budget = max(0.05, min(1.5, dispatch_deadline - time.monotonic()))
+        broadcast_started = time.monotonic()
         try:
-            # Broadcast mutates app state. Do not route it through adb()'s generic
-            # retry loop: a transport timeout does not mean the request was undelivered.
-            broadcast_budget = max(0.05, min(1.5, dispatch_deadline - time.monotonic()))
             request_output = _run_navigation_broadcast_once(
                 broadcast_args, timeout=broadcast_budget,
             )
         except BoundedAdbCommandTimeout as error:
             request_output = ""
-            broadcast_timeout = repr(error)
-
+            broadcast_timeout = error
+        broadcast_elapsed_ms = int((time.monotonic() - broadcast_started) * 1000)
         result_code, _broadcast_detail = _parse_broadcast_result(request_output)
-        receipt_path = "cache/nqv-navigation-dispatch-" + request_id + ".json"
-        dispatch_output = ""
+
+        # First read is immediate. If the receiver entered, keep polling its exact
+        # nonce until its final ACK appears or the caller's existing deadline expires.
+        observation_files = read_navigation_attempt_files(
+            request_id, "read-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
+        )
+        candidate_receipt = observation_files.get("receipt")
         receipt_read_error = ""
-        try:
-            dispatch_output = snapshot_adb(
-                ("shell", "run-as", package, "cat", receipt_path),
-                0.85, "read-dispatch-receipt-" + str(dispatch_attempt),
+        receiver_entered = (
+            isinstance(observation_files.get("ingress"), dict)
+            or isinstance(observation_files.get("progress"), dict)
+            or isinstance(observation_files.get("snapshot"), dict)
+        )
+        poll_window = 0.52 if receiver_entered else 0.10
+        poll_deadline = min(
+            dispatch_deadline,
+            time.monotonic() + (poll_window if broadcast_timeout is not None else 0.12),
+        )
+        while candidate_receipt is None and time.monotonic() < poll_deadline:
+            ingress_present = isinstance(observation_files.get("ingress"), dict)
+            progress_present = isinstance(observation_files.get("progress"), dict)
+            snapshot_present = isinstance(observation_files.get("snapshot"), dict)
+            if broadcast_timeout is None and not (ingress_present or progress_present or snapshot_present):
+                break
+            time.sleep(min(0.09, max(0.0, poll_deadline - time.monotonic())))
+            try:
+                observation_files = read_navigation_attempt_files(
+                    request_id,
+                    "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
+                    cap=0.36,
+                )
+                candidate_receipt = observation_files.get("receipt")
+            except Exception as error:
+                receipt_read_error = repr(error)
+                break
+
+        process_alive = None
+        process_output = ""
+        if broadcast_timeout is not None and candidate_receipt is None:
+            try:
+                process_alive, process_output = process_is_alive(
+                    "inspect-receiver-process-" + str(dispatch_attempt)
+                )
+            except Exception as error:
+                process_output = "process-check-failed:" + repr(error)
+            observation_class = _classify_navigation_dispatch_observation(
+                observation_files.get("ingress"),
+                candidate_receipt,
+                observation_files.get("progress"),
+                observation_files.get("snapshot"),
+                observation_files.get("error"),
+                process_alive,
+                request_id,
             )
-            raw_receipt = dispatch_output.strip()
-            if not raw_receipt:
-                candidate_receipt = None
-            else:
-                try:
-                    candidate_receipt = json.loads(raw_receipt)
-                    if not isinstance(candidate_receipt, dict):
-                        candidate_receipt = {"_invalidReceipt": repr(candidate_receipt)}
-                except Exception as parse_error:
-                    if "no such file" in raw_receipt.casefold() or "not found" in raw_receipt.casefold():
-                        candidate_receipt = None
-                    else:
-                        candidate_receipt = {
-                            "_invalidReceiptRaw": raw_receipt[-500:],
-                            "_parseError": repr(parse_error),
-                        }
-        except Exception as error:
-            candidate_receipt = None
-            receipt_read_error = repr(error)
+            if observation_class == "receiver-not-entered-retryable":
+                # A live receiver process plus the unchanged resumed Activity, with
+                # no ingress/progress/payload/error for this nonce, means the timed-out
+                # command did not enter onReceive within the observation window.
+                # Retry the read-only snapshot with a NEW nonce; do not replay this one.
+                activity_after_timeout = snapshot_adb_once(
+                    ("shell", "dumpsys", "activity", "activities"),
+                    0.25, "verify-owner-after-dispatch-timeout-" + str(dispatch_attempt),
+                )
+                owner_after_timeout, owner_after_timeout_line = activity_owner(activity_after_timeout)
+                dispatch_attempts.append({
+                    "attempt": dispatch_attempt,
+                    "requestId": request_id,
+                    "resultCode": result_code,
+                    "broadcastElapsedMs": broadcast_elapsed_ms,
+                    "broadcastTimeout": repr(broadcast_timeout),
+                    "observation": observation_class,
+                    "processAlive": process_alive,
+                    "processOutput": process_output,
+                    "ownerAfterTimeout": owner_after_timeout_line,
+                    "activityDump": activity_after_timeout[-700:],
+                    "retryUsesFreshNonce": True,
+                    "receiptReadError": receipt_read_error,
+                })
+                if owner_after_timeout != owner_kind:
+                    raise RuntimeError(
+                        "navigation-foreground-owner-changed-during-dispatch: "
+                        f"request={request_id}; expectedOwner={owner_kind}; "
+                        f"actualOwner={owner_after_timeout!r}; "
+                        f"processAlive={process_alive}; process={process_output!r}"
+                    )
+                if dispatch_attempt < max_dispatch_attempts and time.monotonic() < dispatch_deadline - 0.20:
+                    orphaned_request_ids.append(request_id)
+                    print(
+                        "[acceptance][navigation-dispatch] retrying observational snapshot "
+                        f"with fresh nonce after no receiver-entry evidence; oldRequest={request_id} "
+                        f"processAlive={process_alive} owner={owner_after_timeout}",
+                        flush=True,
+                    )
+                    continue
+                raise RuntimeError(
+                    "navigation-receiver-not-entered-after-bounded-retry: "
+                    f"request={request_id}; processAlive={process_alive}; "
+                    f"process={process_output!r}; owner={owner_after_timeout_line!r}; "
+                    f"attempts={dispatch_attempts!r}"
+                )
+            if observation_class in (
+                "receiver-process-dead-before-entry",
+                "receiver-process-dead-after-entry",
+            ):
+                raise RuntimeError(
+                    "navigation-receiver-process-dead: "
+                    f"request={request_id}; observation={observation_class}; "
+                    f"ingress={observation_files.get('ingress')!r}; "
+                    f"progress={observation_files.get('progress')!r}; "
+                    f"snapshot={observation_files.get('snapshot')!r}; "
+                    f"process={process_output!r}; attempts={dispatch_attempts!r}"
+                )
+            if observation_class in (
+                "receiver-processing",
+                "snapshot-published-awaiting-receipt",
+            ):
+                raise RuntimeError(
+                    "navigation-receiver-processing-timeout: broadcast client timed out "
+                    "after receiver entry; keep the same request under observation rather "
+                    "than replaying its nonce; "
+                    f"request={request_id}; observation={observation_class}; "
+                    f"ingress={observation_files.get('ingress')!r}; "
+                    f"progress={observation_files.get('progress')!r}; "
+                    f"snapshot={observation_files.get('snapshot')!r}; "
+                    f"receiptReadError={receipt_read_error!r}; attempts={dispatch_attempts!r}"
+                )
 
         dispatch_validation = _validate_dispatch_delivery(
             candidate_receipt, result_code, request_id, "navigation",
             expected_activity, expected_process, request_output,
-            allow_missing_result_code=broadcast_timeout is not None,
+            allow_missing_result_code=broadcast_timeout is not None or result_code is None,
         )
         if isinstance(candidate_receipt, dict):
-            dispatch_receipt = candidate_receipt if "requestId" in candidate_receipt else None
+            dispatch_receipt = candidate_receipt
             dispatch_status = str(candidate_receipt.get("outcome", "invalid-sidecar"))
             dispatch_queued = candidate_receipt.get("queued") is True
             dispatch_outcome = str(candidate_receipt.get("detail", ""))
@@ -4767,12 +5108,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             if detail_status in ("queued", "published", "activity-not-resumed"):
                 dispatch_status = detail_status
             elif broadcast_timeout is not None:
-                dispatch_status = "broadcast-outcome-unknown"
+                dispatch_status = "broadcast-timeout-without-final-receipt"
             else:
                 dispatch_status = _classify_debug_receiver_delivery(result_code, request_output)
             dispatch_outcome = parsed_detail or dispatch_status
             dispatch_queued = detail_status == "queued" and dispatch_validation["accepted"]
             dispatch_receipt = None
+
         dispatch_attempts.append({
             "attempt": dispatch_attempt,
             "requestId": request_id,
@@ -4783,41 +5125,54 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "receipt": dispatch_receipt,
             "receiptSource": dispatch_validation.get("source"),
             "receiptReadError": receipt_read_error,
-            "broadcastTimeout": broadcast_timeout,
+            "broadcastTimeout": repr(broadcast_timeout) if broadcast_timeout else None,
+            "broadcastElapsedMs": broadcast_elapsed_ms,
             "validation": dispatch_validation,
+            "observation": (
+                "dispatch-acknowledged" if dispatch_validation["accepted"] else
+                _classify_navigation_dispatch_observation(
+                    observation_files.get("ingress"), candidate_receipt,
+                    observation_files.get("progress"), observation_files.get("snapshot"),
+                    observation_files.get("error"), process_alive, request_id,
+                )
+            ),
             "broadcast": request_output[-900:],
-            "receiptRead": dispatch_output[-600:],
+            "receiptRead": (observation_files.get("_raw") or {}).get("receipt", "")[-700:],
         })
         if dispatch_validation["accepted"]:
-            dispatch_receipt = candidate_receipt if isinstance(candidate_receipt, dict) else None
             break
+        if dispatch_status == "activity-not-resumed":
+            raise RuntimeError(
+                "navigation-receiver-not-resumed: receiver responded but its live Activity "
+                "was not resumed; "
+                f"request={request_id}; owner={owner_kind}:{owner_line}; "
+                f"receipt={candidate_receipt!r}; attempts={dispatch_attempts!r}"
+            )
+        if dispatch_validation.get("problems") and any(
+            marker in " ".join(dispatch_validation["problems"])
+            for marker in ("nonce-mismatch", "kind-mismatch", "activity-owner-mismatch",
+                           "activity-process-mismatch", "receiver-process-mismatch")
+        ):
+            raise RuntimeError(
+                "navigation-dispatch-receipt-mismatch: "
+                f"request={request_id}; validation={dispatch_validation!r}; "
+                f"receipt={candidate_receipt!r}; attempts={dispatch_attempts!r}"
+            )
         if broadcast_timeout is not None:
             raise RuntimeError(
-                "navigation-broadcast-outcome-unknown: side-effecting broadcast was sent once "
-                "and was not replayed; no nonce-bound receipt became readable; "
-                f"request={request_id}; timeout={broadcast_timeout}; attempts={dispatch_attempts!r}"
+                "navigation-broadcast-timeout-without-valid-receipt: "
+                f"request={request_id}; observation={dispatch_attempts[-1].get('observation')}; "
+                f"timeout={broadcast_timeout!r}; processAlive={process_alive}; "
+                f"process={process_output!r}; ingress={observation_files.get('ingress')!r}; "
+                f"progress={observation_files.get('progress')!r}; "
+                f"receiptReadError={receipt_read_error!r}; attempts={dispatch_attempts!r}"
             )
-        lifecycle_refusal = dispatch_status in (
-            "activity-reference-missing",
-            "activity-not-resumed",
-        )
-        if lifecycle_refusal and dispatch_attempt < 4:
-            # Re-read the real Activity owner before the next request; do not spin
-            # retries against an unchanged lifecycle state.
-            activity_dump = snapshot_adb(
-                ("shell", "dumpsys", "activity", "activities"), 1.2,
-                "activity-owner-after-refusal-" + str(dispatch_attempt),
-            )
-            owner_kind, owner_line = activity_owner(activity_dump)
-            owner_observations.append(owner_line)
-            time.sleep(min(0.18, max(0.0, dispatch_deadline - time.monotonic())))
-            continue
         raise RuntimeError(
-            "navigation-dispatch-rejected: receiver did not queue the request on a resumed Activity; "
+            "navigation-dispatch-rejected: receiver did not acknowledge a valid resumed Activity; "
             f"owner={owner_kind}:{owner_line}; status={dispatch_status}; "
             f"queued={dispatch_queued}; detail={dispatch_outcome}; "
-            f"validation={dispatch_validation!r}; resultCode={result_code}; attempts={dispatch_attempts!r}; "
-            f"activityDump={activity_dump[-1600:]}"
+            f"validation={dispatch_validation!r}; resultCode={result_code}; "
+            f"attempts={dispatch_attempts!r}; activityDump={activity_dump[-1600:]}"
         )
     else:
         raise RuntimeError(
@@ -5090,6 +5445,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     )
     snapshot["homeDomLog"] = home_dom_log
     snapshot["snapshotRequest"] = request_output
+    snapshot["orphanedSnapshotRequests"] = orphaned_request_ids
     snapshot["snapshotDispatch"] = dispatch_receipt or {
         "outcome": dispatch_outcome,
         "attempts": dispatch_attempts,
@@ -5112,6 +5468,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             snapshot_adb(
                 ("shell", "run-as", package, "rm", "-f",
                  cache_path, "cache/nqv-navigation-dispatch-" + request_id + ".json",
+                 "cache/nqv-navigation-ingress-" + request_id + ".json",
                  progress_path),
                 0.45, "cleanup-navigation-snapshot",
             )

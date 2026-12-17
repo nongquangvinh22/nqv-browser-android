@@ -31,10 +31,12 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
         }
         when (intent.action) {
             ACTION_NAVIGATION_SNAPSHOT -> {
+                if (!beginDispatch(context, requestId, "navigation")) return
                 val outcome = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "navigation", outcome)
             }
             ACTION_UI_TREE_SNAPSHOT -> {
+                if (!beginDispatch(context, requestId, "ui-tree")) return
                 val outcome = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "ui-tree", outcome)
             }
@@ -60,7 +62,91 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
         }
     }
 
+
+    /**
+     * Persist receiver-entry evidence before touching the Activity/WebView main Looper.
+     * A host-side adb timeout can happen while this receiver is still queued or running.
+     * Each nonce owns its own ingress/dispatch/snapshot files; duplicate nonces must never
+     * execute a second snapshot writer against the same AtomicFile paths.
+     */
+    private fun beginDispatch(context: Context, requestId: String, kind: String): Boolean {
+        val ingressFile = java.io.File(
+            context.cacheDir,
+            "nqv-$kind-ingress-$requestId.json"
+        )
+        val dispatchFile = java.io.File(
+            context.cacheDir,
+            "nqv-$kind-dispatch-$requestId.json"
+        )
+        val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else context.packageName
+        val pid = android.os.Process.myPid()
+
+        if (ingressFile.isFile || dispatchFile.isFile) {
+            val cachedReceipt = runCatching {
+                if (dispatchFile.isFile) {
+                    org.json.JSONObject(dispatchFile.readText(Charsets.UTF_8))
+                } else null
+            }.getOrNull()
+            val cachedMatches = cachedReceipt != null &&
+                cachedReceipt.optString("requestId") == requestId &&
+                cachedReceipt.optString("kind") == kind
+            if (cachedMatches) {
+                val accepted = cachedReceipt?.optBoolean("accepted", false) == true
+                val outcome = cachedReceipt?.optString("detail")
+                    .orEmpty()
+                    .ifBlank { cachedReceipt?.optString("outcome").orEmpty() }
+                setResultCode(if (accepted) 100 else 400)
+                setResultData("$outcome|requestId=$requestId|kind=$kind")
+            } else {
+                setResultCode(202)
+                setResultData(
+                    "duplicate-request-incomplete|requestId=$requestId|kind=$kind|" +
+                        "process=$processName|pid=$pid"
+                )
+            }
+            Log.w(
+                TAG,
+                "DISPATCH_DUPLICATE_NONCE|id=$requestId|kind=$kind|cachedReceipt=$cachedMatches|" +
+                    "process=$processName|pid=$pid"
+            )
+            return false
+        }
+
+        val marker = org.json.JSONObject()
+            .put("requestId", requestId)
+            .put("kind", kind)
+            .put("state", "receiver-entered")
+            .put("action", if (kind == "navigation") ACTION_NAVIGATION_SNAPSHOT else ACTION_UI_TREE_SNAPSHOT)
+            .put("receiverProcess", processName)
+            .put("receiverPid", pid)
+            .put("receiverInstanceId", System.identityHashCode(this))
+            .put("receiverElapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
+            .put("cacheFile", ingressFile.name)
+        runCatching {
+            val atomicFile = android.util.AtomicFile(ingressFile)
+            val output = atomicFile.startWrite()
+            try {
+                output.write(marker.toString().toByteArray(Charsets.UTF_8))
+                atomicFile.finishWrite(output)
+            } catch (error: Throwable) {
+                atomicFile.failWrite(output)
+                throw error
+            }
+        }.onFailure { error ->
+            Log.e(TAG, "DISPATCH_INGRESS_WRITE_FAILED|id=$requestId|kind=$kind", error)
+        }
+        Log.i(
+            TAG,
+            "DISPATCH_INGRESS|id=$requestId|kind=$kind|state=receiver-entered|" +
+                "process=$processName|pid=$pid|path=${ingressFile.name}|bytes=${ingressFile.length()}"
+        )
+        return true
+    }
+
     private fun publishDispatchReceipt(
+
         context: Context,
         requestId: String,
         kind: String,
