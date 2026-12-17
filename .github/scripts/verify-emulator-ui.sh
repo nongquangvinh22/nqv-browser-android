@@ -8693,6 +8693,46 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # Cat timeouts are unknown delivery evidence, not "no receiver entered".
         # Preserve the same nonce for a bounded second observation window.
         poll_window = 1.30 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
+        current_progress = observation_files.get("progress")
+        declared_main_start_seconds = None
+        if (
+            isinstance(current_progress, dict)
+            and current_progress.get("requestId") == request_id
+            and current_progress.get("kind") == "navigation"
+            and str(current_progress.get("state", "")).casefold() in ("queued", "started")
+        ):
+            declared_main_start_seconds = _queued_main_looper_start_deadline_seconds(
+                current_progress
+            )
+            if declared_main_start_seconds is None:
+                raise RuntimeError(
+                    "navigation-progress-missing-main-looper-start-deadline: "
+                    f"request={request_id}; progress={current_progress!r}; "
+                    "refusing to guess how long the Activity is allowed to remain queued"
+                )
+            # The app has explicitly published its start deadline (currently 2200ms).
+            # Extend only this accepted, current-nonce queued request by that measured
+            # window plus 800ms for progress cat and the existing PID/owner reserve.
+            # The phase/suite deadline remains a hard upper bound.
+            watchdog_observation_budget = declared_main_start_seconds + 0.80
+            phase_remaining = check_acceptance_deadline(
+                "navigation-main-looper-watchdog-observation:" + request_id
+            )
+            extension_deadline = time.monotonic() + min(
+                watchdog_observation_budget, phase_remaining
+            )
+            if extension_deadline > request_deadline:
+                request_deadline = extension_deadline
+                dispatch_deadline = max(dispatch_deadline, request_deadline)
+            poll_window = max(poll_window, declared_main_start_seconds + 0.25)
+            print(
+                "[acceptance][navigation-watchdog-observation] "
+                f"requestId={request_id} state={current_progress.get('state')} "
+                f"declaredStartDeadlineMs={int(declared_main_start_seconds * 1000)} "
+                f"pollWindowMs={int(poll_window * 1000)} "
+                f"pidOwnerReserveMs=550 phaseRemainingMs={int(phase_remaining * 1000)}",
+                flush=True,
+            )
         # Apply the measured lifecycle window after BOTH broadcast success and timeout.
         # A valid ACK does not make a timed-out cat result final; a terminal sidecar
         # may be arriving concurrently and must be observed under the same nonce.
@@ -8833,6 +8873,25 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     f"request={request_id}; processAlive={process_alive}; "
                     f"process={process_output!r}; owner={owner_after_timeout_line!r}; "
                     f"attempts={dispatch_attempts!r}"
+                )
+            if observation_class == "snapshot-write-failed":
+                terminal_progress = observation_files.get("progress")
+                terminal_detail = (
+                    str(terminal_progress.get("detail", ""))
+                    if isinstance(terminal_progress, dict) else ""
+                )
+                raise RuntimeError(
+                    "navigation-main-looper-start-failed: the current request entered the "
+                    "receiver but its app-owned snapshot did not publish; "
+                    f"request={request_id}; progress={terminal_progress!r}; "
+                    "diagnostics=" + terminal_detail +
+                    "; refusing stale cache, guessed URL/title/focus, or a second write nonce"
+                )
+            if observation_class == "activity-instance-changed":
+                raise RuntimeError(
+                    "navigation-main-looper-owner-changed-before-start: "
+                    f"request={request_id}; progress={observation_files.get('progress')!r}; "
+                    "refusing to publish against a replaced Activity instance"
                 )
             if observation_class in (
                 "receiver-process-dead-before-entry",
