@@ -744,9 +744,10 @@ open class MainActivity : android.app.Activity() {
                 val warmupDeadline = warmupStartedAt + ACCEPTANCE_CACHE_WARMUP_WAIT_MS
                 var warmupAttempts = 0
                 while (android.os.SystemClock.elapsedRealtime() < warmupDeadline) {
+                    // Off-main receiver threads may consult only the published volatile lifecycle flags.
+                    // Finishing/destroyed state is checked by executeSnapshot on the UI looper.
                     if (navigationAcceptanceActivity?.get() !== activity ||
-                        !navigationAcceptanceActivityResumed || activity.activityInBackground ||
-                        activity.isFinishing || activity.isDestroyed
+                        !navigationAcceptanceActivityResumed || activity.activityInBackground
                     ) break
                     if (cachedNavigationCandidateHasCurrentFocus()) {
                         val warmed = publishCachedNavigationSnapshot(
