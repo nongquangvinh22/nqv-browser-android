@@ -352,7 +352,9 @@ def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
             marker.write(details + chr(10))
             marker.write("PYTHON STACK TRACE: " + stack_path.name + chr(10))
     print("[acceptance][watchdog] " + details, flush=True)
-    print("[acceptance][watchdog] stack=" + str(stack_path), flush=True)
+    print("[acceptance][watchdog][stack-begin] " + str(stack_path), flush=True)
+    print(stack_path.read_text(encoding="utf-8", errors="replace"), flush=True)
+    print("[acceptance][watchdog][stack-end]", flush=True)
     return summary_path, stack_path
 
 
@@ -10183,14 +10185,15 @@ def enter_url(url):
         snapshot = request_app_navigation_snapshot(timeout=3.0)
         last_snapshot = snapshot
 
-        # YouTube navigation often begins from the new-tab page after tapping
-        # the real Menu -> Trang chủ action. Its live app snapshot already
-        # contains a request-correlated WebView DOMRect, a native WebView screen
-        # rect and the active tab id. Re-resolve that same DOM target from a
-        # second fresh Activity snapshot instead of asking UIAutomator for the
-        # same home hierarchy (which is where API 35 null-root recovery stalled).
+        # YouTube navigation and the video master-OFF cold-restart probe can
+        # begin from the new-tab page. The live app snapshot already contains
+        # a request-correlated WebView DOMRect, native WebView screen bounds,
+        # active tab id and DOM readiness. Resolve this real target directly;
+        # do not spend repeated UIAutomator null-root retries while a cold
+        # WebView is still at about:blank on API 35. The fresh snapshot below
+        # still revalidates tab, page kind, foreground ownership and modal state.
         if (
-            active_section == "youtube-embed-and-helper"
+            active_section in ("youtube-embed-and-helper", "video-toolbar-master-off-persistence")
             and snapshot.get("pageKind") == "home"
         ):
             point, home_evidence = home_search_dom_point_from_snapshot(snapshot)
@@ -13762,7 +13765,7 @@ if not guide_was_seen_before_video_visit:
 
 checkpoint("core-tabs-history-background-adblock-regressions-passed")
 section_done("core-tabs-history-background-adblock-regressions")
-section("video-toolbar-collapse-restore-autohide-cinema", timeout=360.0)
+section("video-toolbar-collapse-restore-autohide-cinema", timeout=180.0)
 # The four-action sequence is legal only after the one Settings master
 # switch is ON. Do not infer enablement from a prior page READY event.
 video_toolbar_feature_prefs = adb(
@@ -14090,6 +14093,11 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
 checkpoint("video-toolbar-cinema-toggle-passed")
+# The collapse/restore/autohide/cinema assertions above took 129s in Emulator #920.
+# Close that measured phase independently; the separate master-OFF lifecycle below
+# consumed at least 231s before its cold-restart URL submission reached the old deadline.
+section_done("video-toolbar-collapse-restore-autohide-cinema")
+section("video-toolbar-master-off-persistence", timeout=360.0)
 # Verify the Settings master switch OFF path against a real WebView document.
 # This probes media lifecycle events, MutationObserver pressure, user touch, page
 # reload/navigation, a new tab, and a cold app restart. The preference is global;
@@ -14222,7 +14230,7 @@ video_toolbar_reenabled_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrow
 if 'name="video_toolbar_enabled" value="true"' not in video_toolbar_reenabled_prefs:
     raise AssertionError("Re-enabling after restart did not persist video_toolbar_enabled=true")
 tap("Xong")
-section_done("video-toolbar-collapse-restore-autohide-cinema")
+section_done("video-toolbar-master-off-persistence")
 
 section("html5-miniplayer-fullscreen", timeout=300.0)
 

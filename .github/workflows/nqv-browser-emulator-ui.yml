@@ -714,7 +714,18 @@ jobs:
                   raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not execute logcat")
           if "[acceptance][logcat-read]" not in source or "lines={result_lines} bytes={result_bytes}" not in source:
               raise SystemExit("Bounded logcat retries must emit per-attempt timing and output-size evidence")
-          print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
+          for contract in (
+              'section("video-toolbar-collapse-restore-autohide-cinema", timeout=180.0)',
+              'section_done("video-toolbar-collapse-restore-autohide-cinema")',
+              'section("video-toolbar-master-off-persistence", timeout=360.0)',
+              'section_done("video-toolbar-master-off-persistence")',
+              'active_section in ("youtube-embed-and-helper", "video-toolbar-master-off-persistence")',
+              '[acceptance][watchdog][stack-begin]',
+              '[acceptance][watchdog][stack-end]',
+          ):
+              if contract not in source:
+                  raise SystemExit("Measured video phase / Home DOM / watchdog-stack contract missing: " + contract)
+          print("PASS: shell syntax, embedded Python AST, imports, executable YouTube 403 regex, measured video phases and cold-restart Home DOM contracts")
           PY
 
       - name: Set up Java 21
@@ -810,6 +821,14 @@ jobs:
           echo "===== acceptance failure summary ====="
           if [ -f screenshots/acceptance-failure-summary.txt ]; then
             cat screenshots/acceptance-failure-summary.txt
+          fi
+          echo "===== acceptance-timeout-evidence.txt ====="
+          if [ -f screenshots/acceptance-timeout-evidence.txt ]; then
+            cat screenshots/acceptance-timeout-evidence.txt
+          fi
+          echo "===== acceptance-python-stack-trace.txt ====="
+          if [ -f screenshots/acceptance-python-stack-trace.txt ]; then
+            cat screenshots/acceptance-python-stack-trace.txt
           fi
           echo "===== newest screenshots and evidence ====="
           ls -lt screenshots/ 2>&1 | head -100 || true
