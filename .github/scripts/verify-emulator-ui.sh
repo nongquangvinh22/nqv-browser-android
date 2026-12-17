@@ -1898,7 +1898,37 @@ def wait_for_acceptance_channel_ready(
         result = bounded_adb_command(
             list(args), timeout=bounded_cap, check=False, return_result=True
         )
-        return result.stdout if isinstance(result.stdout, str) else ""
+        output = result.stdout if isinstance(result.stdout, str) else ""
+        if result.returncode != 0:
+            folded = output.casefold()
+            transient = any(marker.casefold() in folded for marker in ADB_TRANSIENT_ERRORS)
+            transient = transient or "timed out" in folded or "timeout" in folded or "connection reset" in folded
+            if transient:
+                raise RuntimeError("ADB transport failure at " + stage + ": " + output[-300:])
+        return output
+
+    def recover_transport(reason):
+        """Boundedly restart/reconnect ADB without nested 2-second wait_for_device retries."""
+        if runner is not None:
+            return
+        steps = (("start-server",), ("reconnect", "offline"), ("reconnect", "device"))
+        for step in steps:
+            remaining = deadline - clock()
+            if remaining <= 0.06:
+                break
+            try:
+                subprocess.run(
+                    ["adb", *step], check=False, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, timeout=min(0.30, remaining),
+                )
+            except Exception as error:
+                last["lastError"] = "transport-recovery:" + repr(error)
+        print(
+            "[acceptance][receiver-readiness-transport] "
+            f"label={label} bounded-reconnect=attempted reason={reason} "
+            f"remainingMs={max(0, int((deadline-clock())*1000))}",
+            flush=True,
+        )
 
     def parse_marker(raw, key):
         if not str(raw or "").strip():
@@ -1918,12 +1948,13 @@ def wait_for_acceptance_channel_ready(
                 ("shell", "pidof", expected_process), 0.90, "pidof"
             )
             live_pids = [
-                int(value) for value in re.findall(r"\\b[0-9]+\\b", last["pidof"])
+                int(value) for value in re.findall(r"[0-9]+", last["pidof"])
             ]
             last["pidofState"] = "live" if live_pids else "no-live-pid"
         except Exception as error:
             last["pidofState"] = "transport-or-command-error"
             last["lastError"] = "pidof: " + repr(error)
+            recover_transport("pidof:" + type(error).__name__)
             print(
                 "[acceptance][receiver-readiness-poll] "
                 f"label={label} owner={owner_kind} attempt={last['attempts']} "
@@ -1945,6 +1976,7 @@ def wait_for_acceptance_channel_ready(
             continue
 
         marker_values = {}
+        marker_transport_failure = False
         for key, marker_path in (("receiver", ready_path), ("activity", activity_path)):
             try:
                 raw = execute(
@@ -1958,6 +1990,10 @@ def wait_for_acceptance_channel_ready(
                 marker_values[key] = None
                 last[key + "State"] = "transport-or-read-error"
                 last["lastError"] = key + ": " + repr(error)
+                marker_transport_failure = True
+
+        if marker_transport_failure:
+            recover_transport("marker-cat")
 
         receiver = marker_values.get("receiver")
         activity = marker_values.get("activity")
