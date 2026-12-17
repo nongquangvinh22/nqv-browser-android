@@ -229,6 +229,8 @@ open class MainActivity : android.app.Activity() {
         }
 
         private const val ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L
+        // Wait briefly for the first focused WebView frame to publish its immutable snapshot.
+        private const val ACCEPTANCE_CACHE_WARMUP_WAIT_MS = 900L
 
         /**
          * Dispatch a Debug-only View/WebView snapshot to the UI thread with priority.
@@ -282,6 +284,11 @@ open class MainActivity : android.app.Activity() {
                     val instanceChanged = currentActivity !== activity
                     val terminalState = if (instanceChanged) "activity-instance-changed" else "write-failed"
                     val elapsed = (android.os.SystemClock.elapsedRealtime() - queuedAt).coerceAtLeast(0L)
+                    val mainThread = Looper.getMainLooper().thread
+                    val mainThreadState = mainThread.state.name
+                    val mainThreadStack = mainThread.stackTrace.take(20).joinToString(" <- ") {
+                        it.className + "." + it.methodName + ":" + it.lineNumber
+                    }.replace('|', '/')
                     val detail = if (instanceChanged) {
                         "Activity instance changed before priority-posted main-Looper callback started; " +
                             "oldInstance=" + identity + "; currentInstance=" +
@@ -289,7 +296,9 @@ open class MainActivity : android.app.Activity() {
                     } else {
                         "main-looper-start-deadline-exceeded; timeoutMs=" +
                             ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS + "; queuedForMs=" + elapsed +
-                            "; activityResumed=" + navigationAcceptanceActivityResumed
+                            "; activityResumed=" + navigationAcceptanceActivityResumed +
+                            "; mainThreadState=" + mainThreadState +
+                            "; mainThreadStack=" + mainThreadStack
                     }
                     writeAcceptanceSnapshotProgress(
                         activity, kind, requestId, terminalState, detail
@@ -301,7 +310,9 @@ open class MainActivity : android.app.Activity() {
                             "|timeoutMs=" + ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS +
                             "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
                             "|instance=" + identity + "|process=" + processName +
-                            "|receiverThread=" + Thread.currentThread().name + "|detail=" + detail
+                            "|receiverThread=" + Thread.currentThread().name +
+                            "|mainThreadState=" + Looper.getMainLooper().thread.state.name +
+                            "|detail=" + detail
                     )
                 }
             }
@@ -693,10 +704,82 @@ open class MainActivity : android.app.Activity() {
             fun ownerDetail(status: String) =
                 "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
 
+            fun cachedNavigationCandidateHasCurrentFocus(): Boolean =
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val cachedText = navigationAcceptanceSnapshotCache ?: return@synchronized false
+                    val snapshot = runCatching { JSONObject(cachedText) }.getOrNull()
+                        ?: return@synchronized false
+                    val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+                    val age = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    capturedAt > 0L &&
+                        age in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        snapshot.optLong("snapshotCacheRevision", -1L) == navigationAcceptanceSnapshotCacheRevision &&
+                        snapshot.optInt("activityInstanceId", 0) == identity &&
+                        snapshot.optInt("processId", 0) == pid &&
+                        snapshot.optString("processName") == processName &&
+                        snapshot.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        snapshot.optBoolean("ready", false) &&
+                        snapshot.optBoolean("activityResumed", false) &&
+                        snapshot.optBoolean("activityForeground", false) &&
+                        snapshot.optBoolean("windowHasFocus", false) &&
+                        snapshot.optBoolean("webViewHasFocus", false) &&
+                        snapshot.optBoolean("webViewHasWindowFocus", false) &&
+                        navigationAcceptanceWindowHasFocus &&
+                        navigationAcceptanceActivity?.get() === activity &&
+                        navigationAcceptanceActivityResumed &&
+                        !activity.activityInBackground &&
+                        snapshot.has("webViewUrl") && snapshot.has("webViewTitle")
+                }
+
             val cachedResult = publishCachedNavigationSnapshot(
                 activity, requestId, identity, pid, processName, ::ownerDetail
             )
             if (cachedResult != null) return cachedResult
+
+            // Activity RESUMED may precede the first focused WebView frame. Retry only
+            // the immutable cache on this process-local receiver thread before falling
+            // back to a live View read queued on the Main Looper.
+            if (Looper.myLooper() !== Looper.getMainLooper()) {
+                val warmupStartedAt = android.os.SystemClock.elapsedRealtime()
+                val warmupDeadline = warmupStartedAt + ACCEPTANCE_CACHE_WARMUP_WAIT_MS
+                var warmupAttempts = 0
+                while (android.os.SystemClock.elapsedRealtime() < warmupDeadline) {
+                    if (navigationAcceptanceActivity?.get() !== activity ||
+                        !navigationAcceptanceActivityResumed || activity.activityInBackground ||
+                        activity.isFinishing || activity.isDestroyed
+                    ) break
+                    if (cachedNavigationCandidateHasCurrentFocus()) {
+                        val warmed = publishCachedNavigationSnapshot(
+                            activity, requestId, identity, pid, processName, ::ownerDetail
+                        )
+                        if (warmed != null) {
+                            android.util.Log.i(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_CACHE_COLD_START_WARMUP_PUBLISHED|requestId=" + requestId +
+                                    "|attempts=" + warmupAttempts +
+                                    "|waitMs=" + (android.os.SystemClock.elapsedRealtime() - warmupStartedAt) +
+                                    "|pid=" + pid + "|instance=" + identity
+                            )
+                            return warmed
+                        }
+                    }
+                    warmupAttempts += 1
+                    try {
+                        Thread.sleep(35L)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                android.util.Log.w(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_CACHE_COLD_START_WARMUP_EXHAUSTED|requestId=" + requestId +
+                        "|attempts=" + warmupAttempts +
+                        "|waitMs=" + (android.os.SystemClock.elapsedRealtime() - warmupStartedAt) +
+                        "|cacheReady=" + cachedNavigationCandidateHasCurrentFocus() +
+                        "|fallback=priority-post-main-looper"
+                )
+            }
             fun executeSnapshot(): String {
                 if (activity.isFinishing || activity.isDestroyed ||
                     navigationAcceptanceActivity?.get() !== activity

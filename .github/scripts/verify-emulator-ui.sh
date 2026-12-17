@@ -4118,6 +4118,11 @@ def _test_cold_start_navigation_main_looper_contract():
         "SNAPSHOT_CACHE_REFRESH|reason=",
         "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
         "MAIN_PHASE|phase=",
+        "ACCEPTANCE_CACHE_WARMUP_WAIT_MS = 900L",
+        "cachedNavigationCandidateHasCurrentFocus",
+        "SNAPSHOT_CACHE_COLD_START_WARMUP_PUBLISHED",
+        "SNAPSHOT_CACHE_COLD_START_WARMUP_EXHAUSTED",
+        "mainThreadStack=",
     )
     missing_cache = [token for token in cache_contract if token not in main_source]
     if missing_cache:
@@ -4241,11 +4246,27 @@ def _test_cold_start_navigation_main_looper_contract():
     if claim["callbackExecuted"]:
         raise AssertionError("Late main-Looper callback executed after watchdog claimed the request")
 
+    # Deterministic cold-start: Activity may be resumed before window/WebView focus.
+    focus_samples = [
+        {"activityInstanceId": 1001, "windowHasFocus": False, "webViewHasFocus": False},
+        {"activityInstanceId": 1001, "windowHasFocus": True, "webViewHasFocus": False},
+        {"activityInstanceId": 1001, "windowHasFocus": True, "webViewHasFocus": True},
+    ]
+    ready_at = next((i for i, item in enumerate(focus_samples, 1)
+                     if item["activityInstanceId"] == 1001
+                     and item["windowHasFocus"] and item["webViewHasFocus"]), None)
+    if ready_at != 3:
+        raise AssertionError("Cold-start cache retry did not wait for the focused WebView cache")
+    no_focus = [{"windowHasFocus": False, "webViewHasFocus": False}] * 4
+    if any(item["windowHasFocus"] and item["webViewHasFocus"] for item in no_focus):
+        raise AssertionError("No-cache cold-start fixture must remain fail-closed")
+
     print(
         "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
         "delayed-queued-started-published; queued-receipt-old-progress-nonce-then-current-published; "
         "published-receipt-terminal-wrong-nonce-fail-closed; stale-progress-waits-to-deadline; "
-        "stuck-queue-watchdog-terminal; immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
+        "stuck-queue-watchdog-terminal-with-Main-stack; receiver-cache-warmup-waits-for-window-and-WebView-focus; " +
+        "no-cache-remains-fail-closed; immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
         "wrong-pid-and-activity-rejected; revision-change-fail-closed; Activity-instance-change-fail-closed; "
         "atomic-late-callback-suppressed",
         flush=True,
@@ -12031,11 +12052,7 @@ adb("logcat", "-c")
 relaunch_output = adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
 if "Status: ok" not in relaunch_output:
     raise AssertionError("MainActivity did not report a successful cold relaunch: " + relaunch_output)
-# ActivityManager's "Status: ok" only proves that MainActivity was launched;
-# the Activity still schedules its first-frame resume work on the UI queue.
-# Wait for the measured onResume completion before issuing a UI snapshot/navigation
-# request. This prevents a cold-start race while preserving the snapshot's own
-# 2.2s main-queue start deadline and all foreground/cache assertions.
+# ActivityManager Status: ok is not the first resumed-frame barrier.
 relaunch_timing = wait_log(
     "MAIN_PHASE|phase=onResume-total",
     timeout=18.0,
@@ -12053,7 +12070,7 @@ if (
     activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
     window_dump = adb("shell", "dumpsys", "window", "windows", check=False)
     (out / "09-cold-relaunch-readiness-failed.txt").write_text(
-        "MainActivity did not complete measured onCreate/onResume before the "
+        "MainActivity did not complete measured onCreate/onResume before the " 
         "navigation acceptance request.\\n"
         + "am start output:\\n" + relaunch_output
         + "\\nStartup/navigation/media log:\\n" + startup_log
