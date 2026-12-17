@@ -3381,9 +3381,10 @@ def _test_bottom_dock_order_contract():
 
 
 def _test_video_toolbar_master_switch_contract():
-    main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
-    policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
+    main_source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    policy_source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
     fixture_source = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
+    harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     required = (
         "const val DEFAULT_ENABLED = false",
         "controller.disable()",
@@ -3403,8 +3404,15 @@ def _test_video_toolbar_master_switch_contract():
         "NQV_VIDEO_TOOLS_REVEAL_LISTENERS_ATTACHED|count=",
         "|removedTouchListeners=",
         "|trackedRemaining=",
+        "NQV_VIDEO_TOOLS_MASTER_DISABLED|controllerMissing=true",
+        "NQV_VIDEO_TOOLS_READY|nonce=",
+        "default_off_nonce = \"default-off-203\"",
+        "first_enabled_ready_marker =",
+        "video_tools_ready_marker = \"NQV_VIDEO_TOOLS_READY|nonce=collapse-203\"",
+        "auto_ready_marker = f\"NQV_VIDEO_TOOLS_READY|nonce={video_autohide_nonce}\"",
+        "visual_video_ready_marker = f\"NQV_VIDEO_TOOLS_READY|nonce={visual_video_nonce}\"",
     )
-    missing = [item for item in required if item not in main_source + policy_source + fixture_source]
+    missing = [item for item in required if item not in main_source + policy_source + fixture_source + harness_source]
     if missing:
         raise AssertionError("Video toolbar master-switch shutdown/re-enable contract missing: " + repr(missing))
     if main_source.count('contentDescription = "Bật hoặc tắt thanh công cụ video"') != 1:
@@ -3417,8 +3425,38 @@ def _test_video_toolbar_master_switch_contract():
     stale_bindings = [item for item in untracked_reveal_bindings if item in main_source]
     if stale_bindings:
         raise AssertionError("Video reveal listeners bypass the reversible binding registry: " + repr(stale_bindings))
-    print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off; explicit-saved-value-preserved; " +
-          "single-switch; OFF-disconnects-observers-clears-interval; OFF-guards-media-and-touch-callbacks; " +
+
+    # Guard the acceptance state machine itself: fresh-install OFF must be
+    # observed first, the one Settings switch must be turned ON next, and only
+    # then may a nonce-scoped READY be awaited. Generic/unscoped READY waits
+    # can silently reintroduce the old default-ON test assumption.
+    default_off_index = harness_source.index('default_off_url =')
+    default_off_disabled_index = harness_source.index('default_off_disabled_marker =', default_off_index)
+    settings_switch_index = harness_source.index(
+        'tap("Bật hoặc tắt thanh công cụ video")',
+        harness_source.index("video_toolbar_default_nodes")
+    )
+    first_enabled_ready_index = harness_source.index(
+        "first_enabled_ready_marker =",
+        settings_switch_index
+    )
+    dedicated_video_index = harness_source.index('video_toolbar_fresh_url =', first_enabled_ready_index)
+    dedicated_ready_index = harness_source.index(
+        'video_tools_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=collapse-203"',
+        dedicated_video_index
+    )
+    if not (
+        default_off_index < default_off_disabled_index <
+        settings_switch_index < first_enabled_ready_index <
+        dedicated_video_index < dedicated_ready_index
+    ):
+        raise AssertionError("Video acceptance phases are out of order: default OFF -> Settings ON -> exact READY")
+    if 'first_guide_ready = wait_log("NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce' in harness_source:
+        raise AssertionError("Legacy first-fixture READY wait still runs before the Settings master switch")
+    if 'if "NQV_VIDEO_TOOLS_READY" in ready_log:' in harness_source:
+        raise AssertionError("Video acceptance still accepts an unscoped READY event instead of the exact nonce")
+    print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off-first; exact Settings-ON-before-READY nonce; " +
+          "single-switch; reversible listener registry; OFF-disconnects-observers-clears-interval; " +
           "real-media-DOM-touch-reload-new-tab-restart-negative-probe; ON-reinstalls-observers",
           flush=True)
 
@@ -10995,75 +11033,67 @@ tap("Menu")
 tap("Tab mới")
 enter_url(FIXTURE_URL)
 
-# Correlate the actual first video-toolbar READY event with a per-navigation
-# nonce. Keep the thumbnail log window intact: the outgoing-tab capture occurred
-# when the new tab was created, so do not clear logcat again here.
-first_guide_nonce = "first-run-guide-203"
-first_guide_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + \
-    "nqv_thumbnail_probe=" + thumbnail_probe_nonce + "&nqv_video_tools_probe=" + first_guide_nonce
-enter_url(first_guide_url)
-first_guide_ready = wait_log("NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce, timeout=20.0)
-if "NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce not in first_guide_ready:
-    capture("23-video-tools-first-ready-missing.png")
-    (out / "23-video-tools-first-ready-missing.txt").write_text(
-        "The first fixture navigation did not emit its nonce-scoped toolbar READY event.\n" +
-        first_guide_ready[-9000:] + "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
+# The app must honour the fresh-install OFF default before any video-toolbar
+# acceptance path is allowed to request READY. Preserve the thumbnail log window.
+default_off_nonce = "default-off-203"
+default_off_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + \
+    "nqv_thumbnail_probe=" + thumbnail_probe_nonce + "&nqv_video_tools_probe=" + default_off_nonce
+enter_url(default_off_url)
+default_off_disabled_marker = "NQV_VIDEO_TOOLS_MASTER_DISABLED|controllerMissing=true"
+default_off_wait = wait_log(default_off_disabled_marker, timeout=20.0)
+default_off_webconsole = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+if default_off_disabled_marker not in default_off_webconsole:
+    capture("23-video-tools-default-off-marker-missing.png")
+    (out / "23-video-tools-default-off-marker-missing.txt").write_text(
+        "Fresh-install fixture did not take the master-OFF controller-missing path.\n" +
+        default_off_wait[-7000:] + "\n\n" + default_off_webconsole[-9000:],
         encoding="utf-8"
     )
     raise AssertionError(
-        "First fixture navigation did not report NQV_VIDEO_TOOLS_READY for nonce " +
-        first_guide_nonce + ": " + first_guide_ready[-1800:]
+        "Fresh-install OFF did not emit NQV_VIDEO_TOOLS_MASTER_DISABLED|controllerMissing=true: " +
+        default_off_webconsole[-2500:]
     )
-# The initial fixture navigation above is the first real visit: the navigation
-# state machine already observed, acknowledged and persisted the native guide.
-# This nonce-scoped follow-up must therefore be skipped, not shown a second time.
-if not video_guide_seen:
-    raise AssertionError(
-        "The initial fixture visit did not present and acknowledge the first-run video guide. " +
-        video_guide_runtime_diagnostics()
-    )
-first_guide_evidence = (
-    out / "23-video-tools-first-run-guide.png",
-    out / "23-video-tools-guide-dismissed.txt",
-)
-missing_guide_evidence = [path.name for path in first_guide_evidence if not path.is_file()]
-if missing_guide_evidence:
-    raise AssertionError(
-        "The first-run guide was not fully evidenced before its repeat-prevention probe: " +
-        repr(missing_guide_evidence)
-    )
-guide_skip_marker = "GUIDE_SKIP reason=already-acknowledged nonce=" + first_guide_nonce
-guide_skip_log = ""
-guide_skip_deadline = time.monotonic() + 8.0
-while time.monotonic() < guide_skip_deadline:
-    guide_skip_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
-    if guide_skip_marker in guide_skip_log:
-        break
-    time.sleep(0.25)
-if guide_skip_marker not in guide_skip_log:
-    raise AssertionError(
-        "The follow-up video fixture did not emit the expected already-acknowledged GUIDE_SKIP event. " +
-        guide_skip_marker + "\\n" + guide_skip_log[-5000:] +
-        "\\n" + video_guide_runtime_diagnostics()
-    )
-followup_guide_prefs = adb(
+default_off_prefs = adb(
     "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
     "cat", "shared_prefs/nqv_browser.xml", check=False
 )
-if not shared_pref_boolean_is_true(followup_guide_prefs, "video_toolbar_guide_shown"):
+default_off_saved_value = shared_pref_boolean_value(default_off_prefs, "video_toolbar_enabled")
+if default_off_saved_value is True:
+    raise AssertionError("The fresh-install video-toolbar preference was unexpectedly saved ON.")
+default_off_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=" + default_off_nonce
+default_off_show_marker = "NQV_VIDEO_TOOLS_SHOW|nonce=" + default_off_nonce
+if default_off_ready_marker in default_off_webconsole or default_off_show_marker in default_off_webconsole:
     raise AssertionError(
-        "The guide follow-up emitted GUIDE_SKIP but the persisted SharedPreferences boolean is not true. " +
-        followup_guide_prefs[-3000:]
+        "Video toolbar emitted READY/SHOW while the master preference was OFF: " +
+        default_off_webconsole[-3500:]
     )
-assert_video_toolbar_guide_not_repeated(
-    timeout=4.0, origin="nonce-scoped-follow-up-after-first-run-acknowledgement"
-)
-(out / "23-video-tools-guide-follow-up-skip.txt").write_text(
-    "PASS: initial fixture visit presented the real native guide, acknowledged it, " +
-    "and persisted video_toolbar_guide_shown=true. A later nonce-scoped fixture visit " +
-    "emitted GUIDE_SKIP reason=already-acknowledged and no guide dialog reappeared.\\n\\n" +
-    guide_skip_log[-5000:] + "\\n\\nShared preferences:\\n" +
-    followup_guide_prefs,
+default_off_root = ui_tree()
+default_off_text = ui_text(default_off_root)
+default_off_action_labels = ("Tải video", "Nghe nền", "Ghim video", "Phim ảnh", "Công cụ video NQV Browser")
+visible_default_off_actions = [
+    label for label in default_off_action_labels
+    if label.casefold() in default_off_text.casefold()
+]
+if visible_default_off_actions:
+    capture("23-video-tools-default-off-actions-visible.png")
+    raise AssertionError(
+        "Default-OFF fixture exposed video-toolbar controls: " +
+        repr(visible_default_off_actions) + "; UI=" + default_off_text[-2500:]
+    )
+if video_guide_seen or video_toolbar_guide_dialog_present(default_off_root) or shared_pref_boolean_is_true(
+    default_off_prefs, "video_toolbar_guide_shown"
+):
+    capture("23-video-tools-default-off-guide-visible.png")
+    raise AssertionError(
+        "The first-use video guide must wait until the user explicitly enables the toolbar in Settings: " +
+        default_off_text[-2500:]
+    )
+capture("23-video-tools-default-off.png")
+(out / "23-video-tools-default-off.txt").write_text(
+    "PASS: fresh install stayed OFF; controllerMissing=true was observed; no nonce-scoped READY/SHOW, " +
+    "no four toolbar actions, no first-run guide, and video_toolbar_enabled was not true.\n" +
+    "savedPreference=" + repr(default_off_saved_value) + "\n" +
+    default_off_webconsole[-6000:] + "\n\nUI:\n" + default_off_text,
     encoding="utf-8"
 )
 
@@ -11494,9 +11524,90 @@ capture("49-settings-video-toolbar-off.png")
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
 video_toolbar_enabled_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
-if 'name="video_toolbar_enabled" value="true"' not in video_toolbar_enabled_prefs:
+if not shared_pref_boolean_is_true(video_toolbar_enabled_prefs, "video_toolbar_enabled"):
     raise AssertionError("Enabling the Settings switch did not persist video_toolbar_enabled=true")
+video_toolbar_enabled_tree = ui_tree()
+video_toolbar_enabled_nodes = [
+    node for node in video_toolbar_enabled_tree.iter("node")
+    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
+]
+if len(video_toolbar_enabled_nodes) != 1 or video_toolbar_enabled_nodes[0].attrib.get("checked", "false").lower() != "true":
+    raise AssertionError("The single Settings master switch did not visibly remain ON: " + ui_text(video_toolbar_enabled_tree))
 capture("49-settings-video-toolbar-on.png")
+
+# Close Settings before the first enabled navigation so the real WebView and
+# native first-run guide are in the foreground. The exact READY nonce is only
+# accepted after the explicit Settings switch has persisted ON.
+tap("Xong")
+first_enabled_nonce = "first-enabled-203"
+first_enabled_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + first_enabled_nonce
+adb("logcat", "-c")
+enter_url(first_enabled_url)
+first_enabled_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=" + first_enabled_nonce
+first_enabled_ready = wait_log(first_enabled_ready_marker, timeout=20.0)
+if first_enabled_ready_marker not in first_enabled_ready:
+    capture("23-video-tools-first-enabled-ready-missing.png")
+    (out / "23-video-tools-first-enabled-ready-missing.txt").write_text(
+        "Settings switch was ON but the first enabled fixture did not emit its exact READY nonce.\n" +
+        first_enabled_ready[-9000:] + "\n\nRuntime evidence:\n" + video_guide_runtime_diagnostics(),
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Video toolbar did not become READY after Settings explicitly enabled it; expected " +
+        first_enabled_ready_marker + ": " + first_enabled_ready[-2500:]
+    )
+if not video_guide_seen:
+    dismiss_video_toolbar_guide_if_present(
+        timeout=10.0, required=True, origin="first-video-use-after-Settings-master-enabled"
+    )
+else:
+    assert_video_toolbar_guide_not_repeated(
+        timeout=4.0, origin="first-enabled-fixture-after-guide-acknowledgement"
+    )
+first_guide_evidence = (
+    out / "23-video-tools-first-run-guide.png",
+    out / "23-video-tools-guide-dismissed.txt",
+)
+missing_guide_evidence = [path.name for path in first_guide_evidence if not path.is_file()]
+if missing_guide_evidence:
+    raise AssertionError(
+        "The first-run guide was not fully evidenced after explicit Settings enable: " +
+        repr(missing_guide_evidence)
+    )
+guide_repeat_nonce = "guide-repeat-203"
+guide_repeat_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + guide_repeat_nonce
+enter_url(guide_repeat_url)
+guide_skip_marker = "GUIDE_SKIP reason=already-acknowledged nonce=" + guide_repeat_nonce
+guide_skip_log = wait_log(guide_skip_marker, timeout=8.0, tag="NQV-VideoTools:I")
+if guide_skip_marker not in guide_skip_log:
+    raise AssertionError(
+        "The enabled follow-up fixture did not emit the expected already-acknowledged GUIDE_SKIP event. " +
+        guide_skip_marker + "\n" + guide_skip_log[-5000:]
+    )
+followup_guide_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+if not shared_pref_boolean_is_true(followup_guide_prefs, "video_toolbar_guide_shown"):
+    raise AssertionError(
+        "GUIDE_SKIP was emitted but the persisted guide SharedPreferences boolean is not true. " +
+        followup_guide_prefs[-3000:]
+    )
+assert_video_toolbar_guide_not_repeated(
+    timeout=4.0, origin="nonce-scoped-follow-up-after-first-run-acknowledgement"
+)
+(out / "23-video-tools-guide-follow-up-skip.txt").write_text(
+    "PASS: explicit Settings enable produced the exact READY nonce; the native first-run guide " +
+    "was acknowledged once and persisted; a later enabled navigation emitted GUIDE_SKIP.\n\n" +
+    guide_skip_log[-5000:] + "\n\nShared preferences:\n" + followup_guide_prefs,
+    encoding="utf-8"
+)
+
+# Reopen Settings for the independent Light/Dark switch acceptance.
+tap("Menu")
+scroll_menu_until_visible("Cài đặt", max_swipes=5)
+tap("Cài đặt")
+require_text("Cài đặt NQV Browser", attempts=12)
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
 # Re-resolve and verify the Light/Dark control in its own live viewport before
@@ -13207,27 +13318,36 @@ if not guide_was_seen_before_video_visit:
 checkpoint("core-tabs-history-background-adblock-regressions-passed")
 section_done("core-tabs-history-background-adblock-regressions")
 section("video-toolbar-collapse-restore-autohide-cinema", timeout=240.0)
-# Start the dedicated video-tools acceptance sequence from a clean,
-# first-visit preference on this fixture origin. This does not clear browser
-# data; the fixture's one-shot debug query only removes this feature's key.
+# The four-action sequence is legal only after the one Settings master
+# switch is ON. Do not infer enablement from a prior page READY event.
+video_toolbar_feature_prefs = adb(
+    "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+    "cat", "shared_prefs/nqv_browser.xml", check=False
+)
+if not shared_pref_boolean_is_true(video_toolbar_feature_prefs, "video_toolbar_enabled"):
+    raise AssertionError("Video acceptance reached the READY phase before Settings master ON was persisted.")
+# Start a clean first-visit preference on this fixture origin. This one-shot
+# debug query only resets the per-tab hidden state; it never changes the master.
 video_toolbar_fresh_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_fresh=1&nqv_video_tools_probe=collapse-203"
 adb("logcat", "-c")
 enter_url(video_toolbar_fresh_url)
 fresh_state_log = wait_log("NQV_VIDEO_TOOLS_FRESH_STATE", timeout=8.0)
 if "NQV_VIDEO_TOOLS_FRESH_STATE" not in fresh_state_log:
     raise AssertionError("Video-tools fixture did not establish its explicit clean first-visit state")
-# READY is emitted only after findVideo() finds an on-screen video and
-# attachTools() has made the toolbar visible on the first visit.
-ready_log = ""
-ready_deadline = time.monotonic() + 8.0
-while time.monotonic() < ready_deadline:
-    ready_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
-    if "NQV_VIDEO_TOOLS_READY" in ready_log:
-        break
-    time.sleep(0.25)
-if "NQV_VIDEO_TOOLS_READY" not in ready_log:
+# A nonce-scoped READY is required only after master ON was read back above.
+video_tools_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=collapse-203"
+ready_log = wait_log(video_tools_ready_marker, timeout=20.0)
+if video_tools_ready_marker not in ready_log:
     capture("23-video-tools-initial-ready-missing.png")
-    raise AssertionError("Video page loaded but the app never reported an initially visible toolbar: " + ready_log[-2500:])
+    (out / "23-video-tools-initial-ready-missing.txt").write_text(
+        "Master preference was ON but the fresh video fixture did not emit the exact READY nonce.\n" +
+        ready_log[-7000:],
+        encoding="utf-8"
+    )
+    raise AssertionError(
+        "Video page did not report the exact enabled READY nonce " +
+        video_tools_ready_marker + ": " + ready_log[-2500:]
+    )
 # A real tap on the actual player surface must reveal/refresh the controls,
 # including when the persisted user-hidden preference was set on an earlier visit.
 tap_video_surface()
@@ -13461,6 +13581,10 @@ auto_init_marker = f"NQV_VIDEO_TOOLS_INIT|nonce={video_autohide_nonce}|"
 auto_init_log = wait_log(auto_init_marker, timeout=10.0)
 if auto_init_marker not in auto_init_log:
     raise AssertionError("Auto-hide fixture init nonce missing: " + auto_init_log[-1800:])
+auto_ready_marker = f"NQV_VIDEO_TOOLS_READY|nonce={video_autohide_nonce}"
+auto_ready_log = wait_log(auto_ready_marker, timeout=12.0)
+if auto_ready_marker not in auto_ready_log:
+    raise AssertionError("Auto-hide test waited for media controls before exact READY nonce: " + auto_ready_log[-2500:])
 tap_video_surface()
 auto_hide_deadline = time.monotonic() + 9.0
 auto_hide_marker = f"NQV_VIDEO_TOOLS_COLLAPSED|nonce={video_autohide_nonce}|reason=auto-timeout|connected=false|actions=cleared"
@@ -16663,7 +16787,23 @@ def visual_run_theme(dark_mode):
         raise AssertionError("Normal Activity was not restored: " + repr(normal_state))
     
     # Real HTML5 video fixture and all four actions on the floating video toolbar.
-    enter_url(FIXTURE_URL)
+    visual_video_prefs = adb(
+        "shell", "run-as", "vn.nongquangvinh.nqvbrowser",
+        "cat", "shared_prefs/nqv_browser.xml", check=False
+    )
+    if not shared_pref_boolean_is_true(visual_video_prefs, "video_toolbar_enabled"):
+        raise AssertionError("Gemini visual gallery reached its video screen while the Settings master switch was OFF.")
+    visual_video_nonce = "visual-" + visual_theme_name + "-203"
+    visual_video_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_video_tools_probe=" + visual_video_nonce
+    enter_url(visual_video_url)
+    visual_video_ready_marker = f"NQV_VIDEO_TOOLS_READY|nonce={visual_video_nonce}"
+    visual_video_ready_log = wait_log(visual_video_ready_marker, timeout=20.0)
+    if visual_video_ready_marker not in visual_video_ready_log:
+        capture("visual-matrix/video-toolbar-ready-missing-" + visual_theme_name + ".png")
+        raise AssertionError(
+            "Visual gallery video screen did not emit its exact enabled READY nonce: " +
+            visual_video_ready_marker + "; " + visual_video_ready_log[-2500:]
+        )
     tap_video_surface(timeout=12.0)
     video_deadline = time.monotonic() + 15.0
     video_text = ""
