@@ -4867,7 +4867,13 @@ def _parse_navigation_attempt_file_output(raw, names, label):
         active_state = None
         active_payload = []
 
-    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    normalized_output = raw.replace("\r\n", "\n").replace("\r", "\n")
+    output_lines = normalized_output.split("\n")
+    # Drop only the framing newline emitted after the final printf. A genuinely
+    # empty present file still has its own blank Base64 payload line before it.
+    if output_lines and output_lines[-1] == "":
+        output_lines.pop()
+    for line in output_lines:
         if line.startswith(prefix):
             finish_record()
             key = line[len(prefix):]
