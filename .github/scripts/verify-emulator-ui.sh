@@ -4817,7 +4817,7 @@ def _navigation_attempt_file_cat_args(package, path):
     """Build argv, never shell source: adb shell run-as PACKAGE cat PATH."""
     if not re.fullmatch(r"[a-zA-Z0-9._/-]+", package):
         raise ValueError("invalid package for navigation lifecycle read: " + repr(package))
-    if not re.fullmatch(r"cache/nqv-navigation-[a-z-]+-[0-9]+-(?:a[12]|reader-probe)\.json", path):
+    if not re.fullmatch(r"cache/nqv-navigation-(?:[a-z-]+-)?[0-9]+-(?:a[12]|reader-probe)\.json", path):
         raise ValueError("invalid lifecycle cache path: " + repr(path))
     return ("shell", "run-as", package, "cat", path)
 
