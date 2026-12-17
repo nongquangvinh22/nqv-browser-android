@@ -2168,6 +2168,239 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
     }
 
 
+
+def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected_activity, expected_process, now_elapsed_ms):
+    """Validate app-published immutable cache readiness, not just receiver/Activity readiness."""
+    marker = marker if isinstance(marker, dict) else {}
+    problems = []
+    if marker.get("state") != "ready":
+        problems.append("snapshot-not-ready")
+    if marker.get("activity") != expected_activity:
+        problems.append("activity-owner-mismatch")
+    if marker.get("processName") != expected_process:
+        problems.append("process-name-mismatch")
+    if str(marker.get("processInstanceId") or "") != str(receiver_readiness.get("processInstanceId") or ""):
+        problems.append("process-instance-mismatch")
+    try:
+        marker_pid = int(marker.get("pid"))
+        expected_pid = int(receiver_readiness.get("pid"))
+        marker_instance = int(marker.get("activityInstanceId"))
+        expected_instance = int(receiver_readiness.get("activityInstanceId"))
+        revision = int(marker.get("cacheRevision"))
+        payload_revision = int(marker.get("payloadRevision"))
+        captured_at = int(marker.get("cacheCapturedAtElapsedRealtimeMs"))
+        modal_count = int(marker.get("modalCount"))
+    except (TypeError, ValueError):
+        marker_pid = expected_pid = marker_instance = expected_instance = 0
+        revision = payload_revision = captured_at = modal_count = 0
+        problems.append("snapshot-metadata-invalid")
+    if marker_pid <= 0 or marker_pid != expected_pid:
+        problems.append("pid-mismatch")
+    if marker_instance <= 0 or marker_instance != expected_instance:
+        problems.append("activity-instance-mismatch")
+    if marker.get("activityResumed") is not True or marker.get("activityForeground") is not True:
+        problems.append("activity-not-foreground")
+    for key, label in (
+        ("windowHasFocus", "window-not-focused"),
+        ("webViewHasFocus", "webview-not-focused"),
+        ("webViewHasWindowFocus", "webview-window-not-focused"),
+    ):
+        if marker.get(key) is not True:
+            problems.append(label)
+    if marker.get("cacheRequestId") != "nqv-live-navigation-cache":
+        problems.append("cache-request-id-mismatch")
+    if revision <= 0:
+        problems.append("cache-revision-missing")
+    if payload_revision != revision:
+        problems.append("cache-revision-mismatch")
+    if captured_at <= 0 or now_elapsed_ms < captured_at:
+        problems.append("cache-capture-time-invalid")
+    elif now_elapsed_ms - captured_at > 15000:
+        problems.append("cache-stale")
+    if not str(marker.get("tabId") or "").strip():
+        problems.append("active-tab-missing")
+    if marker.get("pageKind") not in ("home", "website", "other"):
+        problems.append("page-kind-invalid")
+    modal_kinds = marker.get("modalKinds")
+    if not isinstance(modal_kinds, list) or modal_count < 0 or len(modal_kinds) != modal_count:
+        problems.append("modal-state-invalid")
+    if not str(marker.get("webViewUrl") or "").strip():
+        problems.append("webview-url-missing")
+    if not str(marker.get("webViewTitle") or "").strip():
+        problems.append("webview-title-missing")
+    try:
+        resumed_at = int(receiver_readiness.get("activityLifecycleElapsedRealtimeMs"))
+    except (TypeError, ValueError):
+        resumed_at = 0
+    if resumed_at <= 0 or captured_at < resumed_at:
+        problems.append("snapshot-precedes-resumed-activity")
+    return {
+        "accepted": not problems, "problems": problems,
+        "pid": marker_pid, "processInstanceId": marker.get("processInstanceId"),
+        "activityInstanceId": marker_instance, "cacheRevision": revision,
+        "cacheCapturedAtElapsedRealtimeMs": captured_at,
+        "cacheAgeMs": max(0, now_elapsed_ms - captured_at),
+        "tabId": marker.get("tabId"), "pageKind": marker.get("pageKind"),
+        "webViewUrl": marker.get("webViewUrl"), "webViewTitle": marker.get("webViewTitle"),
+        "modalKinds": modal_kinds if isinstance(modal_kinds, list) else [],
+    }
+
+
+def wait_for_acceptance_snapshot_ready(
+    owner_kind, readiness, expected_activity, expected_process,
+    timeout=10.0, label="navigation-snapshot", clock=time.monotonic, sleeper=time.sleep,
+):
+    """Do not dispatch a fresh nonce until this exact foreground UI cache has been published."""
+    package = "vn.nongquangvinh.nqvbrowser"
+    ready_name = (
+        "nqv-acceptance-snapshot-ready-private.json"
+        if owner_kind == "private"
+        else "nqv-acceptance-snapshot-ready-main.json"
+    )
+    ready_path = "cache/" + ready_name
+    started, deadline = clock(), clock() + timeout
+    last_marker, last_validation, last_uptime, last_error = None, None, "", ""
+    attempt = 0
+    while clock() < deadline:
+        attempt += 1
+        try:
+            raw = bounded_adb_command(
+                ["shell", "run-as", package, "cat", ready_path],
+                timeout=min(0.8, max(0.05, deadline-clock())), check=False,
+            )
+            parsed = json.loads(raw)
+            last_marker = parsed if isinstance(parsed, dict) else None
+        except Exception as error:
+            last_marker = None
+            last_error = "snapshot-ready-marker:" + repr(error)
+        try:
+            last_uptime = bounded_adb_command(
+                ["shell", "cat", "/proc/uptime"],
+                timeout=min(0.45, max(0.05, deadline-clock())), check=False,
+            ).strip()
+            now_elapsed_ms = int(float(last_uptime.split()[0]) * 1000)
+        except Exception as error:
+            now_elapsed_ms = 0
+            last_error = "device-uptime:" + repr(error)
+        if last_marker is not None and now_elapsed_ms > 0:
+            last_validation = _validate_acceptance_snapshot_readiness(
+                last_marker, readiness, expected_activity, expected_process, now_elapsed_ms
+            )
+            if last_validation["accepted"]:
+                host_wait_ms = int((clock()-started)*1000)
+                print(
+                    "[acceptance][snapshot-ready] "
+                    f"label={label} owner={owner_kind} pid={last_validation['pid']} "
+                    f"activityInstance={last_validation['activityInstanceId']} "
+                    f"processInstance={last_validation['processInstanceId']} "
+                    f"revision={last_validation['cacheRevision']} ageMs={last_validation['cacheAgeMs']} "
+                    f"tabId={last_validation['tabId']} pageKind={last_validation['pageKind']} "
+                    f"modalKinds={last_validation['modalKinds']!r} hostWaitMs={host_wait_ms} attempts={attempt}",
+                    flush=True,
+                )
+                last_validation["hostWaitMs"] = host_wait_ms
+                last_validation["readinessAttempts"] = attempt
+                last_validation["markerPath"] = ready_path
+                return last_validation
+        remaining = deadline-clock()
+        print(
+            "[acceptance][snapshot-readiness-poll] "
+            f"label={label} owner={owner_kind} attempt={attempt} "
+            f"state={(last_marker or {}).get('state','missing')} "
+            f"revision={(last_marker or {}).get('cacheRevision','missing')} "
+            f"problems={(last_validation or {}).get('problems',['marker-or-clock-unavailable'])!r} "
+            f"remainingMs={max(0,int(remaining*1000))}",
+            flush=True,
+        )
+        if remaining > 0:
+            sleeper(min(0.16, remaining))
+    watchdog_path = (
+        "cache/nqv-acceptance-snapshot-readiness-watchdog-private.json"
+        if owner_kind == "private"
+        else "cache/nqv-acceptance-snapshot-readiness-watchdog-main.json"
+    )
+    watchdog_evidence = ""
+    try:
+        watchdog_evidence = bounded_adb_command(
+            ["shell", "run-as", package, "cat", watchdog_path], timeout=0.7, check=False
+        )
+    except Exception as error:
+        watchdog_evidence = "watchdog-sidecar-read-failed:" + repr(error)
+    raise RuntimeError(
+        "acceptance-snapshot-not-ready: receiver/Activity readiness is insufficient; "
+        "refusing navigation dispatch until a focused immutable cache for the current "
+        "process/Activity/tab/page/modal state is published. "
+        f"owner={owner_kind}; readiness={readiness!r}; path={ready_path}; marker={last_marker!r}; "
+        f"validation={last_validation!r}; uptime={last_uptime!r}; lastError={last_error!r}; "
+        f"watchdogEvidence={watchdog_evidence!r}; waitMs={int(timeout*1000)}"
+    )
+
+
+def _test_cold_start_snapshot_readiness_fixtures():
+    receiver = {
+        "pid": 12339, "processInstanceId": "process-generation-2",
+        "activityInstanceId": 59512194, "activityLifecycleElapsedRealtimeMs": 40100,
+    }
+    base = {
+        "state": "ready", "processName": "vn.nongquangvinh.nqvbrowser",
+        "pid": 12339, "processInstanceId": "process-generation-2",
+        "activity": "MainActivity", "activityInstanceId": 59512194,
+        "activityResumed": True, "activityForeground": True,
+        "windowHasFocus": True, "webViewHasFocus": True, "webViewHasWindowFocus": True,
+        "cacheRequestId": "nqv-live-navigation-cache",
+        "cacheCapturedAtElapsedRealtimeMs": 40200, "cacheRevision": 7, "payloadRevision": 7,
+        "tabId": "tab-cold-relaunch", "pageKind": "home",
+        "webViewUrl": "file:///android_asset/nqv-home.html", "webViewTitle": "NQV Browser",
+        "modalCount": 0, "modalKinds": [],
+    }
+    missing = _validate_acceptance_snapshot_readiness(
+        {"state": "not-ready", "cacheRevision": 0, "payloadRevision": -1},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if missing["accepted"] or "snapshot-not-ready" not in missing["problems"] or "cache-revision-missing" not in missing["problems"]:
+        raise AssertionError("receiver-ready/cache-missing fixture was accepted: " + repr(missing))
+    busy = _validate_acceptance_snapshot_readiness(
+        {**base, "state": "not-ready", "cacheRevision": 0, "payloadRevision": -1,
+         "windowHasFocus": False, "webViewHasFocus": False, "webViewHasWindowFocus": False},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if busy["accepted"] or "window-not-focused" not in busy["problems"]:
+        raise AssertionError("busy/unfocused Main Looper fixture was accepted: " + repr(busy))
+    stale = _validate_acceptance_snapshot_readiness(
+        {**base, "cacheCapturedAtElapsedRealtimeMs": 1000},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 20000,
+    )
+    if stale["accepted"] or "cache-stale" not in stale["problems"]:
+        raise AssertionError("stale pre-force-stop cache was accepted: " + repr(stale))
+    old_process = _validate_acceptance_snapshot_readiness(
+        {**base, "processInstanceId": "process-generation-1", "pid": 2301},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if old_process["accepted"] or "process-instance-mismatch" not in old_process["problems"]:
+        raise AssertionError("old process generation was accepted: " + repr(old_process))
+    ready = _validate_acceptance_snapshot_readiness(
+        base, receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if not ready["accepted"] or ready["cacheRevision"] != 7 or ready["tabId"] != "tab-cold-relaunch":
+        raise AssertionError("focused cache recovery fixture did not become ready: " + repr(ready))
+    modal = _validate_acceptance_snapshot_readiness(
+        {**base, "modalCount": 1, "modalKinds": ["downloads"]},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if not modal["accepted"] or modal["modalKinds"] != ["downloads"]:
+        raise AssertionError("modal state was not preserved/validated: " + repr(modal))
+    (out / "cold-start-snapshot-readiness-fixtures.txt").write_text(
+        "PASS: receiver-ready/cache-missing, busy Main Looper, stale cache/process, "
+        "revision mismatch and focused cache recovery. No dispatch before snapshot-ready.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][cold-start-snapshot-readiness-fixtures] PASS receiver-ready-cache-missing "
+        "busy-main stale-cache old-process revision modal-state ready-recovery",
+        flush=True,
+    )
+
+
 def _test_cold_start_receiver_readiness_fixtures():
     receiver = {
         "state": "ready",
@@ -4765,6 +4998,7 @@ _test_bottom_dock_order_contract()
 _test_video_toolbar_master_switch_contract()
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()
+_test_cold_start_snapshot_readiness_fixtures()
 _test_cold_start_navigation_main_looper_contract()
 _test_app_owned_ui_snapshot_recovery_contract()
 
@@ -8629,6 +8863,16 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     readiness = wait_for_acceptance_channel_ready(
         owner_kind, expected_activity, expected_process,
         timeout=8.0, label="navigation-snapshot",
+    )
+    snapshot_readiness = wait_for_acceptance_snapshot_ready(
+        owner_kind, readiness, expected_activity, expected_process,
+        timeout=10.0, label="navigation-snapshot",
+    )
+    print(
+        "[acceptance][navigation-request-readiness] "
+        f"revision={snapshot_readiness['cacheRevision']} tabId={snapshot_readiness['tabId']} "
+        f"pageKind={snapshot_readiness['pageKind']} modalKinds={snapshot_readiness['modalKinds']!r}",
+        flush=True,
     )
     dispatch_phase_started = time.monotonic()
     request_deadline = dispatch_phase_started + float(timeout)
@@ -12741,9 +12985,18 @@ if any(duration >= 2200 for duration in slow_dispatches):
         "Cold relaunch recorded a main-looper dispatch >= the snapshot start "
         "deadline: " + repr(slow_dispatches)
     )
+cold_receiver_readiness = wait_for_acceptance_channel_ready(
+    "normal", "MainActivity", "vn.nongquangvinh.nqvbrowser",
+    timeout=8.0, label="cold-relaunch-snapshot-ready",
+)
+cold_snapshot_readiness = wait_for_acceptance_snapshot_ready(
+    "normal", cold_receiver_readiness, "MainActivity", "vn.nongquangvinh.nqvbrowser",
+    timeout=10.0, label="cold-relaunch",
+)
 (out / "09-cold-relaunch-readiness.txt").write_text(
-    "PASS: MainActivity onCreate and first-frame onResume work completed before "
-    "the browser navigation acceptance request.\n" + relaunch_timing,
+    "PASS: onCreate/onResume + receiver-ready + focused snapshot-ready were observed before navigation.\\n" +
+    "snapshotReady=" + json.dumps(cold_snapshot_readiness, ensure_ascii=False, sort_keys=True) + "\\n" +
+    relaunch_timing,
     encoding="utf-8"
 )
 time.sleep(0.25)

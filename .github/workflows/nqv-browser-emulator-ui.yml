@@ -52,6 +52,7 @@ jobs:
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
           dispatch_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotDispatchGate.kt").read_text(encoding="utf-8")
+          readiness_contract_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
@@ -102,6 +103,19 @@ jobs:
               "create-media-session",
               "register-audio-playback-observer",
           )
+          snapshot_readiness_contract = (
+              "MAX_CACHE_AGE_MS = 15_000L",
+              'if (state != "ready") failures += "snapshot-not-ready"',
+              'if (cacheRevision <= 0L) failures += "cache-revision-missing"',
+              'if (payloadRevision != cacheRevision) failures += "cache-revision-mismatch"',
+              'if (tabId.isBlank()) failures += "active-tab-missing"',
+              'if (modalCount < 0 || modalCount != modalKinds.size) failures += "modal-state-invalid"',
+          )
+          missing_snapshot_readiness = [
+              item for item in snapshot_readiness_contract if item not in readiness_contract_source
+          ]
+          if missing_snapshot_readiness:
+              raise SystemExit("Snapshot readiness must bind the cache to a focused current Activity/tab/modal revision: " + repr(missing_snapshot_readiness))
           missing_media_service = [item for item in media_service_contract if item not in media_service]
           if missing_media_service:
               raise SystemExit("Media foreground-service recovery must expose main-thread phase timings: " + repr(missing_media_service))
@@ -298,6 +312,15 @@ jobs:
               "revisionAfter != candidate.revision",
               "navigationAcceptanceSnapshotCache === candidate.value",
               "SNAPSHOT_CACHE_REFRESH|reason=",
+              "private fun persistNavigationSnapshotReadiness(",
+              "SNAPSHOT_READINESS|state=",
+              "nqv-acceptance-snapshot-ready-main.json",
+              "nqv-acceptance-snapshot-ready-private.json",
+              "private fun scheduleSnapshotReadinessWatchdog(",
+              "SNAPSHOT_READINESS_WATCHDOG|reason=",
+              "mainThreadStack=",
+              '"activity-paused"',
+              '"window-focus-lost"',
               "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
               "MAIN_PHASE|phase=",
               "NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl)",
@@ -403,6 +426,14 @@ jobs:
               "_validate_acceptance_readiness",
               "_validate_dispatch_against_readiness",
               "_test_cold_start_receiver_readiness_fixtures",
+              "_validate_acceptance_snapshot_readiness",
+              "wait_for_acceptance_snapshot_ready(",
+              "_test_cold_start_snapshot_readiness_fixtures",
+              "cold-start-snapshot-readiness-fixtures.txt",
+              "nqv-acceptance-snapshot-ready-main.json",
+              "nqv-acceptance-snapshot-ready-private.json",
+              "acceptance-snapshot-not-ready",
+              "cold_snapshot_readiness = wait_for_acceptance_snapshot_ready(",
               "_test_cold_start_navigation_main_looper_contract",
               "cold-start-navigation-main-looper-fixtures.txt",
               "immutable-cache-published-while-main-busy",
@@ -621,7 +652,7 @@ jobs:
               raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
-          print('PASS: app-owned snapshots keep WebView work on the UI looper, publish process-bound HandlerThread receiver readiness, wait for resumed Activity identity, and route both processes via unique dynamic actions')
+          print('PASS: separate receiver-ready and revisioned focused snapshot-ready contracts, strict Activity/process/tab/modal validation, and cold-start fixtures; app-owned snapshots remain UI-looper-safe')
           PY
 
       - name: Validate translation WebView JavaScript

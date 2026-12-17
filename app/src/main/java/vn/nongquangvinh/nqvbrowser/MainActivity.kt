@@ -86,6 +86,123 @@ open class MainActivity : android.app.Activity() {
         private const val NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID = "nqv-live-navigation-cache"
         private const val MAIN_LOOPER_SLOW_DISPATCH_THRESHOLD_MS = 180L
 
+        private fun persistNavigationSnapshotReadiness(
+            activity: MainActivity,
+            snapshot: JSONObject?,
+            reason: String,
+            readinessRequested: Boolean
+        ): Boolean {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
+            val now = android.os.SystemClock.elapsedRealtime()
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val expectedActivity = if (activity.privateMode) "PrivateActivity" else "MainActivity"
+            val modalKinds = snapshot?.optJSONArray("modalKinds") ?: JSONArray()
+            val modalValues = ArrayList<String>(modalKinds.length())
+            for (index in 0 until modalKinds.length()) modalValues += modalKinds.optString(index)
+            val capturedAt = snapshot?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+            val cacheRevision = snapshot?.optLong("snapshotCacheRevision", 0L) ?: 0L
+            val payloadRevision = snapshot?.optLong("snapshotCacheRevision", -1L) ?: -1L
+            val contractFailures = if (snapshot == null) {
+                listOf("cache-missing")
+            } else {
+                AcceptanceSnapshotReadinessContract.validate(
+                    state = "ready",
+                    processName = processName,
+                    expectedProcessName = if (activity.privateMode) activity.packageName + ":private" else activity.packageName,
+                    processInstanceId = snapshot.optString("processInstanceId"),
+                    expectedProcessInstanceId = NQVBApplication.processInstanceId,
+                    pid = snapshot.optInt("processId", 0),
+                    expectedPid = android.os.Process.myPid(),
+                    activityName = snapshot.optString("activity"),
+                    expectedActivityName = expectedActivity,
+                    activityInstanceId = snapshot.optInt("activityInstanceId", 0),
+                    expectedActivityInstanceId = System.identityHashCode(activity),
+                    activityResumed = snapshot.optBoolean("activityResumed", false),
+                    activityForeground = snapshot.optBoolean("activityForeground", false),
+                    windowHasFocus = snapshot.optBoolean("windowHasFocus", false),
+                    webViewHasFocus = snapshot.optBoolean("webViewHasFocus", false),
+                    webViewHasWindowFocus = snapshot.optBoolean("webViewHasWindowFocus", false),
+                    cacheRequestId = snapshot.optString("requestId"),
+                    expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID,
+                    cacheRevision = cacheRevision,
+                    payloadRevision = payloadRevision,
+                    capturedAtElapsedRealtimeMs = capturedAt,
+                    nowElapsedRealtimeMs = now,
+                    tabId = snapshot.optString("tabId"),
+                    pageKind = snapshot.optString("pageKind"),
+                    modalCount = snapshot.optInt("modalCount", -1),
+                    modalKinds = modalValues
+                )
+            }
+            val ready = readinessRequested && contractFailures.isEmpty()
+            val fileName = if (activity.privateMode) {
+                "nqv-acceptance-snapshot-ready-private.json"
+            } else {
+                "nqv-acceptance-snapshot-ready-main.json"
+            }
+            val file = java.io.File(activity.cacheDir, fileName)
+            val payload = JSONObject()
+                .put("state", if (ready) "ready" else "not-ready")
+                .put("reason", reason.replace('|', '/').replace('\n', ' ').take(240))
+                .put("processName", processName)
+                .put("pid", android.os.Process.myPid())
+                .put("processInstanceId", NQVBApplication.processInstanceId)
+                .put("activity", expectedActivity)
+                .put("activityInstanceId", System.identityHashCode(activity))
+                .put("activityResumed", navigationAcceptanceActivityResumed)
+                .put("activityForeground", !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed)
+                .put("windowHasFocus", navigationAcceptanceWindowHasFocus)
+                .put("observedAtElapsedRealtimeMs", now)
+                .put("cacheRequestId", snapshot?.optString("requestId").orEmpty())
+                .put("cacheCapturedAtElapsedRealtimeMs", capturedAt)
+                .put("cacheRevision", cacheRevision)
+                .put("payloadRevision", payloadRevision)
+                .put("tabId", snapshot?.optString("tabId").orEmpty())
+                .put("pageKind", snapshot?.optString("pageKind").orEmpty())
+                .put("webViewUrl", snapshot?.optString("webViewUrl").orEmpty())
+                .put("webViewTitle", snapshot?.optString("webViewTitle").orEmpty())
+                .put("modalCount", modalKinds.length())
+                .put("modalKinds", modalKinds)
+                .put("webViewHasFocus", snapshot?.optBoolean("webViewHasFocus", false) ?: false)
+                .put("webViewHasWindowFocus", snapshot?.optBoolean("webViewHasWindowFocus", false) ?: false)
+                .put("validationFailures", JSONArray(contractFailures))
+            val written = runCatching {
+                val atomic = android.util.AtomicFile(file)
+                val output = atomic.startWrite()
+                try {
+                    output.write(payload.toString().toByteArray(Charsets.UTF_8))
+                    atomic.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomic.failWrite(output)
+                    throw error
+                }
+                file.isFile && file.length() > 0L
+            }.getOrElse { error ->
+                android.util.Log.e("NQV-NavigationState", "SNAPSHOT_READINESS_WRITE_FAILED|path=" + file.name, error)
+                false
+            }
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_READINESS|state=" + (if (ready && written) "ready" else "not-ready") +
+                    "|reason=" + reason +
+                    "|path=" + file.name +
+                    "|revision=" + cacheRevision +
+                    "|payloadRevision=" + payloadRevision +
+                    "|cacheAgeMs=" + (now - capturedAt).coerceAtLeast(0L) +
+                    "|tabId=" + snapshot?.optString("tabId").orEmpty() +
+                    "|pageKind=" + snapshot?.optString("pageKind").orEmpty() +
+                    "|modalCount=" + modalKinds.length() +
+                    "|activity=" + expectedActivity +
+                    "|instance=" + System.identityHashCode(activity) +
+                    "|pid=" + android.os.Process.myPid() +
+                    "|processInstance=" + NQVBApplication.processInstanceId +
+                    "|failures=" + contractFailures.joinToString(",")
+            )
+            return ready && written
+        }
+
         private fun installMainLooperDiagnostics() {
             if (mainLooperDiagnosticsInstalled) return
             synchronized(MainActivity::class.java) {
@@ -236,6 +353,77 @@ open class MainActivity : android.app.Activity() {
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "NQV-Acceptance-Watchdog").apply { isDaemon = true }
             }
+        }
+
+        private fun scheduleSnapshotReadinessWatchdog(activity: MainActivity, reason: String) {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+            val identity = System.identityHashCode(activity)
+            val pid = android.os.Process.myPid()
+            val processInstance = NQVBApplication.processInstanceId
+            acceptanceSnapshotWatchdogExecutor.schedule({
+                val fileName = if (activity.privateMode) {
+                    "nqv-acceptance-snapshot-ready-private.json"
+                } else {
+                    "nqv-acceptance-snapshot-ready-main.json"
+                }
+                val markerFile = java.io.File(activity.cacheDir, fileName)
+                val marker = runCatching {
+                    if (markerFile.isFile) JSONObject(markerFile.readText(Charsets.UTF_8)) else null
+                }.getOrNull()
+                val readyForThisOwner = marker?.optString("state") == "ready" &&
+                    marker.optInt("activityInstanceId", 0) == identity &&
+                    marker.optInt("pid", 0) == pid &&
+                    marker.optString("processInstanceId") == processInstance &&
+                    marker.optLong("cacheRevision", 0L) > 0L
+                if (readyForThisOwner) return@schedule
+
+                val mainThread = Looper.getMainLooper().thread
+                val mainThreadStack = mainThread.stackTrace.take(40).joinToString(" <- ") {
+                    it.className + "." + it.methodName + ":" + it.lineNumber
+                }.replace('|', '/')
+                val evidenceName = if (activity.privateMode) {
+                    "nqv-acceptance-snapshot-readiness-watchdog-private.json"
+                } else {
+                    "nqv-acceptance-snapshot-readiness-watchdog-main.json"
+                }
+                runCatching {
+                    val evidence = java.io.File(activity.cacheDir, evidenceName)
+                    val atomic = android.util.AtomicFile(evidence)
+                    val output = atomic.startWrite()
+                    try {
+                        output.write(
+                            JSONObject()
+                                .put("state", "snapshot-not-ready")
+                                .put("reason", reason)
+                                .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
+                                .put("mainThreadState", mainThread.state.name)
+                                .put("mainThreadStack", mainThreadStack)
+                                .put("marker", marker ?: JSONObject.NULL)
+                                .put("activity", activity.javaClass.simpleName)
+                                .put("activityInstanceId", identity)
+                                .put("pid", pid)
+                                .put("processInstanceId", processInstance)
+                                .toString().toByteArray(Charsets.UTF_8)
+                        )
+                        atomic.finishWrite(output)
+                    } catch (error: Throwable) {
+                        atomic.failWrite(output)
+                        throw error
+                    }
+                }.onFailure {
+                    android.util.Log.e("NQV-NavigationState", "SNAPSHOT_READINESS_WATCHDOG_EVIDENCE_FAILED", it)
+                }
+                android.util.Log.w(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_READINESS_WATCHDOG|reason=$reason|timeoutMs=$ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS" +
+                        "|mainThreadState=" + mainThread.state.name +
+                        "|mainThreadStack=" + mainThreadStack +
+                        "|markerState=" + (marker?.optString("state") ?: "missing") +
+                        "|cacheRevision=" + (marker?.optLong("cacheRevision", 0L) ?: 0L) +
+                        "|activity=" + activity.javaClass.simpleName +
+                        "|instance=$identity|pid=$pid|processInstance=$processInstance"
+                )
+            }, ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
 
         /**
@@ -6835,6 +7023,7 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
+        persistNavigationSnapshotReadiness(this, null, "cache-refresh-pending:$reason", false)
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
         val refresh = Runnable {
             navigationAcceptanceCacheRefreshRunnable = null
@@ -6883,6 +7072,7 @@ open class MainActivity : android.app.Activity() {
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
 
+        persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
         val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
         val refresh = object : Runnable {
@@ -6955,6 +7145,12 @@ open class MainActivity : android.app.Activity() {
                         cached.optString("webViewUrl") == expectedUrl &&
                         expectedTitle.isNotBlank() &&
                         cached.optString("webViewTitle") == expectedTitle
+                    val readinessPublished = persistNavigationSnapshotReadiness(
+                        this@MainActivity,
+                        cached,
+                        "focused-cache:$reason",
+                        cacheReady
+                    )
 
                     fun clean(value: String): String =
                         value.replace('|', '/').replace('\n', ' ').replace('\r', ' ').take(180)
@@ -6993,7 +7189,7 @@ open class MainActivity : android.app.Activity() {
                         "SNAPSHOT_CACHE_REFRESH|reason=" + reason +
                             "|captured=" + cacheReady + "|" + detail
                     )
-                    if (cacheReady) {
+                    if (cacheReady && readinessPublished) {
                         if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                             this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
                         }
@@ -10441,6 +10637,8 @@ open class MainActivity : android.app.Activity() {
             navigationAcceptanceActivity = WeakReference(this)
             navigationAcceptanceActivityResumed = true
             navigationAcceptanceActivityResumedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            persistNavigationSnapshotReadiness(this, null, "activity-resuming", false)
+            scheduleSnapshotReadinessWatchdog(this, "activity-resume")
             android.util.Log.i(
                 "NQV-NavigationState",
                 "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=resumed|activity=${javaClass.simpleName}|" +
@@ -10514,6 +10712,7 @@ open class MainActivity : android.app.Activity() {
         super.onWindowFocusChanged(hasFocus)
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
         navigationAcceptanceWindowHasFocus = hasFocus
+        if (!hasFocus) persistNavigationSnapshotReadiness(this, null, "window-focus-lost", false)
         android.util.Log.i(
             "NQV-NavigationState",
             "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=$hasFocus|activity=${javaClass.simpleName}|" +
@@ -10536,6 +10735,7 @@ open class MainActivity : android.app.Activity() {
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivityResumed = false
             navigationAcceptanceWindowHasFocus = false
+            persistNavigationSnapshotReadiness(this, null, "activity-paused", false)
             android.util.Log.i(
                 "NQV-NavigationState",
                 "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=paused|activity=${javaClass.simpleName}|" +
