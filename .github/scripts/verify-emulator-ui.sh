@@ -8643,7 +8643,12 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "; progress=" + repr(progress)
             )
         if progress_state == "published-late":
-            progress_problems = progress_owner_problems(progress)
+            # Validate identity separately: the published-only validator intentionally
+            # marks late timing as a problem and would mislabel it as an owner mismatch.
+            progress_problems = _validate_snapshot_progress_owner(
+                progress, request_id, "navigation", expected_activity,
+                expected_process, dispatch_validation,
+            )
             if progress_problems:
                 raise RuntimeError(
                     "navigation-published-mismatch: late progress owner differs from receipt; "
