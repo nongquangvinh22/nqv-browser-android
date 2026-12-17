@@ -192,19 +192,21 @@ class NavigationSnapshotFocusRecoveryContractTest {
     }
 
     @Test
-    fun addressFieldWithoutVisibleImeCanYieldFocusButVisibleImeCannot() {
+    fun addressFieldRemainsFocusOwnerWhenImeIsHidden() {
         assertTrue(
-            NavigationSnapshotFocusRecoveryContract.shouldClearAddressInputFocus(
-                addressInputHasFocus = true,
-                imeVisible = false
-            )
+            NavigationSnapshotFocusRecoveryContract.requestRejectionReasons(
+                normalOwner(),
+                visibleNormalHome(addressInputHasFocus = true, imeVisible = false)
+            ).contains("address-input-focused")
         )
         assertFalse(
-            NavigationSnapshotFocusRecoveryContract.shouldClearAddressInputFocus(
-                addressInputHasFocus = true,
-                imeVisible = true
+            NavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                normalOwner(),
+                visibleNormalHome(addressInputHasFocus = true, imeVisible = false)
             )
         )
+        assertTrue(NavigationSnapshotFocusRecoveryContract.shouldClearAddressInputFocus(true, false))
+        assertFalse(NavigationSnapshotFocusRecoveryContract.shouldClearAddressInputFocus(true, true))
     }
 
     @Test

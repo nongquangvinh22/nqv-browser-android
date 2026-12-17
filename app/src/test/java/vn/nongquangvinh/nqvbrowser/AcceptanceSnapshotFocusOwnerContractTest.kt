@@ -1,0 +1,91 @@
+package vn.nongquangvinh.nqvbrowser
+
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AcceptanceSnapshotFocusOwnerContractTest {
+    private fun validate(
+        ownerKind: String = "webview", ownerId: Long = 101L,
+        modalKinds: List<String> = emptyList(), modalIds: List<Long> = emptyList(),
+        ownerModalKind: String = "", effectiveWindow: Boolean = true,
+        activityWindow: Boolean = true, modalWindow: Boolean = false,
+        ownerFocus: Boolean = true, ownerWindow: Boolean = true,
+        webFocus: Boolean = true, webWindow: Boolean = true,
+        address: Boolean = false, ime: Boolean = false,
+        suggestion: Boolean = false, dock: Boolean = false
+    ) = AcceptanceSnapshotFocusOwnerContract.validate(
+        effectiveWindowHasFocus = effectiveWindow, activityWindowHasFocus = activityWindow,
+        modalWindowHasFocus = modalWindow, ownerKind = ownerKind,
+        ownerInstanceId = ownerId, ownerHasFocus = ownerFocus,
+        ownerHasWindowFocus = ownerWindow, ownerModalKind = ownerModalKind,
+        modalKinds = modalKinds, modalInstanceIds = modalIds,
+        webViewHasFocus = webFocus, webViewHasWindowFocus = webWindow,
+        addressInputHasFocus = address, imeVisible = ime,
+        suggestionPopupVisible = suggestion, dockPageVisible = dock
+    )
+
+    @Test fun webViewOwnerRequiresRealWebViewAndActivityWindowFocus() {
+        assertTrue(validate().isEmpty())
+        assertTrue(validate(webFocus = false).contains("webview-not-focused"))
+        assertTrue(validate(webWindow = false).contains("webview-window-not-focused"))
+        assertTrue(validate(activityWindow = false).contains("activity-window-not-focused"))
+    }
+
+    @Test fun modalOwnerCanRemainReadyWhileCoveredWebViewAndActivityWindowAreNot() {
+        assertTrue(validate(
+            ownerKind = "modal", ownerId = 902L, modalKinds = listOf("history", "tabs"),
+            modalIds = listOf(901L, 902L), ownerModalKind = "tabs",
+            activityWindow = false, modalWindow = true, webFocus = false, webWindow = false
+        ).isEmpty())
+    }
+
+    @Test fun modalKindAndDialogInstanceAreBothRequired() {
+        assertTrue(validate(
+            ownerKind = "modal", ownerId = 901L, modalKinds = listOf("history", "tabs"),
+            modalIds = listOf(901L, 902L), ownerModalKind = "tabs",
+            activityWindow = false, modalWindow = true, webFocus = false, webWindow = false
+        ).contains("focus-owner-modal-instance-mismatch"))
+        assertTrue(validate(
+            ownerKind = "modal", ownerId = 901L, modalKinds = listOf("tabs"),
+            modalIds = listOf(901L), ownerModalKind = "downloads",
+            activityWindow = false, modalWindow = true, webFocus = false, webWindow = false
+        ).contains("focus-owner-modal-kind-mismatch"))
+        assertTrue(validate(
+            ownerKind = "modal", ownerId = 901L, modalKinds = listOf("history", "tabs"),
+            modalIds = listOf(901L), ownerModalKind = "tabs",
+            activityWindow = false, modalWindow = true, webFocus = false, webWindow = false
+        ).contains("modal-identity-state-invalid"))
+        assertTrue(validate(
+            ownerKind = "webview", modalKinds = listOf("tabs"),
+            modalIds = listOf(901L), activityWindow = true, webFocus = true, webWindow = true
+        ).contains("modal-focus-owner-mismatch"))
+    }
+
+    @Test fun addressImeSuggestionAndDockOwnFocusWithoutWebViewFocus() {
+        assertTrue(validate(ownerKind = "address", address = true, webFocus = false, webWindow = false).isEmpty())
+        assertTrue(validate(ownerKind = "ime", address = true, ime = true, webFocus = false, webWindow = false).isEmpty())
+        assertTrue(validate(ownerKind = "suggestion", suggestion = true, webFocus = false, webWindow = false).isEmpty())
+        assertTrue(validate(ownerKind = "dock-page", dock = true, webFocus = false, webWindow = false).isEmpty())
+    }
+
+    @Test fun focusableOmniboxSuggestionOwnsFocusWhileImeIsVisible() {
+        assertTrue(validate(
+            ownerKind = "suggestion", suggestion = true, ime = true,
+            address = true, webFocus = false, webWindow = false
+        ).isEmpty())
+    }
+
+    @Test fun modalDismissalCannotReuseStaleModalOwner() {
+        assertTrue(validate(
+            ownerKind = "modal", ownerId = 901L, ownerModalKind = "tabs",
+            activityWindow = false, modalWindow = true
+        ).contains("stale-modal-focus-owner"))
+    }
+
+    @Test fun ownerIdentityAndWindowFocusSignalsRemainMandatory() {
+        assertTrue(validate(ownerId = 0L).contains("focus-owner-instance-missing"))
+        assertTrue(validate(ownerFocus = false).contains("focus-owner-not-focused"))
+        assertTrue(validate(ownerWindow = false).contains("focus-owner-window-not-focused"))
+        assertTrue(validate(effectiveWindow = false).contains("window-not-focused"))
+    }
+}

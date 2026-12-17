@@ -2169,8 +2169,73 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
 
 
 
+def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
+    """Validate the current interaction owner; WebView focus is conditional on WebView ownership."""
+    problems = []
+    owner_kind = str(marker.get("focusOwnerKind") or "")
+    owner_modal_kind = str(marker.get("focusOwnerModalKind") or "")
+    try:
+        owner_instance = int(marker.get("focusOwnerInstanceId"))
+        modal_instances = [int(value) for value in marker.get("modalInstanceIds", [])]
+    except (TypeError, ValueError):
+        owner_instance, modal_instances = 0, []
+        problems.append("focus-owner-metadata-invalid")
+    if marker.get("windowHasFocus") is not True:
+        problems.append("window-not-focused")
+    if owner_kind not in ("webview", "modal", "address", "ime", "suggestion", "dock-page"):
+        problems.append("focus-owner-missing")
+    if owner_instance <= 0:
+        problems.append("focus-owner-instance-missing")
+    if marker.get("focusOwnerHasFocus") is not True:
+        problems.append("focus-owner-not-focused")
+    if marker.get("focusOwnerHasWindowFocus") is not True:
+        problems.append("focus-owner-window-not-focused")
+    modal_window = marker.get("modalWindowHasFocus") is True
+    activity_window = marker.get("activityWindowHasFocus") is True
+    address_focus = marker.get("addressInputHasFocus") is True
+    ime_visible = marker.get("imeVisible") is True
+    suggestion_visible = marker.get("suggestionPopupVisible") is True
+    dock_visible = marker.get("dockPageVisible") is True
+    if modal_kinds:
+        if owner_kind != "modal":
+            problems.append("modal-focus-owner-mismatch")
+        if not modal_window:
+            problems.append("modal-window-not-focused")
+        if len(modal_instances) != len(modal_kinds):
+            problems.append("modal-identity-state-invalid")
+        if not owner_modal_kind or owner_modal_kind != modal_kinds[-1]:
+            problems.append("focus-owner-modal-kind-mismatch")
+        if owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]:
+            problems.append("focus-owner-modal-instance-mismatch")
+    else:
+        if owner_kind == "modal" or owner_modal_kind or modal_window:
+            problems.append("stale-modal-focus-owner")
+        if suggestion_visible:
+            if owner_kind != "suggestion":
+                problems.append("suggestion-focus-owner-mismatch")
+        elif ime_visible:
+            if owner_kind != "ime":
+                problems.append("ime-focus-owner-mismatch")
+        elif dock_visible:
+            if owner_kind != "dock-page":
+                problems.append("dock-page-focus-owner-mismatch")
+        elif address_focus:
+            if owner_kind != "address":
+                problems.append("address-focus-owner-mismatch")
+        else:
+            if owner_kind != "webview":
+                problems.append("webview-focus-owner-mismatch")
+            if not activity_window:
+                problems.append("activity-window-not-focused")
+            if marker.get("webViewHasFocus") is not True:
+                problems.append("webview-not-focused")
+            if marker.get("webViewHasWindowFocus") is not True:
+                problems.append("webview-window-not-focused")
+    return problems
+
+
 def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected_activity, expected_process, now_elapsed_ms):
-    """Validate app-published immutable cache readiness, not just receiver/Activity readiness."""
+    """Validate app-published immutable UI state, owner and exact cache/process generation."""
     marker = marker if isinstance(marker, dict) else {}
     problems = []
     if marker.get("state") != "ready":
@@ -2190,9 +2255,10 @@ def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected
         payload_revision = int(marker.get("payloadRevision"))
         captured_at = int(marker.get("cacheCapturedAtElapsedRealtimeMs"))
         modal_count = int(marker.get("modalCount"))
+        ui_state_revision = int(marker.get("uiStateRevision"))
     except (TypeError, ValueError):
         marker_pid = expected_pid = marker_instance = expected_instance = 0
-        revision = payload_revision = captured_at = modal_count = 0
+        revision = payload_revision = captured_at = modal_count = ui_state_revision = 0
         problems.append("snapshot-metadata-invalid")
     if marker_pid <= 0 or marker_pid != expected_pid:
         problems.append("pid-mismatch")
@@ -2200,30 +2266,35 @@ def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected
         problems.append("activity-instance-mismatch")
     if marker.get("activityResumed") is not True or marker.get("activityForeground") is not True:
         problems.append("activity-not-foreground")
-    for key, label in (
-        ("windowHasFocus", "window-not-focused"),
-        ("webViewHasFocus", "webview-not-focused"),
-        ("webViewHasWindowFocus", "webview-window-not-focused"),
-    ):
-        if marker.get(key) is not True:
-            problems.append(label)
     if marker.get("cacheRequestId") != "nqv-live-navigation-cache":
         problems.append("cache-request-id-mismatch")
     if revision <= 0:
         problems.append("cache-revision-missing")
     if payload_revision != revision:
         problems.append("cache-revision-mismatch")
+    if ui_state_revision <= 0:
+        problems.append("ui-state-revision-missing")
     if captured_at <= 0 or now_elapsed_ms < captured_at:
         problems.append("cache-capture-time-invalid")
     elif now_elapsed_ms - captured_at > 15000:
         problems.append("cache-stale")
     if not str(marker.get("tabId") or "").strip():
         problems.append("active-tab-missing")
+    expected_tab_id = str(marker.get("expectedTabId") or "")
+    if not expected_tab_id or str(marker.get("tabId") or "") != expected_tab_id:
+        problems.append("active-tab-mismatch")
     if marker.get("pageKind") not in ("home", "website", "other"):
         problems.append("page-kind-invalid")
+    expected_page_kind = marker.get("expectedPageKind")
+    if expected_page_kind not in ("home", "website", "other"):
+        problems.append("expected-page-kind-invalid")
+    elif marker.get("pageKind") != expected_page_kind:
+        problems.append("page-kind-mismatch")
     modal_kinds = marker.get("modalKinds")
     if not isinstance(modal_kinds, list) or modal_count < 0 or len(modal_kinds) != modal_count:
         problems.append("modal-state-invalid")
+        modal_kinds = []
+    problems.extend(_validate_acceptance_snapshot_focus_owner(marker, modal_kinds))
     if not str(marker.get("webViewUrl") or "").strip():
         problems.append("webview-url-missing")
     if not str(marker.get("webViewTitle") or "").strip():
@@ -2238,13 +2309,15 @@ def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected
         "accepted": not problems, "problems": problems,
         "pid": marker_pid, "processInstanceId": marker.get("processInstanceId"),
         "activityInstanceId": marker_instance, "cacheRevision": revision,
+        "uiStateRevision": ui_state_revision,
+        "focusOwnerKind": marker.get("focusOwnerKind"),
+        "focusOwnerInstanceId": marker.get("focusOwnerInstanceId"),
         "cacheCapturedAtElapsedRealtimeMs": captured_at,
         "cacheAgeMs": max(0, now_elapsed_ms - captured_at),
         "tabId": marker.get("tabId"), "pageKind": marker.get("pageKind"),
         "webViewUrl": marker.get("webViewUrl"), "webViewTitle": marker.get("webViewTitle"),
         "modalKinds": modal_kinds if isinstance(modal_kinds, list) else [],
     }
-
 
 def wait_for_acceptance_snapshot_ready(
     owner_kind, readiness, expected_activity, expected_process,
@@ -2444,10 +2517,16 @@ def _test_cold_start_snapshot_readiness_fixtures():
         "pid": 12339, "processInstanceId": "process-generation-2",
         "activity": "MainActivity", "activityInstanceId": 59512194,
         "activityResumed": True, "activityForeground": True,
-        "windowHasFocus": True, "webViewHasFocus": True, "webViewHasWindowFocus": True,
+        "windowHasFocus": True, "activityWindowHasFocus": True, "modalWindowHasFocus": False,
+        "focusOwnerKind": "webview", "focusOwnerInstanceId": 71001,
+        "focusOwnerHasFocus": True, "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "",
+        "modalInstanceIds": [], "addressInputHasFocus": False, "imeVisible": False,
+        "suggestionPopupVisible": False, "dockPageVisible": False, "uiStateRevision": 12,
+        "webViewHasFocus": True, "webViewHasWindowFocus": True,
         "cacheRequestId": "nqv-live-navigation-cache",
         "cacheCapturedAtElapsedRealtimeMs": 40200, "cacheRevision": 7, "payloadRevision": 7,
-        "tabId": "tab-cold-relaunch", "pageKind": "home",
+        "tabId": "tab-cold-relaunch", "expectedTabId": "tab-cold-relaunch",
+        "pageKind": "home", "expectedPageKind": "home",
         "webViewUrl": "file:///android_asset/nqv-home.html", "webViewTitle": "NQV Browser",
         "modalCount": 0, "modalKinds": [],
     }
@@ -2459,7 +2538,9 @@ def _test_cold_start_snapshot_readiness_fixtures():
         raise AssertionError("receiver-ready/cache-missing fixture was accepted: " + repr(missing))
     busy = _validate_acceptance_snapshot_readiness(
         {**base, "state": "not-ready", "cacheRevision": 0, "payloadRevision": -1,
-         "windowHasFocus": False, "webViewHasFocus": False, "webViewHasWindowFocus": False},
+         "windowHasFocus": False, "activityWindowHasFocus": False,
+         "focusOwnerHasFocus": False, "focusOwnerHasWindowFocus": False,
+         "webViewHasFocus": False, "webViewHasWindowFocus": False},
         receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
     )
     if busy["accepted"] or "window-not-focused" not in busy["problems"]:
@@ -2482,22 +2563,115 @@ def _test_cold_start_snapshot_readiness_fixtures():
     if not ready["accepted"] or ready["cacheRevision"] != 7 or ready["tabId"] != "tab-cold-relaunch":
         raise AssertionError("focused cache recovery fixture did not become ready: " + repr(ready))
     modal = _validate_acceptance_snapshot_readiness(
-        {**base, "modalCount": 1, "modalKinds": ["downloads"]},
+        {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
+         "modalWindowHasFocus": True, "focusOwnerKind": "modal",
+         "focusOwnerInstanceId": 99123, "focusOwnerHasFocus": True,
+         "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "tabs",
+         "modalInstanceIds": [99123], "webViewHasFocus": False,
+         "webViewHasWindowFocus": False, "modalCount": 1, "modalKinds": ["tabs"]},
         receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
     )
-    if not modal["accepted"] or modal["modalKinds"] != ["downloads"]:
-        raise AssertionError("modal state was not preserved/validated: " + repr(modal))
+    if not modal["accepted"] or modal["modalKinds"] != ["tabs"] or modal["focusOwnerKind"] != "modal":
+        raise AssertionError("dialog-owned focus was not accepted: " + repr(modal))
+    for owner_kind, flags in (
+        ("address", {"addressInputHasFocus": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
+        ("ime", {"addressInputHasFocus": True, "imeVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
+        ("suggestion", {"suggestionPopupVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
+        ("dock-page", {"dockPageVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),  # Settings/About dock surface
+    ):
+        owner_case = _validate_acceptance_snapshot_readiness(
+            {**base, "focusOwnerKind": owner_kind, "focusOwnerInstanceId": 8822, **flags},
+            receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+        )
+        if not owner_case["accepted"]:
+            raise AssertionError("valid UI focus owner rejected " + owner_kind + ": " + repr(owner_case))
+    modal_wrong_owner = _validate_acceptance_snapshot_readiness(
+        {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
+         "modalWindowHasFocus": True, "focusOwnerKind": "webview",
+         "focusOwnerInstanceId": 71001, "focusOwnerHasFocus": True,
+         "focusOwnerHasWindowFocus": True, "modalCount": 1, "modalKinds": ["tabs"],
+         "modalInstanceIds": [99123], "focusOwnerModalKind": ""},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if modal_wrong_owner["accepted"] or "modal-focus-owner-mismatch" not in modal_wrong_owner["problems"]:
+        raise AssertionError("modal with stale WebView owner was accepted: " + repr(modal_wrong_owner))
+    stacked_modal = _validate_acceptance_snapshot_readiness(
+        {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
+         "modalWindowHasFocus": True, "focusOwnerKind": "modal",
+         "focusOwnerInstanceId": 99124, "focusOwnerHasFocus": True,
+         "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "menu",
+         "modalKinds": ["tabs", "menu"], "modalInstanceIds": [99123, 99124],
+         "modalCount": 2, "webViewHasFocus": False, "webViewHasWindowFocus": False},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if not stacked_modal["accepted"]:
+        raise AssertionError("topmost menu dialog over tabs was rejected: " + repr(stacked_modal))
+    stale_top_modal = _validate_acceptance_snapshot_readiness(
+        {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
+         "modalWindowHasFocus": True, "focusOwnerKind": "modal",
+         "focusOwnerInstanceId": 99123, "focusOwnerHasFocus": True,
+         "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "tabs",
+         "modalKinds": ["tabs", "menu"], "modalInstanceIds": [99123, 99124],
+         "modalCount": 2, "webViewHasFocus": False, "webViewHasWindowFocus": False},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_top_modal["accepted"] or "focus-owner-modal-instance-mismatch" not in stale_top_modal["problems"]:
+        raise AssertionError("covered tabs dialog was accepted over the menu dialog: " + repr(stale_top_modal))
+    stale_tab = _validate_acceptance_snapshot_readiness(
+        {**base, "tabId": "tab-before", "expectedTabId": "tab-after"},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_tab["accepted"] or "active-tab-mismatch" not in stale_tab["problems"]:
+        raise AssertionError("cache for previous active tab was accepted: " + repr(stale_tab))
+    stale_page = _validate_acceptance_snapshot_readiness(
+        {**base, "pageKind": "home", "expectedPageKind": "website"},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_page["accepted"] or "page-kind-mismatch" not in stale_page["problems"]:
+        raise AssertionError("cache for previous page kind was accepted: " + repr(stale_page))
+    stale_revision = _validate_acceptance_snapshot_readiness(
+        {**base, "cacheRevision": 8, "payloadRevision": 7},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_revision["accepted"] or "cache-revision-mismatch" not in stale_revision["problems"]:
+        raise AssertionError("stale cache payload revision was accepted: " + repr(stale_revision))
+    stale_ui_revision = _validate_acceptance_snapshot_readiness(
+        {**base, "uiStateRevision": 0},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_ui_revision["accepted"] or "ui-state-revision-missing" not in stale_ui_revision["problems"]:
+        raise AssertionError("missing UI state generation was accepted: " + repr(stale_ui_revision))
+    stale_activity = _validate_acceptance_snapshot_readiness(
+        {**base, "activityInstanceId": 59512193},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if stale_activity["accepted"] or "activity-instance-mismatch" not in stale_activity["problems"]:
+        raise AssertionError("stale Activity instance was accepted: " + repr(stale_activity))
+    transitions = [
+        {**base},
+        {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
+         "modalWindowHasFocus": True, "focusOwnerKind": "modal", "focusOwnerInstanceId": 99123,
+         "focusOwnerModalKind": "tabs", "modalInstanceIds": [99123],
+         "webViewHasFocus": False, "webViewHasWindowFocus": False,
+         "modalCount": 1, "modalKinds": ["tabs"]},
+        {**base, "uiStateRevision": 15, "cacheRevision": 10, "payloadRevision": 10},
+    ]
+    for transition in transitions:
+        transition_result = _validate_acceptance_snapshot_readiness(
+            transition, receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+        )
+        if not transition_result["accepted"]:
+            raise AssertionError("modal open/close state transition rejected: " + repr(transition_result))
     (out / "cold-start-snapshot-readiness-fixtures.txt").write_text(
-        "PASS: receiver-ready/cache-missing, busy Main Looper, stale cache/process, "
-        "revision mismatch and focused cache recovery. No dispatch before snapshot-ready.\\n",
+        "PASS: cold start, process/Activity/cache/UI revisions, modal/address/IME/suggestion/dock owners, "
+        "stale owner and modal open-close transitions. No dispatch before snapshot-ready.\\n",
         encoding="utf-8",
     )
     print(
-        "[acceptance][cold-start-snapshot-readiness-fixtures] PASS receiver-ready-cache-missing "
-        "busy-main stale-cache old-process revision modal-state ready-recovery",
+        "[acceptance][cold-start-snapshot-readiness-fixtures] PASS cold-start identity revision "
+        "webview modal address ime suggestions dock transitions stale-owner",
         flush=True,
     )
-
 
 def _test_cold_start_receiver_readiness_fixtures():
     receiver = {

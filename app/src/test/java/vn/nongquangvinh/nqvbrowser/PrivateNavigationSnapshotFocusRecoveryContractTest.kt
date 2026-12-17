@@ -40,6 +40,7 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
         addressInputHasFocus: Boolean = false,
         imeVisible: Boolean = false,
         modalCount: Int = 0,
+        suggestionPopupVisible: Boolean = false,
         windowHasFocus: Boolean = true,
         activeTabMatches: Boolean = true
     ) = PrivateNavigationSnapshotFocusRecoveryContract.ViewState(
@@ -55,7 +56,8 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
         webViewHasWindowFocus = webViewHasWindowFocus,
         addressInputHasFocus = addressInputHasFocus,
         imeVisible = imeVisible,
-        modalCount = modalCount
+        modalCount = modalCount,
+        suggestionPopupVisible = suggestionPopupVisible
     )
 
     @Test
@@ -122,7 +124,7 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
             modalKinds = emptyList()
         )
         assertTrue(failures.contains("snapshot-not-ready"))
-        assertTrue(failures.contains("webview-not-focused"))
+        assertTrue(failures.contains("ui-state-revision-missing"))
         assertTrue(failures.contains("cache-revision-missing"))
         assertTrue(failures.contains("active-tab-missing"))
     }
@@ -218,10 +220,10 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
     }
 
     @Test
-    fun addressOrDockViewWithoutImeDoesNotSuppressWebViewHandoff() {
+    fun focusedAddressEditorWithoutImeRemainsItsOwnOwner() {
         val owner = privateOwner()
         val addressWithoutIme = resumedPrivateRootLayout(addressInputHasFocus = true, imeVisible = false)
-        assertTrue(PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, addressWithoutIme))
+        assertFalse(PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, addressWithoutIme))
         assertFalse(PrivateNavigationSnapshotFocusRecoveryContract.shouldRetryForViewReadiness(owner, addressWithoutIme))
     }
 
@@ -261,6 +263,12 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
             PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
                 owner,
                 resumedPrivateRootLayout(addressInputHasFocus = true, imeVisible = true)
+            )
+        )
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                owner,
+                resumedPrivateRootLayout(suggestionPopupVisible = true)
             )
         )
     }

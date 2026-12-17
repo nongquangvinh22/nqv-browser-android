@@ -37,7 +37,8 @@ internal object PrivateNavigationSnapshotFocusRecoveryContract {
         val webViewHasWindowFocus: Boolean,
         val addressInputHasFocus: Boolean,
         val imeVisible: Boolean,
-        val modalCount: Int
+        val modalCount: Int,
+        val suggestionPopupVisible: Boolean = false
     )
 
     fun readinessMarkerFileName(privateMode: Boolean): String =
@@ -83,5 +84,7 @@ internal object PrivateNavigationSnapshotFocusRecoveryContract {
             state.activeTabMatches &&
             (!state.webViewHasFocus || !state.webViewHasWindowFocus) &&
             state.modalCount == 0 &&
-            !(state.addressInputHasFocus && state.imeVisible)
+            !state.addressInputHasFocus &&
+            !state.imeVisible &&
+            !state.suggestionPopupVisible
 }

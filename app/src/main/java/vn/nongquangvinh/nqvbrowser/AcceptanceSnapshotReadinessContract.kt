@@ -2,8 +2,8 @@ package vn.nongquangvinh.nqvbrowser
 
 /**
  * Readiness is deliberately stronger than receiver registration or Activity RESUMED.
- * A host may dispatch a navigation snapshot only after the focused, immutable UI state
- * has been published for this exact process/Activity generation and cache revision.
+ * A host may dispatch only after an immutable snapshot of the current UI/focus owner
+ * has been published for this exact process/Activity/cache/UI-state generation.
  */
 internal object AcceptanceSnapshotReadinessContract {
     const val MAX_CACHE_AGE_MS = 15_000L
@@ -34,8 +34,12 @@ internal object AcceptanceSnapshotReadinessContract {
         nowElapsedRealtimeMs: Long,
         tabId: String,
         pageKind: String,
+        expectedTabId: String = tabId,
+        expectedPageKind: String = pageKind,
         modalCount: Int,
-        modalKinds: List<String>
+        modalKinds: List<String>,
+        uiStateRevision: Long = 0L,
+        expectedUiStateRevision: Long = uiStateRevision
     ): List<String> {
         val failures = ArrayList<String>()
         if (state != "ready") failures += "snapshot-not-ready"
@@ -46,9 +50,10 @@ internal object AcceptanceSnapshotReadinessContract {
         if (activityInstanceId <= 0 || activityInstanceId != expectedActivityInstanceId) failures += "activity-instance-mismatch"
         if (!activityResumed) failures += "activity-not-resumed"
         if (!activityForeground) failures += "activity-not-foreground"
+        // windowHasFocus represents the effective window of the current focus owner.
+        // WebView focus is validated by AcceptanceSnapshotFocusOwnerContract only when
+        // the WebView itself owns interaction; modal/address/IME/dock surfaces differ.
         if (!windowHasFocus) failures += "window-not-focused"
-        if (!webViewHasFocus) failures += "webview-not-focused"
-        if (!webViewHasWindowFocus) failures += "webview-window-not-focused"
         if (cacheRequestId != expectedCacheRequestId) failures += "cache-request-id-mismatch"
         if (cacheRevision <= 0L) failures += "cache-revision-missing"
         if (payloadRevision != cacheRevision) failures += "cache-revision-mismatch"
@@ -58,8 +63,13 @@ internal object AcceptanceSnapshotReadinessContract {
             failures += "cache-stale"
         }
         if (tabId.isBlank()) failures += "active-tab-missing"
+        if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"
         if (pageKind !in setOf("home", "website", "other")) failures += "page-kind-invalid"
+        if (expectedPageKind !in setOf("home", "website", "other")) failures += "expected-page-kind-invalid"
+        else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"
         if (modalCount < 0 || modalCount != modalKinds.size) failures += "modal-state-invalid"
+        if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"
+        if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"
         return failures
     }
 }

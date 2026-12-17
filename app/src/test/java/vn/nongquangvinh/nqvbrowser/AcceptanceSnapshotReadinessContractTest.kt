@@ -16,12 +16,16 @@ class AcceptanceSnapshotReadinessContractTest {
         now: Long = 40_120L,
         tabId: String = "tab-cold-restart",
         pageKind: String = "home",
+        expectedTabId: String = tabId,
+        expectedPageKind: String = pageKind,
         modalKinds: List<String> = emptyList(),
         activityResumed: Boolean = true,
         activityForeground: Boolean = true,
         windowHasFocus: Boolean = true,
         webViewHasFocus: Boolean = true,
-        webViewHasWindowFocus: Boolean = true
+        webViewHasWindowFocus: Boolean = true,
+        uiStateRevision: Long = 12L,
+        expectedUiStateRevision: Long = uiStateRevision
     ): List<String> = AcceptanceSnapshotReadinessContract.validate(
         state = state,
         processName = "vn.nongquangvinh.nqvbrowser",
@@ -46,8 +50,12 @@ class AcceptanceSnapshotReadinessContractTest {
         nowElapsedRealtimeMs = now,
         tabId = tabId,
         pageKind = pageKind,
+        expectedTabId = expectedTabId,
+        expectedPageKind = expectedPageKind,
         modalCount = modalKinds.size,
-        modalKinds = modalKinds
+        modalKinds = modalKinds,
+        uiStateRevision = uiStateRevision,
+        expectedUiStateRevision = expectedUiStateRevision
     )
 
     @Test
@@ -93,7 +101,9 @@ class AcceptanceSnapshotReadinessContractTest {
             tabId = "tab-old",
             pageKind = "website",
             modalCount = 0,
-            modalKinds = emptyList()
+            modalKinds = emptyList(),
+            uiStateRevision = 1L,
+            expectedUiStateRevision = 1L
         )
         assertTrue(failures.contains("process-instance-mismatch"))
         assertTrue(failures.contains("pid-mismatch"))
@@ -108,8 +118,24 @@ class AcceptanceSnapshotReadinessContractTest {
             webViewHasWindowFocus = false
         )
         assertTrue(failures.contains("window-not-focused"))
-        assertTrue(failures.contains("webview-not-focused"))
-        assertTrue(failures.contains("webview-window-not-focused"))
+        assertTrue("WebView focus is not a universal readiness gate",
+            !failures.contains("webview-not-focused") && !failures.contains("webview-window-not-focused"))
+    }
+
+    @Test
+    fun tabSwitchAndPageTransitionRejectPreviousSnapshotIdentity() {
+        assertTrue(readyEvidence(tabId = "tab-before", expectedTabId = "tab-after")
+            .contains("active-tab-mismatch"))
+        assertTrue(readyEvidence(pageKind = "home", expectedPageKind = "website")
+            .contains("page-kind-mismatch"))
+    }
+
+    @Test
+    fun staleUiStateRevisionFailsClosedEvenWhenCacheIsFresh() {
+        assertTrue(readyEvidence(uiStateRevision = 11L, expectedUiStateRevision = 12L)
+            .contains("ui-state-revision-mismatch"))
+        assertTrue(readyEvidence(uiStateRevision = 0L, expectedUiStateRevision = 12L)
+            .contains("ui-state-revision-missing"))
     }
 
     @Test
@@ -142,7 +168,9 @@ class AcceptanceSnapshotReadinessContractTest {
             tabId = "tab-1",
             pageKind = "website",
             modalCount = 1,
-            modalKinds = emptyList()
+            modalKinds = emptyList(),
+            uiStateRevision = 1L,
+            expectedUiStateRevision = 1L
         )
         assertEquals(listOf("modal-state-invalid"), modalFailures)
     }

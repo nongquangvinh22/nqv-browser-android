@@ -79,12 +79,38 @@ open class MainActivity : android.app.Activity() {
         @Volatile private var navigationAcceptanceSnapshotCache: String? = null
         @Volatile private var navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = 0L
         @Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L
+        @Volatile private var navigationAcceptanceUiStateRevision = 0L
         // Cache text, revision and capture time are one logical publication.
         private val navigationAcceptanceSnapshotCacheLock = Any()
         @Volatile private var mainLooperDiagnosticsInstalled = false
         private const val NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L
         private const val NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID = "nqv-live-navigation-cache"
         private const val MAIN_LOOPER_SLOW_DISPATCH_THRESHOLD_MS = 180L
+
+        private fun acceptanceSnapshotFocusOwnerFailures(snapshot: JSONObject): List<String> {
+            val modalJson = snapshot.optJSONArray("modalKinds") ?: JSONArray()
+            val modalKinds = (0 until modalJson.length()).map { modalJson.optString(it) }
+            val instanceJson = snapshot.optJSONArray("modalInstanceIds") ?: JSONArray()
+            val modalInstanceIds = (0 until instanceJson.length()).map { instanceJson.optLong(it) }
+            return AcceptanceSnapshotFocusOwnerContract.validate(
+                effectiveWindowHasFocus = snapshot.optBoolean("windowHasFocus", false),
+                activityWindowHasFocus = snapshot.optBoolean("activityWindowHasFocus", false),
+                modalWindowHasFocus = snapshot.optBoolean("modalWindowHasFocus", false),
+                ownerKind = snapshot.optString("focusOwnerKind"),
+                ownerInstanceId = snapshot.optLong("focusOwnerInstanceId", 0L),
+                ownerHasFocus = snapshot.optBoolean("focusOwnerHasFocus", false),
+                ownerHasWindowFocus = snapshot.optBoolean("focusOwnerHasWindowFocus", false),
+                ownerModalKind = snapshot.optString("focusOwnerModalKind"),
+                modalKinds = modalKinds,
+                modalInstanceIds = modalInstanceIds,
+                webViewHasFocus = snapshot.optBoolean("webViewHasFocus", false),
+                webViewHasWindowFocus = snapshot.optBoolean("webViewHasWindowFocus", false),
+                addressInputHasFocus = snapshot.optBoolean("addressInputHasFocus", false),
+                imeVisible = snapshot.optBoolean("imeVisible", false),
+                suggestionPopupVisible = snapshot.optBoolean("suggestionPopupVisible", false),
+                dockPageVisible = snapshot.optBoolean("dockPageVisible", false)
+            )
+        }
         private val navigationAcceptanceEvidenceExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
                 Thread(runnable, "NQV-Acceptance-Evidence-IO").apply { isDaemon = true }
@@ -110,6 +136,19 @@ open class MainActivity : android.app.Activity() {
             val capturedAt = snapshot?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
             val cacheRevision = snapshot?.optLong("snapshotCacheRevision", 0L) ?: 0L
             val payloadRevision = snapshot?.optLong("snapshotCacheRevision", -1L) ?: -1L
+            val currentTab = activity.activeTab
+            val expectedTabId = currentTab?.id.orEmpty()
+            val currentPageUrl = currentTab?.webView?.url?.takeIf { it.isNotBlank() }
+                ?: currentTab?.url.orEmpty()
+            val expectedPageKind = when {
+                currentTab != null && (
+                    activity.isInternalStart(currentPageUrl) ||
+                        (activity.isInternalStart(currentTab.url) && !currentTab.startPageHtml.isNullOrBlank())
+                ) -> "home"
+                currentPageUrl.startsWith("https://", ignoreCase = true) ||
+                    currentPageUrl.startsWith("http://", ignoreCase = true) -> "website"
+                else -> "other"
+            }
             val contractFailures = if (snapshot == null) {
                 listOf("cache-missing")
             } else {
@@ -138,9 +177,13 @@ open class MainActivity : android.app.Activity() {
                     nowElapsedRealtimeMs = now,
                     tabId = snapshot.optString("tabId"),
                     pageKind = snapshot.optString("pageKind"),
+                    expectedTabId = expectedTabId,
+                    expectedPageKind = expectedPageKind,
                     modalCount = snapshot.optInt("modalCount", -1),
-                    modalKinds = modalValues
-                )
+                    modalKinds = modalValues,
+                    uiStateRevision = snapshot.optLong("uiStateRevision", -1L),
+                    expectedUiStateRevision = navigationAcceptanceUiStateRevision
+                ) + acceptanceSnapshotFocusOwnerFailures(snapshot)
             }
             val ready = readinessRequested && contractFailures.isEmpty()
             val fileName = PrivateNavigationSnapshotFocusRecoveryContract.readinessMarkerFileName(
@@ -157,14 +200,30 @@ open class MainActivity : android.app.Activity() {
                 .put("activityInstanceId", System.identityHashCode(activity))
                 .put("activityResumed", navigationAcceptanceActivityResumed)
                 .put("activityForeground", !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed)
-                .put("windowHasFocus", navigationAcceptanceWindowHasFocus)
+                .put("windowHasFocus", snapshot?.optBoolean("windowHasFocus", false) ?: false)
+                .put("activityWindowHasFocus", snapshot?.optBoolean("activityWindowHasFocus", false) ?: false)
+                .put("modalWindowHasFocus", snapshot?.optBoolean("modalWindowHasFocus", false) ?: false)
+                .put("focusOwnerKind", snapshot?.optString("focusOwnerKind").orEmpty())
+                .put("focusOwnerInstanceId", snapshot?.optLong("focusOwnerInstanceId", 0L) ?: 0L)
+                .put("focusOwnerHasFocus", snapshot?.optBoolean("focusOwnerHasFocus", false) ?: false)
+                .put("focusOwnerHasWindowFocus", snapshot?.optBoolean("focusOwnerHasWindowFocus", false) ?: false)
+                .put("focusOwnerModalKind", snapshot?.optString("focusOwnerModalKind").orEmpty())
+                .put("modalInstanceIds", snapshot?.optJSONArray("modalInstanceIds") ?: JSONArray())
+                .put("addressInputHasFocus", snapshot?.optBoolean("addressInputHasFocus", false) ?: false)
+                .put("imeVisible", snapshot?.optBoolean("imeVisible", false) ?: false)
+                .put("suggestionPopupVisible", snapshot?.optBoolean("suggestionPopupVisible", false) ?: false)
+                .put("dockPageVisible", snapshot?.optBoolean("dockPageVisible", false) ?: false)
+                .put("uiStateRevision", snapshot?.optLong("uiStateRevision", navigationAcceptanceUiStateRevision)
+                    ?: navigationAcceptanceUiStateRevision)
                 .put("observedAtElapsedRealtimeMs", now)
                 .put("cacheRequestId", snapshot?.optString("requestId").orEmpty())
                 .put("cacheCapturedAtElapsedRealtimeMs", capturedAt)
                 .put("cacheRevision", cacheRevision)
                 .put("payloadRevision", payloadRevision)
                 .put("tabId", snapshot?.optString("tabId").orEmpty())
+                .put("expectedTabId", expectedTabId)
                 .put("pageKind", snapshot?.optString("pageKind").orEmpty())
+                .put("expectedPageKind", expectedPageKind)
                 .put("webViewUrl", snapshot?.optString("webViewUrl").orEmpty())
                 .put("webViewTitle", snapshot?.optString("webViewTitle").orEmpty())
                 .put("modalCount", modalKinds.length())
@@ -180,6 +239,33 @@ open class MainActivity : android.app.Activity() {
                 navigationAcceptanceEvidenceExecutor.execute {
                     val writeStartedAt = android.os.SystemClock.elapsedRealtime()
                     val written = runCatching {
+                        // The executor is single-threaded, but compare sequence + owner
+                        // before every write as a second guard against out-of-order enqueue.
+                        // A new process or Activity instance is allowed to replace its stale
+                        // predecessor; only an older write from the same owner is rejected.
+                        val existing = if (file.isFile) {
+                            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+                        } else null
+                        val sameProcess = existing != null &&
+                            existing.optString("processInstanceId") == payload.optString("processInstanceId") &&
+                            existing.optInt("pid", 0) == payload.optInt("pid", 0)
+                        val sameActivity = sameProcess &&
+                            existing?.optInt("activityInstanceId", 0) == payload.optInt("activityInstanceId", 0)
+                        val existingSequence = existing?.optLong("writeSequence", 0L) ?: 0L
+                        val olderActivityWriter = sameProcess && !sameActivity &&
+                            navigationAcceptanceActivity?.get() !== activity
+                        if (olderActivityWriter || (sameActivity && existingSequence > writeSequence)) {
+                            android.util.Log.w(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|sequence=" + writeSequence +
+                                    "|existingSequence=" + existingSequence +
+                                    "|sameProcess=" + sameProcess +
+                                    "|sameActivity=" + sameActivity +
+                                    "|pid=" + android.os.Process.myPid() +
+                                    "|activityInstance=" + System.identityHashCode(activity)
+                            )
+                            return@runCatching false
+                        }
                         val atomic = android.util.AtomicFile(file)
                         val output = atomic.startWrite()
                         try {
@@ -640,10 +726,8 @@ open class MainActivity : android.app.Activity() {
                         parsed.optString("processInstanceId") == NQVBApplication.processInstanceId &&
                         parsed.optBoolean("activityResumed", false) &&
                         parsed.optBoolean("activityForeground", false) &&
-                        navigationAcceptanceWindowHasFocus &&
-                        parsed.optBoolean("windowHasFocus", false) &&
-                        parsed.optBoolean("webViewHasFocus", false) &&
-                        parsed.optBoolean("webViewHasWindowFocus", false) &&
+                        parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                        acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty() &&
                         parsed.has("webViewUrl") &&
                         parsed.has("webViewTitle")
                     if (valid && parsed != null) {
@@ -748,7 +832,8 @@ open class MainActivity : android.app.Activity() {
                             val ownerStillMatches =
                                 navigationAcceptanceActivity?.get() === activity &&
                                 navigationAcceptanceActivityResumed &&
-                                navigationAcceptanceWindowHasFocus
+                                latest?.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                                !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed
                             val payloadStillValid = latest != null &&
                                 latest.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
                                 latest.optInt("activityInstanceId", 0) == identity &&
@@ -758,8 +843,8 @@ open class MainActivity : android.app.Activity() {
                                 latest.optBoolean("activityResumed", false) &&
                                 latest.optBoolean("activityForeground", false) &&
                                 latest.optBoolean("windowHasFocus", false) &&
-                                latest.optBoolean("webViewHasFocus", false) &&
-                                latest.optBoolean("webViewHasWindowFocus", false) &&
+                                latest.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                                acceptanceSnapshotFocusOwnerFailures(latest).isEmpty() &&
                                 latest.has("webViewUrl") && latest.has("webViewTitle") &&
                                 latest.optString("webViewUrl") == publishedUrl &&
                                 latest.optString("webViewTitle") == publishedTitle
@@ -983,9 +1068,8 @@ open class MainActivity : android.app.Activity() {
                         snapshot.optBoolean("activityResumed", false) &&
                         snapshot.optBoolean("activityForeground", false) &&
                         snapshot.optBoolean("windowHasFocus", false) &&
-                        snapshot.optBoolean("webViewHasFocus", false) &&
-                        snapshot.optBoolean("webViewHasWindowFocus", false) &&
-                        navigationAcceptanceWindowHasFocus &&
+                        snapshot.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                        acceptanceSnapshotFocusOwnerFailures(snapshot).isEmpty() &&
                         navigationAcceptanceActivity?.get() === activity &&
                         navigationAcceptanceActivityResumed &&
                         !activity.activityInBackground &&
@@ -1635,6 +1719,11 @@ open class MainActivity : android.app.Activity() {
                     )
                 }
             }
+            root.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ ->
+                if (!isFinishing && !isDestroyed) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("focus-owner-changed")
+                }
+            }
         }
         measureMainThreadPhase("create-initial-tab-and-webview") {
             createTab(initialUrl = intent?.data?.toString())
@@ -1741,6 +1830,7 @@ open class MainActivity : android.app.Activity() {
             dialog.setOnCancelListener {
                 restoreUnderlyingWebViewAccessibility(dialog)
                 acceptanceModalDialogs.remove(dialog)
+                scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-cancelled-" + kind)
             }
         }
     }
@@ -2073,12 +2163,64 @@ open class MainActivity : android.app.Activity() {
         val decorView = window.decorView
         val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE)
             as? InputMethodManager
-        val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        val imeVisible = isAddressEditorImeVisible()
         val imeAcceptingText = inputMethodManager?.isAcceptingText == true
-        val focusedViewName = window.currentFocus?.javaClass?.name.orEmpty()
         val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
         val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
+        val suggestionPopup = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+        val suggestionPopupVisible = suggestionPopup != null
+        val activityWindowHasFocus = decorView.hasWindowFocus()
+        val activeModalEntry = acceptanceModalDialogs.entries.lastOrNull { it.key.isShowing }
+        val activeModalDecor = activeModalEntry?.key?.window?.decorView
+        val modalWindowHasFocus = activeModalDecor?.hasWindowFocus() == true
+        val popupContent = suggestionPopup?.contentView
+        val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
+        val focusedViewName = focusedView?.javaClass?.name.orEmpty()
+        val addressInputHasFocus = addressInput.hasFocus()
+        val dockPageVisible = ::dockPageHost.isInitialized &&
+            dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
+        val focusOwnerKind = when {
+            activeModalEntry != null -> "modal"
+            suggestionPopupVisible -> "suggestion"
+            imeVisible -> "ime"
+            dockPageVisible -> "dock-page"
+            addressInputHasFocus -> "address"
+            else -> "webview"
+        }
+        val focusOwnerInstanceId = when (focusOwnerKind) {
+            "modal" -> (System.identityHashCode(activeModalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "ime" -> (System.identityHashCode(focusedView ?: addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            else -> (System.identityHashCode(web).toLong() and 0xffffffffL).coerceAtLeast(1L)
+        }
+        val focusOwnerHasFocus = when (focusOwnerKind) {
+            "modal" -> activeModalDecor?.hasFocus() == true && modalWindowHasFocus
+            "ime" -> addressInputHasFocus && imeVisible
+            "dock-page" -> dockPageHost.hasFocus()
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> addressInputHasFocus
+            else -> web.hasFocus()
+        }
+        val focusOwnerHasWindowFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowHasFocus
+            "ime" -> addressInput.hasWindowFocus() && activityWindowHasFocus
+            "dock-page" -> dockPageHost.hasWindowFocus()
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> addressInput.hasWindowFocus()
+            else -> web.hasWindowFocus()
+        }
+        val effectiveWindowHasFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowHasFocus
+            "suggestion" -> focusOwnerHasWindowFocus
+            else -> activityWindowHasFocus && focusOwnerHasWindowFocus
+        }
+        val focusOwnerModalKind = activeModalEntry?.value.orEmpty()
+        val modalInstanceIds = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+            .map { (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L) }
+        val uiStateRevision = navigationAcceptanceUiStateRevision
         val snapshotCapturedAt = android.os.SystemClock.elapsedRealtime()
         // Reserve the next revision on the UI thread; publish revision and immutable
         // text together below so readers cannot observe a mixed cache generation.
@@ -2097,7 +2239,19 @@ open class MainActivity : android.app.Activity() {
             .put("processName", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) android.app.Application.getProcessName() else packageName)
             .put("processInstanceId", NQVBApplication.processInstanceId)
             .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
-            .put("windowHasFocus", decorView.hasWindowFocus())
+            .put("windowHasFocus", effectiveWindowHasFocus)
+            .put("activityWindowHasFocus", activityWindowHasFocus)
+            .put("modalWindowHasFocus", modalWindowHasFocus)
+            .put("focusOwnerKind", focusOwnerKind)
+            .put("focusOwnerInstanceId", focusOwnerInstanceId)
+            .put("focusOwnerHasFocus", focusOwnerHasFocus)
+            .put("focusOwnerHasWindowFocus", focusOwnerHasWindowFocus)
+            .put("focusOwnerModalKind", focusOwnerModalKind)
+            .put("modalInstanceIds", JSONArray(modalInstanceIds))
+            .put("uiStateRevision", uiStateRevision)
+            .put("addressInputHasFocus", addressInputHasFocus)
+            .put("suggestionPopupVisible", suggestionPopupVisible)
+            .put("dockPageVisible", dockPageVisible)
             .put("webViewHasFocus", web.hasFocus())
             .put("webViewHasWindowFocus", web.hasWindowFocus())
             .put("windowCurrentFocusClass", focusedViewName)
@@ -2554,7 +2708,10 @@ open class MainActivity : android.app.Activity() {
                 // The browser page is edge-to-edge. System insets are applied
                 // to floating chrome, never as padding on the WebView's parent.
                 view.setPadding(0, 0, 0, 0)
-                view.post { applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0) }
+                view.post {
+                    applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0)
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("window-insets-focus-owner")
+                }
                 insets
             }
         } else {
@@ -6239,6 +6396,7 @@ open class MainActivity : android.app.Activity() {
                 "active-tab-selected", activityResumeGeneration
             )
         }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("active-tab-selected")
     }
 
 
@@ -6712,6 +6870,7 @@ open class MainActivity : android.app.Activity() {
         suggestionRunnable = null
         omniboxSuggestionsPopup?.dismiss()
         omniboxSuggestionsPopup = null
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-dismissed")
     }
 
     private fun scheduleGoogleSuggestions(rawQuery: String) {
@@ -6789,9 +6948,13 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(12).toFloat()
             isOutsideTouchable = true
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-            setOnDismissListener { if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null }
+            setOnDismissListener {
+                if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null
+                scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-window-dismissed")
+            }
             showAsDropDown(addressCard, 0, dp(4))
         }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-shown")
         android.util.Log.i("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
     }
 
@@ -6809,6 +6972,7 @@ open class MainActivity : android.app.Activity() {
         homeSuggestionsPopup = null
         popup?.setOnDismissListener(null)
         popup?.dismiss()
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-dismissed")
     }
 
     private fun showHomeSuggestionPopup(
@@ -6985,6 +7149,7 @@ open class MainActivity : android.app.Activity() {
                 inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
                 setOnDismissListener {
                     if (homeSuggestionsPopup === this) homeSuggestionsPopup = null
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-window-dismissed")
                 }
             }
             dismissHomeSuggestionsPopup(invalidateGeneration = false)
@@ -7005,6 +7170,7 @@ open class MainActivity : android.app.Activity() {
                 return@evaluateJavascript
             }
 
+            scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-shown")
             android.util.Log.i(
                 "NQV-SearchSuggest",
                 "HOME_SUGGESTIONS_NATIVE_SHOWN queryLength=${query.length} count=${suggestions.take(7).size} " +
@@ -7124,6 +7290,7 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
+        navigationAcceptanceUiStateRevision += 1L
         persistNavigationSnapshotReadiness(this, null, "cache-refresh-pending:$reason", false)
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
         val refresh = Runnable {
@@ -7369,8 +7536,9 @@ open class MainActivity : android.app.Activity() {
             rootLaidOut = geometryReady && root.isLaidOut,
             dockPageVisible = dockPageIsVisible(),
             modalCount = modalCount,
-            suggestionPopupVisible = homeSuggestionsPopup?.isShowing == true ||
-                omniboxSuggestionsPopup?.isShowing == true,
+            suggestionPopupVisible =
+                homeSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true ||
+                omniboxSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true,
             activeTabMatches = activeTab === tab && tab in tabs && tab.webView === web &&
                 web.parent === webContainer,
             webViewAttached = web.isAttachedToWindow && webContainer.isAttachedToWindow,
@@ -7476,6 +7644,7 @@ open class MainActivity : android.app.Activity() {
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
 
+        navigationAcceptanceUiStateRevision += 1L
         persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
         val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
@@ -7496,19 +7665,97 @@ open class MainActivity : android.app.Activity() {
 
                 val tab = activeTab
                 val web = tab?.webView
-                val activityWindowFocus = window.decorView.hasWindowFocus()
+                val decorView = window.decorView
+                val activityWindowFocus = decorView.hasWindowFocus()
+                val modalEntry = acceptanceModalDialogs.entries.lastOrNull { it.key.isShowing }
+                val modalWindowFocus = modalEntry?.key?.window?.decorView?.hasWindowFocus() == true
+                val addressFocused = ::addressInput.isInitialized && addressInput.hasFocus()
+                val imeVisible = isAddressEditorImeVisible()
+                val suggestionPopup = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+                    ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+                val suggestionsVisible = suggestionPopup != null
+                val dockPageVisible = dockPageIsVisible()
                 var webViewFocus = web?.hasFocus() == true
                 var webViewWindowFocus = web?.hasWindowFocus() == true
                 val geometryReady = root.width > 0 && root.height > 0
-                if (!privateMode && geometryReady && (attempts == 0 || attempts % 12 == 0)) {
+                val userOwnedOverlay = modalEntry != null || suggestionsVisible ||
+                    addressFocused || imeVisible || dockPageVisible
+                if (!privateMode && geometryReady && !userOwnedOverlay &&
+                    (attempts == 0 || attempts % 12 == 0)
+                ) {
                     attemptNormalNavigationSnapshotFocusRecovery(
                         reason, attempts, tab, web, activityWindowFocus, geometryReady
                     )
                     webViewFocus = web?.hasFocus() == true
                     webViewWindowFocus = web?.hasWindowFocus() == true
                 }
-                val focusReady = navigationAcceptanceWindowHasFocus && activityWindowFocus &&
-                    webViewFocus && webViewWindowFocus && web != null && tab != null
+                val popupContent = suggestionPopup?.contentView
+                val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
+                val popupWindowFocus = popupContent?.hasWindowFocus() == true
+                val focusOwnerKind = when {
+                    modalEntry != null -> "modal"
+                    suggestionsVisible -> "suggestion"
+                    imeVisible -> "ime"
+                    dockPageVisible -> "dock-page"
+                    addressFocused -> "address"
+                    else -> "webview"
+                }
+                val focusOwnerInstanceId = when (focusOwnerKind) {
+                    "modal" -> (System.identityHashCode(modalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "ime" -> (System.identityHashCode(focusedView ?: addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    else -> (System.identityHashCode(web!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                }
+                val focusOwnerHasFocus = when (focusOwnerKind) {
+                    "modal" -> modalEntry?.key?.window?.decorView?.hasFocus() == true && modalWindowFocus
+                    "ime" -> addressFocused && imeVisible
+                    "dock-page" -> dockPageHost.hasFocus()
+                    // PopupWindow's own focused window proves it owns interaction even
+                    // when Android has not assigned descendant focus to a suggestion row.
+                    "suggestion" -> popupWindowFocus
+                    "address" -> addressFocused
+                    else -> webViewFocus
+                }
+                val focusOwnerHasWindowFocus = when (focusOwnerKind) {
+                    "modal" -> modalWindowFocus
+                    "ime" -> addressInput.hasWindowFocus() && activityWindowFocus
+                    "dock-page" -> dockPageHost.hasWindowFocus()
+                    "suggestion" -> popupWindowFocus
+                    "address" -> addressInput.hasWindowFocus()
+                    else -> webViewWindowFocus
+                }
+                val effectiveWindowFocus = when (focusOwnerKind) {
+                    "modal" -> modalWindowFocus
+                    "suggestion" -> focusOwnerHasWindowFocus
+                    else -> activityWindowFocus && focusOwnerHasWindowFocus
+                }
+                val showingModalEntries = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+                val currentModalKinds = showingModalEntries.map { it.value }
+                val currentModalIds = showingModalEntries
+                    .map { (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L) }
+                val currentFocusFailures = if (tab != null && web != null) {
+                    AcceptanceSnapshotFocusOwnerContract.validate(
+                        effectiveWindowHasFocus = effectiveWindowFocus,
+                        activityWindowHasFocus = activityWindowFocus,
+                        modalWindowHasFocus = modalWindowFocus,
+                        ownerKind = focusOwnerKind,
+                        ownerInstanceId = focusOwnerInstanceId,
+                        ownerHasFocus = focusOwnerHasFocus,
+                        ownerHasWindowFocus = focusOwnerHasWindowFocus,
+                        ownerModalKind = modalEntry?.value.orEmpty(),
+                        modalKinds = currentModalKinds,
+                        modalInstanceIds = currentModalIds,
+                        webViewHasFocus = webViewFocus,
+                        webViewHasWindowFocus = webViewWindowFocus,
+                        addressInputHasFocus = addressFocused,
+                        imeVisible = imeVisible,
+                        suggestionPopupVisible = suggestionsVisible,
+                        dockPageVisible = dockPageVisible
+                    )
+                } else listOf("active-tab-missing")
+                val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()
 
                 if (geometryReady && focusReady) {
                     val captured = runCatching {
@@ -7539,6 +7786,15 @@ open class MainActivity : android.app.Activity() {
                     } else packageName
                     val expectedUrl = web?.url?.takeIf { it.isNotBlank() } ?: tab?.url.orEmpty()
                     val expectedTitle = tab?.title.orEmpty()
+                    val expectedPageKind = when {
+                        tab != null && (
+                            isInternalStart(expectedUrl) ||
+                                (isInternalStart(tab.url) && !tab.startPageHtml.isNullOrBlank())
+                        ) -> "home"
+                        expectedUrl.startsWith("https://", ignoreCase = true) ||
+                            expectedUrl.startsWith("http://", ignoreCase = true) -> "website"
+                        else -> "other"
+                    }
                     val cacheReady = captured && cached != null &&
                         capturedAt > 0L && cacheAgeMs in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
                         payloadRevision == revision &&
@@ -7550,9 +7806,10 @@ open class MainActivity : android.app.Activity() {
                         cached.optBoolean("activityResumed", false) &&
                         cached.optBoolean("activityForeground", false) &&
                         cached.optBoolean("windowHasFocus", false) &&
-                        cached.optBoolean("webViewHasFocus", false) &&
-                        cached.optBoolean("webViewHasWindowFocus", false) &&
+                        cached.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                        acceptanceSnapshotFocusOwnerFailures(cached).isEmpty() &&
                         cached.optString("tabId") == tab?.id &&
+                        cached.optString("pageKind") == expectedPageKind &&
                         cached.optString("webViewUrl") == expectedUrl &&
                         expectedTitle.isNotBlank() &&
                         cached.optString("webViewTitle") == expectedTitle
@@ -7568,12 +7825,18 @@ open class MainActivity : android.app.Activity() {
 
                     val detail =
                         "reason=" + reason +
+                        "|focusOwner=" + focusOwnerKind +
+                        "|focusOwnerInstanceId=" + focusOwnerInstanceId +
+                        "|uiStateRevision=" + navigationAcceptanceUiStateRevision +
                         "|attempts=" + attempts +
                         "|elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - refreshStartedAt).coerceAtLeast(0L) +
                         "|cacheAgeMs=" + cacheAgeMs +
                         "|revision=" + revision +
                         "|payloadRevision=" + payloadRevision +
-                        "|windowFocus=" + activityWindowFocus +
+                        "|windowFocus=" + effectiveWindowFocus +
+                        "|focusOwner=" + focusOwnerKind +
+                        "|focusOwnerWindow=" + focusOwnerHasWindowFocus +
+                        "|uiStateRevision=" + navigationAcceptanceUiStateRevision +
                         "|webViewFocus=" + webViewFocus +
                         "|webViewWindowFocus=" + webViewWindowFocus +
                         "|urlMatches=" + (cached?.optString("webViewUrl") == expectedUrl) +
@@ -7649,6 +7912,16 @@ open class MainActivity : android.app.Activity() {
         val visibleFrame = android.graphics.Rect()
         root.getWindowVisibleDisplayFrame(visibleFrame)
         return root.rootView.height - visibleFrame.bottom > dp(160)
+    }
+
+    private fun isFocusWithin(container: View?, focused: View?): Boolean {
+        if (container == null) return false
+        var current = focused
+        while (current != null) {
+            if (current === container) return true
+            current = current.parent as? View
+        }
+        return container.hasFocus()
     }
 
     /**
@@ -7888,7 +8161,10 @@ open class MainActivity : android.app.Activity() {
                     webViewHasWindowFocus = web?.hasWindowFocus() == true,
                     addressInputHasFocus = ::addressInput.isInitialized && addressInput.hasFocus(),
                     imeVisible = imeVisible,
-                    modalCount = modalCount
+                    modalCount = modalCount,
+                    suggestionPopupVisible =
+                        homeSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true ||
+                        omniboxSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true
                 )
                 recordPrivateSnapshotFocusEvidence(
                     "state-observed", reason, "attempt=" + attempts, tab, web,
@@ -7920,11 +8196,12 @@ open class MainActivity : android.app.Activity() {
                     finishRecovery("focus-ready-cache-refresh-requested", "WebView was already fully focused")
                     return
                 }
-                if (modalCount > 0 || (state.addressInputHasFocus && imeVisible)) {
+                if (modalCount > 0 || state.addressInputHasFocus || imeVisible || state.suggestionPopupVisible) {
                     retryOrFinish(
                         "preserve-user-focus",
                         "modalCount=" + modalCount + ";addressInputHasFocus=" +
-                            state.addressInputHasFocus + ";imeVisible=" + imeVisible,
+                            state.addressInputHasFocus + ";imeVisible=" + imeVisible +
+                            ";suggestionPopupVisible=" + state.suggestionPopupVisible,
                         false
                     )
                     return
@@ -9272,6 +9549,9 @@ open class MainActivity : android.app.Activity() {
         // Apply the same touch-lens styling to their live controls on insertion.
         NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)
         dockPageHost.visibility = View.VISIBLE
+        dockPageHost.isFocusable = true
+        dockPageHost.isFocusableInTouchMode = true
+        dockPageHost.requestFocus()
         browserChromeVisible = true
         toolbarRoot.visibility = View.VISIBLE
         toolbarRoot.alpha = 1f
@@ -9284,6 +9564,7 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot.bringToFront()
         android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_SHOWN|title=${Uri.encode(title)}")
         root.invalidate()
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-shown")
     }
 
     private fun closeDockPage(): Boolean {
@@ -9306,8 +9587,13 @@ open class MainActivity : android.app.Activity() {
         }
         addressInput.clearFocus()
         root.invalidate()
-        if (!privateMode && !dockPageIsVisible()) {
+        if (!dockPageIsVisible()) {
             scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")
+            if (privateMode) {
+                schedulePrivateNavigationSnapshotFocusRecovery(
+                    "dock-page-closed", activityResumeGeneration
+                )
+            }
         }
         return true
     }

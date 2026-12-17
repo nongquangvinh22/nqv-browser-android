@@ -75,6 +75,7 @@ internal object NavigationSnapshotFocusRecoveryContract {
         if (!state.webViewFocusable || !state.webViewFocusableInTouchMode) {
             failures += "webview-not-focusable"
         }
+        if (state.addressInputHasFocus) failures += "address-input-focused"
         if (state.imeVisible) failures += "ime-visible"
         if (state.fullscreenActive) failures += "fullscreen-active"
         if (state.webViewHasFocus && state.webViewHasWindowFocus) failures += "webview-already-focused"
