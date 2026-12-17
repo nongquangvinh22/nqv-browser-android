@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import io
 import re
 import textwrap
+from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,8 +17,6 @@ from pyflakes.api import check as pyflakes_check
 PYTHON_COMMAND = re.compile(r"(?<![A-Za-z0-9_])python(?:[0-9]+(?:\.[0-9]+)*)?(?![A-Za-z0-9_])")
 HEREDOC_MARKER = re.compile(r"<<-?\s*(?P<quote>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)")
 INLINE_COMMAND = re.compile(r"(?:^|\s)-c\s+(?P<quote>['\"])(?P<code>.*?)(?P=quote)")
-FATAL_PYFLAKES = {"F821", "F822", "F823", "F405"}
-FATAL_PYFLAKES_CLASSES = {"UndefinedName", "UndefinedExport", "UndefinedLocal", "ImportStarUsage"}
 
 
 @dataclass(frozen=True)
@@ -174,24 +174,19 @@ def lint(snippet):
 
     errors = order_errors(tree, filename)
 
-    class Reporter:
-        def flake(self, message):
-            code = getattr(message, "code", "")
-            message_class = type(message).__name__
-            if code in FATAL_PYFLAKES or message_class in FATAL_PYFLAKES_CLASSES:
-                label = code or message_class
-                errors.append(
-                    f"{filename}:{getattr(message, 'lineno', '?')}: "
-                    f"{label}: {getattr(message, 'message', str(message))}"
-                )
-
-        def unexpectedError(self, error_filename):
-            errors.append(f"{filename}: Pyflakes internal error for {error_filename}")
-
-        def syntaxError(self, error_filename, message, lineno, offset, source_line):
-            errors.append(f"{filename}:{lineno}:{offset}: Pyflakes syntax error: {message}")
-
-    pyflakes_check(snippet.source, filename, Reporter())
+    output = io.StringIO()
+    with redirect_stdout(output):
+        pyflakes_check(snippet.source, filename)
+    fatal_text = (
+        "undefined name",
+        "undefined export",
+        "local variable",
+        "may be undefined",
+        "referenced before assignment",
+    )
+    for line in output.getvalue().splitlines():
+        if any(token in line.lower() for token in fatal_text):
+            errors.append(f"{filename}: Pyflakes: {line}")
     return errors
 
 
@@ -205,12 +200,19 @@ def self_test():
         return ["Preflight self-test failed to detect a module-level use-before-import NameError"]
 
     undefined = lint(Snippet("preflight-undefined", 1, "fixture", "def f():\n    return missing_name\n"))
-    if not any("F821" in item for item in undefined):
+    if not any("undefined name" in item.lower() for item in undefined):
         return ["Preflight self-test failed to detect an undefined name (F821)"]
 
-    unbound = lint(Snippet("preflight-unbound", 1, "fixture", "def f():\n    print(value)\n    value = 1\n"))
-    if not any("F823" in item for item in unbound):
-        return ["Preflight self-test failed to detect a local read-before-assignment (F823)"]
+    unbound_source = (
+        "def outer():\n"
+        "    value = 1\n"
+        "    def inner():\n"
+        "        print(value)\n"
+        "        value = 2\n"
+    )
+    unbound = lint(Snippet("preflight-unbound", 1, "fixture", unbound_source))
+    if not any("local variable" in item.lower() or "referenced before assignment" in item.lower() for item in unbound):
+        return ["Preflight self-test failed to detect a closure/local read-before-assignment (F823)"]
     return []
 
 
@@ -244,7 +246,7 @@ def main():
     print(
         "PYTHON PREFLIGHT PASS: "
         + str(len(snippets))
-        + " embedded Python payload(s) compiled; checked F821/F822/F823/F405, "
+        + " embedded Python payload(s) compiled; checked undefined-name and unbound-local diagnostics, "
         "module-level use-before-import ordering, and preflight self-tests."
     )
     for snippet in snippets:
