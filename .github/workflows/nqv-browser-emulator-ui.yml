@@ -46,6 +46,7 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
@@ -259,8 +260,8 @@ jobs:
               "inputValueExact=$inputValueExact",
               "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
               "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
-              "snapshot.optBoolean(\"webViewHasFocus\", false)",
-              "snapshot.optBoolean(\"webViewHasWindowFocus\", false)",
+              "parsed.optBoolean(\"webViewHasFocus\", false)",
+              "parsed.optBoolean(\"webViewHasWindowFocus\", false)",
               "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
               "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
@@ -277,12 +278,12 @@ jobs:
               "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
               "SNAPSHOT_CACHE_PUBLISHED|requestId=",
               "snapshotCacheRevision",
-              "snapshot.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              "parsed.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
               "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
               ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
               "cacheOnly: Boolean = false",
-              "navigationAcceptanceSnapshotCacheRevision == cacheRevision",
-              "navigationAcceptanceSnapshotCache === cachedText",
+              "revisionAfter != candidate.revision",
+              "navigationAcceptanceSnapshotCache === candidate.value",
               "SNAPSHOT_CACHE_REFRESH|reason=",
               "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
               "MAIN_PHASE|phase=",
@@ -321,6 +322,26 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          publisher_contract = (
+              "maxAttempts in 1..4",
+              "ConfirmationState.REVISION_CHANGED",
+              "ConfirmationState.OWNER_CHANGED",
+              "atomic-file-write-failed",
+              "cache-revision-unstable",
+              "discardStale()",
+          )
+          missing_publisher = [item for item in publisher_contract if item not in publisher_source]
+          if missing_publisher:
+              raise SystemExit("Bounded navigation publisher contract mismatch: " + repr(missing_publisher))
+          for marker in (
+              "navigationAcceptanceSnapshotCacheLock",
+              "synchronized(navigationAcceptanceSnapshotCacheLock)",
+              "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
+              "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
+              "revisionAfter != candidate.revision",
+          ):
+              if marker not in source:
+                  raise SystemExit("Navigation cache revision/diagnostic contract missing: " + marker)
           for method_name in ("fun requestNavigationAcceptanceSnapshot(", "fun requestAcceptanceUiTreeSnapshot("):
               method_start = source.find(method_name)
               execute_start = source.find("fun executeSnapshot", method_start)
