@@ -1587,13 +1587,24 @@ def write_youtube_failure_artifacts(prefix, message, log_text):
     )
 
 def _run_postmortem_command(args, timeout):
-    """Run one read-only post-mortem probe, bounded by the suite rather than phase deadline."""
+    """Run one read-only text probe, bounded by the suite rather than phase deadline."""
     suite_remaining = suite_deadline - time.monotonic()
     effective_timeout = diagnostic_timeout_budget(timeout, suite_remaining)
     return _original_subprocess_run(
         ["adb", "-s", ADB_DEVICE, *args],
         check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=effective_timeout,
+    )
+
+
+def _run_postmortem_binary_command(args, timeout):
+    """Capture binary evidence without text decoding, under the same suite-only bound."""
+    suite_remaining = suite_deadline - time.monotonic()
+    effective_timeout = diagnostic_timeout_budget(timeout, suite_remaining)
+    return _original_subprocess_run(
+        ["adb", "-s", ADB_DEVICE, *args],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=False, timeout=effective_timeout,
     )
 
 
@@ -1654,9 +1665,8 @@ def _collect_ui_automator_failure_diagnostics(last_error):
             entries.append("===== app-meminfo unavailable =====\\n" + repr(error))
 
     try:
-        shot = _run_postmortem_command(["exec-out", "screencap", "-p"], 8.0)
-        # Binary capture requires bytes; use the same suite-only bound.
-        if shot.returncode == 0 and shot.stdout.startswith("\\x89PNG"):
+        shot = _run_postmortem_binary_command(["exec-out", "screencap", "-p"], 8.0)
+        if shot.returncode == 0 and shot.stdout.startswith(b"\\x89PNG"):
             (out / "ui-automator-failure-screen.png").write_bytes(shot.stdout)
             entries.append(
                 f"Screenshot saved: ui-automator-failure-screen.png ({len(shot.stdout)} bytes)"
@@ -1664,7 +1674,7 @@ def _collect_ui_automator_failure_diagnostics(last_error):
         else:
             entries.append(
                 "Screenshot unavailable rc=" + str(shot.returncode) +
-                " stderr=" + str(shot.stdout)[-1000:]
+                " stderr=" + shot.stderr.decode("utf-8", errors="replace")[-1000:]
             )
     except Exception as error:
         entries.append("Screenshot capture unavailable: " + repr(error))
