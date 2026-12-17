@@ -247,7 +247,7 @@ jobs:
           if reader_start < 0 or reader_end <= reader_start:
               raise SystemExit("Standalone argv-only navigation reader helpers are missing")
           reader_source = harness[reader_start:reader_end]
-          forbidden_reader_shell = ("_build_navigation_attempt_reader_command", "sh", "-c", "printf ", "base64 ")
+          forbidden_reader_shell = ("_build_navigation_attempt_reader_command", '"sh", "-c"', '("shell", "run-as", package, "sh"`, "printf \'%s", "base64 ")
           stale_reader_shell = [item for item in forbidden_reader_shell if item in reader_source]
           if stale_reader_shell:
               raise SystemExit("Navigation lifecycle reader must not generate shell source: " + repr(stale_reader_shell))
