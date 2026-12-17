@@ -31,12 +31,12 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
         }
         when (intent.action) {
             ACTION_NAVIGATION_SNAPSHOT -> {
-                if (!beginDispatch(context, requestId, "navigation")) return
+                if (!beginDispatch(context, requestId, "navigation", intent.action.orEmpty())) return
                 val outcome = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "navigation", outcome)
             }
             ACTION_UI_TREE_SNAPSHOT -> {
-                if (!beginDispatch(context, requestId, "ui-tree")) return
+                if (!beginDispatch(context, requestId, "ui-tree", intent.action.orEmpty())) return
                 val outcome = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "ui-tree", outcome)
             }
@@ -69,7 +69,7 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
      * Each nonce owns its own ingress/dispatch/snapshot files; duplicate nonces must never
      * execute a second snapshot writer against the same AtomicFile paths.
      */
-    private fun beginDispatch(context: Context, requestId: String, kind: String): Boolean {
+    private fun beginDispatch(context: Context, requestId: String, kind: String, action: String): Boolean {
         val ingressFile = java.io.File(
             context.cacheDir,
             "nqv-$kind-ingress-$requestId.json"
@@ -118,9 +118,11 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
             .put("requestId", requestId)
             .put("kind", kind)
             .put("state", "receiver-entered")
-            .put("action", if (kind == "navigation") ACTION_NAVIGATION_SNAPSHOT else ACTION_UI_TREE_SNAPSHOT)
+            .put("action", action)
             .put("receiverProcess", processName)
             .put("receiverPid", pid)
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("receiverThread", Thread.currentThread().name)
             .put("receiverInstanceId", System.identityHashCode(this))
             .put("receiverElapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
             .put("cacheFile", ingressFile.name)
@@ -171,6 +173,9 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
             .put("published", published)
             .put("receiverProcess", processName)
             .put("receiverPid", android.os.Process.myPid())
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("receiverThread", Thread.currentThread().name)
+            .put("receiverInstanceId", System.identityHashCode(this))
             .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
         val file = java.io.File(context.cacheDir, "nqv-$kind-dispatch-$requestId.json")
         var receiptError = ""
@@ -191,7 +196,12 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
         setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)
         // The ordered response is nonce-bound too, for the case where a later
         // run-as read cannot see the AtomicFile sidecar.
-        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind
+        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind +
+            "|receiverProcess=" + processName +
+            "|receiverPid=" + android.os.Process.myPid() +
+            "|processInstanceId=" + NQVBApplication.processInstanceId +
+            "|receiverThread=" + Thread.currentThread().name +
+            "|receiverInstanceId=" + System.identityHashCode(this)
         setResultData(
             if (receiptError.isBlank()) resultDetail
             else resultDetail + "|receipt-write-failed=" + receiptError
@@ -206,12 +216,12 @@ class PrivateNavigationAcceptanceTestReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_NAVIGATION_SNAPSHOT =
-            "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT"
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_NAVIGATION_SNAPSHOT"
         const val ACTION_UI_TREE_SNAPSHOT =
-            "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_UI_TREE_SNAPSHOT"
         const val EXTRA_REQUEST_ID = "requestId"
         const val ACTION_SET_ACCEPTANCE_INPUT =
-            "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT"
+            "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT"
         const val EXTRA_INPUT_TARGET = "target"
         const val EXTRA_INPUT_VALUE_B64 = "valueB64"
         private const val TAG = "NQV-NavigationState"

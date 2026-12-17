@@ -1629,6 +1629,247 @@ def uiautomator_snapshot(
     )
 
 
+def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activity, expected_process):
+    """Require both readiness records to match the exact live process instance."""
+    problems = []
+    receiver = receiver if isinstance(receiver, dict) else {}
+    activity = activity if isinstance(activity, dict) else {}
+    if receiver.get("state") != "ready":
+        problems.append("receiver-not-ready")
+    if receiver.get("processName") != expected_process:
+        problems.append("receiver-process-mismatch")
+    if receiver.get("expectedActivity") != expected_activity:
+        problems.append("receiver-expected-Activity-mismatch")
+    if activity.get("processName") != expected_process:
+        problems.append("activity-process-mismatch")
+    try:
+        receiver_pid = int(receiver.get("pid"))
+    except (TypeError, ValueError):
+        receiver_pid = None
+    try:
+        activity_pid = int(activity.get("pid"))
+    except (TypeError, ValueError):
+        activity_pid = None
+    if receiver_pid is None or receiver_pid not in live_pids:
+        problems.append("receiver-pid-not-live")
+    if activity_pid is None or activity_pid not in live_pids:
+        problems.append("activity-pid-not-live")
+    if receiver_pid != activity_pid:
+        problems.append("receiver-activity-pid-mismatch")
+    if activity.get("state") != "resumed" or activity.get("activity") != expected_activity:
+        problems.append("activity-not-resumed")
+    if activity.get("activityResumed") is not True or activity.get("activityForeground") is not True:
+        problems.append("activity-not-foreground")
+    process_instance = str(receiver.get("processInstanceId") or "")
+    if not process_instance or process_instance != str(activity.get("processInstanceId") or ""):
+        problems.append("process-instance-mismatch")
+    expected_thread = "NQV-Acceptance-private" if expected_process.endswith(":private") else "NQV-Acceptance-main"
+    if receiver.get("receiverThread") != expected_thread:
+        problems.append("receiver-thread-mismatch")
+    receiver_class = "PrivateNavigationAcceptanceTestReceiver" if expected_process.endswith(":private") else "NavigationAcceptanceTestReceiver"
+    if not str(receiver.get("receiverClass") or "").endswith(receiver_class):
+        problems.append("receiver-class-mismatch")
+    try:
+        receiver_instance = int(receiver.get("receiverInstanceId"))
+    except (TypeError, ValueError):
+        receiver_instance = 0
+    try:
+        activity_instance = int(activity.get("activityInstanceId"))
+    except (TypeError, ValueError):
+        activity_instance = 0
+    if receiver_instance == 0:
+        problems.append("receiver-instance-invalid")
+    if activity_instance == 0:
+        problems.append("activity-instance-invalid")
+    return {
+        "accepted": not problems,
+        "problems": problems,
+        "pid": receiver_pid,
+        "processInstanceId": process_instance,
+        "receiverReadyMs": receiver.get("applicationToReceiverReadyMs"),
+        "activityResumedMs": activity.get("applicationToActivityStateMs"),
+        "receiverThread": receiver.get("receiverThread"),
+        "receiverInstanceId": receiver_instance,
+        "activityInstanceId": activity_instance,
+    }
+
+
+def _test_cold_start_receiver_readiness_fixtures():
+    receiver = {
+        "state": "ready",
+        "processName": "vn.nongquangvinh.nqvbrowser",
+        "pid": 5101,
+        "processInstanceId": "cold-process-a",
+        "expectedActivity": "MainActivity",
+        "receiverClass": "vn.nongquangvinh.nqvbrowser.NavigationAcceptanceTestReceiver",
+        "receiverInstanceId": 601,
+        "receiverThread": "NQV-Acceptance-main",
+        "applicationToReceiverReadyMs": 34,
+    }
+    activity = {
+        "state": "resumed",
+        "activity": "MainActivity",
+        "activityInstanceId": 701,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processName": "vn.nongquangvinh.nqvbrowser",
+        "pid": 5101,
+        "processInstanceId": "cold-process-a",
+        "applicationToActivityStateMs": 811,
+    }
+    def validate(r, a, pids=(5101,)):
+        return _validate_acceptance_readiness(
+            r, a, list(pids), "MainActivity", "vn.nongquangvinh.nqvbrowser"
+        )
+    if validate(None, None)["accepted"]:
+        raise AssertionError("Cold-start receiver missing marker must remain not-ready")
+    if validate({**receiver, "pid": 4999}, activity)["accepted"]:
+        raise AssertionError("Force-stopped process readiness marker with stale PID was accepted")
+    pre_resume = {**activity, "state": "created", "activityResumed": False, "activityForeground": False}
+    if validate(receiver, pre_resume)["accepted"]:
+        raise AssertionError("Activity before onResume passed readiness")
+    if validate(receiver, {**activity, "processInstanceId": "old-process"})["accepted"]:
+        raise AssertionError("Activity marker from an old process instance was accepted")
+    wrong_owner = {**activity, "activity": "PrivateActivity", "processName": "vn.nongquangvinh.nqvbrowser:private"}
+    if validate(receiver, wrong_owner)["accepted"]:
+        raise AssertionError("Cross-process Main/Private owner mismatch was accepted")
+    valid = validate(receiver, activity)
+    if not valid["accepted"] or valid["receiverReadyMs"] != 34 or valid["activityResumedMs"] != 811:
+        raise AssertionError("Measured cold-start readiness fixture failed: " + repr(valid))
+    matching_delivery = {
+        "accepted": True, "problems": [],
+        "fields": {
+            "processInstanceId": "cold-process-a",
+            "receiverThread": "NQV-Acceptance-main",
+            "receiverPid": "5101",
+            "receiverInstanceId": "601",
+            "instance": "701",
+        },
+    }
+    if not _validate_dispatch_against_readiness(matching_delivery, valid)["accepted"]:
+        raise AssertionError("Receipt matching live receiver and Activity identity was rejected")
+    for label, changed in (
+        ("wrong process token", {"processInstanceId": "stale-process"}),
+        ("wrong receiver thread", {"receiverThread": "main"}),
+        ("wrong receiver pid", {"receiverPid": "5102"}),
+        ("wrong receiver instance", {"receiverInstanceId": "602"}),
+        ("wrong Activity instance", {"instance": "702"}),
+    ):
+        mismatch = {"accepted": True, "problems": [], "fields": {**matching_delivery["fields"], **changed}}
+        mismatch_result = _validate_dispatch_against_readiness(mismatch, valid)
+        if mismatch_result["accepted"]:
+            raise AssertionError(label + " was accepted by readiness identity validation")
+        if not _dispatch_identity_mismatch_has_evidence({"requestId": "cold-late"}, mismatch_result):
+            raise AssertionError(label + " was not classified as a fail-closed identity mismatch")
+    timed_out = _classify_navigation_dispatch_observation(
+        None, None, None, None, None, True, "cold-late"
+    )
+    if timed_out != "receiver-not-entered-retryable":
+        raise AssertionError("Cold-start no-ingress timeout fixture misclassified: " + timed_out)
+    ingress = {"requestId": "cold-late", "kind": "navigation", "state": "receiver-entered"}
+    progress = {
+        "requestId": "cold-late", "kind": "navigation", "state": "started",
+        "activity": "MainActivity", "activityInstanceId": 701,
+        "processId": 5101, "processName": "vn.nongquangvinh.nqvbrowser",
+        "activityResumed": True, "activityForeground": True,
+    }
+    pending = _classify_navigation_dispatch_observation(
+        ingress, None, progress, None, None, True, "cold-late"
+    )
+    if pending != "receiver-processing":
+        raise AssertionError("Late ingress after timeout must stay pending on same nonce: " + pending)
+    receipt = {
+        "requestId": "cold-late", "kind": "navigation", "outcome": "published",
+        "accepted": True, "queued": False, "published": True,
+        "receiverProcess": "vn.nongquangvinh.nqvbrowser", "receiverPid": 5101,
+        "processInstanceId": "cold-process-a", "receiverThread": "NQV-Acceptance-main",
+        "receiverInstanceId": 601,
+        "detail": "published|activity=MainActivity|instance=701|pid=5101|process=vn.nongquangvinh.nqvbrowser|receiverProcess=vn.nongquangvinh.nqvbrowser|receiverPid=5101|processInstanceId=cold-process-a|receiverThread=NQV-Acceptance-main|receiverInstanceId=601",
+    }
+    receipt_validation = _validate_dispatch_delivery(
+        receipt, None, "cold-late", "navigation", "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", "", allow_missing_result_code=True
+    )
+    receipt_validation = _validate_dispatch_against_readiness(receipt_validation, valid)
+    if not receipt_validation["accepted"]:
+        raise AssertionError("Late receipt after timeout failed process/instance validation: " + repr(receipt_validation))
+    (out / "cold-start-receiver-readiness-fixtures.txt").write_text(
+        "PASS: missing/delayed receiver, stale PID, pre-resume Activity, old process token, "
+        "wrong owner, late ingress and nonce-bound late receipt.\n",
+        encoding="utf-8",
+    )
+    print("[acceptance][cold-start-readiness-fixtures] PASS stale-pid pre-resume process-instance owner late-ingress late-receipt", flush=True)
+
+
+def wait_for_acceptance_channel_ready(owner_kind, expected_activity, expected_process, runner=None, timeout=0.85, label="navigation"):
+    """Wait for current-process receiver registration and a resumed Activity, not stale cache state."""
+    # Previous guest preflight sidecar reads measured p50=15ms and p95=23ms.
+    # Each 180ms read cap is 7.8x that p95; 850ms bounds the three-read handshake
+    # and short scheduling races. This readiness gate does not extend dispatch deadlines.
+    package = "vn.nongquangvinh.nqvbrowser"
+    private = owner_kind == "private"
+    suffix = "private" if private else "main"
+    ready_path = "cache/nqv-acceptance-receiver-ready-" + suffix + ".json"
+    activity_path = "cache/nqv-acceptance-activity-" + suffix + ".json"
+    started = time.monotonic()
+    phase_limit = active_section_deadline if active_section_deadline is not None else suite_deadline
+    deadline = min(started + timeout, phase_limit, suite_deadline)
+    last = {"pidof": "", "receiver": "", "activity": "", "validation": None}
+
+    def execute(args, cap, stage):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.01:
+            raise TimeoutError("acceptance readiness deadline expired at " + stage)
+        bounded_cap = min(cap, remaining)
+        if runner is not None:
+            return runner(tuple(args), bounded_cap, "acceptance-ready:" + stage)
+        return adb(*args, check=False, timeout=bounded_cap)
+
+    while time.monotonic() < deadline:
+        try:
+            last["pidof"] = execute(("shell", "pidof", expected_process), 0.18, "pidof")
+            live_pids = [int(value) for value in re.findall(r"\b[0-9]+\b", last["pidof"])]
+            if live_pids:
+                last["receiver"] = execute(("shell", "run-as", package, "cat", ready_path), 0.18, "receiver-marker")
+                last["activity"] = execute(("shell", "run-as", package, "cat", activity_path), 0.18, "activity-marker")
+                try:
+                    receiver = json.loads(last["receiver"])
+                except Exception:
+                    receiver = None
+                try:
+                    activity = json.loads(last["activity"])
+                except Exception:
+                    activity = None
+                validation = _validate_acceptance_readiness(
+                    receiver, activity, live_pids, expected_activity, expected_process
+                )
+                last["validation"] = validation
+                if validation["accepted"]:
+                    host_wait_ms = int((time.monotonic() - started) * 1000)
+                    print(
+                        "[acceptance][receiver-ready] "
+                        f"label={label} owner={owner_kind} pid={validation['pid']} "
+                        f"hostWaitMs={host_wait_ms} "
+                        f"applicationToReceiverReadyMs={validation['receiverReadyMs']} "
+                        f"applicationToActivityResumedMs={validation['activityResumedMs']} "
+                        f"processInstance={validation['processInstanceId']} "
+                        f"receiverThread={validation['receiverThread']}",
+                        flush=True,
+                    )
+                    validation["hostWaitMs"] = host_wait_ms
+                    return validation
+        except Exception as error:
+            last["lastError"] = repr(error)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(0.035, remaining))
+    raise RuntimeError(
+        "acceptance-channel-not-ready: refusing dispatch until current receiver and resumed Activity are observed; "
+        f"owner={owner_kind}; expectedActivity={expected_activity}; expectedProcess={expected_process}; "
+        f"timeoutMs={int(timeout * 1000)}; observed={last!r}"
+    )
+
+
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     deadline = time.monotonic() + timeout
@@ -1663,18 +1904,21 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
 
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
-    component = (
-        package + "/.PrivateNavigationAcceptanceTestReceiver"
+    action = (
+        package + ".action.DEBUG_PRIVATE_UI_TREE_SNAPSHOT"
         if owner_kind == "private" else
-        package + "/.NavigationAcceptanceTestReceiver"
+        package + ".action.DEBUG_UI_TREE_SNAPSHOT"
+    )
+    readiness = wait_for_acceptance_channel_ready(
+        owner_kind, expected_activity, expected_process,
+        timeout=0.85, label="uiautomator-app-snapshot",
     )
     request_id = "nqv-view-" + str(time.monotonic_ns())
     filename = "nqv-ui-tree-" + request_id + ".json"
     cache_path = "cache/" + filename
     receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
     broadcast_output = adb(
-        "shell", "am", "broadcast", "-n", component,
-        "-a", package + ".action.DEBUG_UI_TREE_SNAPSHOT",
+        "shell", "am", "broadcast", "-a", action, "-p", package,
         "--es", "requestId", request_id, timeout=3.0, check=False
     )
     result_match = re.search(r"Broadcast completed: result=(-?\d+)", broadcast_output)
@@ -1693,6 +1937,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
     receipt_validation = _validate_dispatch_receipt(
         receipt, result_code, request_id, "ui-tree", expected_activity, expected_process
     )
+    receipt_validation = _validate_dispatch_against_readiness(receipt_validation, readiness)
     receipt_status = str(receipt.get("outcome", "")) if receipt else ""
     receipt_detail = str(receipt.get("detail", "")) if receipt else ""
     receipt_queued = receipt.get("queued") is True if receipt else False
@@ -1704,7 +1949,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         raise RuntimeError(
             "uiautomator-app-snapshot-dispatch-rejected: "
             f"delivery={delivery_kind}; "
-            f"request={request_id}; receiver={component}; resultCode={result_code}; "
+            f"request={request_id}; action={action}; readiness={readiness!r}; resultCode={result_code}; "
             f"status={receipt_status!r}; queued={receipt_queued}; detail={receipt_detail!r}; "
             f"validation={receipt_validation!r}; receipt={receipt!r}; receiptRead={receipt_output[-900:]}; "
             f"broadcast={broadcast_output[-900:]}; owner={owner_line!r}"
@@ -1971,8 +2216,11 @@ def _validate_dispatch_result_data(
         "accepted": status in ("queued", "published"),
         "queued": status == "queued",
         "published": status == "published",
-        "receiverProcess": fields.get("process"),
-        "receiverPid": fields.get("pid"),
+        "receiverProcess": fields.get("receiverProcess", fields.get("process")),
+        "receiverPid": fields.get("receiverPid", fields.get("pid")),
+        "processInstanceId": fields.get("processInstanceId"),
+        "receiverThread": fields.get("receiverThread"),
+        "receiverInstanceId": fields.get("receiverInstanceId"),
         "detail": result_detail,
     }
     validation = _validate_dispatch_receipt(
@@ -2003,6 +2251,13 @@ def _dispatch_identity_mismatch_has_evidence(candidate_receipt, validation):
             "activity-owner-mismatch",
             "activity-process-mismatch",
             "receiver-process-mismatch",
+            "receiver-pid-invalid",
+            "receiver-detail-pid-mismatch",
+            "readiness-processInstanceId-mismatch",
+            "readiness-receiverThread-mismatch",
+            "readiness-receiverPid-mismatch",
+            "readiness-receiverInstanceId-mismatch",
+            "readiness-activityInstanceId-mismatch",
         )
     )
 
@@ -2082,6 +2337,46 @@ def _validate_dispatch_delivery(
     )
 
 
+def _validate_dispatch_against_readiness(validation, readiness):
+    """Cross-check an accepted dispatch against the live process/Activity readiness handshake."""
+    if not isinstance(validation, dict):
+        return {"accepted": False, "problems": ["dispatch-validation-missing"], "fields": {}}
+    if not validation.get("accepted"):
+        return validation
+    fields = validation.setdefault("fields", {})
+    problems = validation.setdefault("problems", [])
+    expected = {
+        "processInstanceId": readiness.get("processInstanceId"),
+        "receiverThread": readiness.get("receiverThread"),
+        "receiverPid": readiness.get("pid"),
+        "receiverInstanceId": readiness.get("receiverInstanceId"),
+        "activityInstanceId": readiness.get("activityInstanceId"),
+    }
+    actual = {
+        "processInstanceId": fields.get("processInstanceId"),
+        "receiverThread": fields.get("receiverThread"),
+        "receiverPid": fields.get("receiverPid"),
+        "receiverInstanceId": fields.get("receiverInstanceId"),
+        "activityInstanceId": fields.get("instance"),
+    }
+    for key, expected_value in expected.items():
+        actual_value = actual.get(key)
+        if key in ("receiverPid", "receiverInstanceId", "activityInstanceId"):
+            try:
+                actual_value = int(actual_value)
+            except (TypeError, ValueError):
+                actual_value = None
+            try:
+                expected_value = int(expected_value)
+            except (TypeError, ValueError):
+                expected_value = None
+        if expected_value is None or actual_value != expected_value:
+            problems.append("readiness-" + key + "-mismatch:" + repr(actual_value) + "!=" + repr(expected_value))
+    validation["accepted"] = not problems
+    validation["readinessChecked"] = True
+    return validation
+
+
 def _validate_dispatch_receipt(
     receipt,
     result_code,
@@ -2117,6 +2412,12 @@ def _validate_dispatch_receipt(
         problems.append("published-flag-mismatch:" + repr(receipt.get("published")))
 
     detail_status, fields = _parse_dispatch_detail(receipt.get("detail", ""))
+    # Receiver process identity is carried by both the AtomicFile and ordered result.
+    fields["processInstanceId"] = receipt.get("processInstanceId")
+    fields["receiverThread"] = receipt.get("receiverThread")
+    fields["receiverInstanceId"] = receipt.get("receiverInstanceId")
+    fields["receiverPid"] = receipt.get("receiverPid")
+    fields["receiverProcess"] = receipt.get("receiverProcess")
     if detail_status != outcome:
         problems.append("detail-status-mismatch:" + repr(detail_status) + "!=" + repr(outcome))
     if fields.get("activity") != expected_activity:
@@ -2425,8 +2726,8 @@ def _test_snapshot_dispatch_receipt_contract():
             'requestId=fixture-duplicate-nonce|kind=navigation"'
         )
     duplicate_args = [
-        "shell", "am", "broadcast", "-n", "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver",
-        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "shell", "am", "broadcast", "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT",
+        "-p", "vn.nongquangvinh.nqvbrowser",
         "--es", "requestId", "fixture-duplicate-nonce",
     ]
     _run_navigation_broadcast_once(
@@ -2578,6 +2879,7 @@ def _test_snapshot_dispatch_receipt_contract():
 
 
 _test_snapshot_dispatch_receipt_contract()
+_test_cold_start_receiver_readiness_fixtures()
 
 
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
@@ -2623,13 +2925,17 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         )
     expected_activity = "PrivateActivity" if private_active else "MainActivity"
     expected_process = "vn.nongquangvinh.nqvbrowser" + (":private" if private_active else "")
-    component = (
-        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+    action = (
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_UI_TREE_SNAPSHOT"
         if private_active else
-        "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
     )
-    action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_UI_TREE_SNAPSHOT"
 
+    readiness = wait_for_acceptance_channel_ready(
+        "private" if private_active else "normal",
+        expected_activity, expected_process, runner=run_bounded,
+        timeout=0.85, label="visual-ui-tree",
+    )
     ready = None
     last_file_read = ""
     last_error = ""
@@ -2644,7 +2950,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
         try:
             broadcast = run_bounded(
-                ("shell", "am", "broadcast", "-n", component, "-a", action,
+                ("shell", "am", "broadcast", "-a", action, "-p", "vn.nongquangvinh.nqvbrowser",
                  "--es", "requestId", request_id),
                 2.8, "broadcast-attempt-" + str(attempt),
             )
@@ -2674,6 +2980,7 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
         receipt_validation = _validate_dispatch_receipt(
             receipt, result_code, request_id, "ui-tree", expected_activity, expected_process
         )
+        receipt_validation = _validate_dispatch_against_readiness(receipt_validation, readiness)
         dispatch_status = str(receipt.get("outcome", "")) if receipt else ""
         dispatch_outcome = str(receipt.get("detail", "")) if receipt else ""
         dispatch_queued = receipt.get("queued") is True if receipt else False
@@ -6047,10 +6354,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
 
     expected_activity = "PrivateActivity" if owner_kind == "private" else "MainActivity"
     expected_process = package + (":private" if owner_kind == "private" else "")
-    receiver_component = (
-        package + "/.PrivateNavigationAcceptanceTestReceiver"
+    receiver_action = (
+        package + ".action.DEBUG_PRIVATE_NAVIGATION_SNAPSHOT"
         if owner_kind == "private"
-        else package + "/.NavigationAcceptanceTestReceiver"
+        else package + ".action.DEBUG_NAVIGATION_SNAPSHOT"
     )
     base_request_id = str(int(time.monotonic() * 1000000))
     request_id = ""
@@ -6242,6 +6549,11 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             flush=True,
         )
 
+    readiness = wait_for_acceptance_channel_ready(
+        owner_kind, expected_activity, expected_process,
+        runner=snapshot_adb_once, timeout=0.85, label="navigation-snapshot",
+    )
+
     def process_is_alive(label):
         output = snapshot_adb_once(
             ("shell", "pidof", expected_process),
@@ -6262,9 +6574,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         request_id = base_request_id + "-a" + str(dispatch_attempt)
         broadcast_timeout = None
         broadcast_args = (
-            "shell", "am", "broadcast", "-n",
-            receiver_component,
-            "-a", package + ".action.DEBUG_NAVIGATION_SNAPSHOT",
+            "shell", "am", "broadcast", "-a", receiver_action, "-p", package,
             "--es", "requestId", request_id,
         )
         broadcast_budget = max(0.05, min(1.5, dispatch_deadline - time.monotonic()))
@@ -6471,6 +6781,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             expected_activity, expected_process, request_output,
             allow_missing_result_code=broadcast_timeout is not None or result_code is None,
         )
+        dispatch_validation = _validate_dispatch_against_readiness(dispatch_validation, readiness)
         if isinstance(candidate_receipt, dict):
             dispatch_receipt = candidate_receipt
             dispatch_status = str(candidate_receipt.get("outcome", "invalid-sidecar"))
@@ -7457,19 +7768,26 @@ def set_focused_browser_input_exact(url, target, selected_state, private_mode=Fa
         raise ValueError("Unsupported browser input target: " + repr(target))
     request_id = str(time.monotonic_ns())
     expected_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
-    component = (
-        "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver"
+    action = (
+        "vn.nongquangvinh.nqvbrowser.action.DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT"
         if private_mode
-        else "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver"
+        else "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT"
+    )
+    readiness = wait_for_acceptance_channel_ready(
+        "private" if private_mode else "normal",
+        "PrivateActivity" if private_mode else "MainActivity",
+        "vn.nongquangvinh.nqvbrowser" + (":private" if private_mode else ""),
+        timeout=0.85, label="acceptance-input",
     )
     print(
         f"[acceptance][url-input] exact bridge target={target} chars={len(url)} "
-        f"state={selected_state} private={private_mode}",
+        f"state={selected_state} private={private_mode} "
+        f"receiverReadyMs={readiness['receiverReadyMs']} activityResumedMs={readiness['activityResumedMs']} "
+        f"hostWaitMs={readiness['hostWaitMs']}",
         flush=True
     )
     broadcast_output = adb(
-        "shell", "am", "broadcast", "-n", component,
-        "-a", "vn.nongquangvinh.nqvbrowser.action.DEBUG_SET_ACCEPTANCE_INPUT",
+        "shell", "am", "broadcast", "-a", action, "-p", "vn.nongquangvinh.nqvbrowser",
         "--es", "requestId", request_id,
         "--es", "target", target,
         "--es", "valueB64", expected_b64,

@@ -28,12 +28,12 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         }
         when (intent.action) {
             ACTION_NAVIGATION_SNAPSHOT -> {
-                if (!beginDispatch(context, requestId, "navigation")) return
+                if (!beginDispatch(context, requestId, "navigation", intent.action.orEmpty())) return
                 val outcome = MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "navigation", outcome)
             }
             ACTION_UI_TREE_SNAPSHOT -> {
-                if (!beginDispatch(context, requestId, "ui-tree")) return
+                if (!beginDispatch(context, requestId, "ui-tree", intent.action.orEmpty())) return
                 val outcome = MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)
                 publishDispatchReceipt(context, requestId, "ui-tree", outcome)
             }
@@ -66,7 +66,7 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
      * Each nonce owns its own ingress/dispatch/snapshot files; duplicate nonces must never
      * execute a second snapshot writer against the same AtomicFile paths.
      */
-    private fun beginDispatch(context: Context, requestId: String, kind: String): Boolean {
+    private fun beginDispatch(context: Context, requestId: String, kind: String, action: String): Boolean {
         val ingressFile = java.io.File(
             context.cacheDir,
             "nqv-$kind-ingress-$requestId.json"
@@ -115,9 +115,11 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             .put("requestId", requestId)
             .put("kind", kind)
             .put("state", "receiver-entered")
-            .put("action", if (kind == "navigation") ACTION_NAVIGATION_SNAPSHOT else ACTION_UI_TREE_SNAPSHOT)
+            .put("action", action)
             .put("receiverProcess", processName)
             .put("receiverPid", pid)
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("receiverThread", Thread.currentThread().name)
             .put("receiverInstanceId", System.identityHashCode(this))
             .put("receiverElapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
             .put("cacheFile", ingressFile.name)
@@ -168,6 +170,9 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
             .put("published", published)
             .put("receiverProcess", processName)
             .put("receiverPid", android.os.Process.myPid())
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("receiverThread", Thread.currentThread().name)
+            .put("receiverInstanceId", System.identityHashCode(this))
             .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
         val file = java.io.File(context.cacheDir, "nqv-$kind-dispatch-$requestId.json")
         var receiptError = ""
@@ -188,7 +193,12 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)
         // The ordered response is nonce-bound too, for the case where a later
         // run-as read cannot see the AtomicFile sidecar.
-        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind
+        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind +
+            "|receiverProcess=" + processName +
+            "|receiverPid=" + android.os.Process.myPid() +
+            "|processInstanceId=" + NQVBApplication.processInstanceId +
+            "|receiverThread=" + Thread.currentThread().name +
+            "|receiverInstanceId=" + System.identityHashCode(this)
         setResultData(
             if (receiptError.isBlank()) resultDetail
             else resultDetail + "|receipt-write-failed=" + receiptError

@@ -192,9 +192,8 @@ open class MainActivity : android.app.Activity() {
             val activity = navigationAcceptanceActivity?.get()
                 ?: return "activity-reference-missing|process=$processName|pid=$pid"
             val identity = System.identityHashCode(activity)
-            if (activity.isFinishing || activity.isDestroyed) {
-                return "activity-finishing-or-destroyed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
-            }
+            // Off-main receiver threads read only the published volatile lifecycle state.
+            // Activity finishing/destroyed checks run inside executeSnapshot on the UI looper.
             if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
                 return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
             }
@@ -311,9 +310,8 @@ open class MainActivity : android.app.Activity() {
             val activity = navigationAcceptanceActivity?.get()
                 ?: return "activity-reference-missing|process=$processName|pid=$pid"
             val identity = System.identityHashCode(activity)
-            if (activity.isFinishing || activity.isDestroyed) {
-                return "activity-finishing-or-destroyed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
-            }
+            // Off-main receiver threads read only the published volatile lifecycle state.
+            // Activity finishing/destroyed checks run inside executeSnapshot on the UI looper.
             if (!navigationAcceptanceActivityResumed || activity.activityInBackground) {
                 return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid"
             }
@@ -394,6 +392,55 @@ open class MainActivity : android.app.Activity() {
             return ownerDetail("handler-rejected")
         }
 
+
+        @JvmStatic
+        fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String) {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val now = android.os.SystemClock.elapsedRealtime()
+            val applicationStartedAt = NQVBApplication.applicationOnCreateElapsedRealtimeMs
+            val privateProcess = processName.endsWith(":private")
+            val fileName = if (privateProcess) {
+                "nqv-acceptance-activity-private.json"
+            } else {
+                "nqv-acceptance-activity-main.json"
+            }
+            val payload = JSONObject()
+                .put("state", state)
+                .put("activity", activity.javaClass.simpleName)
+                .put("activityInstanceId", System.identityHashCode(activity))
+                .put("activityResumed", navigationAcceptanceActivityResumed)
+                .put("activityForeground", !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed)
+                .put("processName", processName)
+                .put("pid", android.os.Process.myPid())
+                .put("processInstanceId", NQVBApplication.processInstanceId)
+                .put("applicationOnCreateElapsedRealtimeMs", applicationStartedAt)
+                .put("activityLifecycleElapsedRealtimeMs", now)
+                .put("applicationToActivityStateMs", (now - applicationStartedAt).coerceAtLeast(0L))
+            val file = java.io.File(activity.cacheDir, fileName)
+            runCatching {
+                val atomic = android.util.AtomicFile(file)
+                val output = atomic.startWrite()
+                try {
+                    output.write(payload.toString().toByteArray(Charsets.UTF_8))
+                    atomic.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomic.failWrite(output)
+                    throw error
+                }
+            }.onFailure { error ->
+                android.util.Log.e("NQV-Acceptance", "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_FAILED|state=$state", error)
+            }
+            android.util.Log.i(
+                "NQV-Acceptance",
+                "ACCEPTANCE_ACTIVITY_STATE|state=$state|activity=${activity.javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(activity)}|pid=${android.os.Process.myPid()}|" +
+                    "processInstance=${NQVBApplication.processInstanceId}|applicationToStateMs=${(now - applicationStartedAt).coerceAtLeast(0L)}"
+            )
+        }
+
     }
     private val privateMode: Boolean get() = this is PrivateActivity
     private val prefs by lazy { getSharedPreferences("nqv_browser", Context.MODE_PRIVATE) }
@@ -426,7 +473,7 @@ open class MainActivity : android.app.Activity() {
     private var mediaNoPlaybackChecks = 0
     private val mediaRecoveryGate = MediaRecoveryAttemptGate(maxAttempts = 2)
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
-    private var activityInBackground = false
+    @Volatile private var activityInBackground = false
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -667,6 +714,7 @@ open class MainActivity : android.app.Activity() {
                 "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=create|activity=${javaClass.simpleName}|" +
                     "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
             )
+            persistAcceptanceActivityLifecycle(this, "created")
         }
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.WHITE
@@ -9214,6 +9262,9 @@ open class MainActivity : android.app.Activity() {
             runCatching { it.webView.onResume() }
         }
         activeTab?.let { startMediaMonitor(it) }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            persistAcceptanceActivityLifecycle(this, "resumed")
+        }
     }
 
     override fun onPause() {
@@ -9225,6 +9276,9 @@ open class MainActivity : android.app.Activity() {
                 "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=paused|activity=${javaClass.simpleName}|" +
                     "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
             )
+        }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            persistAcceptanceActivityLifecycle(this, "paused")
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_BACKGROUND_ENTER mediaOwner=${mediaPlaybackTab != null} serviceActive=$mediaServiceActive")
         flushCookiesAsync()
@@ -9323,6 +9377,9 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            persistAcceptanceActivityLifecycle(this, "destroyed")
+        }
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivity = null
             navigationAcceptanceActivityResumed = false
