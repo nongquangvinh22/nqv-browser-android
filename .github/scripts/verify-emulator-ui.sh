@@ -4927,7 +4927,7 @@ def _parse_navigation_attempt_file_output(raw, names, label):
                 "navigation-dispatch-observation-read-incomplete: "
                 f"label={label}; unsupportedState={state!r}; key={key!r}"
             )
-        encoded = re.sub(r"\\s+", "", "".join(payload_lines))
+        encoded = re.sub(r"\s+", "", "".join(payload_lines))
         try:
             file_bytes = base64.b64decode(encoded, validate=True)
             value = file_bytes.decode("utf-8")
@@ -4977,7 +4977,7 @@ def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False)
             fake_bin = root / "fake-bin"
             fake_bin.mkdir()
             failing_base64 = fake_bin / "base64"
-            failing_base64.write_text("#!/bin/sh\\nexit 23\\n", encoding="utf-8")
+            failing_base64.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
             failing_base64.chmod(0o755)
             environment["PATH"] = str(fake_bin) + os.pathsep + environment.get("PATH", "")
         command = _build_navigation_attempt_reader_command(nonce)
@@ -5030,11 +5030,11 @@ def _test_navigation_attempt_reader_fixtures():
 
     unusual_text = (
         "percent=%s %n 100%; single='quote'; double=\\"quote\\"; "
-        "line-one\\nline-two; delimiter=__NQV_FILE__receipt; "
+        "line-one\nline-two; delimiter=__NQV_FILE__receipt; "
         "other-delimiter=__NQV_FILE__snapshot"
     )
     unusual_json = json.dumps(
-        {"message": unusual_text, "nested": {"line": "first\\nsecond"}},
+        {"message": unusual_text, "nested": {"line": "first\nsecond"}},
         ensure_ascii=False,
         indent=2,
     ).encode("utf-8")
@@ -5060,7 +5060,7 @@ def _test_navigation_attempt_reader_fixtures():
 
     try:
         _parse_navigation_attempt_file_output(
-            "__NQV_FILE__receipt\\nmissing\\n",
+            "__NQV_FILE__receipt\nmissing\n",
             names,
             "incomplete-marker-fixture",
         )
@@ -5071,7 +5071,7 @@ def _test_navigation_attempt_reader_fixtures():
         raise AssertionError("incomplete-marker fixture did not fail closed")
 
     command = _build_navigation_attempt_reader_command("705-a1")
-    if command.count("printf '%s\\\\n'") != len(names):
+    if command.count("printf '%s\\n'") != len(names):
         raise AssertionError("reader fixture found printf without the explicit format/argument contract")
     if "base64 " not in command or command.count("__NQV_FILE__") != len(names):
         raise AssertionError("reader command omitted Base64 payload framing or a lifecycle marker")
@@ -5079,7 +5079,7 @@ def _test_navigation_attempt_reader_fixtures():
     (out / "navigation-attempt-reader-fixtures.txt").write_text(
         "PASS: ingress-missing; all-files-missing; present-empty; "
         "percent/quotes/multiline/delimiter payload round-trip; Base64 read-error; "
-        "missing-marker fail-closed; one explicit marker per lifecycle file.\\n",
+        "missing-marker fail-closed; one explicit marker per lifecycle file.\n",
         encoding="utf-8",
     )
     print(
