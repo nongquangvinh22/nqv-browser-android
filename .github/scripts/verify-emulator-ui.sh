@@ -1634,10 +1634,10 @@ def _collect_ui_automator_failure_diagnostics(last_error):
                 "returncode": result.returncode,
                 "stdout": payload,
             }
-            entries.append(f"===== {name} rc={result.returncode} =====\\n{payload}")
+            entries.append(f"===== {name} rc={result.returncode} =====\n{payload}")
         except Exception as error:
             probes[name] = {"ok": False, "error": repr(error)}
-            entries.append(f"===== {name} unavailable =====\\n{repr(error)}")
+            entries.append(f"===== {name} unavailable =====\n{repr(error)}")
 
     pid_probe = probes.get("app-pid", {})
     pid_probe_succeeded = pid_probe.get("ok") is True
@@ -1650,7 +1650,6 @@ def _collect_ui_automator_failure_diagnostics(last_error):
         else "unknown"
     )
     logcat_probe = probes.get("logcat-main-system-crash", {})
-    logcat_text = str(logcat_probe.get("stdout", ""))
 
     if app_pid.isdigit():
         try:
@@ -1658,15 +1657,15 @@ def _collect_ui_automator_failure_diagnostics(last_error):
                 ["shell", "dumpsys", "meminfo", app_pid], 7.0
             )
             entries.append(
-                f"===== app-meminfo pid={app_pid} rc={result.returncode} =====\\n" +
+                f"===== app-meminfo pid={app_pid} rc={result.returncode} =====\n" +
                 result.stdout[-30000:]
             )
         except Exception as error:
-            entries.append("===== app-meminfo unavailable =====\\n" + repr(error))
+            entries.append("===== app-meminfo unavailable =====\n" + repr(error))
 
     try:
         shot = _run_postmortem_binary_command(["exec-out", "screencap", "-p"], 8.0)
-        if shot.returncode == 0 and shot.stdout.startswith(b"\\x89PNG"):
+        if shot.returncode == 0 and shot.stdout.startswith(b"\x89PNG"):
             (out / "ui-automator-failure-screen.png").write_bytes(shot.stdout)
             entries.append(
                 f"Screenshot saved: ui-automator-failure-screen.png ({len(shot.stdout)} bytes)"
@@ -1679,7 +1678,7 @@ def _collect_ui_automator_failure_diagnostics(last_error):
     except Exception as error:
         entries.append("Screenshot capture unavailable: " + repr(error))
 
-    joined = "\\n\\n".join(entries)
+    joined = "\n\n".join(entries)
     markers = (
         "ANR in vn.nongquangvinh.nqvbrowser",
         "Input dispatching timed out",
@@ -1706,9 +1705,9 @@ def _collect_ui_automator_failure_diagnostics(last_error):
         name: {key: value for key, value in record.items() if key != "stdout"}
         for name, record in probes.items()
     }, ensure_ascii=False, indent=2))
-    joined = "\\n\\n".join(entries)
+    joined = "\n\n".join(entries)
     (out / "ui-automator-failure-diagnostics.txt").write_text(
-        "CLASSIFICATION=" + classification + "\\n\\n" + joined,
+        "CLASSIFICATION=" + classification + "\n\n" + joined,
         encoding="utf-8"
     )
     print(
