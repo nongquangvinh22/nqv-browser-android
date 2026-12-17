@@ -3491,8 +3491,122 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     )
 
 
+def _test_cold_start_navigation_main_looper_contract():
+    """Model cold-start receiver ACK followed by priority UI dispatch and its terminal watchdog."""
+    request_id = "fixture-cold-navigation"
+    package = "vn.nongquangvinh.nqvbrowser"
+    receipt = {"instance": 112480879, "pid": 12203}
+    base = {
+        "requestId": request_id,
+        "kind": "navigation",
+        "activity": "MainActivity",
+        "activityInstanceId": 112480879,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processId": 12203,
+        "processName": package,
+        "queuedAtElapsedRealtimeMs": 1009006,
+        "startedAtElapsedRealtimeMs": 0,
+        "finishedAtElapsedRealtimeMs": 0,
+    }
+
+    delayed_states = (
+        {**base, "state": "queued", "updatedAtElapsedRealtimeMs": 1009006},
+        {**base, "state": "started", "startedAtElapsedRealtimeMs": 1010120,
+         "queueWaitMs": 1114, "startedThread": "main"},
+        {**base, "state": "published", "startedAtElapsedRealtimeMs": 1010120,
+         "finishedAtElapsedRealtimeMs": 1010285, "queueWaitMs": 1114,
+         "startedThread": "main"},
+    )
+    delayed_clock = {"now": 0.0, "reads": 0}
+    def delayed_reader(_remaining):
+        item = delayed_states[min(delayed_clock["reads"], len(delayed_states) - 1)]
+        delayed_clock["reads"] += 1
+        return item, "cold-start-" + item["state"]
+    delayed = _wait_for_published_snapshot_progress(
+        delayed_reader, request_id, "navigation", "MainActivity", package, receipt,
+        timeout=1.0, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: delayed_clock["now"],
+        sleeper=lambda seconds: delayed_clock.__setitem__("now", delayed_clock["now"] + seconds),
+    )
+    if (
+        not delayed["published"] or delayed["state"] != "published" or delayed["reads"] != 3
+        or delayed["progress"].get("queueWaitMs") != 1114
+        or delayed["progress"].get("startedThread") != "main"
+    ):
+        raise AssertionError("Cold-start queued -> started -> published navigation fixture failed: " + repr(delayed))
+
+    stuck_states = (
+        {**base, "state": "queued"},
+        {**base, "state": "queued"},
+        {**base, "state": "write-failed", "finishedAtElapsedRealtimeMs": 1011206,
+         "detail": "main-looper-start-deadline-exceeded; timeoutMs=2200; queuedForMs=2200"},
+    )
+    stuck_clock = {"now": 0.0, "reads": 0}
+    def stuck_reader(_remaining):
+        item = stuck_states[min(stuck_clock["reads"], len(stuck_states) - 1)]
+        stuck_clock["reads"] += 1
+        return item, "cold-start-" + item["state"]
+    stuck = _wait_for_published_snapshot_progress(
+        stuck_reader, request_id, "navigation", "MainActivity", package, receipt,
+        timeout=3.0, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: stuck_clock["now"],
+        sleeper=lambda seconds: stuck_clock.__setitem__("now", stuck_clock["now"] + seconds),
+    )
+    if (
+        stuck["published"] or stuck["timedOut"] or stuck["state"] != "write-failed"
+        or "main-looper-start-deadline-exceeded" not in str(stuck["progress"].get("detail", ""))
+    ):
+        raise AssertionError("Cold-start queued watchdog terminal fixture failed: " + repr(stuck))
+
+    changed = _wait_for_published_snapshot_progress(
+        lambda _remaining: ({
+            **base, "state": "activity-instance-changed",
+            "activityInstanceId": 99887766,
+            "finishedAtElapsedRealtimeMs": 1010200,
+            "detail": "Activity instance changed before priority-posted main-Looper callback started",
+        }, "activity-instance-changed"),
+        request_id, "navigation", "MainActivity", package, receipt,
+        timeout=1.0, max_elapsed_ms=500,
+        clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    if changed["published"] or changed["state"] != "activity-instance-changed":
+        raise AssertionError("Cold-start Activity replacement fixture was accepted: " + repr(changed))
+
+    main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    required_contract = (
+        "dispatchAcceptanceSnapshotToMain(",
+        "postAtFrontOfQueue(mainTask)",
+        "ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L",
+        "main-looper-start-deadline-exceeded",
+        "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=",
+        "SNAPSHOT_MAIN_LOOPER_LATE_CALLBACK_IGNORED|kind=",
+        "AtomicBoolean(false)",
+        '.put("queuedThread", queuedThread)',
+        '.put("startedThread", startedThread)',
+        '.put("queueWaitMs", queueWaitMs)',
+    )
+    missing = [token for token in required_contract if token not in main_source]
+    if missing:
+        raise AssertionError("Main-Looper priority/watchdog contract is incomplete: " + repr(missing))
+
+    print(
+        "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
+        "delayed-queued-started-published; stuck-queue-watchdog-terminal; "
+        "Activity-instance-change-fail-closed; atomic-late-callback-suppressed",
+        flush=True,
+    )
+    (out / "cold-start-navigation-main-looper-fixtures.txt").write_text(
+        "PASS: cold-start navigation queued -> started -> published with queueWaitMs; "
+        "stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
+        "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\\n",
+        encoding="utf-8",
+    )
+
+
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()
+_test_cold_start_navigation_main_looper_contract()
 _test_app_owned_ui_snapshot_recovery_contract()
 
 

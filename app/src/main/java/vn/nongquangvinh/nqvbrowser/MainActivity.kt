@@ -119,6 +119,15 @@ open class MainActivity : android.app.Activity() {
             val startedAt = if (state == "started") {
                 previous.optLong("startedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
             } else previous.optLong("startedAtElapsedRealtimeMs")
+            val queuedThread = if (state == "queued") {
+                Thread.currentThread().name
+            } else previous.optString("queuedThread")
+            val startedThread = if (state == "started") {
+                Thread.currentThread().name
+            } else previous.optString("startedThread")
+            val queueWaitMs = if (state == "started") {
+                (now - queuedAt).coerceAtLeast(0L)
+            } else previous.optLong("queueWaitMs")
             val finishedAt = if (state in setOf("published", "write-failed", "activity-instance-changed")) {
                 now
             } else previous.optLong("finishedAtElapsedRealtimeMs")
@@ -141,6 +150,10 @@ open class MainActivity : android.app.Activity() {
                 .put("startedAtElapsedRealtimeMs", startedAt)
                 .put("finishedAtElapsedRealtimeMs", finishedAt)
                 .put("updatedAtElapsedRealtimeMs", now)
+                .put("queuedThread", queuedThread)
+                .put("startedThread", startedThread)
+                .put("queueWaitMs", queueWaitMs)
+                .put("writerThread", Thread.currentThread().name)
             return runCatching {
                 val atomicFile = android.util.AtomicFile(progressFile)
                 val output = atomicFile.startWrite()
@@ -157,7 +170,9 @@ open class MainActivity : android.app.Activity() {
                         "path=" + progressFile.name + "|bytes=" + progressFile.length() +
                         "|pid=" + android.os.Process.myPid() +
                         "|activity=" + activity.javaClass.simpleName +
-                        "|instance=" + System.identityHashCode(activity) + "|detail=$detail"
+                        "|instance=" + System.identityHashCode(activity) +
+                        "|thread=" + Thread.currentThread().name +
+                        "|queueWaitMs=$queueWaitMs|detail=$detail"
                 )
                 progressFile.isFile && progressFile.length() > 0L
             }.getOrElse { error ->
@@ -168,6 +183,132 @@ open class MainActivity : android.app.Activity() {
                 )
                 false
             }
+        }
+
+        private const val ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L
+
+        /**
+         * Dispatch a Debug-only View/WebView snapshot to the UI thread with priority.
+         *
+         * The receiver intentionally remains on its process-local HandlerThread so
+         * receipt/ingress stays responsive during cold start. A normal Handler.post()
+         * puts the actual View read behind all already queued UI work; after force-stop
+         * this was observed to stay queued for the full 3s navigation budget. Put the
+         * one-shot capture at the front of the UI queue, and use the independent
+         * receiver Looper for a bounded terminal watchdog. The AtomicBoolean arbitrates
+         * the watchdog vs a late UI callback so a timed-out request can never publish
+         * afterwards under the same nonce.
+         */
+        private fun dispatchAcceptanceSnapshotToMain(
+            activity: MainActivity,
+            kind: String,
+            requestId: String,
+            identity: Int,
+            pid: Int,
+            processName: String,
+            ownerDetail: (String) -> String,
+            executeSnapshot: () -> String
+        ): String {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                return executeSnapshot()
+            }
+
+            val receiverLooper = Looper.myLooper()
+            if (receiverLooper == null) {
+                writeAcceptanceSnapshotProgress(
+                    activity, kind, requestId, "write-failed",
+                    "receiver-looper-missing; cannot schedule an independent main-Looper watchdog"
+                )
+                return ownerDetail("receiver-looper-missing")
+            }
+
+            val tag = if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot"
+            val startClaimedOrExpired = AtomicBoolean(false)
+            val receiverHandler = Handler(receiverLooper)
+            val queuedAt = android.os.SystemClock.elapsedRealtime()
+            writeAcceptanceSnapshotProgress(
+                activity, kind, requestId, "queued",
+                "queued-for-main-looper; dispatch=postAtFrontOfQueue; " +
+                    "receiverThread=" + Thread.currentThread().name +
+                    "; startDeadlineMs=$ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS"
+            )
+
+            val watchdog = Runnable {
+                if (startClaimedOrExpired.compareAndSet(false, true)) {
+                    val currentActivity = navigationAcceptanceActivity?.get()
+                    val instanceChanged = currentActivity !== activity
+                    val terminalState = if (instanceChanged) "activity-instance-changed" else "write-failed"
+                    val elapsed = (android.os.SystemClock.elapsedRealtime() - queuedAt).coerceAtLeast(0L)
+                    val detail = if (instanceChanged) {
+                        "Activity instance changed before priority-posted main-Looper callback started; " +
+                            "oldInstance=" + identity + "; currentInstance=" +
+                            (currentActivity?.let { System.identityHashCode(it) } ?: 0)
+                    } else {
+                        "main-looper-start-deadline-exceeded; timeoutMs=" +
+                            ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS + "; queuedForMs=" + elapsed +
+                            "; activityResumed=" + navigationAcceptanceActivityResumed
+                    }
+                    writeAcceptanceSnapshotProgress(
+                        activity, kind, requestId, terminalState, detail
+                    )
+                    android.util.Log.e(
+                        tag,
+                        "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=" + kind + "|requestId=" + requestId +
+                            "|state=" + terminalState + "|queuedForMs=" + elapsed +
+                            "|timeoutMs=" + ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS +
+                            "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|process=" + processName +
+                            "|receiverThread=" + Thread.currentThread().name + "|detail=" + detail
+                    )
+                }
+            }
+
+            if (!receiverHandler.postDelayed(watchdog, ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS)) {
+                writeAcceptanceSnapshotProgress(
+                    activity, kind, requestId, "write-failed",
+                    "receiver-looper-rejected-main-start-watchdog"
+                )
+                return ownerDetail("watchdog-rejected")
+            }
+
+            val mainTask = Runnable {
+                if (!startClaimedOrExpired.compareAndSet(false, true)) {
+                    android.util.Log.w(
+                        tag,
+                        "SNAPSHOT_MAIN_LOOPER_LATE_CALLBACK_IGNORED|kind=" + kind +
+                            "|requestId=" + requestId + "|pid=" + pid +
+                            "|activity=" + activity.javaClass.simpleName + "|instance=" + identity
+                    )
+                    return@Runnable
+                }
+                receiverHandler.removeCallbacks(watchdog)
+                val result = executeSnapshot()
+                android.util.Log.i(
+                    tag,
+                    "SNAPSHOT_ASYNC_COMPLETED|kind=" + kind + "|requestId=" + requestId +
+                        "|result=" + result + "|uiThread=" + Thread.currentThread().name
+                )
+            }
+            val posted = activity.uiHandler.postAtFrontOfQueue(mainTask)
+            if (posted) {
+                android.util.Log.i(
+                    tag,
+                    "SNAPSHOT_MAIN_LOOPER_PRIORITY_POST|kind=" + kind + "|requestId=" + requestId +
+                        "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
+                        "|instance=" + identity + "|receiverThread=" + Thread.currentThread().name +
+                        "|timeoutMs=" + ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS
+                )
+                return ownerDetail("queued")
+            }
+
+            receiverHandler.removeCallbacks(watchdog)
+            if (startClaimedOrExpired.compareAndSet(false, true)) {
+                writeAcceptanceSnapshotProgress(
+                    activity, kind, requestId, "write-failed",
+                    "Activity main Handler rejected priority-posted snapshot Runnable"
+                )
+            }
+            return ownerDetail("handler-rejected")
         }
 
         /**
@@ -238,30 +379,11 @@ open class MainActivity : android.app.Activity() {
                 return ownerDetail(state) + "|path=cache/nqv-navigation-$requestId.json|elapsedMs=$elapsed"
             }
 
-            // BroadcastReceiver.onReceive() runs on this process's main Looper.
-            // Execute inline there: posting again to the same Handler can strand
-            // the snapshot behind a busy WebView/UI queue after the receiver returns.
-            if (Looper.myLooper() === Looper.getMainLooper()) {
-                return executeSnapshot()
+            return dispatchAcceptanceSnapshotToMain(
+                activity, "navigation", requestId, identity, pid, processName, ownerDetail
+            ) {
+                executeSnapshot()
             }
-
-            writeAcceptanceSnapshotProgress(
-                activity, "navigation", requestId, "queued",
-                "request originated off the Activity main Looper"
-            )
-            val posted = activity.uiHandler.post {
-                val result = executeSnapshot()
-                android.util.Log.i(
-                    "NQV-NavigationState",
-                    "SNAPSHOT_ASYNC_COMPLETED|requestId=$requestId|result=$result"
-                )
-            }
-            if (posted) return ownerDetail("queued")
-            writeAcceptanceSnapshotProgress(
-                activity, "navigation", requestId, "write-failed",
-                "Activity main Handler rejected the snapshot Runnable"
-            )
-            return ownerDetail("handler-rejected")
         }
 
         /**
@@ -369,27 +491,11 @@ open class MainActivity : android.app.Activity() {
                     "metadata=cache/nqv-ui-tree-meta-$requestId.json|elapsedMs=$elapsed"
             }
 
-            if (Looper.myLooper() === Looper.getMainLooper()) {
-                return executeSnapshot()
+            return dispatchAcceptanceSnapshotToMain(
+                activity, "ui-tree", requestId, identity, pid, processName, ownerDetail
+            ) {
+                executeSnapshot()
             }
-
-            writeAcceptanceSnapshotProgress(
-                activity, "ui-tree", requestId, "queued",
-                "request originated off the Activity main Looper"
-            )
-            val posted = activity.uiHandler.post {
-                val result = executeSnapshot()
-                android.util.Log.i(
-                    "NQV-ViewSnapshot",
-                    "UI_TREE_ASYNC_COMPLETED|id=$requestId|result=$result"
-                )
-            }
-            if (posted) return ownerDetail("queued")
-            writeAcceptanceSnapshotProgress(
-                activity, "ui-tree", requestId, "write-failed",
-                "Activity main Handler rejected the UI-tree Runnable"
-            )
-            return ownerDetail("handler-rejected")
         }
 
 
