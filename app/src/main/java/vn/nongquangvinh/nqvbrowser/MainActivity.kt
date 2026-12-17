@@ -4797,6 +4797,40 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    private fun disableVideoToolbar(web: WebView) {
+        web.evaluateJavascript(
+            """
+            (function(){
+              window.__nqvVideoToolsSettingEnabled=false;
+              var controller=window.__nqvVideoToolsController;
+              if(controller&&typeof controller.disable==='function'){
+                controller.disable();
+                return 'disabled-controller';
+              }
+              if(window.__nqvVideoToolsObserver){
+                try{window.__nqvVideoToolsObserver.disconnect();}catch(ignore){}
+                window.__nqvVideoToolsObserver=null;
+              }
+              if(window.__nqvVideoToolsInterval){
+                clearInterval(window.__nqvVideoToolsInterval);
+                window.__nqvVideoToolsInterval=null;
+              }
+              if(window.__nqvVideoToolsPosition){
+                window.removeEventListener('scroll',window.__nqvVideoToolsPosition);
+                window.removeEventListener('resize',window.__nqvVideoToolsPosition);
+              }
+              var bar=document.getElementById('__nqv_video_tools');
+              if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);
+              var style=document.getElementById('__nqv_video_tools_css');
+              if(style&&style.parentNode)style.parentNode.removeChild(style);
+              console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|controllerMissing=true');
+              return 'disabled-without-controller';
+            })()
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
         val ownerTab = tabs.firstOrNull { it.webView === web }
@@ -4831,15 +4865,20 @@ open class MainActivity : android.app.Activity() {
         }
         val nativeHiddenAtInjection = if (ownerTab != null && nativePreferenceKey != null)
             prefs.getBoolean(nativePreferenceKey, false) else false
-        if (!prefs.getBoolean("video_toolbar_enabled", true)) {
+        if (!prefs.getBoolean(
+                VideoToolbarPreferencePolicy.PREFERENCE_KEY,
+                VideoToolbarPreferencePolicy.DEFAULT_ENABLED
+            )
+        ) {
             android.util.Log.i("NQV-VideoTools", "TOOLBAR_DISABLED_BY_SETTINGS")
-            web.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+            disableVideoToolbar(web)
             return
         }
         val script = """
             (function(){
               try{
                 if(!document.body)return;
+                window.__nqvVideoToolsSettingEnabled=true;
                 // One controller owns the toolbar state, timer and observers for
                 // this document. Repeated native injections only refresh it.
                 if(window.__nqvVideoToolsController){
@@ -5017,7 +5056,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function attachTools(){
-                  if(!bar)return;
+                  if(!window.__nqvVideoToolsSettingEnabled||!bar)return;
                   bar.setAttribute('role','toolbar');
                   bar.setAttribute('aria-label','Công cụ video NQV Browser');
                   Array.from(bar.querySelectorAll('button')).forEach(function(b){
@@ -5037,7 +5076,7 @@ open class MainActivity : android.app.Activity() {
                   bar.style.display='flex';
                 }
                 function positionToolsOnVideo(){
-                  if(!bar)return;
+                  if(!window.__nqvVideoToolsSettingEnabled||!bar)return;
                   var video=findVideo();
                   if(!video)return;
                   var rect=video.getBoundingClientRect();
@@ -5052,6 +5091,7 @@ open class MainActivity : android.app.Activity() {
                   reportNativeVideoToolbarBounds();
                 }
                 function scheduleAutoHide(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   if(hideTimer)clearTimeout(hideTimer);
                   hideTimer=setTimeout(function(){
                     hideTimer=null;
@@ -5060,6 +5100,7 @@ open class MainActivity : android.app.Activity() {
                   },videoToolsAutoHideDelayMs);
                 }
                 function showTools(source,explicit){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   if(userHidden && explicit!==true)return;
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
                   persistVideoToolsHiddenPreference(false);
@@ -5104,6 +5145,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function hideTools(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   userHidden=true;autoHidden=false;
                   persistVideoToolsHiddenPreference(true);
                   if(hideTimer)clearTimeout(hideTimer);
@@ -5188,6 +5230,11 @@ open class MainActivity : android.app.Activity() {
                   })||null;
                 }
                 function position(){
+                  if(!window.__nqvVideoToolsSettingEnabled){
+                    clearNativeVideoBounds();
+                    clearNativeVideoToolbarBounds();
+                    return;
+                  }
                   if(positionRunning)return;
                   positionRunning=true;
                   try{
@@ -5257,8 +5304,53 @@ open class MainActivity : android.app.Activity() {
                   if(!readySent){readySent=true;console.log('NQV_VIDEO_TOOLS_READY|nonce='+acceptanceNonce);}
                   }finally{positionRunning=false;}
                 }
+                function installPositionObservers(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
+                  if(!window.__nqvVideoToolsObserver){
+                    window.__nqvVideoToolsObserver=new MutationObserver(position);
+                    window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
+                  }
+                  if(!window.__nqvVideoToolsInterval){
+                    window.__nqvVideoToolsInterval=setInterval(position,1000);
+                  }
+                  window.__nqvVideoToolsPosition=position;
+                  window.addEventListener('scroll',position,{passive:true});
+                  window.addEventListener('resize',position,{passive:true});
+                }
+                function disableBySettings(){
+                  window.__nqvVideoToolsSettingEnabled=false;
+                  if(hideTimer){clearTimeout(hideTimer);hideTimer=null;}
+                  if(window.__nqvVideoToolsObserver){
+                    window.__nqvVideoToolsObserver.disconnect();
+                    window.__nqvVideoToolsObserver=null;
+                  }
+                  if(window.__nqvVideoToolsInterval){
+                    clearInterval(window.__nqvVideoToolsInterval);
+                    window.__nqvVideoToolsInterval=null;
+                  }
+                  window.removeEventListener('scroll',position);
+                  window.removeEventListener('resize',position);
+                  if(bar){
+                    bar.setAttribute('aria-hidden','true');
+                    bar.setAttribute('inert','');
+                    bar.style.display='none';
+                    bar.removeAttribute('aria-label');
+                    bar.removeAttribute('role');
+                    Array.from(bar.querySelectorAll('button')).forEach(function(button){
+                      button.disabled=true;
+                      button.removeAttribute('aria-label');
+                      button.textContent='';
+                    });
+                    if(bar.parentNode)bar.parentNode.removeChild(bar);
+                  }
+                  clearNativeVideoBounds();
+                  clearNativeVideoToolbarBounds();
+                  console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|userHiddenPreserved='+userHidden);
+                }
                 window.__nqvVideoToolsController={
                   refresh:function(config){
+                    window.__nqvVideoToolsSettingEnabled=true;
+                    installPositionObservers();
                     config=config||{};
                     if(Object.prototype.hasOwnProperty.call(config,'acceptanceMode'))videoToolsAcceptanceMode=!!config.acceptanceMode;
                     if(Object.prototype.hasOwnProperty.call(config,'nonce'))acceptanceNonce=String(config.nonce||'');
@@ -5271,15 +5363,10 @@ open class MainActivity : android.app.Activity() {
                     position();
                   },
                   show:showTools,
-                  hide:hideTools
+                  hide:hideTools,
+                  disable:disableBySettings
                 };
-                if(!window.__nqvVideoToolsObserver){
-                  window.__nqvVideoToolsObserver=new MutationObserver(position);
-                  window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
-                  window.addEventListener('scroll',position,{passive:true});
-                  window.addEventListener('resize',position,{passive:true});
-                  setInterval(position,1000);
-                }
+                installPositionObservers();
                 position();
               }catch(e){console.warn('NQV_VIDEO_TOOLS_ERROR '+String(e));}
             })();
@@ -8041,12 +8128,15 @@ open class MainActivity : android.app.Activity() {
             text = "Thanh công cụ video: Tải video / Nghe nền / Ghim video / Phim ảnh"
             contentDescription = "Bật hoặc tắt thanh công cụ video"
             setTextColor(textPrimary); textSize = 14f; minHeight = dp(52)
-            isChecked = prefs.getBoolean("video_toolbar_enabled", true)
+            isChecked = prefs.getBoolean(
+                VideoToolbarPreferencePolicy.PREFERENCE_KEY,
+                VideoToolbarPreferencePolicy.DEFAULT_ENABLED
+            )
             setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("video_toolbar_enabled", checked).apply()
+                prefs.edit().putBoolean(VideoToolbarPreferencePolicy.PREFERENCE_KEY, checked).apply()
                 tabs.forEach { tab ->
                     if (checked) injectVideoToolbar(tab.webView)
-                    else tab.webView.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+                    else disableVideoToolbar(tab.webView)
                 }
                 showToast(if (checked) "Đã bật thanh công cụ video." else "Đã tắt thanh công cụ video.")
             }

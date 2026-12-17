@@ -3359,6 +3359,29 @@ def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity
     return problems
 
 
+def _test_video_toolbar_master_switch_contract():
+    main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
+    required = (
+        "const val DEFAULT_ENABLED = false",
+        "controller.disable()",
+        "window.__nqvVideoToolsSettingEnabled=true",
+        "function disableBySettings()",
+        "function installPositionObservers()",
+        "window.__nqvVideoToolsObserver.disconnect()",
+        "clearInterval(window.__nqvVideoToolsInterval)",
+        "if(!window.__nqvVideoToolsSettingEnabled)return;",
+    )
+    missing = [item for item in required if item not in main_source + policy_source]
+    if missing:
+        raise AssertionError("Video toolbar master-switch shutdown/re-enable contract missing: " + repr(missing))
+    if main_source.count('contentDescription = "Bật hoặc tắt thanh công cụ video"') != 1:
+        raise AssertionError("The Settings screen must retain exactly one video-toolbar master switch")
+    print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off; explicit-saved-value-preserved; " +
+          "single-switch; OFF-disconnects-observers-clears-interval; OFF-guards-media-and-touch-callbacks; ON-reinstalls-observers",
+          flush=True)
+
+
 def _test_snapshot_dispatch_receipt_contract():
     """Positive and negative fixtures for navigation and UI-tree receipt validation."""
     valid_base = {
@@ -4283,6 +4306,7 @@ def _test_cold_start_navigation_main_looper_contract():
     )
 
 
+_test_video_toolbar_master_switch_contract()
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()
 _test_cold_start_navigation_main_looper_contract()
@@ -11399,11 +11423,21 @@ if [item["label"] for item in settings_group_evidence] != list(expected_settings
 # visible at a time; never require an off-screen sibling in the same dump.
 scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
 require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
-tap("Bật hoặc tắt thanh công cụ video")
-time.sleep(0.35)
+video_toolbar_default_tree = ui_tree()
+video_toolbar_default_nodes = [
+    node for node in video_toolbar_default_tree.iter("node")
+    if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
+]
+if len(video_toolbar_default_nodes) != 1:
+    raise AssertionError("Expected exactly one video-toolbar master switch in Settings: " + ui_text(video_toolbar_default_tree))
+if video_toolbar_default_nodes[0].attrib.get("checked", "false").lower() != "false":
+    raise AssertionError("Fresh-install video toolbar preference must default OFF: " + ET.tostring(video_toolbar_default_nodes[0], encoding="unicode"))
 capture("49-settings-video-toolbar-off.png")
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.35)
+video_toolbar_enabled_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
+if 'name="video_toolbar_enabled" value="true"' not in video_toolbar_enabled_prefs:
+    raise AssertionError("Enabling the Settings switch did not persist video_toolbar_enabled=true")
 capture("49-settings-video-toolbar-on.png")
 capture("49-settings-light.png")
 (out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
@@ -12070,7 +12104,7 @@ if (
     activity_dump = adb("shell", "dumpsys", "activity", "activities", check=False)
     window_dump = adb("shell", "dumpsys", "window", "windows", check=False)
     (out / "09-cold-relaunch-readiness-failed.txt").write_text(
-        "MainActivity did not complete measured onCreate/onResume before the " 
+        "MainActivity did not complete measured onCreate/onResume before the "
         "navigation acceptance request.\\n"
         + "am start output:\\n" + relaunch_output
         + "\\nStartup/navigation/media log:\\n" + startup_log
