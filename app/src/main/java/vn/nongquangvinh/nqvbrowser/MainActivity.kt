@@ -137,11 +137,9 @@ open class MainActivity : android.app.Activity() {
                 )
             }
             val ready = readinessRequested && contractFailures.isEmpty()
-            val fileName = if (activity.privateMode) {
-                "nqv-acceptance-snapshot-ready-private.json"
-            } else {
-                "nqv-acceptance-snapshot-ready-main.json"
-            }
+            val fileName = PrivateNavigationSnapshotFocusRecoveryContract.readinessMarkerFileName(
+                activity.privateMode
+            )
             val file = java.io.File(activity.cacheDir, fileName)
             val payload = JSONObject()
                 .put("state", if (ready) "ready" else "not-ready")
@@ -1256,6 +1254,7 @@ open class MainActivity : android.app.Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var navigationAcceptanceCacheRefreshRunnable: Runnable? = null
     private var navigationAcceptanceFocusRefreshRunnable: Runnable? = null
+    private var privateNavigationSnapshotFocusRecoveryRunnable: Runnable? = null
     private var navigationAcceptanceCacheRefreshAttempts = 0
     private var activityResumeGeneration = 0L
     private val mediaHandler = Handler(Looper.getMainLooper())
@@ -1570,6 +1569,11 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 scheduleNavigationAcceptanceSnapshotCacheRefresh("root-layout")
+                if (privateMode) {
+                    schedulePrivateNavigationSnapshotFocusRecovery(
+                        "root-layout", activityResumeGeneration
+                    )
+                }
             }
         }
         measureMainThreadPhase("create-initial-tab-and-webview") {
@@ -2922,7 +2926,12 @@ open class MainActivity : android.app.Activity() {
     private fun createTab(initialUrl: String? = null) {
         requireMainLooper("createTab/WebView constructor")
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
-        val webView = NqvMediaWebView(this)
+        val webView = NqvMediaWebView(this).apply {
+            // A reordered PrivateActivity may resume without Android restoring
+            // descendant focus. Keep the active browser surface focusable.
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
         if (dockGlassLens != null) webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
         // Register before the first navigation: Android injects JavaScript interfaces
@@ -6138,6 +6147,11 @@ open class MainActivity : android.app.Activity() {
         setBrowserFullscreen(false)
         startMediaMonitor(tab)
         updateHeader()
+        if (privateMode) {
+            schedulePrivateNavigationSnapshotFocusRecovery(
+                "active-tab-selected", activityResumeGeneration
+            )
+        }
     }
 
 
@@ -7222,6 +7236,183 @@ open class MainActivity : android.app.Activity() {
         navigationAcceptanceFocusRefreshRunnable = refresh
         // Attempt immediately, before the rest of the resumed Activity work.
         refresh.run()
+    }
+
+    /**
+     * PrivateActivity is reused with FLAG_ACTIVITY_REORDER_TO_FRONT. WebView.onResume()
+     * resumes Chromium but does not guarantee Android restores descendant focus.
+     * Re-establish focus only for this exact foreground private owner, then delegate
+     * immutable cache publication to the unchanged focused-cache validator.
+     */
+    private fun isAddressEditorImeVisible(): Boolean {
+        if (!::root.isInitialized) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.rootWindowInsets?.let { return it.isVisible(WindowInsets.Type.ime()) }
+        }
+        val visibleFrame = android.graphics.Rect()
+        root.getWindowVisibleDisplayFrame(visibleFrame)
+        return root.rootView.height - visibleFrame.bottom > dp(160)
+    }
+
+    private fun schedulePrivateNavigationSnapshotFocusRecovery(
+        reason: String,
+        resumeGeneration: Long = activityResumeGeneration
+    ) {
+        if (!privateMode ||
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        val recovery = object : Runnable {
+            private var attempts = 0
+
+            private fun finishRecovery() {
+                if (this@MainActivity.privateNavigationSnapshotFocusRecoveryRunnable === this) {
+                    this@MainActivity.privateNavigationSnapshotFocusRecoveryRunnable = null
+                }
+            }
+
+            private fun retryOrFinish(detail: String, retryable: Boolean) {
+                attempts += 1
+                if (retryable && attempts < 20) {
+                    uiHandler.postDelayed(this, 50L)
+                } else {
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "PRIVATE_SNAPSHOT_FOCUS_RECOVERY_STOP|reason=" + reason +
+                            "|detail=" + detail + "|attempts=" + attempts +
+                            "|pid=" + android.os.Process.myPid() +
+                            "|activityInstance=" + System.identityHashCode(this@MainActivity)
+                    )
+                    finishRecovery()
+                }
+            }
+
+            override fun run() {
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed
+                ) {
+                    finishRecovery()
+                    return
+                }
+
+                val tab = activeTab
+                val web = tab?.webView
+                val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    android.app.Application.getProcessName()
+                } else packageName
+                val processId = android.os.Process.myPid()
+                val activityInstanceId = System.identityHashCode(this@MainActivity)
+                val owner = PrivateNavigationSnapshotFocusRecoveryContract.Owner(
+                    isPrivateActivity = this@MainActivity is PrivateActivity,
+                    isCurrentActivity = navigationAcceptanceActivity?.get() === this@MainActivity,
+                    processName = processName,
+                    expectedProcessName = packageName + ":private",
+                    processInstanceId = NQVBApplication.processInstanceId,
+                    expectedProcessInstanceId = NQVBApplication.processInstanceId,
+                    pid = processId,
+                    expectedPid = processId,
+                    activityName = javaClass.simpleName,
+                    expectedActivityName = "PrivateActivity",
+                    activityInstanceId = activityInstanceId,
+                    expectedActivityInstanceId = activityInstanceId
+                )
+                val imeVisible = isAddressEditorImeVisible()
+                val modalCount = acceptanceModalDialogs.keys.count { it.isShowing }
+                val state = PrivateNavigationSnapshotFocusRecoveryContract.ViewState(
+                    activityResumed = navigationAcceptanceActivityResumed,
+                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed,
+                    windowHasFocus = navigationAcceptanceWindowHasFocus && window.decorView.hasWindowFocus(),
+                    rootAttached = root.isAttachedToWindow,
+                    rootLaidOut = root.width > 0 && root.height > 0,
+                    webViewAttached = web?.isAttachedToWindow == true,
+                    webViewVisible = web != null && web.visibility == View.VISIBLE &&
+                        web.isShown && web.width > 0 && web.height > 0,
+                    activeTabMatches = tab != null && tab in tabs && activeTab === tab &&
+                        web?.parent === webContainer,
+                    webViewHasFocus = web?.hasFocus() == true,
+                    webViewHasWindowFocus = web?.hasWindowFocus() == true,
+                    addressInputHasFocus = ::addressInput.isInitialized && addressInput.hasFocus(),
+                    imeVisible = imeVisible,
+                    modalCount = modalCount
+                )
+
+                if (!PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(owner)) {
+                    retryOrFinish("private-owner-identity-mismatch", retryable = false)
+                    return
+                }
+                if (state.webViewHasFocus && state.webViewHasWindowFocus) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "private-focus-already-restored:" + reason, resumeGeneration
+                    )
+                    finishRecovery()
+                    return
+                }
+                if (modalCount > 0 || (state.addressInputHasFocus && imeVisible)) {
+                    retryOrFinish(
+                        "preserve-user-focus:modal=" + modalCount +
+                            ";addressInput=" + state.addressInputHasFocus + ";ime=" + imeVisible,
+                        retryable = false
+                    )
+                    return
+                }
+                if (!state.activityResumed || !state.activityForeground) {
+                    retryOrFinish("activity-not-foreground", retryable = false)
+                    return
+                }
+                if (!state.windowHasFocus || !state.rootAttached || !state.rootLaidOut ||
+                    !state.webViewAttached || !state.webViewVisible || !state.activeTabMatches
+                ) {
+                    retryOrFinish(
+                        "wait-for-window-root-and-active-webview:window=" + state.windowHasFocus +
+                            ";root=" + state.rootAttached + "/" + state.rootLaidOut +
+                            ";web=" + state.webViewAttached + "/" + state.webViewVisible +
+                            ";tab=" + state.activeTabMatches,
+                        retryable = true
+                    )
+                    return
+                }
+
+                if (PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, state)) {
+                    val requested = web?.requestFocus() == true
+                    val touchRequested = if (!requested && web?.isAttachedToWindow == true) {
+                        web.requestFocusFromTouch()
+                    } else false
+                    val focused = web?.hasFocus() == true && web.hasWindowFocus()
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|reason=" + reason +
+                            "|attempt=" + attempts + "|requestFocus=" + requested +
+                            "|requestFocusFromTouch=" + touchRequested + "|focused=" + focused +
+                            "|windowFocused=" + state.windowHasFocus +
+                            "|addressInputFocused=" + state.addressInputHasFocus +
+                            "|imeVisible=" + imeVisible + "|modalCount=" + modalCount +
+                            "|tabId=" + (tab?.id ?: "") + "|pid=" + processId +
+                            "|activityInstance=" + activityInstanceId
+                    )
+                    if (focused) {
+                        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                            "private-focus-restored:" + reason, resumeGeneration
+                        )
+                        finishRecovery()
+                    } else {
+                        retryOrFinish("webview-request-focus-did-not-stick", retryable = true)
+                    }
+                    return
+                }
+
+                retryOrFinish(
+                    "focus-recovery-policy-rejected:webFocused=" + state.webViewHasFocus +
+                        ";webWindowFocused=" + state.webViewHasWindowFocus,
+                    retryable = false
+                )
+            }
+        }
+        privateNavigationSnapshotFocusRecoveryRunnable = recovery
+        root.postOnAnimation(recovery)
     }
 
     private fun updateHeader() {
@@ -10695,6 +10886,11 @@ open class MainActivity : android.app.Activity() {
                         scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
                             "activity-resumed-webview-ready", resumeGeneration
                         )
+                        if (privateMode) {
+                            schedulePrivateNavigationSnapshotFocusRecovery(
+                                "activity-resumed", resumeGeneration
+                            )
+                        }
                     }
                 }
                 measureMainThreadPhase("media-monitor-resume") { activeTab?.let { startMediaMonitor(it) } }
@@ -10720,15 +10916,23 @@ open class MainActivity : android.app.Activity() {
         )
         if (!hasFocus || activityInBackground || isFinishing || isDestroyed || !::root.isInitialized) return
 
-        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
-            "window-focus", activityResumeGeneration
-        )
+        if (privateMode) {
+            schedulePrivateNavigationSnapshotFocusRecovery(
+                "window-focus", activityResumeGeneration
+            )
+        } else {
+            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                "window-focus", activityResumeGeneration
+            )
+        }
     }
 
     override fun onPause() {
         activityResumeGeneration += 1L
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
         navigationAcceptanceFocusRefreshRunnable = null
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        privateNavigationSnapshotFocusRecoveryRunnable = null
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
         navigationAcceptanceCacheRefreshRunnable = null
         activityInBackground = true
@@ -10843,6 +11047,8 @@ open class MainActivity : android.app.Activity() {
 
     override fun onDestroy() {
         requireMainLooper("onDestroy/WebView/CookieManager")
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        privateNavigationSnapshotFocusRecoveryRunnable = null
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             persistAcceptanceActivityLifecycle(this, "destroyed")
         }
