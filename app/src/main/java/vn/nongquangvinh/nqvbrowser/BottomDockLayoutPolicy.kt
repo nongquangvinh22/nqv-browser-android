@@ -3,8 +3,8 @@ package vn.nongquangvinh.nqvbrowser
 /**
  * Single source of truth for the fixed bottom browser dock geometry.
  *
- * Values are deliberately independent of device insets: the app lays out edge-to-edge
- * and applies a 16dp bottom margin, while the WebView keeps the full app viewport.
+ * The 64dp capsule remains fixed; only its clearance is composed with the actual
+ * navigation/gesture inset. The WebView keeps the full app viewport.
  */
 internal object BottomDockLayoutPolicy {
     const val HEIGHT_DP = 64
@@ -19,6 +19,27 @@ internal object BottomDockLayoutPolicy {
     const val VIDEO_TOOLBAR_HEIGHT_DP = 52
     const val VIDEO_TOOLBAR_GAP_DP = 12
     const val PAGE_END_PADDING_DP = 108
+
+    // Stable child tags let the production builder enforce the approved slot sequence.
+    const val SLOT_BACK = "back"
+    const val SLOT_FORWARD = "forward"
+    const val SLOT_SHIELD = "shield"
+    const val SLOT_ADDRESS = "address"
+    const val SLOT_RELOAD = "reload"
+    const val SLOT_TABS = "tabs"
+    const val SLOT_MENU = "menu"
+    val SLOT_ORDER = listOf(
+        SLOT_BACK, SLOT_FORWARD, SLOT_SHIELD, SLOT_ADDRESS,
+        SLOT_RELOAD, SLOT_TABS, SLOT_MENU
+    )
+
+    fun hasApprovedSlotOrder(actual: List<String>): Boolean = actual == SLOT_ORDER
+
+    fun bottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =
+        (EDGE_DP * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)
+
+    fun pageHostBottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =
+        ((HEIGHT_DP + EDGE_DP + 8) * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)
 
     fun acceptsMeasuredDockHeight(heightDp: Int): Boolean = heightDp in 62..66
 

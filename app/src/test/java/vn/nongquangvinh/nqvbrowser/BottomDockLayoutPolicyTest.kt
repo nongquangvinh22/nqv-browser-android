@@ -26,6 +26,24 @@ class BottomDockLayoutPolicyTest {
     }
 
     @Test
+    fun sevenDockSlotsRemainInApprovedOrder() {
+        assertTrue(BottomDockLayoutPolicy.hasApprovedSlotOrder(
+            listOf("back", "forward", "shield", "address", "reload", "tabs", "menu")
+        ))
+        assertFalse(BottomDockLayoutPolicy.hasApprovedSlotOrder(
+            listOf("back", "forward", "address", "shield", "reload", "tabs", "menu")
+        ))
+    }
+
+    @Test
+    fun dockClearanceIncludesOnlyTheActualSystemBottomInset() {
+        assertTrue(BottomDockLayoutPolicy.bottomMarginPx(1f, 24) == 40)
+        assertTrue(BottomDockLayoutPolicy.bottomMarginPx(3f, 72) == 120)
+        assertTrue(BottomDockLayoutPolicy.bottomMarginPx(3f, 0) == 48)
+        assertTrue(BottomDockLayoutPolicy.pageHostBottomMarginPx(1f, 24) == 112)
+    }
+
+    @Test
     fun visualTokensRemainConsistent() {
         assertTrue(BottomDockLayoutPolicy.ICON_DP == 36)
         assertTrue(BottomDockLayoutPolicy.ADDRESS_HEIGHT_DP == 40)

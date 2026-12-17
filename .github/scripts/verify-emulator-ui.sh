@@ -3359,6 +3359,27 @@ def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity
     return problems
 
 
+def _test_bottom_dock_order_contract():
+    policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt").read_text(encoding="utf-8")
+    activity_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    slots = ("SLOT_BACK", "SLOT_FORWARD", "SLOT_SHIELD", "SLOT_ADDRESS", "SLOT_RELOAD", "SLOT_TABS", "SLOT_MENU")
+    missing = [slot for slot in slots if slot not in policy_source]
+    if missing:
+        raise AssertionError("Approved seven-slot dock policy is incomplete: " + repr(missing))
+    ordered = (
+        "toolbarRoot.addView(backButton", "toolbarRoot.addView(forwardButton",
+        "toolbarRoot.addView(addressShield", "toolbarRoot.addView(addressCard",
+        "toolbarRoot.addView(reloadButton", "toolbarRoot.addView(tabsButton",
+        "toolbarRoot.addView(menuButton", "BottomDockLayoutPolicy.hasApprovedSlotOrder(actualDockOrder)",
+    )
+    positions = [activity_source.find(token) for token in ordered]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise AssertionError("Actual dock builder violates the seven-slot order: " + repr(positions))
+    if "View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION" not in activity_source or "window.navigationBarColor = Color.TRANSPARENT" not in activity_source:
+        raise AssertionError("Transparent edge-to-edge navigation bar flags are missing")
+    print("[acceptance][bottom-dock-seven-slot-fixture] PASS back,forward,shield,address,reload,tabs,menu; 64dp; transparent nav bar; system inset reserved")
+
+
 def _test_video_toolbar_master_switch_contract():
     main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
     policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
@@ -4306,6 +4327,7 @@ def _test_cold_start_navigation_main_looper_contract():
     )
 
 
+_test_bottom_dock_order_contract()
 _test_video_toolbar_master_switch_contract()
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()

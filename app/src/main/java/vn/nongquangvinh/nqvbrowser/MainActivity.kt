@@ -1298,10 +1298,11 @@ open class MainActivity : android.app.Activity() {
             persistAcceptanceActivityLifecycle(this, "created")
         }
         window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.WHITE
+        window.navigationBarColor = Color.TRANSPARENT
         window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
@@ -2296,7 +2297,9 @@ open class MainActivity : android.app.Activity() {
             background = NqvMeshBackdropDrawable(darkGlassEnabled)
         }
         root.addView(dockPageHost, FrameLayout.LayoutParams(-1, -1).apply {
-            bottomMargin = dp(BottomDockLayoutPolicy.HEIGHT_DP + BottomDockLayoutPolicy.EDGE_DP + 8)
+            bottomMargin = BottomDockLayoutPolicy.pageHostBottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -2386,6 +2389,9 @@ open class MainActivity : android.app.Activity() {
         }
 
         fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48))
+        backButton.tag = BottomDockLayoutPolicy.SLOT_BACK
+        forwardButton.tag = BottomDockLayoutPolicy.SLOT_FORWARD
+        addressShield.tag = BottomDockLayoutPolicy.SLOT_SHIELD
         toolbarRoot.addView(backButton, dockButtonLayoutParams())
         toolbarRoot.addView(forwardButton, dockButtonLayoutParams())
         toolbarRoot.addView(addressShield, dockButtonLayoutParams())
@@ -2461,10 +2467,12 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.background = glassBackground(21f, true)
         addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(44)))
+        addressCard.tag = BottomDockLayoutPolicy.SLOT_ADDRESS
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f))
         reloadButton = makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
             activeTab?.webView?.reload()
         }
+        reloadButton.tag = BottomDockLayoutPolicy.SLOT_RELOAD
         toolbarRoot.addView(reloadButton, dockButtonLayoutParams())
 
         tabsButton = FrameLayout(this).apply {
@@ -2499,18 +2507,29 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
+        tabsButton.tag = BottomDockLayoutPolicy.SLOT_TABS
         toolbarRoot.addView(tabsButton, dockButtonLayoutParams())
         menuButton = makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
         }
+        menuButton.tag = BottomDockLayoutPolicy.SLOT_MENU
         toolbarRoot.addView(menuButton, dockButtonLayoutParams())
+        val actualDockOrder = (0 until toolbarRoot.childCount).mapNotNull { index ->
+            toolbarRoot.getChildAt(index).tag as? String
+        }
+        check(BottomDockLayoutPolicy.hasApprovedSlotOrder(actualDockOrder)) {
+            "Bottom dock slot order changed: " + actualDockOrder
+        }
+        android.util.Log.i("NQV-Dock", "DOCK_SLOT_ORDER|slots=" + actualDockOrder.joinToString(","))
 
         // The WebView remains edge-to-edge behind the fixed 64dp capsule.
         // Page content receives an end-of-document inset; the app viewport stays full bleed.
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {
             leftMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
             rightMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
-            bottomMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            bottomMargin = BottomDockLayoutPolicy.bottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -6892,8 +6911,9 @@ open class MainActivity : android.app.Activity() {
         themeToggleHitTarget.contentDescription =
             if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
         window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = if (darkGlassEnabled) navy else light
-        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        window.navigationBarColor = Color.TRANSPARENT
+        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         val appearanceFlags = if (darkGlassEnabled) 0 else
             (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
         window.decorView.systemUiVisibility = layoutFlags or appearanceFlags
@@ -9564,10 +9584,23 @@ open class MainActivity : android.app.Activity() {
         // Compatibility hook only. No top overlay is attached.
         if (!::toolbarRoot.isInitialized) return
         (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            val margin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            val margin = BottomDockLayoutPolicy.bottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
             if (params.bottomMargin != margin) {
                 params.bottomMargin = margin
                 toolbarRoot.layoutParams = params
+            }
+        }
+        if (::dockPageHost.isInitialized) {
+            (dockPageHost.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+                val margin = BottomDockLayoutPolicy.pageHostBottomMarginPx(
+                    resources.displayMetrics.density, systemBottomInsetPx
+                )
+                if (params.bottomMargin != margin) {
+                    params.bottomMargin = margin
+                    dockPageHost.layoutParams = params
+                }
             }
         }
         if (::protectionPill.isInitialized) protectionPill.visibility = View.GONE
