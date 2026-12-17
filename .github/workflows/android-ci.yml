@@ -71,6 +71,27 @@ jobs:
               "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=",
               "dispatchAcceptanceSnapshotToMain(",
               "postAtFrontOfQueue(mainTask)",
+              "publishCachedNavigationSnapshot(",
+              "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
+              "SNAPSHOT_CACHE_PUBLISHED|requestId=",
+              "snapshotCacheRevision",
+              "snapshot.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
+              "cacheOnly: Boolean = false",
+              "navigationAcceptanceSnapshotCacheRevision == cacheRevision",
+              "navigationAcceptanceSnapshotCache === cachedText",
+              "SNAPSHOT_CACHE_REFRESH|reason=",
+              "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
+              "MAIN_PHASE|phase=",
+              "NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl)",
+              "callbackStartedAtElapsedRealtimeMs",
+              "callbackFinishedAtElapsedRealtimeMs",
+              "SNAPSHOT_CACHE_RESUME_ENTRY|captured=",
+              "navigation-cache-resume-entry",
+              "onResume-foreground-ready",
+              "webview-onResume-",
+              "media-monitor-resume",
               "ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L",
               "main-looper-start-deadline-exceeded",
               "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=",
@@ -147,6 +168,33 @@ jobs:
                   if contract not in receiver_source:
                       raise SystemExit(receiver_name + " Debug receiver lacks dispatch contract: " + contract)
           application = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NQVBApplication.kt").read_text(encoding="utf-8")
+          adblock_manager = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NativeAdBlockManager.kt").read_text(encoding="utf-8")
+          media_service = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MediaPlaybackService.kt").read_text(encoding="utf-8")
+          media_service_contract = (
+              "private fun <T> measureServicePhase",
+              "MEDIA_SERVICE_PHASE|phase=onStartCommand",
+              "create-notification-channel",
+              "create-media-session",
+              "register-audio-playback-observer",
+          )
+          missing_media_service = [item for item in media_service_contract if item not in media_service]
+          if missing_media_service:
+              raise SystemExit("Media foreground-service recovery must expose main-thread phase timings: " + repr(missing_media_service))
+          adblock_contract = (
+              "fun initializeAsync(context: Context",
+              "NQV-Adblock-Init",
+              "INIT_PHASE|phase=",
+              "INITIALIZE_COMPLETE|elapsedMs=",
+              "fun isReady(context: Context): Boolean = ready",
+              "fun ruleCount(context: Context): Int = cachedRuleCount",
+              "if (engine == null || !ready) return null",
+              "fun cosmeticResourcesAsync(",
+              "NQV-Adblock-Cosmetic",
+              "COSMETIC_LOOKUP|elapsedMs=",
+          )
+          missing_adblock = [item for item in adblock_contract if item not in adblock_manager]
+          if missing_adblock:
+              raise SystemExit("Adblock JNI/filter initialization must remain off the UI Looper: " + repr(missing_adblock))
           if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' in debug_manifest or 'android:name=".NavigationAcceptanceTestReceiver"' in debug_manifest:
               raise SystemExit("Navigation acceptance receivers must not be statically dispatched on the UI main looper")
           application_contract = (
@@ -161,6 +209,11 @@ jobs:
               "nqv-acceptance-receiver-ready-private.json",
               "processInstanceId = UUID.randomUUID().toString()",
               "Class.forName(receiverClassName)",
+              "NativeAdBlockManager.initializeAsync(this)",
+              "NQV-Adblock-Scheduler",
+              "APPLICATION_PHASE|phase=acceptance-receiver-registration",
+              "APPLICATION_PHASE|phase=onCreate-total",
+              "NQV-Private-Cookie-Init",
               "NavigationAcceptanceTestReceiver",
               "PrivateNavigationAcceptanceTestReceiver",
               "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
@@ -194,8 +247,8 @@ jobs:
           receiver_registration = application.find("registerAcceptanceReceiver(processName, isPrivateProcess)")
           private_suffix = application.find('WebView.setDataDirectorySuffix("nqv_private")')
           cookie_manager = application.find("CookieManager.getInstance()")
-          native_initialization = application.find("NativeAdBlockManager.initialize(this)")
-          if receiver_registration < 0 or private_suffix < 0 or cookie_manager < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < cookie_manager and receiver_registration < native_initialization):
+          native_initialization = application.find("NativeAdBlockManager.initializeAsync(this)")
+          if receiver_registration < 0 or private_suffix < 0 or cookie_manager < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < cookie_manager and receiver_registration < native_initialization) or "NativeAdBlockManager.initialize(this)" in application:
               raise SystemExit("Debug receiver must register before cookie/ad-block startup, after selecting the private WebView suffix")
           if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:
               raise SystemExit("Private process must use distinct private-only acceptance actions")
@@ -207,6 +260,20 @@ jobs:
               "_validate_acceptance_readiness",
               "_validate_dispatch_against_readiness",
               "_test_cold_start_receiver_readiness_fixtures",
+              "_test_cold_start_navigation_main_looper_contract",
+              "cold-start-navigation-main-looper-fixtures.txt",
+              "immutable-cache-published-while-main-busy",
+              "stale-cache-rejected",
+              "wrong-pid-and-activity-rejected",
+              "revision-change-fail-closed",
+              "max_quiescence_retries=2",
+              "mainLooperQuiescenceWaitsMs",
+              "freshAppOwnedQuiescenceRetryResult",
+              "app-owned-fresh-nonce-after-quiescence",
+              "bounded-main-looper-quiescence-two-fresh-nonces",
+              "metadata-process-instance-mismatch",
+              "progress-process-instance-mismatch",
+              "progress-process-instance-mismatch",
               "readiness-processInstanceId-mismatch",
               "readiness-receiverPid-mismatch",
               "readiness-receiverInstanceId-mismatch",

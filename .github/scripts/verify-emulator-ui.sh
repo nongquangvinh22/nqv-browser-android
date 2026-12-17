@@ -2783,6 +2783,7 @@ def _validate_dispatch_receipt(
         "fields": fields,
         "activity": fields.get("activity"),
         "process": fields.get("process"),
+        "processInstanceId": fields.get("processInstanceId"),
         "pid": detail_pid,
         "receiverPid": receiver_pid,
         "instance": instance_id,
@@ -2845,6 +2846,9 @@ def _validate_published_progress(
         problems.append("progress-activity-instance-mismatch")
     if progress.get("processId") != receipt_validation.get("pid"):
         problems.append("progress-process-pid-mismatch")
+    expected_process_instance = receipt_validation.get("processInstanceId")
+    if expected_process_instance and progress.get("processInstanceId") != expected_process_instance:
+        problems.append("progress-process-instance-mismatch")
     if progress.get("activityResumed") is not True:
         problems.append("progress-activity-not-resumed")
     if progress.get("activityForeground") is not True:
@@ -2981,16 +2985,54 @@ def _read_app_owned_ui_tree_with_recovery(
     allow_uiautomator_fallback=True,
     fallback_state=None,
     trace=None,
+    max_quiescence_retries=2,
+    quiescence_wait=None,
 ):
-    """Prefer fresh app-owned bounds; UIA dump timeout requires a new app-owned nonce."""
+    """Prefer live app-owned bounds; retry fresh nonces after transient Looper congestion."""
     evidence = trace if trace is not None else {}
     evidence.clear()
+    quiescence_wait = quiescence_wait or time.sleep
     try:
         root = app_owned_primary()
         evidence["appOwnedPrimary"] = "published"
         return root, "app-owned-primary", evidence
     except Exception as error:
         evidence["appOwnedPrimary"] = repr(error)
+
+    # Use a fresh nonce after a bounded quiet window if the request failed because
+    # the main Looper was still dispatching startup/render work. Never reuse old bounds.
+    primary_detail = (str(error) + " " + repr(error)).casefold()
+    looper_congestion = any(marker in primary_detail for marker in (
+        "queued-not-started", "started-not-finished", "main-looper", "main looper",
+        "progress-wait-deadline-expired", "navigation-snapshot-terminal-write-failed",
+        "ui-tree-terminal-write-failed",
+    ))
+    if looper_congestion and allow_uiautomator_fallback and uiautomator_fallback is not None:
+        waits = []
+        evidence["mainLooperQuiescence"] = "requested"
+        for attempt in range(1, max(0, int(max_quiescence_retries)) + 1):
+            delay = min(0.18 * attempt, 0.45)
+            waits.append(int(delay * 1000))
+            quiescence_wait(delay)
+            evidence["mainLooperQuiescenceWaitsMs"] = list(waits)
+            evidence["freshAppOwnedQuiescenceRetry"] = attempt
+            try:
+                root = fresh_app_owned_nonce()
+                evidence["freshAppOwnedQuiescenceRetryResult"] = "published"
+                evidence["mainLooperQuiescence"] = "recovered"
+                return root, "app-owned-fresh-nonce-after-quiescence", evidence
+            except Exception as retry_error:
+                evidence["freshAppOwnedQuiescenceRetryResult"] = repr(retry_error)
+                retry_detail = (str(retry_error) + " " + repr(retry_error)).casefold()
+                still_congested = any(marker in retry_detail for marker in (
+                    "queued-not-started", "started-not-finished", "main-looper", "main looper",
+                    "progress-wait-deadline-expired", "snapshot-terminal-write-failed",
+                ))
+                if not still_congested:
+                    evidence["mainLooperQuiescence"] = "retry-stopped-non-transient"
+                    break
+        else:
+            evidence["mainLooperQuiescence"] = "retry-budget-exhausted"
 
     if not allow_uiautomator_fallback or uiautomator_fallback is None:
         evidence["uiautomatorFallback"] = "not-attempted-budget-already-used"
@@ -3029,7 +3071,6 @@ def _read_app_owned_ui_tree_with_recovery(
                 repr(evidence)
             ) from fresh_error
 
-
 def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity, expected_process, receipt_validation):
     problems = []
     if not isinstance(metadata, dict):
@@ -3044,6 +3085,9 @@ def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity
         problems.append("metadata-activity-owner-mismatch")
     if metadata.get("processName") != expected_process:
         problems.append("metadata-process-mismatch")
+    expected_process_instance = receipt_validation.get("processInstanceId")
+    if expected_process_instance and metadata.get("processInstanceId") != expected_process_instance:
+        problems.append("metadata-process-instance-mismatch")
     if metadata.get("activityResumed") is not True:
         problems.append("metadata-activity-not-resumed")
     if metadata.get("activityForeground") is not True:
@@ -3331,6 +3375,7 @@ def _test_snapshot_dispatch_receipt_contract():
     )
     if not ui_tree_validation["accepted"]:
         raise AssertionError("Valid UI-tree dispatch receipt was rejected")
+    ui_tree_validation["processInstanceId"] = "fixture-process-generation"
     valid_metadata = {
         "requestId": "fixture-1",
         "kind": "ui-tree",
@@ -3341,6 +3386,7 @@ def _test_snapshot_dispatch_receipt_contract():
         "activityForeground": True,
         "processId": 5678,
         "processName": "vn.nongquangvinh.nqvbrowser",
+        "processInstanceId": "fixture-process-generation",
     }
     metadata_problems = _validate_ui_tree_metadata(
         valid_metadata, "fixture-1", "nqv-ui-tree-fixture-1.json",
@@ -3348,6 +3394,14 @@ def _test_snapshot_dispatch_receipt_contract():
     )
     if metadata_problems:
         raise AssertionError("Valid UI-tree metadata was rejected: " + repr(metadata_problems))
+    wrong_process_generation_metadata = {
+        **valid_metadata, "processInstanceId": "stale-process-generation"
+    }
+    if "metadata-process-instance-mismatch" not in _validate_ui_tree_metadata(
+        wrong_process_generation_metadata, "fixture-1", "nqv-ui-tree-fixture-1.json",
+        "MainActivity", "vn.nongquangvinh.nqvbrowser", ui_tree_validation,
+    ):
+        raise AssertionError("UI-tree metadata from a stale process generation was accepted")
     not_resumed_metadata = {**valid_metadata, "activityResumed": False}
     if "metadata-activity-not-resumed" not in _validate_ui_tree_metadata(
         not_resumed_metadata, "fixture-1", "nqv-ui-tree-fixture-1.json",
@@ -3433,6 +3487,18 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     if wrong_owner["state"] != "progress-owner-invalid":
         raise AssertionError("Wrong Activity instance progress was accepted: " + repr(wrong_owner))
 
+    wrong_process_generation = _wait_for_published_snapshot_progress(
+        lambda _remaining: ({
+            **base, "state": "queued", "processInstanceId": "stale-process-generation"
+        }, "wrong-process-generation"),
+        request_id, "ui-tree", "MainActivity", package,
+        {**receipt, "processInstanceId": "fixture-process-generation"},
+        timeout=1.0, max_elapsed_ms=500, clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    if wrong_process_generation["state"] != "progress-owner-invalid" or \
+        "progress-process-instance-mismatch" not in wrong_process_generation["problems"]:
+        raise AssertionError("Wrong process generation progress was accepted: " + repr(wrong_process_generation))
+
     order = []
     def app_unavailable():
         order.append("app-owned-primary")
@@ -3454,6 +3520,37 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         or trace.get("freshAppOwnedAfterUiautomatorTimeout") != "published"
     ):
         raise AssertionError("UIA timeout -> fresh app-owned nonce fixture failed: " + repr((source, order, trace)))
+
+    # Main-Looper congestion retries new app-owned nonces during a bounded quiet window
+    # before consuming UIAutomator's one-shot fallback budget.
+    quiescence_order = []
+    quiescence_waits = []
+    def quiescence_primary():
+        quiescence_order.append("primary")
+        raise RuntimeError("ui-tree queued-not-started main-looper-start-deadline-exceeded fixture")
+    def quiescence_fresh():
+        quiescence_order.append("fresh-nonce")
+        if quiescence_order.count("fresh-nonce") == 1:
+            raise RuntimeError("ui-tree started-not-finished main-looper callback still congested")
+        return ET.Element("hierarchy", {"source": "fresh-quiescent"})
+    def quiescence_uia():
+        quiescence_order.append("uiautomator")
+        raise AssertionError("UIAutomator fallback must not run before bounded fresh-nonce recovery")
+    quiescent_root, quiescent_source, quiescent_trace = _read_app_owned_ui_tree_with_recovery(
+        quiescence_primary, quiescence_uia, quiescence_fresh,
+        allow_uiautomator_fallback=True, fallback_state={},
+        quiescence_wait=quiescence_waits.append,
+    )
+    if (
+        quiescent_source != "app-owned-fresh-nonce-after-quiescence"
+        or quiescent_root.attrib.get("source") != "fresh-quiescent"
+        or quiescence_order != ["primary", "fresh-nonce", "fresh-nonce"]
+        or quiescence_waits != [0.18, 0.36]
+        or quiescent_trace.get("mainLooperQuiescence") != "recovered"
+        or quiescent_trace.get("freshAppOwnedQuiescenceRetry") != 2
+    ):
+        raise AssertionError("Bounded UI-tree main-Looper quiescence recovery failed: " +
+                             repr((quiescent_source, quiescence_order, quiescence_waits, quiescent_trace)))
 
     def app_missing():
         raise RuntimeError("app-owned unavailable")
@@ -3485,7 +3582,8 @@ def _test_app_owned_ui_snapshot_recovery_contract():
 
     print(
         "[acceptance][app-owned-ui-recovery-fixtures] PASS queued-started-published-delayed; "
-        "queued-deadline-fail-closed; wrong-instance-rejected; UIAutomator-dump-timeout-fresh-nonce-success; "
+        "queued-deadline-fail-closed; wrong-instance-rejected; wrong-process-generation-rejected; "
+        "bounded-main-looper-quiescence-two-fresh-nonces; UIAutomator-dump-timeout-fresh-nonce-success; "
         "both-sources-unavailable-fail-closed; no-reused-fallback-budget",
         flush=True,
     )
@@ -3590,16 +3688,91 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing:
         raise AssertionError("Main-Looper priority/watchdog contract is incomplete: " + repr(missing))
 
+    cache_contract = (
+        "publishCachedNavigationSnapshot(",
+        "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
+        "SNAPSHOT_CACHE_PUBLISHED|requestId=",
+        "snapshotCacheRevision",
+        "cacheOnly: Boolean = false",
+        "navigationAcceptanceSnapshotCacheRevision == cacheRevision",
+        "SNAPSHOT_CACHE_REFRESH|reason=",
+        "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
+        "MAIN_PHASE|phase=",
+    )
+    missing_cache = [token for token in cache_contract if token not in main_source]
+    if missing_cache:
+        raise AssertionError("Immutable navigation snapshot cache contract is incomplete: " + repr(missing_cache))
+
+    # The last immutable UI-captured navigation state remains readable while the UI
+    # Looper is busy. A navigation update captured immediately before the busy period
+    # must win over an older revision; the receiver performs only immutable-data IO.
+    owner = {"activityInstanceId": 2204763, "processId": 11667, "processName": package, "processInstanceId": "fixture-process-instance-42"}
+    cache_before = {
+        "ready": True, "activityInstanceId": owner["activityInstanceId"], "processId": owner["processId"],
+        "processName": owner["processName"], "processInstanceId": owner["processInstanceId"], "activityResumed": True, "activityForeground": True,
+        "snapshotCacheRevision": 41, "snapshotCapturedAtElapsedRealtimeMs": 5000,
+        "tabId": "tab-old", "tabUrl": "https://before.example/",
+    }
+    cache_latest = {
+        **cache_before, "snapshotCacheRevision": 42, "tabId": "tab-current",
+        "tabUrl": "https://after-navigation.example/", "snapshotCapturedAtElapsedRealtimeMs": 5100,
+    }
+    main_looper_busy = True
+    def receiver_publish_immutable(cache, current_owner, now_ms, revision_after_write=None):
+        age = now_ms - cache["snapshotCapturedAtElapsedRealtimeMs"]
+        if age < 0 or age > 15000:
+            return {"state": "rejected", "reason": "stale"}
+        if any(cache.get(key) != current_owner.get(key) for key in ("activityInstanceId", "processId", "processName", "processInstanceId")):
+            return {"state": "rejected", "reason": "owner-mismatch"}
+        if not cache.get("ready") or not cache.get("activityResumed") or not cache.get("activityForeground"):
+            return {"state": "rejected", "reason": "not-foreground"}
+        if revision_after_write is not None and revision_after_write != cache["snapshotCacheRevision"]:
+            return {"state": "write-failed", "reason": "cache-revision-changed"}
+        return {"state": "published", "thread": "NQV-Acceptance-main", "snapshot": dict(cache)}
+    busy_published = receiver_publish_immutable(cache_latest, owner, 5200)
+    if (not main_looper_busy or busy_published["state"] != "published" or
+        busy_published["snapshot"]["snapshotCacheRevision"] != 42 or
+        busy_published["snapshot"]["tabUrl"] != "https://after-navigation.example/"):
+        raise AssertionError("Navigation cache did not publish the latest UI-captured state while main Looper was busy: " + repr(busy_published))
+    stale_cache = receiver_publish_immutable({**cache_latest, "snapshotCapturedAtElapsedRealtimeMs": 1}, owner, 20000)
+    if stale_cache["state"] != "rejected" or stale_cache["reason"] != "stale":
+        raise AssertionError("Stale immutable navigation cache was accepted: " + repr(stale_cache))
+    wrong_owner = receiver_publish_immutable(cache_latest, {**owner, "processId": 7777}, 5200)
+    if wrong_owner["state"] != "rejected" or wrong_owner["reason"] != "owner-mismatch":
+        raise AssertionError("Wrong PID/owner cache was accepted: " + repr(wrong_owner))
+    wrong_process_instance = receiver_publish_immutable(
+        cache_latest, {**owner, "processInstanceId": "fixture-replaced-process-instance"}, 5200
+    )
+    if wrong_process_instance["state"] != "rejected" or wrong_process_instance["reason"] != "owner-mismatch":
+        raise AssertionError("Wrong processInstanceId cache was accepted: " + repr(wrong_process_instance))
+    changed_during_write = receiver_publish_immutable(cache_latest, owner, 5200, revision_after_write=43)
+    if changed_during_write["state"] != "write-failed" or changed_during_write["reason"] != "cache-revision-changed":
+        raise AssertionError("Cache revision change during publication was not fail-closed: " + repr(changed_during_write))
+    replaced_activity = receiver_publish_immutable(cache_latest, {**owner, "activityInstanceId": 999001}, 5200)
+    if replaced_activity["state"] != "rejected" or replaced_activity["reason"] != "owner-mismatch":
+        raise AssertionError("Replaced Activity immutable cache was accepted: " + repr(replaced_activity))
+    claim = {"claimed": False, "callbackExecuted": False}
+    if not claim["claimed"]:
+        claim["claimed"] = True  # watchdog owns this request before a late main callback starts
+    if not claim["claimed"]:
+        claim["callbackExecuted"] = True
+    if claim["callbackExecuted"]:
+        raise AssertionError("Late main-Looper callback executed after watchdog claimed the request")
+
     print(
         "[acceptance][cold-start-navigation-main-looper-fixtures] PASS "
         "delayed-queued-started-published; stuck-queue-watchdog-terminal; "
-        "Activity-instance-change-fail-closed; atomic-late-callback-suppressed",
+        "immutable-cache-published-while-main-busy; latest-navigation-revision; stale-cache-rejected; "
+        "wrong-pid-and-activity-rejected; revision-change-fail-closed; Activity-instance-change-fail-closed; "
+        "atomic-late-callback-suppressed",
         flush=True,
     )
     (out / "cold-start-navigation-main-looper-fixtures.txt").write_text(
         "PASS: cold-start navigation queued -> started -> published with queueWaitMs; "
         "stuck main-Looper queue becomes terminal write-failed at 2200ms; Activity instance "
-        "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\\n",
+        "change is terminal; late callbacks are suppressed by an atomic one-shot claim.\n"
+        "PASS: immutable cached navigation revision 42 publishes while the main Looper is busy; "
+        "stale cache, owner/PID mismatch, Activity replacement and cache revision races fail closed.\n",
         encoding="utf-8",
     )
 

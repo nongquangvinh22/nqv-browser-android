@@ -40,47 +40,79 @@ class NQVBApplication : Application() {
         // Register the Debug-only acceptance channel before ad-block, WorkManager,
         // cookie and Activity initialization. Its HandlerThread is independent from
         // the UI/WebView looper, so cold-start UI work cannot starve receiver ingress.
+        val receiverRegistrationStartedAt = SystemClock.elapsedRealtime()
         registerAcceptanceReceiver(processName, isPrivateProcess)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i(
+                "NQV-StartupTiming",
+                "APPLICATION_PHASE|phase=acceptance-receiver-registration|elapsedMs=" +
+                    (SystemClock.elapsedRealtime() - receiverRegistrationStartedAt).coerceAtLeast(0L) +
+                    "|thread=" + Thread.currentThread().name + "|process=" + processName
+            )
+        }
 
         if (isPrivateProcess) {
             val privateWebViewDirectory = File(applicationInfo.dataDir, "app_webview_nqv_private")
+            val cleanupStartedAt = SystemClock.elapsedRealtime()
             val directoryExisted = privateWebViewDirectory.exists()
             val directoryRemoved = if (directoryExisted) privateWebViewDirectory.deleteRecursively() else true
+            android.util.Log.i(
+                "NQV-StartupTiming",
+                "APPLICATION_PHASE|phase=private-webview-directory-cleanup|elapsedMs=" +
+                    (SystemClock.elapsedRealtime() - cleanupStartedAt).coerceAtLeast(0L) +
+                    "|existed=$directoryExisted|removed=$directoryRemoved|thread=" + Thread.currentThread().name
+            )
             android.util.Log.i(
                 "NQV-PrivateProfile",
                 "INIT process=$processName suffix=nqv_private directoryExisted=$directoryExisted directoryRemoved=$directoryRemoved"
             )
-            // Explicitly clear cookies in this isolated private store at process start.
-            // Normal-profile CookieManager lives in the other process/data directory.
-            runCatching {
-                val privateCookies = CookieManager.getInstance()
-                privateCookies.setAcceptCookie(true)
-                privateCookies.removeAllCookies { removed ->
-                    runCatching { privateCookies.flush() }
-                    android.util.Log.i(
-                        "NQV-PrivateProfile",
-                        "STARTUP_COOKIES_CLEARED=$removed process=$processName"
-                    )
+            // Select the isolated data suffix before CookieManager/WebView access. Cookie
+            // enumeration and clearing can block on profile I/O, so do that work off-main.
+            Thread({
+                runCatching {
+                    val privateCookies = CookieManager.getInstance()
+                    privateCookies.setAcceptCookie(true)
+                    privateCookies.removeAllCookies { removed ->
+                        runCatching { privateCookies.flush() }
+                        android.util.Log.i(
+                            "NQV-PrivateProfile",
+                            "STARTUP_COOKIES_CLEARED=$removed process=$processName"
+                        )
+                    }
+                }.onFailure {
+                    android.util.Log.e("NQV-PrivateProfile", "Could not clear startup private cookies", it)
                 }
-            }.onFailure {
-                android.util.Log.e("NQV-PrivateProfile", "Could not clear startup private cookies", it)
+            }, "NQV-Private-Cookie-Init").apply {
+                isDaemon = true
+                start()
             }
-            runCatching { NativeAdBlockManager.initialize(this) }
-                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed in private profile", it) }
+            runCatching { NativeAdBlockManager.initializeAsync(this) }
+                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust async init failed in private profile", it) }
         } else {
-            runCatching { NativeAdBlockManager.initialize(this) }
-                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust init failed", it) }
-            runCatching { NativeAdBlockRefreshWorker.schedule(this) }
-                .onFailure { android.util.Log.e("NQV-Browser", "Could not schedule daily filter refresh", it) }
-            // WorkManager is responsible for the daily refresh, but its initial
-            // constrained request may wait behind scheduler quotas on a fresh
-            // install. Start the first sync immediately on the dedicated worker
-            // executor; this never blocks Application.onCreate or the UI thread.
-            if (!NativeAdBlockManager.hasAllRequiredCached(this)) {
-                NativeAdBlockManager.refresh(this) { message ->
-                    android.util.Log.i("NQV-Browser", "Initial filter sync: $message")
+            runCatching { NativeAdBlockManager.initializeAsync(this) }
+                .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust async init failed", it) }
+            // WorkManager's scheduler database and cache probes are startup I/O. Keep
+            // them away from Application.onCreate's UI Looper.
+            Thread({
+                runCatching { NativeAdBlockRefreshWorker.schedule(this) }
+                    .onFailure { android.util.Log.e("NQV-Browser", "Could not schedule daily filter refresh", it) }
+                if (!NativeAdBlockManager.hasAllRequiredCached(this)) {
+                    NativeAdBlockManager.refresh(this) { message ->
+                        android.util.Log.i("NQV-Browser", "Initial filter sync: $message")
+                    }
                 }
+            }, "NQV-Adblock-Scheduler").apply {
+                isDaemon = true
+                start()
             }
+        }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i(
+                "NQV-StartupTiming",
+                "APPLICATION_PHASE|phase=onCreate-total|elapsedMs=" +
+                    (SystemClock.elapsedRealtime() - applicationStartedAt).coerceAtLeast(0L) +
+                    "|thread=" + Thread.currentThread().name + "|process=" + processName
+            )
         }
     }
 
