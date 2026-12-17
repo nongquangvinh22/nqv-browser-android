@@ -8642,6 +8642,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
                 "; progress=" + repr(progress)
             )
+        if progress_state == "published-late":
+            progress_problems = progress_owner_problems(progress)
+            if progress_problems:
+                raise RuntimeError(
+                    "navigation-published-mismatch: late progress owner differs from receipt; "
+                    f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
+                )
+            raise RuntimeError(
+                "navigation-published-late: request=" + request_id +
+                "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
+            )
         if progress_state == "published-mismatch":
             raise RuntimeError(
                 "navigation-published-mismatch: dispatch receipt is terminal but progress nonce differs; "
