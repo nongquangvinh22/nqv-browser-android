@@ -5160,6 +5160,116 @@ def _test_navigation_attempt_reader_fixtures():
     else:
         raise AssertionError("unexpected output was silently treated as missing")
 
+    class _FakeCatClock:
+        def __init__(self):
+            self.value = 0.0
+        def __call__(self):
+            return self.value
+        def advance(self, seconds):
+            self.value += max(0.0, seconds)
+        def sleep(self, seconds):
+            self.advance(seconds)
+
+    timeout_then_success_clock = _FakeCatClock()
+    timeout_then_success_calls = []
+    def _timeout_then_success(timeout_seconds):
+        timeout_then_success_calls.append(timeout_seconds)
+        if len(timeout_then_success_calls) == 1:
+            timeout_then_success_clock.advance(timeout_seconds)
+            raise BoundedAdbCommandTimeout("fixture cat timeout")
+        timeout_then_success_clock.advance(0.08)
+        return subprocess.CompletedProcess(
+            ["adb", "shell", "run-as", package, "cat", names["progress"]],
+            0,
+            stdout='{"requestId":"730-a1","state":"published"}',
+        )
+    timeout_then_success = _read_navigation_cat_with_retry(
+        "progress", names["progress"], _timeout_then_success,
+        deadline=2.0, samples=[], clock=timeout_then_success_clock,
+        sleeper=timeout_then_success_clock.sleep,
+    )
+    if timeout_then_success["state"] != "present" or len(timeout_then_success["attempts"]) != 2:
+        raise AssertionError("cat-timeout-then-success fixture did not recover within the same request")
+    if [item["outcome"] for item in timeout_then_success["attempts"]] != ["timeout", "present"]:
+        raise AssertionError("cat retry event sequence was not recorded accurately")
+    if timeout_then_success["attempts"][1]["budgetMs"] <= timeout_then_success["attempts"][0]["budgetMs"]:
+        raise AssertionError("cat retry budget did not adapt after a measured timeout")
+
+    repeated_timeout_clock = _FakeCatClock()
+    repeated_timeout_calls = []
+    def _always_timeout(timeout_seconds):
+        repeated_timeout_calls.append(timeout_seconds)
+        repeated_timeout_clock.advance(timeout_seconds)
+        raise BoundedAdbCommandTimeout("fixture repeated cat timeout")
+    repeated_timeout = _read_navigation_cat_with_retry(
+        "progress", names["progress"], _always_timeout,
+        deadline=1.20, samples=[], clock=repeated_timeout_clock,
+        sleeper=repeated_timeout_clock.sleep,
+    )
+    if repeated_timeout["state"] != "timeout" or repeated_timeout_clock() < 1.19:
+        raise AssertionError("repeated cat timeout did not stop at the shared deadline")
+    if len(repeated_timeout["attempts"]) < 2 or any(
+        item["outcome"] != "timeout" for item in repeated_timeout["attempts"]
+    ):
+        raise AssertionError("repeated cat timeout fixture did not record every failed attempt")
+
+    delayed_progress_clock = _FakeCatClock()
+    delayed_progress_results = [
+        subprocess.CompletedProcess(
+            ["adb", "shell", "run-as", package, "cat", names["progress"]],
+            1, stdout="cat: " + names["progress"] + ": No such file or directory",
+        ),
+        subprocess.CompletedProcess(
+            ["adb", "shell", "run-as", package, "cat", names["progress"]],
+            0, stdout='{"requestId":"732-a1","state":"published"}',
+        ),
+    ]
+    def _delayed_progress_file(timeout_seconds):
+        return delayed_progress_results.pop(0)
+    delayed_progress_first = _read_navigation_cat_with_retry(
+        "progress", names["progress"], _delayed_progress_file,
+        deadline=1.0, samples=[], clock=delayed_progress_clock,
+        sleeper=delayed_progress_clock.sleep,
+    )
+    delayed_progress_second = _read_navigation_cat_with_retry(
+        "progress", names["progress"], _delayed_progress_file,
+        deadline=1.0, samples=[], clock=delayed_progress_clock,
+        sleeper=delayed_progress_clock.sleep,
+    )
+    if delayed_progress_first["state"] != "missing" or delayed_progress_second["state"] != "present":
+        raise AssertionError("late progress AtomicFile fixture did not preserve missing-then-published state")
+
+    published_snapshot_clock = _FakeCatClock()
+    published_snapshot_json = '{"requestId":"733-a1","ready":true}'
+    published_progress_json = '{"requestId":"733-a1","state":"published"}'
+    progress_calls = []
+    def _slow_published_progress(timeout_seconds):
+        progress_calls.append(timeout_seconds)
+        if len(progress_calls) == 1:
+            published_snapshot_clock.advance(timeout_seconds)
+            raise BoundedAdbCommandTimeout("published snapshot exists; progress cat delayed")
+        published_snapshot_clock.advance(0.07)
+        return subprocess.CompletedProcess(
+            ["adb", "shell", "run-as", package, "cat", names["progress"]],
+            0, stdout=published_progress_json,
+        )
+    slow_progress = _read_navigation_cat_with_retry(
+        "progress", names["progress"], _slow_published_progress,
+        deadline=1.5, samples=[], clock=published_snapshot_clock,
+        sleeper=published_snapshot_clock.sleep,
+    )
+    published_snapshot = subprocess.CompletedProcess(
+        ["adb", "shell", "run-as", package, "cat", names["snapshot"]],
+        0, stdout=published_snapshot_json,
+    )
+    published_snapshot_record = _classify_navigation_attempt_cat_result(
+        "snapshot", names["snapshot"], published_snapshot
+    )
+    if slow_progress["state"] != "present" or published_snapshot_record["state"] != "present":
+        raise AssertionError("published snapshot/progress-delayed fixture lost either same-nonce file")
+    if slow_progress["attempts"][0]["outcome"] != "timeout" or len(slow_progress["attempts"]) != 2:
+        raise AssertionError("published snapshot/progress-delayed fixture did not retry progress")
+
     for key, path in names.items():
         expected_args = ("shell", "run-as", package, "cat", path)
         actual_args = _navigation_attempt_file_cat_args(package, path)
@@ -5175,7 +5285,8 @@ def _test_navigation_attempt_reader_fixtures():
         "PASS: ingress/receipt/progress/snapshot/error; missing vs empty; "
         "percent/quotes/multiline/delimiter round-trip; successful cat error-looking payload; "
         "permission error; directory/non-regular; unknown output fail-closed; "
-        "direct argv has no shell program.\n",
+        "cat timeout then success; repeated timeout to deadline; delayed progress; "
+        "published snapshot while progress cat is slow; direct argv has no shell program.\n",
         encoding="utf-8",
     )
     print(
