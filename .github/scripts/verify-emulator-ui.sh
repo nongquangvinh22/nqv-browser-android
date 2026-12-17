@@ -2983,6 +2983,10 @@ def _classify_snapshot_progress(progress, expected_request_id, payload=None, max
         return "activity-instance-changed"
     if state != "published":
         return "progress-state-unknown:" + state
+    if payload is None:
+        # A published writer with a payload that the host has not read is not a
+        # nonce mismatch. Keep observation failure distinct from corrupt evidence.
+        return "published-payload-unobserved"
     if not isinstance(payload, dict) or payload.get("requestId") != expected_request_id:
         return "published-mismatch"
     try:
@@ -6785,6 +6789,9 @@ def _classify_navigation_attempt_cat_result(key, path, result):
 
 
 _NAVIGATION_CAT_LATENCY_SAMPLES_MS = []
+# Keep censored timeouts separately: a p95 dominated by fast cats must not erase
+# evidence that an individual ADB operation exceeded its allotted wall-clock budget.
+_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []
 
 
 def _navigation_cat_percentile(samples, percentile):
@@ -6795,14 +6802,23 @@ def _navigation_cat_percentile(samples, percentile):
     return values[index]
 
 
-def _navigation_cat_next_budget_ms(samples, previous_budget_ms, remaining_ms):
-    """Derive a bounded next attempt from observed cat p95 and the last timed-out budget."""
+def _navigation_cat_next_budget_ms(
+    samples, previous_budget_ms, remaining_ms, timeout_samples=None
+):
+    """Size the next single cat from successful p95 and recent censored timeout data."""
     p95 = _navigation_cat_percentile(samples, 0.95)
     measured_budget = int(math.ceil(p95 * 2.0 + 50)) if p95 is not None else 350
-    target = max(350, measured_budget)
+    recent_timeouts = list(timeout_samples or ())[-4:]
+    timeout_budget = (
+        int(math.ceil(max(int(value) for value in recent_timeouts) * 2.0 + 50))
+        if recent_timeouts else 350
+    )
+    target = max(350, measured_budget, timeout_budget)
     if previous_budget_ms is not None:
         target = max(target, int(previous_budget_ms) * 2)
-    return max(1, min(int(target), max(1, int(remaining_ms))))
+    # Cap one observation at 1.2s; the monotonic request/phase deadline is tighter.
+    target = min(1200, int(target))
+    return max(1, min(target, max(1, int(remaining_ms))))
 
 
 def _read_navigation_cat_with_retry(
@@ -6815,12 +6831,16 @@ def _read_navigation_cat_with_retry(
     sleeper=time.sleep,
     max_attempts=4,
     backoff_seconds=0.04,
+    timeout_samples=None,
 ):
     """
     Retry only timed-out read-only cat calls. One monotonic deadline bounds every
     attempt; each returned record includes per-attempt timings and observed samples.
     """
     samples = samples if samples is not None else []
+    timeout_samples = (
+        timeout_samples if timeout_samples is not None else _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS
+    )
     attempts = []
     previous_budget_ms = None
     last_output = ""
@@ -6831,7 +6851,7 @@ def _read_navigation_cat_with_retry(
         if remaining_ms <= 0:
             break
         budget_ms = _navigation_cat_next_budget_ms(
-            samples, previous_budget_ms, remaining_ms
+            samples, previous_budget_ms, remaining_ms, timeout_samples=timeout_samples
         )
         started = clock()
         try:
@@ -6865,6 +6885,7 @@ def _read_navigation_cat_with_retry(
             # A timeout is a censored lower-bound latency sample. The next
             # observation window (not this loop) can size its one cat attempt from it.
             samples.append(elapsed_ms)
+            timeout_samples.append(elapsed_ms)
             previous_budget_ms = budget_ms
             if attempt_number >= max_attempts:
                 break
@@ -7365,6 +7386,101 @@ def _test_navigation_attempt_reader_fixtures():
     if mismatch_class != "published-mismatch":
         raise AssertionError("receipt/snapshot nonce mismatch was not rejected by the published-payload validator")
 
+    # A queued receipt is accepted while its main-thread Activity callback runs.
+    # If reading progress is slow, terminal snapshot evidence must still be read first.
+    queued_request_id = "735-a1"
+    queued_process = "vn.nongquangvinh.nqvbrowser"
+    queued_receipt = {
+        "requestId": queued_request_id,
+        "kind": "navigation",
+        "outcome": "queued",
+        "accepted": True,
+        "queued": True,
+        "published": False,
+        "detail": "queued|activity=MainActivity|instance=321|pid=100|process=" + queued_process,
+        "receiverProcess": queued_process,
+        "receiverPid": 100,
+        "processInstanceId": "fixture-process-instance",
+        "receiverThread": "NQV-Acceptance-main",
+        "receiverInstanceId": 909,
+    }
+    queued_validation = _validate_dispatch_receipt(
+        queued_receipt, 100, queued_request_id, "navigation",
+        "MainActivity", queued_process,
+    )
+    if not queued_validation["accepted"] or queued_validation["published"]:
+        raise AssertionError("queued-receipt-progress-published fixture rejected a valid queued receipt")
+
+    queued_published_progress = {
+        "requestId": queued_request_id,
+        "kind": "navigation",
+        "state": "published",
+        "activity": "MainActivity",
+        "activityInstanceId": 321,
+        "activityResumed": True,
+        "activityForeground": True,
+        "processId": 100,
+        "processName": queued_process,
+        "processInstanceId": "fixture-process-instance",
+        "startedAtElapsedRealtimeMs": 1000,
+        "finishedAtElapsedRealtimeMs": 1041,
+    }
+    queued_published_snapshot = {"requestId": queued_request_id, "ready": True}
+    queued_after_slow_progress_cat = {
+        "snapshot": {"state": "missing", "raw": "", "output": "not present at first observation"},
+        "receipt": {"state": "present", "raw": json.dumps(queued_receipt), "output": ""},
+        # The file contains published state, but this cat timed out before returning it.
+        "progress": {
+            "state": "timeout", "raw": "", "output": "356ms cat timeout",
+            "attempts": [{"attempt": 1, "outcome": "timeout", "elapsedMs": 356,
+                          "budgetMs": 350, "remainingMs": 600}],
+        },
+        "ingress": {"state": "present", "raw": '{"state":"receiver-entered"}', "output": ""},
+        "error": {"state": "not-read", "raw": "", "output": ""},
+    }
+    queued_poll_plan = _navigation_attempt_poll_read_keys(queued_after_slow_progress_cat)
+    if queued_poll_plan != ("snapshot",):
+        raise AssertionError(
+            "queued-receipt-progress-published fixture must prioritize the missing snapshot; "
+            "read plan=" + repr(queued_poll_plan)
+        )
+    if _classify_snapshot_progress(
+        queued_published_progress, queued_request_id, queued_published_snapshot, max_elapsed_ms=1500
+    ) != "published":
+        raise AssertionError("queued receipt followed by same-nonce published progress did not validate")
+    if _classify_snapshot_progress(
+        queued_published_progress, queued_request_id, None, max_elapsed_ms=1500
+    ) != "published-payload-unobserved":
+        raise AssertionError("published progress with unread snapshot was mislabeled as mismatch")
+
+    adaptive_timeout_samples = [356]
+    adaptive_next_budget = _navigation_cat_next_budget_ms(
+        [19] * 263 + [134], None, 1200, timeout_samples=adaptive_timeout_samples
+    )
+    if adaptive_next_budget < 762 or adaptive_next_budget > 1200:
+        raise AssertionError(
+            "356ms censored cat did not size the next observation from measured latency: "
+            + repr(adaptive_next_budget)
+        )
+    if _classify_snapshot_progress(
+        queued_published_progress, queued_request_id,
+        {"requestId": "735-other"}, max_elapsed_ms=1500
+    ) != "published-mismatch":
+        raise AssertionError("genuine published snapshot nonce mismatch was not rejected")
+
+    (out / "navigation-queued-published-reader-fixtures.txt").write_text(
+        "PASS: queued receipt + same-nonce progress published + delayed progress cat; "
+        "snapshot-first retry; missing payload distinct from true nonce mismatch; "
+        "true mismatch fail-closed; adaptive next budget after 356ms cat.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][navigation-queued-published-fixtures] PASS "
+        "queued-receipt-progress-published snapshot-first missing-payload-distinct "
+        "true-mismatch-fail-closed adaptive-356ms-cat",
+        flush=True,
+    )
+
     single_timeout_clock = _FakeCatClock()
     single_timeout_calls = []
     def _single_timeout(timeout_seconds):
@@ -7471,6 +7587,7 @@ def _test_navigation_attempt_reader_fixtures():
         "receipt-snapshot-mismatch-fail-closed direct-argv",
         flush=True,
     )
+    _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS.clear()
 
 
 _test_navigation_attempt_reader_fixtures()
@@ -8173,94 +8290,86 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             dispatch_validation, int(timeout * 1000),
         )
 
-    # A synchronous main-Looper receiver returns "published" only after the
-    # payload AtomicFile and progress AtomicFile have both completed. Read it once.
-    # Only genuinely off-main calls can return "queued"; for those, observe the
-    # same nonce's progress state rather than repeatedly polling an empty payload.
-    if dispatch_validation.get("published"):
-        # Reuse the exact same-nonce evidence already read above when available.
-        # If progress cat timed out, retry it under the original snapshot deadline;
-        # a published payload does not cause a second broadcast or a new nonce.
-        initial_progress = observation_files.get("progress")
-        if isinstance(initial_progress, dict):
-            progress_output = (observation_files.get("_raw") or {}).get("progress", "")
-            progress = parse_progress(progress_output)
-            if progress is None:
-                progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-        else:
-            try:
-                # A "published" receipt is written only after the progress AtomicFile
-                # is finished. Missing here is a protocol failure, not a reason to poll
-                # an absent file repeatedly after the terminal ACK.
-                progress_output = read_cache_json(
-                    progress_path, "read-navigation-progress", 1.35, retry_missing=False
-                )
-                progress = parse_progress(progress_output)
-                if progress is None:
-                    progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-            except Exception as error:
-                progress_read_error = repr(error)
-        initial_snapshot = observation_files.get("snapshot")
-        if isinstance(initial_snapshot, dict):
-            snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")
-            snapshot = parse_progress(snapshot_output)
-            if snapshot is None:
-                snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
-        else:
-            try:
-                # The published receipt follows the snapshot AtomicFile. Read the
-                # critical payload before optional progress so a slow sidecar cannot
-                # consume the remaining observation phase.
-                # Missing payload after that ACK must fail closed, not be polled.
-                snapshot_output = read_cache_json(
-                    cache_path, "read-published-navigation-snapshot", 1.25, retry_missing=False
-                )
-                snapshot = parse_progress(snapshot_output)
-                if snapshot is None:
-                    snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
-            except Exception as error:
-                snapshot_read_error = repr(error)
+    # A queued receipt is an accepted dispatch, not terminal app failure. Its
+    # main-thread Activity callback may publish progress asynchronously.
+    # Always try the immutable snapshot payload before progress; a slow progress cat
+    # must not consume the only remaining chance to read the terminal snapshot.
+    progress_deadline = max(time.monotonic(), request_deadline - 0.55)
+    initial_snapshot = observation_files.get("snapshot")
+    if isinstance(initial_snapshot, dict):
+        snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")
+        snapshot = parse_progress(snapshot_output)
+        if snapshot is None:
+            snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
 
-        # Receipt publication is terminal for progress too. It is a single read,
-        # after the payload; absent/corrupt progress becomes a protocol failure.
-        initial_progress = observation_files.get("progress")
-        if isinstance(initial_progress, dict):
-            progress_output = (observation_files.get("_raw") or {}).get("progress", "")
-            progress = parse_progress(progress_output)
-            if progress is None:
-                progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-        else:
-            try:
-                progress_output = read_cache_json(
-                    progress_path, "read-navigation-progress", 1.35, retry_missing=False
-                )
-                progress = parse_progress(progress_output)
-                if progress is None:
-                    progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-            except Exception as error:
-                progress_read_error = repr(error)
-        progress_state = str(progress.get("state", "")) if progress else ""
-    else:
-        while time.monotonic() < progress_deadline:
-            try:
-                progress_output = read_cache_json(progress_path, "observe-navigation-progress", 0.75)
-                progress = parse_progress(progress_output)
-                if progress is not None:
-                    progress_state = str(progress.get("state", ""))
-                    if progress_state in ("published", "write-failed", "activity-instance-changed"):
-                        break
-            except Exception as error:
-                progress_read_error = repr(error)
-            time.sleep(min(0.08, max(0.0, progress_deadline - time.monotonic())))
-        if progress_state == "published":
-            try:
-                snapshot_output = read_cache_json(cache_path, "read-published-navigation-snapshot", 1.25)
-                snapshot = parse_progress(snapshot_output)
-                if snapshot is None:
-                    snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
-            except Exception as error:
-                snapshot_read_error = repr(error)
+    initial_progress = observation_files.get("progress")
+    if isinstance(initial_progress, dict):
+        progress_output = (observation_files.get("_raw") or {}).get("progress", "")
+        progress = parse_progress(progress_output)
+        if progress is None:
+            progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+    progress_state = str(progress.get("state", "")) if progress else ""
 
+    snapshot_attempts = 0
+    progress_attempts = 0
+    max_snapshot_attempts = 6
+    max_progress_attempts = 6
+    terminal_progress_states = ("published", "write-failed", "activity-instance-changed")
+
+    while time.monotonic() < progress_deadline:
+        if snapshot is None and snapshot_attempts < max_snapshot_attempts:
+            snapshot_remaining = progress_deadline - time.monotonic()
+            if snapshot_remaining > 0.05:
+                snapshot_attempts += 1
+                try:
+                    snapshot_output = read_cache_json(
+                        cache_path,
+                        "read-published-navigation-snapshot-" + str(snapshot_attempts),
+                        cap=min(1.25, snapshot_remaining),
+                        retry_missing=False,
+                    )
+                    snapshot = parse_progress(snapshot_output)
+                    if snapshot is None:
+                        snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
+                except FileNotFoundError as error:
+                    snapshot_read_error = repr(error)
+                except Exception as error:
+                    snapshot_read_error = repr(error)
+
+        if snapshot is not None and progress_state in terminal_progress_states:
+            break
+
+        # Progress is secondary and read at most once per observation pass.
+        # Once it reports published, keep the same nonce and retry only the payload.
+        if progress_state not in terminal_progress_states and progress_attempts < max_progress_attempts:
+            progress_remaining = progress_deadline - time.monotonic()
+            if progress_remaining > 0.05:
+                progress_attempts += 1
+                try:
+                    progress_output = read_cache_json(
+                        progress_path,
+                        "observe-navigation-progress-after-snapshot-" + str(progress_attempts),
+                        cap=min(0.75, progress_remaining),
+                        retry_missing=False,
+                    )
+                    progress = parse_progress(progress_output)
+                    if progress is None:
+                        progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+                    else:
+                        progress_read_error = ""
+                        progress_state = str(progress.get("state", ""))
+                except Exception as error:
+                    progress_read_error = repr(error)
+
+        if progress_state in ("write-failed", "activity-instance-changed"):
+            break
+        if snapshot is not None and progress_state == "published":
+            break
+        if snapshot_attempts >= max_snapshot_attempts and progress_attempts >= max_progress_attempts:
+            break
+        time.sleep(min(0.05, max(0.0, progress_deadline - time.monotonic())))
+
+    progress_state = str(progress.get("state", "")) if progress else ""
     progress_problems = progress_owner_problems(progress) if progress is not None else []
     if isinstance(snapshot, dict):
         candidate_id = snapshot.get("requestId")
@@ -8305,8 +8414,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "; payload=" + repr(snapshot)
             )
         if progress is None and dispatch_validation.get("published"):
+            progress_failure = (
+                "navigation-progress-read-incomplete"
+                if "BoundedAdbCommandTimeout" in progress_read_error
+                else "navigation-progress-missing"
+            )
             raise RuntimeError(
-                "navigation-progress-missing: receiver returned published but its nonce-bound " +
+                progress_failure + ": receiver returned published but its nonce-bound " +
                 "progress AtomicFile could not be read; request=" + request_id +
                 "; progressReadError=" + repr(progress_read_error) +
                 "; receipt=" + repr(dispatch_receipt)
@@ -8391,12 +8505,27 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "published-late", "activity-instance-changed",
         ):
             failure_kind = classification
+        elif classification == "published-payload-unobserved":
+            if "BoundedAdbCommandTimeout" in snapshot_read_error:
+                failure_kind = "published-payload-read-incomplete"
+            elif "FileNotFoundError" in snapshot_read_error or "No such file" in file_state:
+                failure_kind = "published-payload-missing"
+            elif snapshot_read_error:
+                failure_kind = "published-payload-invalid"
+            else:
+                failure_kind = "published-payload-unobserved"
+        elif progress is None and "BoundedAdbCommandTimeout" in progress_read_error:
+            failure_kind = "progress-read-incomplete"
+        elif progress is None and "FileNotFoundError" in progress_read_error:
+            failure_kind = "progress-missing"
+        elif progress is None and progress_read_error:
+            failure_kind = "progress-invalid"
         elif "No such file" in file_state or "not found" in file_state.casefold():
             failure_kind = "missing-file-after-accepted-dispatch"
-        elif re.search(r"\s0\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
+        elif re.search(r"\\s0\\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
             failure_kind = "empty-file-after-accepted-dispatch"
-        elif snapshot_read_error or snapshot_output:
-            failure_kind = "published-mismatch"
+        elif snapshot_read_error:
+            failure_kind = "published-payload-read-incomplete"
         else:
             failure_kind = "progress-missing"
         raise RuntimeError(
