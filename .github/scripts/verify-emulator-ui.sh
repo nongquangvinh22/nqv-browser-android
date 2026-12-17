@@ -4966,7 +4966,7 @@ def _parse_navigation_attempt_file_output(raw, names, label):
     return parsed
 
 
-def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False):
+def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False, directories=()):
     """Execute the exact production shell reader against a temporary fixture tree."""
     import tempfile
 
@@ -4978,6 +4978,10 @@ def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False)
             target = root / names[key]
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
+        for key in directories:
+            target = root / names[key]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.mkdir()
         environment = os.environ.copy()
         if fail_base64:
             fake_bin = root / "fake-bin"
@@ -5076,11 +5080,33 @@ def _test_navigation_attempt_reader_fixtures():
     else:
         raise AssertionError("incomplete-marker fixture did not fail closed")
 
-    command = _build_navigation_attempt_reader_command("705-a1")
-    if command.count("printf '%s\\n'") != len(names):
-        raise AssertionError("reader fixture found printf without the explicit format/argument contract")
-    if "base64 " not in command or command.count("__NQV_FILE__") != len(names):
-        raise AssertionError("reader command omitted Base64 payload framing or a lifecycle marker")
+    try:
+        _run_navigation_attempt_reader_fixture(
+            "705-a1", directories=("ingress",)
+        )
+    except RuntimeError as error:
+        if "navigation-dispatch-observation-read-file-error" not in str(error):
+            raise AssertionError("non-regular lifecycle path was misclassified: " + repr(error))
+        if "ingress" not in str(error):
+            raise AssertionError("non-regular lifecycle path omitted the affected key: " + repr(error))
+    else:
+        raise AssertionError("non-regular lifecycle path was silently treated as missing")
+
+    command = _build_navigation_attempt_reader_command("706-a1")
+    printf_count = command.count("printf '%s\\n'")
+    marker_count = command.count("__NQV_FILE__")
+    if printf_count != 4 * len(names):
+        raise AssertionError(
+            "reader fixture expected four explicit printf branches per lifecycle file; "
+            f"expected={4 * len(names)} actual={printf_count}"
+        )
+    if marker_count != 4 * len(names):
+        raise AssertionError(
+            "reader fixture expected each lifecycle marker in every shell branch; "
+            f"expected={4 * len(names)} actual={marker_count}"
+        )
+    if "base64 " not in command:
+        raise AssertionError("reader command omitted Base64 payload framing")
 
     (out / "navigation-attempt-reader-fixtures.txt").write_text(
         "PASS: ingress-missing; all-files-missing; present-empty; "
