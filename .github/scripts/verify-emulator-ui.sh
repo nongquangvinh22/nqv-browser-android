@@ -3434,7 +3434,7 @@ def _test_video_toolbar_master_switch_contract():
     default_off_disabled_index = harness_source.index(
         "default_off_" + "disabled_marker =", default_off_index
     )
-    switch_needle = 'tap("Bật' + " hoặc tắt thanh công cụ video\")"
+    switch_needle = 'tap("Bật' + ' hoặc tắt thanh công cụ video")'
     settings_switch_index = harness_source.index(switch_needle, default_off_index)
     first_enabled_ready_index = harness_source.index(
         "first_enabled_" + "ready_marker =", settings_switch_index
