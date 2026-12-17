@@ -218,6 +218,13 @@ jobs:
               "_classify_snapshot_progress",
               "read_cache_json(cache_path,",
               "_validate_published_progress",
+              "_validate_snapshot_progress_owner",
+              "_wait_for_published_snapshot_progress",
+              "_read_app_owned_ui_tree_with_recovery",
+              "_is_uiautomator_dump_timeout",
+              "_capture_ui_tree_recovery_diagnostics",
+              "_test_app_owned_ui_snapshot_recovery_contract",
+              "freshAppOwnedAfterUiautomatorTimeout",
               "queued-not-started",
               "started-not-finished",
               "published-mismatch",
@@ -321,6 +328,10 @@ jobs:
               "visual-ui-snapshot-foreground-owner-unavailable",
               "visual-ui-snapshot-dispatch-failed",
           )
+          if "_wait_for_published_snapshot_progress(" not in harness or "_test_app_owned_ui_snapshot_recovery_contract()" not in harness:
+              raise SystemExit("App-owned snapshot must poll queued/started and run recovery fixtures")
+          if "freshAppOwnedAfterUiautomatorTimeout" not in harness or "refusing stale/guessed coordinates" not in harness:
+              raise SystemExit("UIAutomator dump timeout must trigger fresh app-owned nonce and fail closed")
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness does not classify missing dispatch/file states: " + repr(missing_harness))

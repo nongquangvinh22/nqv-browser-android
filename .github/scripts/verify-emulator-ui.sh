@@ -149,6 +149,7 @@ active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
 youtube_ui_source = "app-owned"
 youtube_uiautomator_fallback_used = False
+visual_uiautomator_fallback_used = False
 suite_started_at = time.monotonic()
 suite_deadline = suite_started_at + 66.0 * 60.0
 last_section_path.write_text(
@@ -206,20 +207,22 @@ def checkpoint(name):
 
 def section(name, timeout=360.0):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
-    global youtube_ui_source, youtube_uiautomator_fallback_used
+    global youtube_ui_source, youtube_uiautomator_fallback_used, visual_uiautomator_fallback_used
     check_acceptance_deadline("section-start:" + name)
     active_section = name
     active_section_started_at = time.monotonic()
     active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
     last_checkpoint = name + ":start"
-    if name == "youtube-embed-and-helper":
+    if name in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         youtube_ui_source = "app-owned"
         youtube_uiautomator_fallback_used = False
         print(
-            "[acceptance][youtube-ui-source] primary=app-owned-view+webdom; "
-            "UIAutomator is fallback-only with one bounded attempt",
+            "[acceptance][app-owned-ui-source] YouTube/Google Suggest primary=app-owned; "
+            "one bounded UIAutomator observation per section",
             flush=True
         )
+    if name in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
+        visual_uiautomator_fallback_used = False
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(f"{stamp} START {name} timeout={timeout:.0f}s" + chr(10))
@@ -1302,9 +1305,15 @@ def wait_for_youtube_log(markers, timeout_seconds, interval=0.5):
         time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
     return last_log, any(marker in last_log for marker in markers)
 
-def youtube_ui_snapshot(timeout=5.0):
-    """Read the live app-owned native View + WebView DOM tree; never loop UIAutomator recovery."""
-    root = ui_tree(attempts=1, command_timeout=14.0, collect_failure=False)
+def youtube_ui_snapshot(timeout=8.0):
+    """Read provider UI with a fresh app-owned native+DOM snapshot and bounded source recovery."""
+    root = ui_tree(
+        attempts=1,
+        command_timeout=14.0,
+        collect_failure=False,
+        require_web_dom=True,
+        app_owned_timeout=timeout,
+    )
     return ui_text(root), ET.tostring(root, encoding="unicode")
 
 def write_youtube_failure_artifacts(prefix, message, log_text):
@@ -1956,26 +1965,46 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
         )
 
     progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
-    progress_output = adb(
-        "shell", "run-as", package, "cat", progress_path,
-        timeout=1.2, check=False
+    # Off-main receiver work is posted to the Activity main Looper. "queued" is an
+    # intermediate state; wait for the same nonce and same Activity/process to publish.
+    # Reserve a separate window to read the tree and its ownership metadata.
+    progress_deadline = min(
+        deadline,
+        time.monotonic() + min(16.0, max(0.15, deadline - time.monotonic() - 4.0)),
     )
-    try:
-        progress = json.loads(progress_output)
-    except Exception:
-        progress = None
-    progress_state = _classify_snapshot_progress(
-        progress, request_id, {"requestId": request_id}, max_elapsed_ms=int(timeout * 1000)
+
+    def read_app_owned_progress(_remaining):
+        remaining = progress_deadline - time.monotonic()
+        if remaining <= 0.03:
+            return None, ""
+        output = adb(
+            "shell", "run-as", package, "cat", progress_path,
+            timeout=min(1.0, remaining), check=False
+        )
+        try:
+            parsed = json.loads(output)
+            candidate = parsed if isinstance(parsed, dict) else None
+        except Exception:
+            candidate = None
+        return candidate, output
+
+    progress_wait = _wait_for_published_snapshot_progress(
+        read_app_owned_progress, request_id, "ui-tree",
+        expected_activity, expected_process, receipt_validation,
+        timeout=max(0.0, progress_deadline - time.monotonic()),
+        max_elapsed_ms=int(timeout * 1000),
     )
-    progress_problems = _validate_published_progress(
-        progress, request_id, "ui-tree", expected_activity, expected_process,
-        receipt_validation, int(timeout * 1000),
-    )
-    if progress_problems:
+    progress = progress_wait["progress"]
+    progress_output = progress_wait["progressOutput"]
+    progress_state = progress_wait["state"]
+    progress_problems = progress_wait["problems"]
+    if not progress_wait["published"]:
         raise RuntimeError(
             "uiautomator-ui-tree-" + progress_state + ": "
-            f"request={request_id}; progressProblems={progress_problems!r}; "
-            f"progress={progress!r}; receipt={receipt!r}; owner={owner_line!r}"
+            f"request={request_id}; progressWaitElapsedMs={progress_wait['elapsedMs']}; "
+            f"progressReads={progress_wait['reads']}; progressTimedOut={progress_wait['timedOut']}; "
+            f"progressProblems={progress_problems!r}; progress={progress!r}; "
+            f"lastReadError={progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}"
         )
 
     raw_json = ""
@@ -2002,7 +2031,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
                 item for item in candidate
                 if isinstance(item, dict) and item.get("source") == "web-dom"
             ]
-            if native_records and web_dom_records:
+            if native_records and (web_dom_records or not require_web_dom):
                 records = candidate
                 native_node_count = len(native_records)
                 web_dom_node_count = len(web_dom_records)
@@ -2529,6 +2558,184 @@ def _validate_published_progress(
     return problems
 
 
+def _validate_snapshot_progress_owner(
+    progress, request_id, kind, expected_activity, expected_process, receipt_validation
+):
+    """Validate nonce, process, PID, Activity and instance while publication is pending."""
+    if not isinstance(progress, dict):
+        return ["progress-missing"]
+    problems = []
+    if progress.get("requestId") != request_id:
+        problems.append("progress-request-nonce-mismatch")
+    if progress.get("kind") != kind:
+        problems.append("progress-kind-mismatch")
+    if progress.get("activity") != expected_activity:
+        problems.append("progress-activity-mismatch")
+    if progress.get("processName") != expected_process:
+        problems.append("progress-process-mismatch")
+    if progress.get("activityInstanceId") != receipt_validation.get("instance"):
+        problems.append("progress-activity-instance-mismatch")
+    if progress.get("processId") != receipt_validation.get("pid"):
+        problems.append("progress-process-pid-mismatch")
+    if progress.get("activityResumed") is not True:
+        problems.append("progress-activity-not-resumed")
+    if progress.get("activityForeground") is not True:
+        problems.append("progress-activity-not-foreground")
+    return problems
+
+
+def _wait_for_published_snapshot_progress(
+    progress_reader,
+    request_id,
+    kind,
+    expected_activity,
+    expected_process,
+    receipt_validation,
+    timeout,
+    max_elapsed_ms,
+    poll_interval=0.12,
+    clock=None,
+    sleeper=None,
+):
+    """Poll one nonce through queued/started until published, terminal, or deadline."""
+    clock = clock or time.monotonic
+    sleeper = sleeper or time.sleep
+    started = clock()
+    deadline = started + max(0.0, float(timeout))
+    last_progress = None
+    last_output = ""
+    last_read_error = ""
+    last_state = "progress-missing"
+    reads = 0
+    while clock() < deadline:
+        remaining = deadline - clock()
+        try:
+            observation = progress_reader(max(0.05, remaining))
+            reads += 1
+            if isinstance(observation, tuple):
+                last_progress, last_output = observation
+            else:
+                last_progress, last_output = observation, ""
+        except Exception as error:
+            reads += 1
+            last_read_error = repr(error)
+            last_progress = None
+
+        last_state = _classify_snapshot_progress(
+            last_progress, request_id, {"requestId": request_id},
+            max_elapsed_ms=max_elapsed_ms,
+        )
+        if last_state in ("queued-not-started", "started-not-finished"):
+            owner_problems = _validate_snapshot_progress_owner(
+                last_progress, request_id, kind, expected_activity,
+                expected_process, receipt_validation,
+            )
+            if owner_problems:
+                return {
+                    "published": False, "timedOut": False, "state": "progress-owner-invalid",
+                    "problems": owner_problems, "progress": last_progress,
+                    "progressOutput": last_output, "lastReadError": last_read_error,
+                    "reads": reads, "elapsedMs": int((clock() - started) * 1000),
+                }
+            sleeper(min(poll_interval, max(0.0, deadline - clock())))
+            continue
+        if last_state == "progress-missing":
+            sleeper(min(poll_interval, max(0.0, deadline - clock())))
+            continue
+        if last_state == "published":
+            problems = _validate_published_progress(
+                last_progress, request_id, kind, expected_activity,
+                expected_process, receipt_validation, max_elapsed_ms,
+            )
+            return {
+                "published": not problems, "timedOut": False, "state": last_state,
+                "problems": problems, "progress": last_progress, "progressOutput": last_output,
+                "lastReadError": last_read_error, "reads": reads,
+                "elapsedMs": int((clock() - started) * 1000),
+            }
+        return {
+            "published": False, "timedOut": False, "state": last_state,
+            "problems": ["progress-terminal-state:" + last_state],
+            "progress": last_progress, "progressOutput": last_output,
+            "lastReadError": last_read_error, "reads": reads,
+            "elapsedMs": int((clock() - started) * 1000),
+        }
+    return {
+        "published": False, "timedOut": True, "state": last_state,
+        "problems": ["progress-wait-deadline-expired:" + last_state],
+        "progress": last_progress, "progressOutput": last_output,
+        "lastReadError": last_read_error, "reads": reads,
+        "elapsedMs": int((clock() - started) * 1000),
+    }
+
+
+def _is_uiautomator_dump_timeout(error):
+    """Recognize bounded UIAutomator dump/hierarchy timeouts, not semantic assertion failures."""
+    detail = (str(error) + " " + repr(error)).casefold()
+    return (
+        isinstance(error, subprocess.TimeoutExpired)
+        or "timeoutexpired" in detail
+        or "no valid uiautomator hierarchy" in detail
+        or "uiautomator dump timeout" in detail
+    )
+
+
+def _read_app_owned_ui_tree_with_recovery(
+    app_owned_primary,
+    uiautomator_fallback,
+    fresh_app_owned_nonce,
+    allow_uiautomator_fallback=True,
+    fallback_state=None,
+    trace=None,
+):
+    """Prefer fresh app-owned bounds; UIA dump timeout requires a new app-owned nonce."""
+    evidence = trace if trace is not None else {}
+    evidence.clear()
+    try:
+        root = app_owned_primary()
+        evidence["appOwnedPrimary"] = "published"
+        return root, "app-owned-primary", evidence
+    except Exception as error:
+        evidence["appOwnedPrimary"] = repr(error)
+
+    if not allow_uiautomator_fallback or uiautomator_fallback is None:
+        evidence["uiautomatorFallback"] = "not-attempted-budget-already-used"
+        try:
+            root = fresh_app_owned_nonce()
+            evidence["freshAppOwnedNonce"] = "published"
+            return root, "app-owned-fresh-nonce", evidence
+        except Exception as fresh_error:
+            evidence["freshAppOwnedNonce"] = repr(fresh_error)
+            raise RuntimeError(
+                "App-owned primary and fresh nonce unavailable; refusing stale bounds: " + repr(evidence)
+            ) from fresh_error
+
+    if fallback_state is not None:
+        fallback_state["used"] = True
+    evidence["uiautomatorFallbackAttempted"] = True
+    try:
+        root = uiautomator_fallback()
+        evidence["uiautomatorFallback"] = "published"
+        return root, "uiautomator-bounded-fallback", evidence
+    except Exception as error:
+        evidence["uiautomatorFallback"] = repr(error)
+        if not _is_uiautomator_dump_timeout(error):
+            raise RuntimeError(
+                "App-owned snapshot and non-timeout UIAutomator fallback failed: " + repr(evidence)
+            ) from error
+        evidence["freshAppOwnedAfterUiautomatorTimeout"] = "requested"
+        try:
+            root = fresh_app_owned_nonce()
+            evidence["freshAppOwnedAfterUiautomatorTimeout"] = "published"
+            return root, "app-owned-fresh-nonce-after-uiautomator-timeout", evidence
+        except Exception as fresh_error:
+            evidence["freshAppOwnedAfterUiautomatorTimeout"] = repr(fresh_error)
+            raise RuntimeError(
+                "App-owned primary, UIAutomator timeout and fresh app-owned nonce all unavailable: " +
+                repr(evidence)
+            ) from fresh_error
+
+
 def _validate_ui_tree_metadata(metadata, request_id, filename, expected_activity, expected_process, receipt_validation):
     problems = []
     if not isinstance(metadata, dict):
@@ -2878,8 +3085,121 @@ def _test_snapshot_dispatch_receipt_contract():
     )
 
 
+def _test_app_owned_ui_snapshot_recovery_contract():
+    """Cover delayed publication, deadline expiry, wrong owner, UIA timeout and dual-source loss."""
+    request_id = "fixture-ui-tree-delayed"
+    package = "vn.nongquangvinh.nqvbrowser"
+    receipt = {"instance": 1234, "pid": 5678}
+    base = {
+        "requestId": request_id, "kind": "ui-tree", "activity": "MainActivity",
+        "activityInstanceId": 1234, "activityResumed": True,
+        "activityForeground": True, "processId": 5678, "processName": package,
+        "startedAtElapsedRealtimeMs": 100, "finishedAtElapsedRealtimeMs": 120,
+    }
+    states = (
+        {**base, "state": "queued", "startedAtElapsedRealtimeMs": 0, "finishedAtElapsedRealtimeMs": 0},
+        {**base, "state": "started", "finishedAtElapsedRealtimeMs": 0},
+        {**base, "state": "published"},
+    )
+    fake = {"now": 0.0, "reads": 0}
+    def delayed_reader(_remaining):
+        item = states[min(fake["reads"], len(states) - 1)]
+        fake["reads"] += 1
+        return item, "fixture-" + item["state"]
+    def advance(seconds):
+        fake["now"] += seconds
+    delayed = _wait_for_published_snapshot_progress(
+        delayed_reader, request_id, "ui-tree", "MainActivity", package, receipt,
+        timeout=1.0, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: fake["now"], sleeper=advance,
+    )
+    if not delayed["published"] or delayed["reads"] != 3 or delayed["state"] != "published":
+        raise AssertionError("Delayed queued -> started -> published fixture failed: " + repr(delayed))
+
+    stuck_clock = {"now": 0.0}
+    def stuck_reader(_remaining):
+        return (
+            {**base, "state": "queued", "startedAtElapsedRealtimeMs": 0, "finishedAtElapsedRealtimeMs": 0},
+            "fixture-queued",
+        )
+    stuck = _wait_for_published_snapshot_progress(
+        stuck_reader, request_id, "ui-tree", "MainActivity", package, receipt,
+        timeout=0.25, max_elapsed_ms=500, poll_interval=0.10,
+        clock=lambda: stuck_clock["now"],
+        sleeper=lambda seconds: stuck_clock.__setitem__("now", stuck_clock["now"] + seconds),
+    )
+    if stuck["published"] or not stuck["timedOut"] or stuck["state"] != "queued-not-started":
+        raise AssertionError("Queued progress deadline must fail-closed: " + repr(stuck))
+
+    wrong_owner = _wait_for_published_snapshot_progress(
+        lambda _remaining: ({**base, "state": "queued", "activityInstanceId": 4321}, "wrong-owner"),
+        request_id, "ui-tree", "MainActivity", package, receipt,
+        timeout=1.0, max_elapsed_ms=500, clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    if wrong_owner["state"] != "progress-owner-invalid":
+        raise AssertionError("Wrong Activity instance progress was accepted: " + repr(wrong_owner))
+
+    order = []
+    def app_unavailable():
+        order.append("app-owned-primary")
+        raise RuntimeError("uiautomator-ui-tree-queued-not-started fixture")
+    def dump_timeout():
+        order.append("uiautomator")
+        raise RuntimeError("No valid UIAutomator hierarchy: TimeoutExpired(uiautomator dump)")
+    def fresh_success():
+        order.append("fresh-app-owned-nonce")
+        return ET.Element("hierarchy", {"source": "fresh-app-owned"})
+    root, source, trace = _read_app_owned_ui_tree_with_recovery(
+        app_unavailable, dump_timeout, fresh_success,
+        allow_uiautomator_fallback=True, fallback_state={},
+    )
+    if (
+        source != "app-owned-fresh-nonce-after-uiautomator-timeout"
+        or root.attrib.get("source") != "fresh-app-owned"
+        or order != ["app-owned-primary", "uiautomator", "fresh-app-owned-nonce"]
+        or trace.get("freshAppOwnedAfterUiautomatorTimeout") != "published"
+    ):
+        raise AssertionError("UIA timeout -> fresh app-owned nonce fixture failed: " + repr((source, order, trace)))
+
+    def app_missing():
+        raise RuntimeError("app-owned unavailable")
+    def ui_missing():
+        raise RuntimeError("No valid UIAutomator hierarchy: TimeoutExpired")
+    def fresh_missing():
+        raise RuntimeError("fresh app-owned nonce unavailable")
+    try:
+        _read_app_owned_ui_tree_with_recovery(
+            app_missing, ui_missing, fresh_missing,
+            allow_uiautomator_fallback=True, fallback_state={},
+        )
+    except RuntimeError as error:
+        if "fresh app-owned nonce unavailable" not in str(error).casefold():
+            raise AssertionError("Dual-source failure fixture returned an unexpected error: " + repr(error))
+    else:
+        raise AssertionError("Both sources unavailable must remain fail-closed")
+
+    skipped = []
+    _, source, _ = _read_app_owned_ui_tree_with_recovery(
+        app_missing,
+        lambda: skipped.append("uiautomator"),
+        lambda: (skipped.append("fresh") or ET.Element("hierarchy")),
+        allow_uiautomator_fallback=False,
+        fallback_state={"used": True},
+    )
+    if skipped != ["fresh"] or source != "app-owned-fresh-nonce":
+        raise AssertionError("Spent UIAutomator fallback budget was reused: " + repr(skipped))
+
+    print(
+        "[acceptance][app-owned-ui-recovery-fixtures] PASS queued-started-published-delayed; "
+        "queued-deadline-fail-closed; wrong-instance-rejected; UIAutomator-dump-timeout-fresh-nonce-success; "
+        "both-sources-unavailable-fail-closed; no-reused-fallback-budget",
+        flush=True,
+    )
+
+
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()
+_test_app_owned_ui_snapshot_recovery_contract()
 
 
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
@@ -3012,27 +3332,43 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 "visual-ui-snapshot-dispatch-failed: " + last_error
             )
 
-        progress_output = run_bounded(
-            ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", progress_path),
-            0.90, "read-ui-tree-progress-" + str(attempt),
+        progress_deadline = min(
+            operation_deadline,
+            time.monotonic() + min(14.0, max(0.15, operation_deadline - time.monotonic() - 3.5)),
         )
-        try:
-            progress = json.loads(progress_output)
-        except Exception:
-            progress = None
-        progress_state = _classify_snapshot_progress(
-            progress, request_id, {"requestId": request_id}, max_elapsed_ms=int(timeout * 1000)
+
+        def read_visual_progress(_remaining):
+            remaining = progress_deadline - time.monotonic()
+            if remaining <= 0.03:
+                return None, ""
+            output = run_bounded(
+                ("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", progress_path),
+                min(0.90, remaining), "poll-ui-tree-progress-" + str(attempt),
+            )
+            try:
+                parsed = json.loads(output)
+                candidate = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                candidate = None
+            return candidate, output
+
+        visual_progress_wait = _wait_for_published_snapshot_progress(
+            read_visual_progress, request_id, "ui-tree",
+            expected_activity, expected_process, receipt_validation,
+            timeout=max(0.0, progress_deadline - time.monotonic()),
+            max_elapsed_ms=int(timeout * 1000),
         )
-        progress_problems = _validate_published_progress(
-            progress, request_id, "ui-tree", expected_activity,
-            "vn.nongquangvinh.nqvbrowser" + (":private" if private_active else ""),
-            receipt_validation, int(timeout * 1000),
-        )
-        if progress_problems:
+        progress = visual_progress_wait["progress"]
+        progress_output = visual_progress_wait["progressOutput"]
+        progress_state = visual_progress_wait["state"]
+        progress_problems = visual_progress_wait["problems"]
+        if not visual_progress_wait["published"]:
             raise RuntimeError(
                 "visual-ui-tree-" + progress_state + ": "
-                f"request={request_id}; problems={progress_problems!r}; "
-                f"progress={progress!r}; receipt={receipt!r}; owner={resumed!r}"
+                f"request={request_id}; elapsedMs={visual_progress_wait['elapsedMs']}; "
+                f"reads={visual_progress_wait['reads']}; timedOut={visual_progress_wait['timedOut']}; "
+                f"problems={progress_problems!r}; progress={progress!r}; "
+                f"lastReadError={visual_progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={resumed!r}"
             )
 
         first_native_at = None
@@ -3282,153 +3618,210 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 )
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False):
+def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
+    """Capture current screenshot/logcat and classify provider state from actual markers."""
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(phase).casefold()).strip("-") or "ui"
+    prefix = "ui-tree-recovery-" + slug + "-" + str(time.monotonic_ns())
+    log_text = ""
+    log_error = ""
+    screenshot_name = ""
+    screenshot_error = ""
+    try:
+        result = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "logcat", "-d", "-b", "main", "-b", "system",
+             "-b", "crash", "-v", "threadtime", "-t", "600"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=5.0,
+        )
+        log_text = result.stdout[-80000:]
+        if result.returncode != 0:
+            log_error = "logcat rc=" + str(result.returncode)
+    except Exception as error:
+        log_error = repr(error)
+
+    lower = log_text.casefold()
+    provider = "provider-state-unclassified"
+    evidence = []
+    groups = (
+        ("google-provider-challenge", (
+            "google.com/sorry/index", "our systems have detected unusual traffic",
+            "unusual traffic from your computer network", "recaptcha",
+        )),
+        ("youtube-provider-bot-gate", (
+            "sign in to confirm you're not a bot", "confirm you're not a bot", "not a bot",
+        )),
+        ("youtube-embed-provider-blocked", (
+            "nqv_yt_embed_error code=101", "nqv_yt_embed_error code=150",
+        )),
+        ("youtube-provider-reached", (
+            "nqv_yt_embed_ready", "nqv_yt_mini_installed", "nqv_yt_mini_bound",
+        )),
+    )
+    for label, markers in groups:
+        found = [marker for marker in markers if marker in lower]
+        if found:
+            provider, evidence = label, found
+            break
+    if phase not in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox") and provider == "provider-state-unclassified":
+        provider = "not-youtube-provider-phase"
+
+    try:
+        shot = subprocess.run(
+            ["adb", "-s", ADB_DEVICE, "exec-out", "screencap", "-p"],
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6.0,
+        )
+        if shot.returncode == 0 and shot.stdout.startswith(b"\\x89PNG") and len(shot.stdout) > 10000:
+            screenshot_name = prefix + ".png"
+            (out / screenshot_name).write_bytes(shot.stdout)
+        else:
+            screenshot_error = "screencap rc=" + str(shot.returncode) + "; " + shot.stderr.decode("utf-8", errors="replace")[-1000:]
+    except Exception as error:
+        screenshot_error = repr(error)
+
+    record = {
+        "phase": phase, "sourceTrace": source_trace,
+        "providerClassification": provider, "providerEvidence": evidence,
+        "screenshot": screenshot_name or None, "screenshotError": screenshot_error,
+        "logcatBytes": len(log_text.encode("utf-8", errors="replace")),
+        "logcatError": log_error, "logTail": log_text[-22000:],
+    }
+    json_name = prefix + ".json"
+    (out / json_name).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"[acceptance][ui-tree-recovery-evidence] phase={phase} provider={provider} "
+        f"screenshot={screenshot_name or 'unavailable'} file={json_name}",
+        flush=True,
+    )
+    return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
+
+
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None):
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
-        phase_remaining = check_acceptance_deadline("visual-ui-tree-start")
-        primary_error = None
-        try:
-            root = visual_application_ui_tree_snapshot(
-                timeout=min(12.0, phase_remaining),
-                require_web_dom=require_web_dom,
+        phase = active_section
+        trace = {}
+        fallback_state = {"used": False}
+
+        def visual_primary():
+            remaining = check_acceptance_deadline("visual-app-owned-primary:" + phase)
+            return visual_application_ui_tree_snapshot(
+                timeout=min(20.0, remaining), require_web_dom=require_web_dom,
             )
+
+        def visual_uiautomator():
+            remaining = check_acceptance_deadline("visual-uiautomator-fallback:" + phase)
+            return uiautomator_snapshot(
+                "nqv-visual-window", attempts=1,
+                command_timeout=min(4.8, remaining),
+                total_timeout=min(5.4, remaining),
+                retry_transient_only=True,
+            )
+
+        def visual_fresh_nonce():
+            remaining = check_acceptance_deadline("visual-fresh-app-owned-nonce:" + phase)
+            return visual_application_ui_tree_snapshot(
+                timeout=min(18.0, remaining), require_web_dom=require_web_dom,
+            )
+
+        try:
+            root, source, trace = _read_app_owned_ui_tree_with_recovery(
+                visual_primary, visual_uiautomator, visual_fresh_nonce,
+                allow_uiautomator_fallback=not visual_uiautomator_fallback_used,
+                fallback_state=fallback_state, trace=trace,
+            )
+            if fallback_state["used"]:
+                visual_uiautomator_fallback_used = True
+            if trace.get("uiautomatorFallbackAttempted"):
+                _capture_ui_tree_recovery_diagnostics(phase, trace)
             check_acceptance_deadline("visual-app-owned-snapshot-complete")
-            return root
-        except Exception as error:
-            primary_error = error
-            remaining = check_acceptance_deadline("visual-ui-automator-fallback-start")
-            fallback_budget = min(5.5, remaining)
-            if fallback_budget <= 0.10:
-                raise RuntimeError(
-                    "Visual app-owned snapshot failed and no time remained for fallback: " +
-                    repr(primary_error)
-                ) from primary_error
             print(
-                "[acceptance][visual-ui-source] bounded UIAutomator fallback after "
-                "app-owned failure: " + repr(primary_error),
+                f"[acceptance][visual-ui-source] source={source} phase={phase} "
+                f"nodes={len(root)} fallbackUsed={visual_uiautomator_fallback_used}",
                 flush=True,
             )
-            try:
-                root = uiautomator_snapshot(
-                    "nqv-visual-window",
-                    attempts=2,
-                    command_timeout=min(2.4, fallback_budget),
-                    total_timeout=fallback_budget,
-                    retry_transient_only=True,
-                )
-                print(
-                    "[acceptance][visual-ui-source] UIAutomator fallback PASS",
-                    flush=True,
-                )
-                return root
-            except Exception as fallback_error:
-                raise RuntimeError(
-                    "Both visual UI evidence sources failed within their independent "
-                    "budgets; app-owned=" + repr(primary_error) +
-                    "; bounded-UIAutomator=" + repr(fallback_error)
-                ) from fallback_error
+            return root
+        except Exception as error:
+            if fallback_state["used"]:
+                visual_uiautomator_fallback_used = True
+            diagnostics = _capture_ui_tree_recovery_diagnostics(phase, trace)
+            raise RuntimeError(
+                "Visual app-owned, bounded UIAutomator and fresh nonce sources did not provide "
+                "a verified tree; fail-closed. "
+                f"provider={diagnostics['provider']}; trace={trace!r}; "
+                f"evidence=screenshots/{diagnostics['file']}; "
+                f"screenshot={diagnostics['screenshot'] or 'unavailable'}"
+            ) from error
 
-    # On the real-YouTube phase, prefer the app's current View + WebView DOM dump.
-    # If a transport hiccup leaves a matching app-snapshot response empty, issue
-    # one fresh request with a new nonce before changing observation sources.
-    # Only then use one bounded UIAutomator recovery (three attempts, and only for
-    # null-root/missing-pull/ADB transport failures) inside the section deadline.
-    # Existing semantic selectors, measured bounds and real input assertions stay intact.
+    # YouTube and Google Suggest use app-owned Activity bounds as primary.
+    # Native taps accept published View bounds; provider/content assertions explicitly require DOM.
     global youtube_ui_source, youtube_uiautomator_fallback_used
-    if active_section == "youtube-embed-and-helper":
-        if youtube_ui_source == "app-owned":
-            try:
-                remaining = check_acceptance_deadline("youtube-app-owned-ui-tree")
-                root = application_ui_tree_snapshot(
-                    reason="youtube-phase-primary-app-owned-view+webdom",
-                    timeout=min(8.0, remaining)
-                )
-                check_acceptance_deadline("youtube-app-owned-ui-tree-complete")
-                print(
-                    "[acceptance][youtube-ui-source] app-owned-view+webdom PASS "
-                    f"nodes={len(root)}",
-                    flush=True
-                )
-                return root
-            except Exception as app_error:
-                app_error_detail = repr(app_error)
-                app_error_text = str(app_error)
-                empty_or_missing_snapshot_file = (
-                    "App snapshot JSON invalid" in app_error_text
-                    and "JSONDecodeError" in app_error_text
-                    and (
-                        app_error_text.rstrip().endswith("payload=")
-                        or "No such file or directory" in app_error_text
-                        or "failed to stat remote object" in app_error_text
-                    )
-                )
-                if empty_or_missing_snapshot_file:
-                    remaining = check_acceptance_deadline(
-                        "youtube-app-owned-fresh-nonce-recovery"
-                    )
-                    print(
-                        "[acceptance][youtube-ui-source] empty/missing app snapshot file; "
-                        "requesting one fresh nonce after transport recovery",
-                        flush=True
-                    )
-                    try:
-                        root = application_ui_tree_snapshot(
-                            reason="youtube-phase-fresh-nonce-after-empty-snapshot",
-                            timeout=min(6.0, remaining)
-                        )
-                        check_acceptance_deadline(
-                            "youtube-app-owned-fresh-nonce-recovery-complete"
-                        )
-                        print(
-                            "[acceptance][youtube-ui-source] app-owned-view+webdom "
-                            "PASS after fresh-nonce recovery "
-                            f"nodes={len(root)}",
-                            flush=True
-                        )
-                        return root
-                    except Exception as retry_error:
-                        app_error_detail += (
-                            "; one fresh-nonce app snapshot retry failed: " +
-                            repr(retry_error)
-                        )
-                        print(
-                            "[acceptance][youtube-ui-source] fresh-nonce app snapshot "
-                            "retry did not recover: " + repr(retry_error),
-                            flush=True
-                        )
-                if youtube_uiautomator_fallback_used:
-                    raise RuntimeError(
-                        "YouTube app-owned UI snapshot failed after the one allowed "
-                        "source transition to UIAutomator: " + app_error_detail
-                    ) from app_error
+    if active_section in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
+        phase = active_section
+        phase_remaining = check_acceptance_deadline("app-owned-ui-tree-primary:" + phase)
+        primary_budget = min(
+            22.0,
+            phase_remaining,
+            float(app_owned_timeout) if app_owned_timeout is not None else 22.0,
+        )
+        trace = {}
+        fallback_state = {"used": False}
+
+        def app_owned_primary():
+            remaining = check_acceptance_deadline("app-owned-ui-primary-read:" + phase)
+            return application_ui_tree_snapshot(
+                reason="app-owned-native-view-primary:" + phase,
+                timeout=min(primary_budget, remaining),
+                require_web_dom=require_web_dom,
+            )
+
+        def bounded_uiautomator():
+            remaining = check_acceptance_deadline("app-owned-ui-uiautomator-fallback:" + phase)
+            prefix = "nqv-youtube-window" if phase == "youtube-embed-and-helper" else "nqv-google-suggest-window"
+            return uiautomator_snapshot(
+                prefix, attempts=1,
+                command_timeout=min(4.8, remaining),
+                total_timeout=min(5.4, remaining),
+                retry_transient_only=True,
+            )
+
+        def fresh_app_owned_nonce():
+            remaining = check_acceptance_deadline("fresh-app-owned-ui-tree-nonce:" + phase)
+            return application_ui_tree_snapshot(
+                reason="fresh-app-owned-nonce-after-uiautomator-timeout:" + phase,
+                timeout=min(18.0, remaining),
+                require_web_dom=require_web_dom,
+            )
+
+        try:
+            root, source, trace = _read_app_owned_ui_tree_with_recovery(
+                app_owned_primary, bounded_uiautomator, fresh_app_owned_nonce,
+                allow_uiautomator_fallback=not youtube_uiautomator_fallback_used,
+                fallback_state=fallback_state, trace=trace,
+            )
+            if fallback_state["used"]:
                 youtube_uiautomator_fallback_used = True
-                youtube_ui_source = "uiautomator-bounded"
-                print(
-                    "[acceptance][youtube-ui-source] app-owned snapshot unavailable; "
-                    "switching once to bounded UIAutomator observation fallback: " +
-                    app_error_detail,
-                    flush=True
-                )
-        if youtube_ui_source == "uiautomator-bounded":
-            remaining = check_acceptance_deadline("youtube-uiautomator-fallback")
-            try:
-                root = uiautomator_snapshot(
-                    "nqv-youtube-window", attempts=3,
-                    command_timeout=min(6.0, remaining),
-                    total_timeout=min(12.0, remaining),
-                    retry_transient_only=True
-                )
-                print(
-                    "[acceptance][youtube-ui-source] UIAutomator bounded transient-recovery "
-                    "fallback PASS",
-                    flush=True
-                )
-                return root
-            except Exception as fallback_error:
-                raise RuntimeError(
-                    "YouTube UI evidence unavailable after the bounded app-owned "
-                    "fresh-nonce and UIAutomator transient-observation recovery: " +
-                    repr(fallback_error)
-                ) from fallback_error
+            if phase == "youtube-embed-and-helper":
+                youtube_ui_source = source
+            if trace.get("uiautomatorFallbackAttempted"):
+                _capture_ui_tree_recovery_diagnostics(phase, trace)
+            print(
+                f"[acceptance][app-owned-ui-source] phase={phase} source={source} "
+                f"nativeNodes={sum(1 for node in root.iter('node') if node.attrib.get('source') == 'native')} "
+                f"webDomNodes={sum(1 for node in root.iter('node') if node.attrib.get('source') == 'web-dom')} "
+                f"fallbackUsed={youtube_uiautomator_fallback_used}",
+                flush=True,
+            )
+            return root
+        except Exception as error:
+            if fallback_state["used"]:
+                youtube_uiautomator_fallback_used = True
+            diagnostics = _capture_ui_tree_recovery_diagnostics(phase, trace)
+            raise RuntimeError(
+                "App-owned primary, bounded UIAutomator and fresh app-owned nonce could not provide "
+                "verified UI evidence; refusing stale/guessed coordinates. "
+                f"provider={diagnostics['provider']}; trace={trace!r}; "
+                f"evidence=screenshots/{diagnostics['file']}; "
+                f"screenshot={diagnostics['screenshot'] or 'unavailable'}"
+            ) from error
 
     # Outside YouTube, preserve the existing primary UIAutomator path and recovery.
     try:
@@ -13689,7 +14082,7 @@ while time.monotonic() < home_suggest_deadline:
         try:
             home_suggest_tree = application_ui_tree_snapshot(
                 reason="home-google-suggestions-popup-before-uiautomator",
-                timeout=8.0
+                timeout=14.0
             )
             home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
         except Exception as error:
@@ -13730,7 +14123,7 @@ while time.monotonic() < home_suggest_deadline:
         try:
             home_suggest_tree = application_ui_tree_snapshot(
                 reason="home-google-suggestions-popup-final-live-row",
-                timeout=8.0
+                timeout=14.0
             )
             home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
             home_suggest_node_candidates = []
