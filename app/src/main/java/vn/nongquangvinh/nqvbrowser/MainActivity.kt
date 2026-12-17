@@ -78,6 +78,8 @@ open class MainActivity : android.app.Activity() {
         @Volatile private var navigationAcceptanceSnapshotCache: String? = null
         @Volatile private var navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = 0L
         @Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L
+        // Cache text, revision and capture time are one logical publication.
+        private val navigationAcceptanceSnapshotCacheLock = Any()
         @Volatile private var mainLooperDiagnosticsInstalled = false
         private const val NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L
         private const val NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID = "nqv-live-navigation-cache"
@@ -364,111 +366,300 @@ open class MainActivity : android.app.Activity() {
             processName: String,
             ownerDetail: (String) -> String
         ): String? {
-            val cachedText = navigationAcceptanceSnapshotCache ?: return null
-            val capturedAt = navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs
-            val now = android.os.SystemClock.elapsedRealtime()
-            val cacheAgeMs = now - capturedAt
-            if (capturedAt <= 0L || cacheAgeMs !in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS) {
-                android.util.Log.w(
-                    "NQV-NavigationState",
-                    "SNAPSHOT_CACHE_REJECTED|requestId=" + requestId + "|reason=stale-or-missing|cacheAgeMs=" + cacheAgeMs
-                )
-                return null
-            }
-            val snapshot = runCatching { JSONObject(cachedText) }.getOrNull() ?: return null
-            val cacheRevision = snapshot.optLong("snapshotCacheRevision", 0L)
-            val ownerMatches = snapshot.optBoolean("ready", false) &&
-                snapshot.optInt("activityInstanceId", 0) == identity &&
-                snapshot.optInt("processId", 0) == pid &&
-                snapshot.optString("processName") == processName &&
-                snapshot.optString("processInstanceId") == NQVBApplication.processInstanceId &&
-                snapshot.optBoolean("activityResumed", false) &&
-                snapshot.optBoolean("activityForeground", false) &&
-                navigationAcceptanceWindowHasFocus &&
-                snapshot.optBoolean("windowHasFocus", false) &&
-                snapshot.optBoolean("webViewHasFocus", false) &&
-                snapshot.optBoolean("webViewHasWindowFocus", false)
-            if (!ownerMatches) {
-                android.util.Log.w(
-                    "NQV-NavigationState",
-                    "SNAPSHOT_CACHE_REJECTED|requestId=" + requestId + "|reason=owner-or-lifecycle-mismatch|" +
-                        "cacheInstance=" + snapshot.optInt("activityInstanceId", 0) + "|instance=" + identity + "|pid=" + pid
-                )
-                return null
-            }
-            if (navigationAcceptanceActivity?.get() !== activity || !navigationAcceptanceActivityResumed) {
-                writeAcceptanceSnapshotProgress(
-                    activity, "navigation", requestId, "activity-instance-changed",
-                    "cached navigation snapshot owner changed before receiver-thread publication"
-                )
-                return ownerDetail("activity-instance-changed")
-            }
-
             val snapshotFile = java.io.File(activity.cacheDir, "nqv-navigation-$requestId.json")
-            writeAcceptanceSnapshotProgress(
-                activity, "navigation", requestId, "queued",
-                "source=immutable-main-thread-cache; receiverThread=" + Thread.currentThread().name +
-                    "; cacheAgeMs=" + cacheAgeMs + "; cacheRevision=" + cacheRevision
-            )
-            writeAcceptanceSnapshotProgress(
-                activity, "navigation", requestId, "started",
-                "source=immutable-main-thread-cache; publishThread=" + Thread.currentThread().name +
-                    "; cacheAgeMs=" + cacheAgeMs + "; cacheRevision=" + cacheRevision
-            )
-            val payload = snapshot
-                .put("requestId", requestId)
-                .put("snapshotSource", "immutable-main-thread-cache")
-                .put("snapshotCacheAgeMs", cacheAgeMs)
-                .toString().toByteArray(Charsets.UTF_8)
-            val written = runCatching {
-                val atomicFile = android.util.AtomicFile(snapshotFile)
-                val output = atomicFile.startWrite()
-                try {
-                    output.write(payload)
-                    atomicFile.finishWrite(output)
-                } catch (error: Throwable) {
-                    atomicFile.failWrite(output)
-                    throw error
+            val maxAttempts = 3
+            var lifecycleStarted = false
+            var cacheAgeForPublication = -1L
+            var publishedUrl = ""
+            var publishedTitle = ""
+
+            val result = NavigationSnapshotRevisionPublisher.publishStable(
+                maxAttempts = maxAttempts,
+                readLatest = {
+                    synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        navigationAcceptanceSnapshotCache?.let { cachedText ->
+                            NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+                                navigationAcceptanceSnapshotCacheRevision,
+                                cachedText
+                            )
+                        }
+                    }
+                },
+                isUsable = { candidate ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val parsed = runCatching { JSONObject(candidate.value) }.getOrNull()
+                    val capturedAt = parsed?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+                    val cacheAgeMs = now - capturedAt
+                    val valid = parsed != null &&
+                        capturedAt > 0L &&
+                        cacheAgeMs in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
+                        parsed.optString("requestId") == NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID &&
+                        parsed.optBoolean("ready", false) &&
+                        parsed.optInt("activityInstanceId", 0) == identity &&
+                        parsed.optInt("processId", 0) == pid &&
+                        parsed.optString("processName") == processName &&
+                        parsed.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        parsed.optBoolean("activityResumed", false) &&
+                        parsed.optBoolean("activityForeground", false) &&
+                        navigationAcceptanceWindowHasFocus &&
+                        parsed.optBoolean("windowHasFocus", false) &&
+                        parsed.optBoolean("webViewHasFocus", false) &&
+                        parsed.optBoolean("webViewHasWindowFocus", false) &&
+                        parsed.has("webViewUrl") &&
+                        parsed.has("webViewTitle")
+                    if (valid && parsed != null) {
+                        cacheAgeForPublication = cacheAgeMs
+                        publishedUrl = parsed.optString("webViewUrl")
+                        publishedTitle = parsed.optString("webViewTitle")
+                        if (!lifecycleStarted) {
+                            writeAcceptanceSnapshotProgress(
+                                activity, "navigation", requestId, "queued",
+                                "source=immutable-main-thread-cache; receiverThread=" +
+                                    Thread.currentThread().name +
+                                    "; cacheRevision=" + candidate.revision +
+                                    "; retryBudget=" + maxAttempts
+                            )
+                            writeAcceptanceSnapshotProgress(
+                                activity, "navigation", requestId, "started",
+                                "source=immutable-main-thread-cache; publishThread=" +
+                                    Thread.currentThread().name +
+                                    "; attempt=1; cacheRevision=" + candidate.revision
+                            )
+                            lifecycleStarted = true
+                        }
+                    } else {
+                        android.util.Log.w(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_REJECTED|requestId=" + requestId +
+                                "|reason=candidate-not-usable|revision=" + candidate.revision +
+                                "|capturedAt=" + capturedAt + "|ageMs=" + cacheAgeMs +
+                                "|owner=" + activity.javaClass.simpleName +
+                                "|instance=" + identity + "|pid=" + pid +
+                                "|process=" + processName +
+                                "|ready=" + (parsed?.optBoolean("ready", false) ?: false) +
+                                "|windowFocus=" + (parsed?.optBoolean("windowHasFocus", false) ?: false) +
+                                "|webFocus=" + (parsed?.optBoolean("webViewHasFocus", false) ?: false) +
+                                "|webWindowFocus=" + (parsed?.optBoolean("webViewHasWindowFocus", false) ?: false)
+                        )
+                    }
+                    valid
+                },
+                write = { candidate, attempt ->
+                    val snapshot = JSONObject(candidate.value)
+                        .put("requestId", requestId)
+                        .put("snapshotSource", "immutable-main-thread-cache")
+                        .put("snapshotCacheRevision", candidate.revision)
+                        .put("snapshotCacheAgeMs", cacheAgeForPublication)
+                    val payload = snapshot.toString().toByteArray(Charsets.UTF_8)
+                    val atomicFile = android.util.AtomicFile(snapshotFile)
+                    var output: java.io.FileOutputStream? = null
+                    try {
+                        output = atomicFile.startWrite()
+                        output.write(payload)
+                        atomicFile.finishWrite(output)
+                    } catch (error: Throwable) {
+                        if (output != null) {
+                            try {
+                                atomicFile.failWrite(output)
+                            } catch (cleanupError: Throwable) {
+                                error.addSuppressed(cleanupError)
+                            }
+                        }
+                        throw java.io.IOException(
+                            "AtomicFile publish failed; path=" + snapshotFile.absolutePath +
+                                "; attempt=" + attempt +
+                                "; parentExists=" + (snapshotFile.parentFile?.isDirectory == true) +
+                                "; parentWritable=" + (snapshotFile.parentFile?.canWrite() == true) +
+                                "; targetExists=" + snapshotFile.exists() +
+                                "; bakExists=" + java.io.File(snapshotFile.path + ".bak").exists() +
+                                "; freeBytes=" + (snapshotFile.parentFile?.usableSpace ?: -1L),
+                            error
+                        )
+                    }
+                    if (!snapshotFile.isFile || snapshotFile.length() <= 0L) {
+                        throw java.io.IOException(
+                            "AtomicFile finishWrite returned without a readable payload; path=" +
+                                snapshotFile.absolutePath + "; attempt=" + attempt +
+                                "; exists=" + snapshotFile.exists() +
+                                "; bakExists=" + java.io.File(snapshotFile.path + ".bak").exists()
+                        )
+                    }
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=" + requestId +
+                            "|attempt=" + attempt + "|revision=" + candidate.revision +
+                            "|path=" + snapshotFile.absolutePath +
+                            "|bytes=" + snapshotFile.length() +
+                            "|activity=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
+                },
+                confirm = { candidate, attempt ->
+                    synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        val revisionAfter = navigationAcceptanceSnapshotCacheRevision
+                        val cacheTextStillMatches =
+                            navigationAcceptanceSnapshotCache === candidate.value
+                        if (revisionAfter != candidate.revision || !cacheTextStillMatches) {
+                            NavigationSnapshotRevisionPublisher.Confirmation(
+                                NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
+                                revisionAfter
+                            )
+                        } else {
+                            val latest = runCatching { JSONObject(candidate.value) }.getOrNull()
+                            val ownerStillMatches =
+                                navigationAcceptanceActivity?.get() === activity &&
+                                navigationAcceptanceActivityResumed &&
+                                navigationAcceptanceWindowHasFocus
+                            val payloadStillValid = latest != null &&
+                                latest.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
+                                latest.optInt("activityInstanceId", 0) == identity &&
+                                latest.optInt("processId", 0) == pid &&
+                                latest.optString("processName") == processName &&
+                                latest.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                                latest.optBoolean("activityResumed", false) &&
+                                latest.optBoolean("activityForeground", false) &&
+                                latest.optBoolean("windowHasFocus", false) &&
+                                latest.optBoolean("webViewHasFocus", false) &&
+                                latest.optBoolean("webViewHasWindowFocus", false) &&
+                                latest.has("webViewUrl") && latest.has("webViewTitle") &&
+                                latest.optString("webViewUrl") == publishedUrl &&
+                                latest.optString("webViewTitle") == publishedTitle
+                            if (!ownerStillMatches) {
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                    revisionAfter
+                                )
+                            } else if (!payloadStillValid) {
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                    revisionAfter
+                                )
+                            } else {
+                                // Commit the terminal progress marker under the cache lock:
+                                // a refresh cannot slip between revision verification and publish.
+                                writeAcceptanceSnapshotProgress(
+                                    activity, "navigation", requestId, "published",
+                                    "source=immutable-main-thread-cache; path=cache/" +
+                                        snapshotFile.name +
+                                        "; bytes=" + snapshotFile.length() +
+                                        "; revisionBefore=" + candidate.revision +
+                                        "; revisionAfter=" + revisionAfter +
+                                        "; attempts=" + attempt +
+                                        "; url=" + publishedUrl +
+                                        "; title=" + publishedTitle +
+                                        "; owner=" + activity.javaClass.simpleName +
+                                        "; instance=" + identity + "; pid=" + pid
+                                )
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE,
+                                    revisionAfter
+                                )
+                            }
+                        }
+                    }
+                },
+                discardStale = {
+                    // AtomicFile.delete() removes the base file and its .bak sidecar.
+                    android.util.AtomicFile(snapshotFile).delete()
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=" + requestId +
+                            "|path=" + snapshotFile.absolutePath +
+                            "|owner=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
                 }
-                snapshotFile.isFile && snapshotFile.length() > 0L
-            }.getOrElse { error ->
-                android.util.Log.e("NQV-NavigationState", "SNAPSHOT_CACHE_PUBLISH_FAILED|requestId=" + requestId, error)
-                false
-            }
-            if (!written) {
+            )
+
+            if (result.reason == "candidate-not-usable") return null
+            if (!result.published) {
+                val failure = result.failure
+                fun safe(value: String): String = value
+                    .replace('|', '/')
+                    .replace('\n', ' ')
+                    .replace('\r', ' ')
+                    .take(220)
+                val causeChain = generateSequence(failure) { it.cause }
+                    .take(5)
+                    .joinToString(" > ") {
+                        it.javaClass.name + ":" + safe(it.message.orEmpty())
+                    }
+                val detail = when (result.reason) {
+                    "atomic-file-write-failed" ->
+                        "atomic-file-write-failed|path=" + snapshotFile.absolutePath +
+                            "|exception=" + (failure?.javaClass?.name ?: "unknown") +
+                            "|message=" + safe(failure?.message.orEmpty()) +
+                            "|causeChain=" + safe(causeChain) +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown")
+                    "cache-revision-unstable" ->
+                        "cache-revision-unstable|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|reason=cache-mutated-during-every-bounded-publish-attempt"
+                    "owner-changed-during-publish" ->
+                        "owner-changed-during-publish|revisionBefore=" +
+                            (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown")
+                    else ->
+                        result.reason + "|revisionBefore=" +
+                            (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|path=" + snapshotFile.absolutePath
+                }
                 writeAcceptanceSnapshotProgress(
                     activity, "navigation", requestId, "write-failed",
-                    "immutable-main-thread-cache AtomicFile publication failed"
+                    detail + "|attempts=" + result.attempts +
+                        "|owner=" + activity.javaClass.simpleName +
+                        "|instance=" + identity + "|pid=" + pid +
+                        "|process=" + processName
                 )
-                return ownerDetail("write-failed")
-            }
-            val ownerStillMatches = navigationAcceptanceActivity?.get() === activity && navigationAcceptanceActivityResumed
-            val cacheStillMatches = navigationAcceptanceSnapshotCacheRevision == cacheRevision &&
-                navigationAcceptanceSnapshotCache === cachedText
-            if (!ownerStillMatches || !cacheStillMatches) {
-                runCatching { snapshotFile.delete() }
-                val terminalState = if (ownerStillMatches) "write-failed" else "activity-instance-changed"
-                val detail = if (ownerStillMatches) {
-                    "navigation cache revision changed during receiver-thread publication; request a fresh nonce"
+                if (failure != null) {
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_PUBLICATION_FAILED|requestId=" + requestId +
+                            "|reason=" + result.reason + "|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown"),
+                        failure
+                    )
                 } else {
-                    "Activity instance changed while receiver thread was publishing cached navigation state"
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_PUBLICATION_FAILED|requestId=" + requestId +
+                            "|reason=" + result.reason + "|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|owner=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
                 }
-                writeAcceptanceSnapshotProgress(activity, "navigation", requestId, terminalState, detail)
-                return ownerDetail(terminalState)
+                return ownerDetail(result.reason) +
+                    "|path=cache/" + snapshotFile.name + "|" + detail +
+                    "|owner=" + activity.javaClass.simpleName +
+                    "|instance=" + identity + "|pid=" + pid + "|process=" + processName
             }
-            writeAcceptanceSnapshotProgress(
-                activity, "navigation", requestId, "published",
-                "source=immutable-main-thread-cache; path=cache/" + snapshotFile.name +
-                    "; bytes=" + snapshotFile.length() + "; cacheAgeMs=" + cacheAgeMs
-            )
+
             android.util.Log.i(
                 "NQV-NavigationState",
-                "SNAPSHOT_CACHE_PUBLISHED|requestId=" + requestId + "|bytes=" + snapshotFile.length() +
-                    "|cacheAgeMs=" + cacheAgeMs + "|cacheRevision=" + cacheRevision +
+                "SNAPSHOT_CACHE_PUBLISHED|requestId=" + requestId +
+                    "|path=" + snapshotFile.absolutePath +
+                    "|bytes=" + snapshotFile.length() +
+                    "|cacheAgeMs=" + cacheAgeForPublication +
+                    "|revision=" + (result.snapshot?.revision ?: -1L) +
+                    "|attempts=" + result.attempts +
+                    "|url=" + publishedUrl + "|title=" + publishedTitle +
                     "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
                     "|instance=" + identity + "|thread=" + Thread.currentThread().name
             )
-            return ownerDetail("published") + "|path=cache/" + snapshotFile.name + "|cacheAgeMs=" + cacheAgeMs
+            return ownerDetail("published") + "|path=cache/" + snapshotFile.name +
+                "|cacheAgeMs=" + cacheAgeForPublication +
+                "|revision=" + (result.snapshot?.revision ?: -1L) +
+                "|attempts=" + result.attempts
         }
         /**
          * Ask the currently resumed browser Activity to report its live navigation
@@ -1439,9 +1630,14 @@ open class MainActivity : android.app.Activity() {
                 .put("processId", android.os.Process.myPid())
             val written = if (cacheOnly) {
                 val capturedAt = android.os.SystemClock.elapsedRealtime()
-                unavailable.put("snapshotCapturedAtElapsedRealtimeMs", capturedAt)
-                navigationAcceptanceSnapshotCache = unavailable.toString()
-                navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = capturedAt
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val revision = navigationAcceptanceSnapshotCacheRevision + 1L
+                    navigationAcceptanceSnapshotCacheRevision = revision
+                    unavailable.put("snapshotCapturedAtElapsedRealtimeMs", capturedAt)
+                        .put("snapshotCacheRevision", revision)
+                    navigationAcceptanceSnapshotCache = unavailable.toString()
+                    navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = capturedAt
+                }
                 true
             } else {
                 persistSnapshot(unavailable, "activity-not-ready")
@@ -1494,8 +1690,11 @@ open class MainActivity : android.app.Activity() {
         val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
         val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
         val snapshotCapturedAt = android.os.SystemClock.elapsedRealtime()
-        val snapshotCacheRevision = navigationAcceptanceSnapshotCacheRevision + 1L
-        navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision
+        // Reserve the next revision on the UI thread; publish revision and immutable
+        // text together below so readers cannot observe a mixed cache generation.
+        val snapshotCacheRevision = synchronized(navigationAcceptanceSnapshotCacheLock) {
+            navigationAcceptanceSnapshotCacheRevision + 1L
+        }
         val snapshot = JSONObject()
             .put("requestId", requestId)
             .put("snapshotCapturedAtElapsedRealtimeMs", snapshotCapturedAt)
@@ -1572,8 +1771,11 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
-        navigationAcceptanceSnapshotCache = snapshot.toString()
-        navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+        synchronized(navigationAcceptanceSnapshotCacheLock) {
+            navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision
+            navigationAcceptanceSnapshotCache = snapshot.toString()
+            navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+        }
         val snapshotWritten = if (cacheOnly) true else persistSnapshot(snapshot, "activity")
         // Keep the readable log breadcrumb for manual diagnostics; acceptance
         // consumes the complete AtomicFile payload above, never this log line.
@@ -1632,10 +1834,16 @@ open class MainActivity : android.app.Activity() {
                             JSONObject().put("ready", false).put("reason", "invalid-home-dom-json")
                         }
                     snapshot.put("homeDom", homeDomSnapshot)
-                    if (navigationAcceptanceSnapshotCacheRevision == snapshotCacheRevision &&
-                        navigationAcceptanceActivity?.get() === this
-                    ) {
-                        navigationAcceptanceSnapshotCache = snapshot.toString()
+                    synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        if (navigationAcceptanceSnapshotCacheRevision == snapshotCacheRevision &&
+                            navigationAcceptanceActivity?.get() === this
+                        ) {
+                            val refinedRevision = snapshotCacheRevision + 1L
+                            snapshot.put("snapshotCacheRevision", refinedRevision)
+                            navigationAcceptanceSnapshotCacheRevision = refinedRevision
+                            navigationAcceptanceSnapshotCache = snapshot.toString()
+                            navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                        }
                     }
                     if (!cacheOnly) persistSnapshot(snapshot, "home-dom")
                     // Keep a concise breadcrumb for manual diagnostics only.
