@@ -5034,7 +5034,7 @@ def _test_navigation_attempt_reader_fixtures():
                 "Lifecycle cat argv contract changed: "
                 f"key={key}; expected={expected_args!r}; actual={actual_args!r}"
             )
-        if any(token in ("sh", "-c", "printf", "base64") for token in actual_args):
+        if ("sh" in actual_args or "-c" in actual_args or "printf" in actual_args or "base64" in actual_args):
             raise AssertionError("Lifecycle reader unexpectedly generated shell program text")
 
     (out / "navigation-attempt-reader-fixtures.txt").write_text(
