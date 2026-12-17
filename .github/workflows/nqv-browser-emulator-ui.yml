@@ -399,7 +399,7 @@ jobs:
               raise SystemExit("Private Activity focus recovery/runtime evidence contract mismatch: " + repr(missing_private_focus))
 
           normal_focus_policy_contract = (
-              "class NavigationSnapshotFocusRecoveryContract",
+              "internal object NavigationSnapshotFocusRecoveryContract",
               "fun isExactNormalOwner(owner: Owner): Boolean",
               "fun requestRejectionReasons(owner: Owner, state: ViewState): List<String>",
               'if (state.dockPageVisible) failures += "dock-page-visible"',
@@ -419,6 +419,7 @@ jobs:
               "dockPageModalSuggestionPopupAndVisibleImeKeepTheirFocus",
               "unattachedHiddenOrInactiveWebViewCannotReceiveFocus",
               "requestFocusSuccessWithoutWindowFocusStillUsesTouchFallback",
+              "visibleImeBlocksRecoveryEvenWhenNativeAddressFieldDoesNotOwnFocus",
           )
           missing_normal_focus_tests = [
               item for item in normal_focus_test_contract if item not in normal_focus_test_source
