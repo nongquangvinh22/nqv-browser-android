@@ -5270,6 +5270,25 @@ def _test_navigation_attempt_reader_fixtures():
     if slow_progress["attempts"][0]["outcome"] != "timeout" or len(slow_progress["attempts"]) != 2:
         raise AssertionError("published snapshot/progress-delayed fixture did not retry progress")
 
+    mixed_lifecycle = {
+        "ingress": {"state": "present", "raw": '{"state":"receiver-entered"}', "output": ""},
+        "receipt": {"state": "present", "raw": '{"requestId":"733-a1","outcome":"published"}', "output": ""},
+        "snapshot": {"state": "present", "raw": published_snapshot_json, "output": ""},
+        "error": {"state": "missing", "raw": "", "output": ""},
+        "progress": {
+            "state": "timeout", "raw": "", "output": "cat timeout",
+            "attempts": [{"attempt": 1, "outcome": "timeout", "elapsedMs": 350, "budgetMs": 350, "remainingMs": 700}],
+        },
+    }
+    mixed_names = _navigation_attempt_file_paths("733-a1")
+    mixed_read = _parse_navigation_attempt_file_results(
+        mixed_lifecycle, mixed_names, "published-snapshot-progress-cat-timeout-fixture"
+    )
+    if mixed_read["snapshot"].get("ready") is not True or mixed_read["_states"]["progress"] != "timeout":
+        raise AssertionError("published snapshot was starved or conflated by slow progress cat")
+    if "progress" not in mixed_read["_catTimeouts"]:
+        raise AssertionError("progress cat timeout was not preserved as a distinct pending observation")
+
     for key, path in names.items():
         expected_args = ("shell", "run-as", package, "cat", path)
         actual_args = _navigation_attempt_file_cat_args(package, path)
@@ -5454,16 +5473,20 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         """Read all nonce-bound lifecycle files under one deadline; retry only timed-out cats."""
         names = _navigation_attempt_file_paths(nonce)
         started = time.monotonic()
-        limits = [request_deadline, started + cap - 0.30]
+        # Reserve 550ms for independent PID and resumed-owner checks after a cat timeout.
+        limits = [request_deadline, started + cap - 0.55]
         if deadline is not None:
             limits.append(deadline)
         if bounded:
             limits.append(started + check_acceptance_deadline(
                 "navigation-lifecycle-reader:" + label
-            ) - 0.30)
+            ) - 0.55)
         reader_deadline = min(limits)
         results = {}
-        for key in names:
+        # Read snapshot/receipt sidecars before progress: a slow progress cat must
+        # not starve the payload that can prove a publish already happened.
+        read_order = ("ingress", "receipt", "snapshot", "error", "progress")
+        for key in read_order:
             if time.monotonic() >= reader_deadline:
                 results[key] = {
                     "state": "timeout",
