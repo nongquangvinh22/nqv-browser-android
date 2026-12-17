@@ -8666,23 +8666,23 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         progress_problems = progress_owner_problems(progress)
         if progress_problems:
-                raise RuntimeError(
-                    "navigation-published-mismatch: progress owner/nonce does not match receipt; "
-                    f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
-                )
-            progress_class = _classify_snapshot_progress(
-                progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
+            raise RuntimeError(
+                "navigation-published-mismatch: progress owner/nonce does not match receipt; "
+                f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
             )
-            if progress_class == "published-late":
-                raise RuntimeError(
-                    "navigation-published-late: request=" + request_id +
-                    "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
-                )
-            if progress_class != "published":
-                raise RuntimeError(
-                    "navigation-published-mismatch: receipt says published but progress says " +
-                    progress_class + "; progress=" + repr(progress)
-                )
+        progress_class = _classify_snapshot_progress(
+            progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
+        )
+        if progress_class == "published-late":
+            raise RuntimeError(
+                "navigation-published-late: request=" + request_id +
+                "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
+            )
+        if progress_class != "published":
+            raise RuntimeError(
+                "navigation-published-mismatch: receipt says published but progress says " +
+                progress_class + "; progress=" + repr(progress)
+            )
         owner_after = snapshot_adb(
             ("shell", "dumpsys", "activity", "activities"),
             1.2, "verify-owner-after-snapshot",
