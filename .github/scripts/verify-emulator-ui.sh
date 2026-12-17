@@ -3428,32 +3428,33 @@ def _test_video_toolbar_master_switch_contract():
 
     # Guard the acceptance state machine itself: fresh-install OFF must be
     # observed first, the one Settings switch must be turned ON next, and only
-    # then may a nonce-scoped READY be awaited. Generic/unscoped READY waits
-    # can silently reintroduce the old default-ON test assumption.
-    default_off_index = harness_source.index('default_off_url =')
-    default_off_disabled_index = harness_source.index('default_off_disabled_marker =', default_off_index)
-    settings_switch_index = harness_source.index(
-        'tap("Bật hoặc tắt thanh công cụ video")',
-        harness_source.index("video_toolbar_default_nodes")
+    # then may a nonce-scoped READY be awaited. Build needles from fragments so
+    # this static test cannot match its own source-code string literals.
+    default_off_index = harness_source.index("default_off_" + "url =")
+    default_off_disabled_index = harness_source.index(
+        "default_off_" + "disabled_marker =", default_off_index
     )
+    switch_needle = 'tap("Bật' + " hoặc tắt thanh công cụ video\")"
+    settings_switch_index = harness_source.index(switch_needle, default_off_index)
     first_enabled_ready_index = harness_source.index(
-        "first_enabled_ready_marker =",
-        settings_switch_index
+        "first_enabled_" + "ready_marker =", settings_switch_index
     )
-    dedicated_video_index = harness_source.index('video_toolbar_fresh_url =', first_enabled_ready_index)
-    dedicated_ready_index = harness_source.index(
-        'video_tools_ready_marker = "NQV_VIDEO_TOOLS_READY|nonce=collapse-203"',
-        dedicated_video_index
+    dedicated_video_index = harness_source.index(
+        "video_toolbar_" + "fresh_url =", first_enabled_ready_index
     )
+    dedicated_ready_needle = "video_tools_ready_marker = " + '"NQV_VIDEO_TOOLS_READY|nonce=collapse-203"'
+    dedicated_ready_index = harness_source.index(dedicated_ready_needle, dedicated_video_index)
     if not (
         default_off_index < default_off_disabled_index <
         settings_switch_index < first_enabled_ready_index <
         dedicated_video_index < dedicated_ready_index
     ):
         raise AssertionError("Video acceptance phases are out of order: default OFF -> Settings ON -> exact READY")
-    if 'first_guide_ready = wait_log("NQV_VIDEO_TOOLS_READY|nonce=" + first_guide_nonce' in harness_source:
+    legacy_ready_wait = "first_guide_ready = wait_log(" + '"NQV_VIDEO_TOOLS_READY|nonce=" + "first_guide_nonce'
+    generic_ready_wait = 'if "NQV_VIDEO_TOOLS_READY"' + " in ready_log:"
+    if legacy_ready_wait in harness_source:
         raise AssertionError("Legacy first-fixture READY wait still runs before the Settings master switch")
-    if 'if "NQV_VIDEO_TOOLS_READY" in ready_log:' in harness_source:
+    if generic_ready_wait in harness_source:
         raise AssertionError("Video acceptance still accepts an unscoped READY event instead of the exact nonce")
     print("[acceptance][video-toolbar-master-switch-fixtures] PASS default-off-first; exact Settings-ON-before-READY nonce; " +
           "single-switch; reversible listener registry; OFF-disconnects-observers-clears-interval; " +
