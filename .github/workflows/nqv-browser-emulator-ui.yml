@@ -313,7 +313,14 @@ jobs:
               "navigationAcceptanceSnapshotCache === candidate.value",
               "SNAPSHOT_CACHE_REFRESH|reason=",
               "private fun persistNavigationSnapshotReadiness(",
-              "SNAPSHOT_READINESS|state=",
+              "SNAPSHOT_READINESS_ENQUEUED|state=",
+              "SNAPSHOT_READINESS_WRITE_COMPLETE|state=",
+              "SNAPSHOT_READINESS_WRITE_FAILED|path=",
+              "PRIVATE_FOCUS_EVIDENCE|",
+              "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|",
+              "uiHandler.post(recovery)",
+              "web.requestFocusFromTouch()",
+              "nqv-acceptance-private-focus-recovery.jsonl",
               "nqv-acceptance-snapshot-ready-main.json",
               "nqv-acceptance-snapshot-ready-private.json",
               "private fun scheduleSnapshotReadinessWatchdog(",
@@ -358,6 +365,35 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+
+          readiness_start = source.find("private fun persistNavigationSnapshotReadiness(")
+          readiness_end = source.find("private fun installMainLooperDiagnostics()", readiness_start)
+          if readiness_start < 0 or readiness_end <= readiness_start:
+              raise SystemExit("Asynchronous readiness writer boundary is missing")
+          readiness_writer = source[readiness_start:readiness_end]
+          readiness_enqueue = readiness_writer.find("navigationAcceptanceEvidenceExecutor.execute {")
+          readiness_atomic_write = readiness_writer.find("atomic.finishWrite(output)")
+          if readiness_enqueue < 0 or readiness_atomic_write <= readiness_enqueue:
+              raise SystemExit("Readiness AtomicFile fsync must run inside the ordered evidence IO executor, not on Main")
+
+          private_focus_contract = (
+              "private fun recordPrivateSnapshotFocusEvidence(",
+              '"rootFocusOwnerClass"',
+              '"webViewHasFocus"',
+              '"webViewHasWindowFocus"',
+              '"addressInputHasFocus"',
+              '"imeVisible"',
+              '"modalKinds"',
+              '"activeTabMatches"',
+              '"cacheRevision"',
+              "PRIVATE_FOCUS_EVIDENCE|",
+              "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|",
+              "uiHandler.post(recovery)",
+              "web.requestFocusFromTouch()",
+          )
+          missing_private_focus = [item for item in private_focus_contract if item not in source]
+          if missing_private_focus:
+              raise SystemExit("Private Activity focus recovery/runtime evidence contract mismatch: " + repr(missing_private_focus))
           dispatch_policy_contract = (
               "class AcceptanceSnapshotDispatchGate(",
               "scheduler.schedule(",
