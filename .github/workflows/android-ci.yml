@@ -258,7 +258,7 @@ jobs:
               raise SystemExit("Navigation lifecycle reader still has a fatal fixed 350ms single-attempt cap")
           if "_read_navigation_cat_with_retry(" not in reader_source or "max_attempts=4" not in reader_source:
               raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
-          if "reader_deadline = min(limits)" not in reader_source or "remainingMs" not in reader_source:
+          if "reader_deadline = min(limits)" not in harness or "remainingMs" not in reader_source:
               raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
