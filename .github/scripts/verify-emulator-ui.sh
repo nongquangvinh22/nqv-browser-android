@@ -5037,6 +5037,48 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_cache:
         raise AssertionError("Immutable navigation snapshot cache contract is incomplete: " + repr(missing_cache))
 
+    freshness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFreshnessContract.kt").read_text(encoding="utf-8")
+    lifecycle_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityLifecycleWriteContract.kt").read_text(encoding="utf-8")
+    freshness_contract = (
+        "MAX_CACHE_AGE_MS = 15_000L",
+        "HEARTBEAT_INTERVAL_MS = 5_000L",
+        "CACHE_EXPIRED",
+        "UI_STATE_CHANGED",
+        "CACHE_REVISION_MISMATCH",
+        "expiryDelayMs",
+        "scheduleAcceptanceSnapshotReadinessExpiry(",
+        "SNAPSHOT_READINESS_EXPIRED|reason=",
+        "foreground-freshness-heartbeat",
+        "on-demand-navigation-snapshot",
+        "advanceUiStateRevision = false",
+        "publishPendingReadiness = false",
+    )
+    missing_freshness = [token for token in freshness_contract if token not in main_source and token not in freshness_source]
+    if missing_freshness:
+        raise AssertionError("Foreground freshness/expiry contract is incomplete: " + repr(missing_freshness))
+
+    lifecycle_method_start = main_source.find("fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)")
+    lifecycle_method_end = main_source.find("\\n    private val privateMode", lifecycle_method_start)
+    if lifecycle_method_start < 0 or lifecycle_method_end <= lifecycle_method_start:
+        raise AssertionError("Activity lifecycle sidecar writer boundary is missing")
+    lifecycle_method = main_source[lifecycle_method_start:lifecycle_method_end]
+    lifecycle_dispatch = lifecycle_method.find("navigationAcceptanceEvidenceExecutor.execute")
+    lifecycle_atomic_write = lifecycle_method.find("atomic.startWrite()")
+    if (
+        lifecycle_dispatch < 0 or lifecycle_atomic_write <= lifecycle_dispatch
+        or "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED" not in lifecycle_method
+        or "AcceptanceActivityLifecycleWriteContract.mayPublish(" not in lifecycle_method
+    ):
+        raise AssertionError("Lifecycle AtomicFile must be queued to the IO executor and guarded by Activity identity/sequence")
+    lifecycle_policy_contract = (
+        "candidateSequence <= 0L",
+        "currentActivityInstanceId != candidateActivityInstanceId",
+        "existingSequence >= candidateSequence",
+    )
+    missing_lifecycle_policy = [token for token in lifecycle_policy_contract if token not in lifecycle_source]
+    if missing_lifecycle_policy:
+        raise AssertionError("Lifecycle write ownership/sequence guard is incomplete: " + repr(missing_lifecycle_policy))
+
     # Keep the immutable-cache pipeline ordered: capture revision/text, validate the
     # captured revision and foreground owner, atomically write, confirm the same cache
     # generation, and only then permit stale-revision cleanup.

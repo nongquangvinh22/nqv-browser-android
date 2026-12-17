@@ -117,6 +117,146 @@ open class MainActivity : android.app.Activity() {
             }
         }
         private val navigationAcceptanceEvidenceSequence = java.util.concurrent.atomic.AtomicLong(0L)
+        private val navigationAcceptanceFreshnessScheduler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "NQV-Acceptance-Freshness").apply { isDaemon = true }
+            }
+        }
+
+        /**
+         * A ready sidecar has the same lifetime as the immutable cache it certifies.
+         * Expiry is evaluated off-main and rechecked against the current cache + owner
+         * immediately before the AtomicFile replacement, so an old timer cannot revoke
+         * a newer Activity, UI revision, tab, or cache publication.
+         */
+        private fun scheduleAcceptanceSnapshotReadinessExpiry(
+            activity: MainActivity,
+            snapshot: JSONObject,
+            markerFile: java.io.File,
+            readyWriteSequence: Long
+        ) {
+            val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+            val cacheRevision = snapshot.optLong("snapshotCacheRevision", 0L)
+            val uiRevision = snapshot.optLong("uiStateRevision", -1L)
+            if (capturedAt <= 0L || cacheRevision <= 0L || readyWriteSequence <= 0L) return
+            val ageAtSchedule = (android.os.SystemClock.elapsedRealtime() - capturedAt).coerceAtLeast(0L)
+            val delayMs = NavigationSnapshotFreshnessContract.expiryDelayMs(
+                ageAtSchedule, NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS
+            )
+            navigationAcceptanceFreshnessScheduler.schedule({
+                runCatching {
+                    navigationAcceptanceEvidenceExecutor.execute {
+                        val cacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                            navigationAcceptanceSnapshotCache?.let {
+                                navigationAcceptanceSnapshotCacheRevision to it
+                            }
+                        } ?: return@execute
+                        if (cacheState.first != cacheRevision) return@execute
+                        val currentCache = runCatching { JSONObject(cacheState.second) }.getOrNull()
+                            ?: return@execute
+                        if (currentCache.optLong("snapshotCacheRevision", -1L) != cacheRevision ||
+                            currentCache.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) != capturedAt
+                        ) return@execute
+
+                        val currentOwner = navigationAcceptanceActivity?.get()
+                        val ownerMatches = currentOwner === activity &&
+                            navigationAcceptanceActivityResumed &&
+                            !activity.activityInBackground &&
+                            currentCache.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                            currentCache.optInt("processId", 0) == android.os.Process.myPid() &&
+                            currentCache.optInt("activityInstanceId", 0) == System.identityHashCode(activity)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val freshness = NavigationSnapshotFreshnessContract.evaluate(
+                            capturedAtElapsedRealtimeMs = capturedAt,
+                            nowElapsedRealtimeMs = now,
+                            uiStateRevision = currentCache.optLong("uiStateRevision", -1L),
+                            expectedUiStateRevision = navigationAcceptanceUiStateRevision,
+                            cacheRevision = cacheRevision,
+                            payloadRevision = currentCache.optLong("snapshotCacheRevision", -1L),
+                            ownerMatches = ownerMatches
+                        )
+                        if (freshness == NavigationSnapshotFreshnessContract.Status.FRESH) {
+                            scheduleAcceptanceSnapshotReadinessExpiry(
+                                activity, currentCache, markerFile, readyWriteSequence
+                            )
+                            return@execute
+                        }
+
+                        val existing = if (markerFile.isFile) {
+                            runCatching { JSONObject(markerFile.readText(Charsets.UTF_8)) }.getOrNull()
+                        } else null
+                        if (existing == null || existing.optString("state") != "ready" ||
+                            existing.optString("processInstanceId") != NQVBApplication.processInstanceId ||
+                            existing.optInt("pid", 0) != android.os.Process.myPid() ||
+                            existing.optInt("activityInstanceId", 0) != System.identityHashCode(activity) ||
+                            existing.optLong("cacheRevision", -1L) != cacheRevision ||
+                            existing.optLong("cacheCapturedAtElapsedRealtimeMs", 0L) != capturedAt ||
+                            existing.optLong("uiStateRevision", -1L) != uiRevision
+                        ) return@execute
+
+                        val failures = ArrayList<String>()
+                        val oldFailures = existing.optJSONArray("validationFailures") ?: JSONArray()
+                        for (index in 0 until oldFailures.length()) failures += oldFailures.optString(index)
+                        val reason = when (freshness) {
+                            NavigationSnapshotFreshnessContract.Status.CACHE_EXPIRED -> {
+                                if ("cache-stale" !in failures) failures += "cache-stale"
+                                "cache-expired"
+                            }
+                            NavigationSnapshotFreshnessContract.Status.UI_STATE_CHANGED -> {
+                                if ("ui-state-revision-mismatch" !in failures) failures += "ui-state-revision-mismatch"
+                                "cache-ui-state-changed"
+                            }
+                            NavigationSnapshotFreshnessContract.Status.CACHE_REVISION_MISMATCH -> {
+                                if ("cache-revision-mismatch" !in failures) failures += "cache-revision-mismatch"
+                                "cache-revision-invalid"
+                            }
+                            NavigationSnapshotFreshnessContract.Status.CAPTURE_TIME_INVALID -> {
+                                if ("cache-capture-time-invalid" !in failures) failures += "cache-capture-time-invalid"
+                                "cache-capture-time-invalid"
+                            }
+                            NavigationSnapshotFreshnessContract.Status.OWNER_CHANGED -> {
+                                if ("activity-not-foreground" !in failures) failures += "activity-not-foreground"
+                                "cache-owner-changed"
+                            }
+                            NavigationSnapshotFreshnessContract.Status.FRESH -> return@execute
+                        }
+                        val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
+                        val invalidated = JSONObject(existing.toString())
+                            .put("state", "not-ready")
+                            .put("reason", reason)
+                            .put("validationFailures", JSONArray(failures))
+                            .put("observedAtElapsedRealtimeMs", now)
+                            .put("writeSequence", invalidationSequence)
+                            .put("writeEnqueuedAtElapsedRealtimeMs", now)
+                        val atomic = android.util.AtomicFile(markerFile)
+                        val output = atomic.startWrite()
+                        try {
+                            output.write(invalidated.toString().toByteArray(Charsets.UTF_8))
+                            atomic.finishWrite(output)
+                        } catch (error: Throwable) {
+                            atomic.failWrite(output)
+                            throw error
+                        }
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_READINESS_EXPIRED|reason=" + reason +
+                                "|cacheRevision=" + cacheRevision +
+                                "|uiStateRevision=" + uiRevision +
+                                "|sequence=" + invalidationSequence +
+                                "|previousReadySequence=" + readyWriteSequence +
+                                "|ageMs=" + (now - capturedAt).coerceAtLeast(0L) +
+                                "|path=" + markerFile.name
+                        )
+                    }
+                }.onFailure { error ->
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_READINESS_EXPIRY_ENQUEUE_FAILED|path=" + markerFile.name,
+                        error
+                    )
+                }
+            }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
 
         private fun persistNavigationSnapshotReadiness(
             activity: MainActivity,
@@ -307,6 +447,9 @@ open class MainActivity : android.app.Activity() {
                     error
                 )
                 false
+            }
+            if (ready && enqueued && snapshot != null) {
+                scheduleAcceptanceSnapshotReadinessExpiry(activity, snapshot, file, writeSequence)
             }
             android.util.Log.i(
                 "NQV-NavigationState",
@@ -1156,6 +1299,12 @@ open class MainActivity : android.app.Activity() {
                 writeAcceptanceSnapshotProgress(activity, "navigation", requestId, "started")
                 val startedAt = android.os.SystemClock.elapsedRealtime()
                 val written = runCatching {
+                    activity.scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "on-demand-navigation-snapshot",
+                        activity.activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
                     activity.emitNavigationAcceptanceSnapshot(requestId)
                 }.getOrElse { error ->
                     android.util.Log.e(
@@ -1331,19 +1480,88 @@ open class MainActivity : android.app.Activity() {
                 .put("activityLifecycleElapsedRealtimeMs", now)
                 .put("applicationToActivityStateMs", (now - applicationStartedAt).coerceAtLeast(0L))
             val file = java.io.File(activity.cacheDir, fileName)
-            runCatching {
-                val atomic = android.util.AtomicFile(file)
-                val output = atomic.startWrite()
-                try {
-                    output.write(payload.toString().toByteArray(Charsets.UTF_8))
-                    atomic.finishWrite(output)
-                } catch (error: Throwable) {
-                    atomic.failWrite(output)
-                    throw error
+            val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
+            payload.put("writeSequence", writeSequence)
+                .put("writeEnqueuedAtElapsedRealtimeMs", now)
+            val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+            val enqueued = runCatching {
+                navigationAcceptanceEvidenceExecutor.execute {
+                    val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+                    val written = runCatching {
+                        val existing = if (file.isFile) {
+                            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+                        } else null
+                        val currentOwnerInstanceId = navigationAcceptanceActivity?.get()
+                            ?.let { System.identityHashCode(it) }
+                        val mayWrite = AcceptanceActivityLifecycleWriteContract.mayPublish(
+                            candidateSequence = writeSequence,
+                            existingSequence = existing?.optLong("writeSequence", 0L) ?: 0L,
+                            candidateProcessInstanceId = NQVBApplication.processInstanceId,
+                            existingProcessInstanceId = existing?.optString("processInstanceId").orEmpty(),
+                            candidatePid = android.os.Process.myPid(),
+                            existingPid = existing?.optInt("pid", 0) ?: 0,
+                            candidateActivityInstanceId = System.identityHashCode(activity),
+                            currentActivityInstanceId = currentOwnerInstanceId
+                        )
+                        if (!mayWrite) {
+                            android.util.Log.w(
+                                "NQV-Acceptance",
+                                "ACCEPTANCE_ACTIVITY_LIFECYCLE_OLDER_WRITE_SKIPPED|state=" + state +
+                                    "|sequence=" + writeSequence +
+                                    "|existingSequence=" + (existing?.optLong("writeSequence", 0L) ?: 0L) +
+                                    "|currentActivityInstance=" + (currentOwnerInstanceId ?: 0)
+                            )
+                            return@runCatching false
+                        }
+                        val atomic = android.util.AtomicFile(file)
+                        val output = atomic.startWrite()
+                        try {
+                            output.write(payloadBytes)
+                            atomic.finishWrite(output)
+                        } catch (error: Throwable) {
+                            atomic.failWrite(output)
+                            throw error
+                        }
+                        file.isFile && file.length() > 0L
+                    }.getOrElse { error ->
+                        android.util.Log.e(
+                            "NQV-Acceptance",
+                            "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_FAILED|state=" + state +
+                                "|sequence=" + writeSequence,
+                            error
+                        )
+                        false
+                    }
+                    android.util.Log.i(
+                        "NQV-Acceptance",
+                        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE|state=" + state +
+                            "|sequence=" + writeSequence +
+                            "|written=" + written +
+                            "|queueDelayMs=" + (writeStartedAt - now).coerceAtLeast(0L) +
+                            "|writeElapsedMs=" + (android.os.SystemClock.elapsedRealtime() - writeStartedAt).coerceAtLeast(0L) +
+                            "|path=" + file.name
+                    )
                 }
-            }.onFailure { error ->
-                android.util.Log.e("NQV-Acceptance", "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_FAILED|state=$state", error)
+                true
+            }.getOrElse { error ->
+                android.util.Log.e(
+                    "NQV-Acceptance",
+                    "ACCEPTANCE_ACTIVITY_LIFECYCLE_ENQUEUE_FAILED|state=" + state +
+                        "|sequence=" + writeSequence,
+                    error
+                )
+                false
             }
+            android.util.Log.i(
+                "NQV-Acceptance",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state +
+                    "|sequence=" + writeSequence +
+                    "|enqueued=" + enqueued +
+                    "|activity=" + activity.javaClass.simpleName +
+                    "|instance=" + System.identityHashCode(activity) +
+                    "|pid=" + android.os.Process.myPid() +
+                    "|processInstance=" + NQVBApplication.processInstanceId
+            )
             android.util.Log.i(
                 "NQV-Acceptance",
                 "ACCEPTANCE_ACTIVITY_STATE|state=$state|activity=${activity.javaClass.simpleName}|" +
@@ -1380,6 +1598,7 @@ open class MainActivity : android.app.Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var navigationAcceptanceCacheRefreshRunnable: Runnable? = null
     private var navigationAcceptanceFocusRefreshRunnable: Runnable? = null
+    private var navigationAcceptanceFreshnessHeartbeatRunnable: Runnable? = null
     private var privateNavigationSnapshotFocusRecoveryRunnable: Runnable? = null
     private var privateNavigationSnapshotFocusRecoverySequence = 0L
     private var normalNavigationSnapshotFocusRecoverySequence = 0L
@@ -7290,6 +7509,8 @@ open class MainActivity : android.app.Activity() {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
         navigationAcceptanceUiStateRevision += 1L
         persistNavigationSnapshotReadiness(this, null, "cache-refresh-pending:$reason", false)
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
@@ -7315,7 +7536,9 @@ open class MainActivity : android.app.Activity() {
                             // Never replace a valid foreground cache with an unfocused
                             // WebView sample. Wait for the exact Activity and WebView focus.
                             scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
-                                reason, activityResumeGeneration
+                                reason, activityResumeGeneration,
+                                advanceUiStateRevision = false,
+                                publishPendingReadiness = false
                             )
                         }
                     }
@@ -7636,16 +7859,58 @@ open class MainActivity : android.app.Activity() {
         )
     }
 
+    private fun scheduleNavigationAcceptanceFreshnessHeartbeat(
+        resumeGeneration: Long = activityResumeGeneration
+    ) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed || activityInBackground ||
+            navigationAcceptanceActivity?.get() !== this || !navigationAcceptanceActivityResumed
+        ) return
+
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        val heartbeat = object : Runnable {
+            override fun run() {
+                if (this@MainActivity.navigationAcceptanceFreshnessHeartbeatRunnable !== this) return
+                this@MainActivity.navigationAcceptanceFreshnessHeartbeatRunnable = null
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed
+                ) return
+
+                // Re-sample live Activity/View state on Main. This keeps an unchanged
+                // idle home page inside the freshness window and rechecks the exact
+                // process/Activity/tab/page/modal/focus-owner contract every 5 seconds.
+                scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                    "foreground-freshness-heartbeat",
+                    resumeGeneration,
+                    advanceUiStateRevision = false,
+                    publishPendingReadiness = false
+                )
+            }
+        }
+        navigationAcceptanceFreshnessHeartbeatRunnable = heartbeat
+        uiHandler.postDelayed(heartbeat, NavigationSnapshotFreshnessContract.HEARTBEAT_INTERVAL_MS)
+    }
+
     private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
         reason: String,
-        resumeGeneration: Long = activityResumeGeneration
+        resumeGeneration: Long = activityResumeGeneration,
+        advanceUiStateRevision: Boolean = true,
+        publishPendingReadiness: Boolean = true
     ) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
 
-        navigationAcceptanceUiStateRevision += 1L
-        persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
+        if (advanceUiStateRevision) {
+            navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+            navigationAcceptanceFreshnessHeartbeatRunnable = null
+            navigationAcceptanceUiStateRevision += 1L
+        }
+        if (publishPendingReadiness) {
+            persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
+        }
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
         val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
         val refresh = object : Runnable {
@@ -7867,6 +8132,7 @@ open class MainActivity : android.app.Activity() {
                         if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                             this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
                         }
+                        scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
                         return
                     }
                 }
@@ -7890,6 +8156,7 @@ open class MainActivity : android.app.Activity() {
                     if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                         this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
                     }
+                    scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
                 }
             }
         }
@@ -11849,6 +12116,8 @@ open class MainActivity : android.app.Activity() {
         privateNavigationSnapshotFocusRecoveryRunnable = null
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
         navigationAcceptanceCacheRefreshRunnable = null
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
         activityInBackground = true
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivityResumed = false
@@ -11963,6 +12232,8 @@ open class MainActivity : android.app.Activity() {
         requireMainLooper("onDestroy/WebView/CookieManager")
         privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
         privateNavigationSnapshotFocusRecoveryRunnable = null
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             persistAcceptanceActivityLifecycle(this, "destroyed")
         }
