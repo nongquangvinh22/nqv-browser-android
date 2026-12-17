@@ -481,7 +481,7 @@ jobs:
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
           lines = source.splitlines()
-          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
           if len(starts) != 1:
               raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
           start = starts[0]
@@ -500,6 +500,9 @@ jobs:
               for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
               for alias in node.names
           )
+          if "PYTHONUNBUFFERED=1 python3 -u - <<'PY'" not in source:
+              raise SystemExit("Acceptance harness must launch Python unbuffered so section progress is visible")
+
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
 
