@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.WebView
@@ -17,6 +18,97 @@ import java.util.UUID
 class NQVBApplication : Application() {
     private var acceptanceReceiverThread: HandlerThread? = null
     private var acceptanceReceiver: BroadcastReceiver? = null
+    private val privateProfileCookieResetGate = PrivateProfileStartupGate()
+
+    @Volatile
+    private var privateProfileProcess = false
+
+    /**
+     * Called by PrivateActivity on the main thread before creating any WebView.
+     * The CookieManager callback is serviced by its dedicated Looper thread.
+     */
+    fun awaitPrivateProfileCookieReset(timeoutMs: Long = 15_000L) {
+        if (!privateProfileProcess) {
+            throw IllegalStateException("Private profile gate requested outside the :private process")
+        }
+        check(Looper.myLooper() === Looper.getMainLooper()) {
+            "Private profile WebView gate must be awaited on the Android main thread"
+        }
+        val startedAt = SystemClock.elapsedRealtime()
+        privateProfileCookieResetGate.awaitReady(timeoutMs)
+        android.util.Log.i(
+            "NQV-PrivateProfile",
+            "PRIVATE_ACTIVITY_GATE|state=ready|cookieReset=callback-complete|" +
+                "waitMs=" + (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L) +
+                "|thread=" + Thread.currentThread().name
+        )
+    }
+
+    private fun startPrivateCookieReset(processName: String) {
+        val cookieThread = HandlerThread("NQV-Private-Cookie-Init").apply {
+            isDaemon = true
+            start()
+        }
+        val handler = Handler(cookieThread.looper)
+        val posted = handler.post {
+            val startedAt = SystemClock.elapsedRealtime()
+            try {
+                check(Looper.myLooper() === cookieThread.looper) {
+                    "Private CookieManager initialization left its dedicated Looper"
+                }
+                android.util.Log.i(
+                    "NQV-PrivateProfile",
+                    "STARTUP_COOKIE_RESET_STARTED|thread=" + Thread.currentThread().name +
+                        "|hasLooper=" + (Looper.myLooper() != null)
+                )
+                val privateCookies = CookieManager.getInstance()
+                privateCookies.setAcceptCookie(true)
+                privateCookies.removeAllCookies { removed ->
+                    try {
+                        check(Looper.myLooper() === cookieThread.looper) {
+                            "CookieManager.removeAllCookies callback left its originating Looper"
+                        }
+                        privateCookies.flush()
+                        privateProfileCookieResetGate.markReady()
+                        android.util.Log.i(
+                            "NQV-PrivateProfile",
+                            "STARTUP_COOKIES_CLEARED=$removed process=$processName" +
+                                "|thread=" + Thread.currentThread().name +
+                                "|hasLooper=" + (Looper.myLooper() != null) +
+                                "|elapsedMs=" + (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                        )
+                    } catch (failure: Throwable) {
+                        privateProfileCookieResetGate.markFailed(failure)
+                        android.util.Log.e(
+                            "NQV-PrivateProfile",
+                            "STARTUP_COOKIE_RESET_FAILED|stage=callback-flush|process=$processName",
+                            failure
+                        )
+                    } finally {
+                        cookieThread.quitSafely()
+                    }
+                }
+            } catch (failure: Throwable) {
+                privateProfileCookieResetGate.markFailed(failure)
+                android.util.Log.e(
+                    "NQV-PrivateProfile",
+                    "STARTUP_COOKIE_RESET_FAILED|stage=remove-all-cookies|process=$processName",
+                    failure
+                )
+                cookieThread.quitSafely()
+            }
+        }
+        if (!posted) {
+            val failure = IllegalStateException("Could not post private CookieManager reset to its Looper")
+            privateProfileCookieResetGate.markFailed(failure)
+            cookieThread.quitSafely()
+            android.util.Log.e(
+                "NQV-PrivateProfile",
+                "STARTUP_COOKIE_RESET_FAILED|stage=handler-post|process=$processName",
+                failure
+            )
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +122,7 @@ class NQVBApplication : Application() {
             packageName
         }
         val isPrivateProcess = processName.endsWith(":private")
+        privateProfileProcess = isPrivateProcess
 
         if (isPrivateProcess) {
             // The isolated private WebView profile must be selected before any
@@ -66,26 +159,12 @@ class NQVBApplication : Application() {
                 "NQV-PrivateProfile",
                 "INIT process=$processName suffix=nqv_private directoryExisted=$directoryExisted directoryRemoved=$directoryRemoved"
             )
-            // Select the isolated data suffix before CookieManager/WebView access. Cookie
-            // enumeration and clearing can block on profile I/O, so do that work off-main.
-            Thread({
-                runCatching {
-                    val privateCookies = CookieManager.getInstance()
-                    privateCookies.setAcceptCookie(true)
-                    privateCookies.removeAllCookies { removed ->
-                        runCatching { privateCookies.flush() }
-                        android.util.Log.i(
-                            "NQV-PrivateProfile",
-                            "STARTUP_COOKIES_CLEARED=$removed process=$processName"
-                        )
-                    }
-                }.onFailure {
-                    android.util.Log.e("NQV-PrivateProfile", "Could not clear startup private cookies", it)
-                }
-            }, "NQV-Private-Cookie-Init").apply {
-                isDaemon = true
-                start()
+            check(directoryRemoved) {
+                "Private WebView directory cleanup failed; refusing to create an isolated browsing session"
             }
+            // CookieManager requires a Looper. Its callback completes on this dedicated
+            // HandlerThread; PrivateActivity waits on the gate before creating a WebView.
+            startPrivateCookieReset(processName)
             runCatching { NativeAdBlockManager.initializeAsync(this) }
                 .onFailure { android.util.Log.e("NQV-Browser", "adblock-rust async init failed in private profile", it) }
         } else {

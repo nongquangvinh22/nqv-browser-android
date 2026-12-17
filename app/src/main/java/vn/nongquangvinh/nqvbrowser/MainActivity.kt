@@ -972,6 +972,12 @@ open class MainActivity : android.app.Activity() {
         return handled
     }
 
+    private fun requireMainLooper(operation: String) {
+        check(Looper.myLooper() === Looper.getMainLooper()) {
+            "$operation must access Android UI/WebView/CookieManager APIs on the main Looper"
+        }
+    }
+
     private fun <T> measureMainThreadPhase(phase: String, block: () -> T): T {
         val startedAt = android.os.SystemClock.elapsedRealtime()
         return try {
@@ -989,6 +995,14 @@ open class MainActivity : android.app.Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val createStartedAt = android.os.SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
+        requireMainLooper("MainActivity.onCreate")
+        if (privateMode) {
+            measureMainThreadPhase("private-cookie-reset-gate") {
+                val privateApplication = application as? NQVBApplication
+                    ?: throw IllegalStateException("Private profile Application gate is unavailable")
+                privateApplication.awaitPrivateProfileCookieReset()
+            }
+        }
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
             navigationAcceptanceActivityResumed = false
@@ -1047,6 +1061,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onNewIntent(intent: Intent) {
+        requireMainLooper("onNewIntent/WebView navigation")
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.toString()?.let { navigate(it) }
@@ -2252,6 +2267,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun createTab(initialUrl: String? = null) {
+        requireMainLooper("createTab/WebView constructor")
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
         val webView = NqvMediaWebView(this)
         if (dockGlassLens != null) webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -2385,6 +2401,7 @@ open class MainActivity : android.app.Activity() {
 
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
+        requireMainLooper("configureWebView/CookieManager")
         val web = tab.webView
         web.setBackgroundColor(Color.WHITE)
         web.isVerticalScrollBarEnabled = false
@@ -8069,6 +8086,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        requireMainLooper("downloadFile/CookieManager")
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             showToast("Liên kết tải này chưa được hỗ trợ.")
             return
@@ -9626,9 +9644,30 @@ open class MainActivity : android.app.Activity() {
     private fun flushCookiesAsync() {
         // Private profile data must never be flushed into a retained session store.
         if (privateMode) return
-        Thread {
-            runCatching { CookieManager.getInstance().flush() }
-        }.start()
+        val cookieThread = android.os.HandlerThread("NQV-Cookie-Flush").apply {
+            isDaemon = true
+            start()
+        }
+        val posted = Handler(cookieThread.looper).post {
+            try {
+                check(Looper.myLooper() === cookieThread.looper) {
+                    "CookieManager.flush left its dedicated Looper"
+                }
+                CookieManager.getInstance().flush()
+                android.util.Log.i(
+                    "NQV-Cookies",
+                    "COOKIE_FLUSH_COMPLETE|thread=" + Thread.currentThread().name
+                )
+            } catch (failure: Throwable) {
+                android.util.Log.e("NQV-Cookies", "COOKIE_FLUSH_FAILED", failure)
+            } finally {
+                cookieThread.quitSafely()
+            }
+        }
+        if (!posted) {
+            cookieThread.quitSafely()
+            android.util.Log.e("NQV-Cookies", "COOKIE_FLUSH_FAILED|stage=handler-post")
+        }
     }
 
     override fun onResume() {
@@ -9812,6 +9851,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
+        requireMainLooper("onDestroy/WebView/CookieManager")
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             persistAcceptanceActivityLifecycle(this, "destroyed")
         }
