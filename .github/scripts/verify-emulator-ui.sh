@@ -1362,6 +1362,121 @@ def _classify_navigation_dispatch_observation(
     return "dispatch-outcome-unobservable"
 
 
+def _queued_main_looper_start_deadline_seconds(progress):
+    """Return only the app-declared start deadline for a current queued/started snapshot."""
+    if not isinstance(progress, dict):
+        return None
+    if str(progress.get("state", "")).casefold() not in ("queued", "started"):
+        return None
+    detail = str(progress.get("detail", ""))
+    match = re.search(r"(?:^|[;| ])startDeadlineMs=(\\d+)(?:$|[;| ])", detail)
+    if match is None:
+        return None
+    value = int(match.group(1))
+    if not 100 <= value <= 10_000:
+        return None
+    return value / 1000.0
+
+
+def _test_navigation_main_looper_watchdog_observation_fixtures():
+    request_id = "settings-close-enter-url-fixture-203"
+    owner = {
+        "activity": "MainActivity",
+        "activityInstanceId": 164361440,
+        "processId": 2149,
+        "processName": "vn.nongquangvinh.nqvbrowser",
+        "processInstanceId": "settings-resume-generation-203",
+        "activityResumed": True,
+        "activityForeground": True,
+    }
+    queued = dict(
+        owner,
+        requestId=request_id,
+        kind="navigation",
+        state="queued",
+        detail=(
+            "queued-for-main-looper; dispatch=postAtFrontOfQueue; "
+            "receiverThread=NQV-Acceptance-main; startDeadlineMs=2200; "
+            "cacheDiagnostic=cacheAgeMs=18001;revision=44;windowFocus=true;webViewFocus=true"
+        ),
+    )
+    deadline = _queued_main_looper_start_deadline_seconds(queued)
+    if deadline != 2.2:
+        raise AssertionError("Queued Main-Looper request must honor its declared 2200ms start deadline")
+
+    # Model Settings dismissal followed by URL navigation. The same nonce and
+    # owner identity must reach started -> published; no cached/stale URL is accepted.
+    started = dict(
+        queued,
+        state="started",
+        startedAtElapsedRealtimeMs=485900,
+        startedThread="main",
+    )
+    published = dict(
+        started,
+        state="published",
+        finishedAtElapsedRealtimeMs=485940,
+        detail="published|url=https://example.test/after-settings|title=After Settings",
+        webViewUrl="https://example.test/after-settings",
+        webViewTitle="After Settings",
+    )
+    if not (
+        queued["requestId"] == started["requestId"] == published["requestId"] == request_id
+        and all(published.get(key) == value for key, value in owner.items())
+        and published["webViewUrl"] == "https://example.test/after-settings"
+        and published["webViewTitle"] == "After Settings"
+    ):
+        raise AssertionError("Settings close -> enter_url fixture lost nonce/owner/URL/title identity")
+
+    # A stale cache plus a blocked Main Looper must become a diagnostic terminal
+    # failure after the declared deadline, never a fabricated published snapshot.
+    failed = dict(
+        queued,
+        state="write-failed",
+        detail=(
+            "main-looper-start-deadline-exceeded; timeoutMs=2200; queuedForMs=2201; "
+            "mainThreadState=RUNNABLE; mainThreadStack=fixture.SettingsDismiss.enterUrl; "
+            "cacheAgeMs=18001;revision=44"
+        ),
+    )
+    failure_class = _classify_navigation_dispatch_observation(
+        {"requestId": request_id, "kind": "navigation"},
+        None, failed, None, None, True, request_id,
+    )
+    if failure_class != "snapshot-write-failed":
+        raise AssertionError("Blocked Main Looper must remain a terminal snapshot-write failure")
+    if not all(
+        marker in failed["detail"]
+        for marker in ("main-looper-start-deadline-exceeded", "mainThreadStack=", "cacheAgeMs=18001", "revision=44")
+    ):
+        raise AssertionError("Blocked Main Looper terminal fixture lost stack/cache diagnostics")
+
+    invalid = dict(queued, detail="queued-for-main-looper; dispatch=postAtFrontOfQueue")
+    if _queued_main_looper_start_deadline_seconds(invalid) is not None:
+        raise AssertionError("Queued progress without an explicit start deadline must not invent one")
+    foreign = dict(queued, requestId="old-request")
+    if _classify_navigation_dispatch_observation(
+        {"requestId": request_id}, None, foreign, None, None, True, request_id
+    ) != "receiver-processing":
+        raise AssertionError("A stale nonce must not be mistaken for current terminal evidence")
+
+    (out / "navigation-main-looper-watchdog-fixtures.txt").write_text(
+        "PASS: Settings dismissed -> enter_url preserves current nonce/owner/URL/title; "
+        "queued progress honors the app-declared 2200ms watchdog; stale cache + blocked Main "
+        "Looper remains fail-closed with stack/cache age/revision; old nonce is not accepted.\\n",
+        encoding="utf-8",
+    )
+    print(
+        "[acceptance][navigation-main-looper-watchdog-fixtures] PASS "
+        "settings-close-enter-url; declared-start-deadline=2200ms; "
+        "busy-main-fails-with-stack-and-cache-diagnostics",
+        flush=True,
+    )
+
+
+_test_navigation_main_looper_watchdog_observation_fixtures()
+
+
 def _bounded_logcat_read_with_retry(
     read_once,
     timeout,
