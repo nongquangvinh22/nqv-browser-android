@@ -13546,18 +13546,18 @@ if 'name="video_toolbar_enabled" value="false"' not in video_toolbar_off_prefs:
 controller_off_log = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 controller_off_listener_counts = [
     int(value) for value in re.findall(
-        r"NQV_VIDEO_TOOLS_MASTER_DISABLED\\|userHiddenPreserved=(?:true|false)\\|removedTouchListeners=(\\d+)\\|documentRevealBound=false\\|trackedRemaining=0",
+        r"NQV_VIDEO_TOOLS_MASTER_DISABLED\|userHiddenPreserved=(?:true|false)\|removedTouchListeners=(\d+)\|documentRevealBound=false\|trackedRemaining=0",
         controller_off_log
     )
 ]
 if not controller_off_listener_counts or max(controller_off_listener_counts) < 13:
     raise AssertionError(
         "Master OFF did not remove all 13 video/surface/document reveal listeners from the live video WebView: " +
-        repr(controller_off_listener_counts) + "\\n" + controller_off_log[-5000:]
+        repr(controller_off_listener_counts) + "\n" + controller_off_log[-5000:]
     )
 (out / "50-video-toolbar-master-off-listeners.txt").write_text(
     "PASS: Settings master OFF removed video, surface and document reveal listeners; " +
-    "removed counts=" + repr(controller_off_listener_counts) + "\\n" + controller_off_log[-6000:],
+    "removed counts=" + repr(controller_off_listener_counts) + "\n" + controller_off_log[-6000:],
     encoding="utf-8"
 )
 capture("50-settings-video-toolbar-master-off.png")
