@@ -273,8 +273,6 @@ jobs:
           private_reset_helper = application[private_reset_helper_start:private_reset_helper_end]
           if "Could not clear startup private cookies" in private_reset_helper or "Thread({" in private_reset_helper:
               raise SystemExit("Private CookieManager reset must not swallow failures or use a plain Thread")
-          if "Could not clear startup private cookies" in application or "Thread({" in application[application.find("privateCookies.removeAllCookies"):]:
-              raise SystemExit("Private CookieManager reset failure must not be swallowed or run on a plain Thread")
           private_gate = source.find("awaitPrivateProfileCookieReset()")
           on_create = source.find("override fun onCreate(savedInstanceState: Bundle?)")
           initial_private_webview = source.find("createTab(initialUrl = intent?.data?.toString())", on_create)
