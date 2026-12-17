@@ -4832,9 +4832,13 @@ def _build_navigation_attempt_reader_command(nonce):
             "printf '%s\\n' " + marker + " 'missing'; "
             "elif [ ! -f " + quoted_path + " ]; then "
             "printf '%s\\n' " + marker + " 'not-regular'; "
-            "elif encoded=$(base64 " + quoted_path + " 2>/dev/null); then "
+            "else "
+            "encoded=$(base64 " + quoted_path + " 2>/dev/null); "
+            "read_status=$?; "
+            "if [ \"$read_status\" -eq 0 ]; then "
             "printf '%s\\n' " + marker + " 'present' \"$encoded\"; "
-            "else printf '%s\\n' " + marker + " 'read-error'; fi"
+            "else printf '%s\\n' " + marker + " 'read-error'; fi; "
+            "fi"
         )
     return "; ".join(commands)
 
