@@ -5525,6 +5525,19 @@ private fun afterProbe() { return }
     cache_phase_positions = [
         _find_kotlin_code_token(cache_publisher, marker) for marker in cache_phases
     ]
+    if (
+        any(position < 0 for position in cache_phase_positions)
+        or cache_phase_positions != sorted(cache_phase_positions)
+    ):
+        raise AssertionError(
+            "Navigation cache revision/attempt/cleanup phases are missing or out of order: "
+            + repr(cache_phase_positions)
+        )
+    read_latest_block = cache_publisher[cache_phase_positions[0]:cache_phase_positions[1]]
+    validation_block = cache_publisher[cache_phase_positions[1]:cache_phase_positions[2]]
+    atomic_write_block = cache_publisher[cache_phase_positions[2]:cache_phase_positions[3]]
+    revision_confirm_block = cache_publisher[cache_phase_positions[3]:cache_phase_positions[4]]
+    stale_cleanup_block = cache_publisher[cache_phase_positions[4]:]
     for block_name, block_source, required_tokens in (
         ("readLatest", read_latest_block, (
             "synchronized(navigationAcceptanceSnapshotCacheLock)",
