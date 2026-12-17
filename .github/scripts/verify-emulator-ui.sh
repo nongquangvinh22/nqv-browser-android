@@ -4298,7 +4298,7 @@ def _test_scroll_progress_fixtures():
         raise AssertionError("A changed viewport signature must reset the no-progress streak")
     (out / "scroll-progress-fixtures.txt").write_text(
         "PASS: identical ScrollView XML is stagnant after two swipes; changed child/bounds "
-        "resets the streak; signatures are SHA-256 of the measured ScrollView subtree.\\n",
+        "resets the streak; signatures are SHA-256 of the measured ScrollView subtree.\n",
         encoding="utf-8",
     )
     print(
@@ -4356,13 +4356,13 @@ def scroll_until_visible(
             "uiText": last_visible_text,
         }
         (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
-            json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+            json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         (out / ("scroll-target-no-progress-" + target_slug + ".txt")).write_text(
             json.dumps(diagnostic, ensure_ascii=False, indent=2) +
-            "\\n\\nVISIBLE UI TEXT:\\n" + last_visible_text +
-            "\\n\\nACCESSIBILITY XML:\\n" + last_xml_text,
+            "\n\nVISIBLE UI TEXT:\n" + last_visible_text +
+            "\n\nACCESSIBILITY XML:\n" + last_xml_text,
             encoding="utf-8",
         )
         if before_state is not None:
@@ -4377,14 +4377,14 @@ def scroll_until_visible(
             capture("scroll-target-no-progress-" + target_slug + ".png")
             diagnostic["screenshotCaptured"] = True
             (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
-                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         except Exception as screenshot_error:
             diagnostic["screenshotCaptured"] = False
             diagnostic["screenshotError"] = repr(screenshot_error)
             (out / ("scroll-target-no-progress-" + target_slug + ".json")).write_text(
-                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\\n",
+                json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
         return diagnostic
@@ -4431,11 +4431,11 @@ def scroll_until_visible(
                 )
                 (out / "scroll-target-visible.txt").write_text(
                     f"{needle} visible at {point} after {total_swipes} swipe(s); "
-                    f"direction={direction}, direction_attempt={attempt}\\n" + visible_text,
+                    f"direction={direction}, direction_attempt={attempt}\n" + visible_text,
                     encoding="utf-8"
                 )
                 (out / "scroll-target-scroll-trace.txt").write_text(
-                    "\\n".join(trace) + "\\n", encoding="utf-8"
+                    "\n".join(trace) + "\n", encoding="utf-8"
                 )
                 checkpoint("scroll-target:" + needle + ":visible")
                 print(
@@ -4469,7 +4469,7 @@ def scroll_until_visible(
                     ]
                     diagnostic = (
                         f"target={needle!r} expected_scroll_container={scroll_container_description!r} "
-                        f"candidates={candidates!r}\\n{visible_text}\\n" +
+                        f"candidates={candidates!r}\n{visible_text}\n" +
                         ET.tostring(live_root, encoding="unicode")
                     )
                     (out / "scroll-target-container-missing.txt").write_text(
@@ -4572,7 +4572,7 @@ def scroll_until_visible(
                 f"visible_children={before_state['visibleChildren'][-10:]!r}"
             )
             (out / "scroll-target-scroll-trace.txt").write_text(
-                "\\n".join(trace) + "\\n", encoding="utf-8"
+                "\n".join(trace) + "\n", encoding="utf-8"
             )
             print(
                 "[acceptance][scroll][swipe] " +
@@ -4600,7 +4600,7 @@ def scroll_until_visible(
                 }
                 edge_reports.append(edge_report)
                 (out / ("scroll-target-edge-" + target_slug + "-" + direction + ".json")).write_text(
-                    json.dumps(edge_report, ensure_ascii=False, indent=2) + "\\n",
+                    json.dumps(edge_report, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
                 try:
@@ -4623,7 +4623,7 @@ def scroll_until_visible(
             directions[-1], direction_last_before, direction_last_after,
         )
         (out / "scroll-target-not-visible.txt").write_text(
-            last_visible_text + "\\n" + last_xml_text, encoding="utf-8"
+            last_visible_text + "\n" + last_xml_text, encoding="utf-8"
         )
         raise RuntimeError(
             "Scroll target remained invisible and the measured viewport did not move in either "
@@ -4632,7 +4632,7 @@ def scroll_until_visible(
         )
 
     (out / "scroll-target-not-visible.txt").write_text(
-        last_visible_text + "\\n" + last_xml_text, encoding="utf-8"
+        last_visible_text + "\n" + last_xml_text, encoding="utf-8"
     )
     trace.append(
         f"FAIL target={needle!r} total_swipes={total_swipes} "
@@ -4640,7 +4640,7 @@ def scroll_until_visible(
         f"edge_reports={edge_reports!r}"
     )
     (out / "scroll-target-scroll-trace.txt").write_text(
-        "\\n".join(trace) + "\\n", encoding="utf-8"
+        "\n".join(trace) + "\n", encoding="utf-8"
     )
     try:
         capture("scroll-target-not-visible-" + target_slug + ".png")
