@@ -51,6 +51,7 @@ jobs:
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
+          dispatch_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotDispatchGate.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
@@ -256,6 +257,7 @@ jobs:
 
           navigation_contract = (
               "navigationAcceptanceActivityResumed = true",
+              "@Volatile private var navigationAcceptanceActivityResumedAtElapsedRealtimeMs = 0L",
               "@Volatile private var navigationAcceptanceWindowHasFocus = false",
               "override fun onWindowFocusChanged(hasFocus: Boolean)",
               "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
@@ -277,7 +279,14 @@ jobs:
               "SNAPSHOT_PROGRESS|kind=",
               "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=",
               "dispatchAcceptanceSnapshotToMain(",
+              "AcceptanceSnapshotDispatchGate(",
+              "acceptanceSnapshotWatchdogExecutor",
+              "watchdogThread=NQV-Acceptance-Watchdog",
               "postAtFrontOfQueue(mainTask)",
+              "mainThreadStack=",
+              "diagnosticDetail = navigationCacheDiagnostic()",
+              "NavigationSnapshotRecoveryPolicy.shouldWaitForResumeCache(",
+              "SNAPSHOT_CACHE_WARMUP_SKIPPED",
               "publishCachedNavigationSnapshot(",
               "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
               "SNAPSHOT_CACHE_PUBLISHED|requestId=",
@@ -326,6 +335,32 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          dispatch_policy_contract = (
+              "class AcceptanceSnapshotDispatchGate(",
+              "scheduler.schedule(",
+              "fun claimStart(): Boolean",
+              "watchdog.cancel(false)",
+              "CACHE_WARMUP_RESUME_WINDOW_MS = 1_500L",
+              "fun shouldWaitForResumeCache(resumedForMillis: Long): Boolean",
+          )
+          missing_dispatch_policy = [
+              item for item in dispatch_policy_contract if item not in dispatch_policy_source
+          ]
+          if missing_dispatch_policy:
+              raise SystemExit(
+                  "Snapshot watchdog must run independently of BroadcastReceiver Looper: " +
+                  repr(missing_dispatch_policy)
+              )
+          dispatch_start = source.find("private fun dispatchAcceptanceSnapshotToMain(")
+          dispatch_end = source.find("private fun publishCachedNavigationSnapshot(", dispatch_start)
+          if dispatch_start < 0 or dispatch_end <= dispatch_start:
+              raise SystemExit("Independent snapshot dispatch gate boundaries are missing")
+          dispatch_source = source[dispatch_start:dispatch_end]
+          if "Handler(receiverLooper)" in dispatch_source or "receiverHandler.postDelayed(watchdog" in dispatch_source:
+              raise SystemExit("Snapshot watchdog still depends on the blocked receiver HandlerThread")
+          if "AcceptanceSnapshotDispatchGate(" not in dispatch_source:
+              raise SystemExit("Snapshot start deadline is not arbitrated by the independent dispatch gate")
+
           publisher_contract = (
               "maxAttempts in 1..4",
               "ConfirmationState.REVISION_CHANGED",
@@ -359,6 +394,12 @@ jobs:
           harness_contract = (
               "foreground-owner-unavailable",
               "navigation-dispatch-rejected",
+              "_queued_main_looper_start_deadline_seconds",
+              "_test_navigation_main_looper_watchdog_observation_fixtures",
+              "navigation-main-looper-watchdog-fixtures.txt",
+              "declaredStartDeadlineMs",
+              "navigation-main-looper-start-failed",
+              "watchdog_observation_budget",
               "_validate_acceptance_readiness",
               "_validate_dispatch_against_readiness",
               "_test_cold_start_receiver_readiness_fixtures",
