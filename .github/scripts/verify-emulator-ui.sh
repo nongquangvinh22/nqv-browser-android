@@ -1366,10 +1366,10 @@ def _queued_main_looper_start_deadline_seconds(progress):
     """Return only the app-declared start deadline for a current queued/started snapshot."""
     if not isinstance(progress, dict):
         return None
-    if str(progress.get("state", "")).casefold() not in ("queued", "started"):
+    if str(progress.get("state", "")).casefold() != "queued":
         return None
     detail = str(progress.get("detail", ""))
-    match = re.search(r"(?:^|[;| ])startDeadlineMs=(\\d+)(?:$|[;| ])", detail)
+    match = re.search(r"(?:^|[;| ])startDeadlineMs=(\d+)(?:$|[;| ])", detail)
     if match is None:
         return None
     value = int(match.group(1))
