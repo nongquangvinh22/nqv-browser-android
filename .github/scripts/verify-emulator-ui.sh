@@ -4102,7 +4102,19 @@ def _test_cold_start_navigation_main_looper_contract():
         "SNAPSHOT_CACHE_PUBLISHED|requestId=",
         "snapshotCacheRevision",
         "cacheOnly: Boolean = false",
-        "navigationAcceptanceSnapshotCacheRevision == cacheRevision",
+        "navigationAcceptanceSnapshotCacheRevision",
+        "navigationAcceptanceSnapshotCacheLock",
+        "synchronized(navigationAcceptanceSnapshotCacheLock)",
+        'parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision',
+        "navigationAcceptanceSnapshotCache === candidate.value",
+        "revisionAfter != candidate.revision || !cacheTextStillMatches",
+        "maxAttempts = 3",
+        "atomicFile.startWrite()",
+        "atomicFile.finishWrite(output)",
+        "atomicFile.failWrite(output)",
+        "result.attempts",
+        "android.util.AtomicFile(snapshotFile).delete()",
+        "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
         "SNAPSHOT_CACHE_REFRESH|reason=",
         "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
         "MAIN_PHASE|phase=",
@@ -4110,6 +4122,68 @@ def _test_cold_start_navigation_main_looper_contract():
     missing_cache = [token for token in cache_contract if token not in main_source]
     if missing_cache:
         raise AssertionError("Immutable navigation snapshot cache contract is incomplete: " + repr(missing_cache))
+
+    # Keep the immutable-cache pipeline ordered: capture revision/text, validate the
+    # captured revision and foreground owner, atomically write, confirm the same cache
+    # generation, and only then permit stale-revision cleanup.
+    cache_method_start = main_source.find("private fun publishCachedNavigationSnapshot(")
+    cache_method_end = main_source.find("fun requestNavigationAcceptanceSnapshot(", cache_method_start)
+    if cache_method_start < 0 or cache_method_end <= cache_method_start:
+        raise AssertionError("Immutable navigation cache publisher boundary is missing")
+    cache_publisher = main_source[cache_method_start:cache_method_end]
+    cache_phases = (
+        "readLatest = {",
+        "isUsable = {",
+        "write = { candidate, attempt ->",
+        "confirm = { candidate, attempt ->",
+        "discardStale = {",
+    )
+    cache_phase_positions = [cache_publisher.find(marker) for marker in cache_phases]
+    if any(position < 0 for position in cache_phase_positions) or cache_phase_positions != sorted(cache_phase_positions):
+        raise AssertionError("Navigation cache revision/attempt/cleanup phases are missing or out of order: " + repr(cache_phase_positions))
+    read_latest_block = cache_publisher[cache_phase_positions[0]:cache_phase_positions[1]]
+    validation_block = cache_publisher[cache_phase_positions[1]:cache_phase_positions[2]]
+    atomic_write_block = cache_publisher[cache_phase_positions[2]:cache_phase_positions[3]]
+    revision_confirm_block = cache_publisher[cache_phase_positions[3]:cache_phase_positions[4]]
+    stale_cleanup_block = cache_publisher[cache_phase_positions[4]:]
+    for block_name, block_source, required_tokens in (
+        ("readLatest", read_latest_block, (
+            "synchronized(navigationAcceptanceSnapshotCacheLock)",
+            "NavigationSnapshotRevisionPublisher.VersionedSnapshot(",
+            "navigationAcceptanceSnapshotCacheRevision",
+            "cachedText",
+        )),
+        ("validation", validation_block, (
+            'parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision',
+            "navigationAcceptanceWindowHasFocus &&",
+            'parsed.has("webViewUrl")',
+            'parsed.has("webViewTitle")',
+        )),
+        ("AtomicFile", atomic_write_block, (
+            "atomicFile.startWrite()",
+            "output.write(payload)",
+            "atomicFile.finishWrite(output)",
+            "atomicFile.failWrite(output)",
+            "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
+        )),
+        ("revision confirmation", revision_confirm_block, (
+            "synchronized(navigationAcceptanceSnapshotCacheLock)",
+            "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
+            "navigationAcceptanceSnapshotCache === candidate.value",
+            "revisionAfter != candidate.revision || !cacheTextStillMatches",
+            'latest.optLong("snapshotCacheRevision", -1L) == candidate.revision',
+            'latest.optString("webViewUrl") == publishedUrl',
+            'latest.optString("webViewTitle") == publishedTitle',
+            "ConfirmationState.STABLE",
+        )),
+        ("stale cleanup", stale_cleanup_block, (
+            "android.util.AtomicFile(snapshotFile).delete()",
+            "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
+        )),
+    ):
+        missing_tokens = [token for token in required_tokens if token not in block_source]
+        if missing_tokens:
+            raise AssertionError("Navigation cache " + block_name + " invariants are incomplete: " + repr(missing_tokens))
 
     # The last immutable UI-captured navigation state remains readable while the UI
     # Looper is busy. A navigation update captured immediately before the busy period
