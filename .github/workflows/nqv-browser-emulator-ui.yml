@@ -218,6 +218,9 @@ jobs:
               "_navigation_attempt_file_cat_args",
               "_classify_navigation_attempt_cat_result",
               "_parse_navigation_attempt_file_results",
+              "_read_navigation_cat_with_retry",
+              "_navigation_cat_next_budget_ms",
+              "_NAVIGATION_CAT_LATENCY_SAMPLES_MS",
               "_run_navigation_attempt_reader_fixture",
               "_test_navigation_attempt_reader_fixtures",
               "navigation-dispatch-observation-read-file-error",
@@ -230,6 +233,17 @@ jobs:
               "percent/quotes/multiline/delimiter round-trip",
               "unknown output fail-closed",
               "direct argv has no shell program",
+              "cat timeout then success",
+              "repeated timeout to deadline",
+              "late progress AtomicFile",
+              "published snapshot/progress-delayed fixture",
+              "navigation-lifecycle-read-process-dead",
+              "navigation-foreground-owner-changed-during-lifecycle-read",
+              "[acceptance][navigation-reader-cat]",
+              "[acceptance][navigation-reader-summary]",
+              "elapsedMs",
+              "budgetMs",
+              "remainingMs",
               "navigation-dispatch-observation-read-incomplete",
               "orphanedSnapshotRequests",
               "[acceptance][navigation-dispatch]",
@@ -261,6 +275,12 @@ jobs:
           ):
               if contract not in harness:
                   raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
+          if "min(0.35, remaining, cap)" in harness:
+              raise SystemExit("Navigation lifecycle reader still has a fatal fixed 350ms single-attempt cap")
+          if "_read_navigation_cat_with_retry(" not in reader_source or "max_attempts=4" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
+          if "reader_deadline = min(limits)" not in reader_source or "remainingMs" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
           print('PASS: app-owned snapshots publish native View nodes before WebView DOM enrichment, report source/counts truthfully, and route both Activity processes correctly')
