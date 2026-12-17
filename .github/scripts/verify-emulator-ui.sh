@@ -5,6 +5,59 @@ FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv2026
 COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
 DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
 
+# Fail fast before touching ADB or waiting for device operations. Every app source
+# read by a static acceptance contract must use a valid package path and exist.
+python3 - <<'PY'
+from pathlib import Path
+import re
+
+harness_path = Path(".github/scripts/verify-emulator-ui.sh")
+harness_text = harness_path.read_text(encoding="utf-8")
+read_text_paths = {
+    match.group(2)
+    for match in re.finditer(
+        r"""Path\(\s*(['"])([^'"]+)\1\s*\)\s*\.read_text\s*\(""",
+        harness_text,
+    )
+}
+app_source_paths = sorted(path for path in read_text_paths if path.startswith("app/src/"))
+required_app_sources = {
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt",
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt",
+    "app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt",
+    "app/src/debug/assets/nqv-browser-fixture.html",
+}
+missing_contract_references = sorted(required_app_sources - set(app_source_paths))
+malformed_package_paths = []
+missing_sources = []
+for source in app_source_paths:
+    source_path = Path(source)
+    if source.startswith("app/src/main/java/"):
+        package_parts = source_path.parent.relative_to("app/src/main/java").parts
+        dotted_parts = [part for part in package_parts if "." in part]
+        if dotted_parts:
+            malformed_package_paths.append(source + " (package segments: " + repr(dotted_parts) + ")")
+    if not source_path.is_file():
+        missing_sources.append(source)
+
+if missing_contract_references or malformed_package_paths or missing_sources:
+    problems = []
+    if missing_contract_references:
+        problems.append("static contract references not discovered: " + repr(missing_contract_references))
+    if malformed_package_paths:
+        problems.append("malformed dotted Java package paths: " + repr(malformed_package_paths))
+    if missing_sources:
+        problems.append("missing app source files: " + repr(missing_sources))
+    raise SystemExit("APP SOURCE PREFLIGHT FAILED: " + "; ".join(problems))
+
+print(
+    "[preflight][app-source-paths] PASS "
+    + str(len(app_source_paths))
+    + " literal Path(...).read_text() app-source paths exist; Java package segments use slash-separated directories"
+)
+PY
+
+
 # Keep the emulator serial explicit and recover ADB before every shell-level
 # operation. The emulator runner occasionally leaves transport state as
 # "offline" for several seconds while the guest is still booted.
@@ -3381,8 +3434,8 @@ def _test_bottom_dock_order_contract():
 
 
 def _test_video_toolbar_master_switch_contract():
-    main_source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
-    policy_source = Path("app/src/main/java/vn/nongquangvinh.nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
+    main_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+    policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt").read_text(encoding="utf-8")
     fixture_source = Path("app/src/debug/assets/nqv-browser-fixture.html").read_text(encoding="utf-8")
     harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     required = (
