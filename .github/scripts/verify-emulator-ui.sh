@@ -3006,6 +3006,7 @@ def _read_app_owned_ui_tree_with_recovery(
         "queued-not-started", "started-not-finished", "main-looper", "main looper",
         "progress-wait-deadline-expired", "navigation-snapshot-terminal-write-failed",
         "ui-tree-terminal-write-failed",
+        "app-snapshot-write-failed",
     ))
     if looper_congestion and allow_uiautomator_fallback and uiautomator_fallback is not None:
         waits = []
@@ -3026,7 +3027,7 @@ def _read_app_owned_ui_tree_with_recovery(
                 retry_detail = (str(retry_error) + " " + repr(retry_error)).casefold()
                 still_congested = any(marker in retry_detail for marker in (
                     "queued-not-started", "started-not-finished", "main-looper", "main looper",
-                    "progress-wait-deadline-expired", "snapshot-terminal-write-failed",
+                    "progress-wait-deadline-expired", "snapshot-terminal-write-failed", "app-snapshot-write-failed",
                 ))
                 if not still_congested:
                     evidence["mainLooperQuiescence"] = "retry-stopped-non-transient"
