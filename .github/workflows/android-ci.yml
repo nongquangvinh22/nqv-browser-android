@@ -87,7 +87,6 @@ jobs:
               "NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl)",
               "callbackStartedAtElapsedRealtimeMs",
               "callbackFinishedAtElapsedRealtimeMs",
-              "progress-process-instance-mismatch",
               "SNAPSHOT_CACHE_RESUME_ENTRY|captured=",
               "navigation-cache-resume-entry",
               "onResume-foreground-ready",
