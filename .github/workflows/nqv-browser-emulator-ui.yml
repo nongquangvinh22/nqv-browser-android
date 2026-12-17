@@ -284,6 +284,24 @@ jobs:
               "bounded-main-looper-quiescence-two-fresh-nonces",
               "metadata-process-instance-mismatch",
               "progress-process-instance-mismatch",
+              "poll-clock-not-advancing",
+              "max_iterations=128",
+              "_test_bounded_subprocess_and_watchdog_contract",
+              "_bounded_subprocess_run",
+              "default_timeout=30.0",
+              "subprocess.run = _bounded_subprocess_run",
+              "PYTHONUNBUFFERED",
+              "write_through=True",
+              "_acceptance_watchdog_loop",
+              "heartbeat_seconds = 20.0",
+              "section-deadline-exceeded:",
+              "suite-hard-deadline-exceeded",
+              "faulthandler.dump_traceback(file=stack_file, all_threads=True)",
+              "fixture-section-deadline-exceeded",
+              "acceptance-timeout-evidence.txt",
+              "acceptance-heartbeat.txt",
+              "35s \"$ADB_BIN\" -s \"$ADB_DEVICE\" \"$@\"",
+              "180s curl --connect-timeout 10 --max-time 25",
               "readiness-processInstanceId-mismatch",
               "readiness-receiverPid-mismatch",
               "readiness-receiverInstanceId-mismatch",
@@ -473,7 +491,7 @@ jobs:
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
           lines = source.splitlines()
-          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
           if len(starts) != 1:
               raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
           start = starts[0]
@@ -492,6 +510,9 @@ jobs:
               for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
               for alias in node.names
           )
+          if "PYTHONUNBUFFERED=1 python3 -u - <<'PY'" not in source:
+              raise SystemExit("Acceptance harness must launch Python unbuffered so section progress is visible")
+
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
 

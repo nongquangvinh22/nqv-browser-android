@@ -12,27 +12,27 @@ ADB_DEVICE="${ANDROID_SERIAL:-emulator-5554}"
 export ANDROID_SERIAL="$ADB_DEVICE"
 ADB_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/platform-tools/adb"
 adb_recover() {
-  "$ADB_BIN" start-server >/dev/null 2>&1 || true
+  timeout --signal=TERM --kill-after=2s 10s "$ADB_BIN" start-server >/dev/null 2>&1 || true
   for attempt in 1 2 3 4; do
     local state
-    state=$("$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    state=$(timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
     if [[ "$state" == "device" ]]; then return 0; fi
     echo "[adb-recovery] $ADB_DEVICE state='$state' attempt=$attempt/4" >&2
-    "$ADB_BIN" reconnect offline >/dev/null 2>&1 || true
-    "$ADB_BIN" reconnect device >/dev/null 2>&1 || true
+    timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" reconnect offline >/dev/null 2>&1 || true
+    timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" reconnect device >/dev/null 2>&1 || true
     timeout 15s "$ADB_BIN" -s "$ADB_DEVICE" wait-for-device >/dev/null 2>&1 || true
-    state=$("$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    state=$(timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
     if [[ "$state" == "device" ]]; then
       echo "[adb-recovery] $ADB_DEVICE is online" >&2
       return 0
     fi
     if [[ "$attempt" -eq 2 ]]; then
-      "$ADB_BIN" kill-server >/dev/null 2>&1 || true
-      "$ADB_BIN" start-server >/dev/null 2>&1 || true
+      timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" kill-server >/dev/null 2>&1 || true
+      timeout --signal=TERM --kill-after=2s 10s "$ADB_BIN" start-server >/dev/null 2>&1 || true
     fi
     sleep 2
   done
-  "$ADB_BIN" devices -l >&2 || true
+  timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" devices -l >&2 || true
   echo "[adb-recovery] unable to restore $ADB_DEVICE" >&2
   return 1
 }
@@ -40,7 +40,7 @@ adb() {
   local attempt output status
   for attempt in 1 2 3; do
     adb_recover || return 1
-    if output=$("$ADB_BIN" -s "$ADB_DEVICE" "$@" 2>&1); then
+    if output=$(timeout --signal=TERM --kill-after=2s 35s "$ADB_BIN" -s "$ADB_DEVICE" "$@" 2>&1); then
       [[ -n "$output" ]] && printf '%s\n' "$output"
       return 0
     else
@@ -64,7 +64,7 @@ adb_capture() {
   errfile="$(mktemp)"
   for attempt in 1 2 3; do
     adb_recover || { rm -f "$errfile"; return 1; }
-    if "$ADB_BIN" -s "$ADB_DEVICE" exec-out screencap -p > "$target" 2>"$errfile"; then
+    if timeout --signal=TERM --kill-after=2s 35s "$ADB_BIN" -s "$ADB_DEVICE" exec-out screencap -p > "$target" 2>"$errfile"; then
       rm -f "$errfile"
       return 0
     else
@@ -90,13 +90,13 @@ adb_capture() {
 adb_recover
 test -s app/src/debug/assets/nqv-browser-fixture.html
 grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
-curl --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
+timeout --signal=TERM --kill-after=5s 180s curl --connect-timeout 10 --max-time 25 --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
 grep -q "NQV Browser 1.3.1 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
 printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
 printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
 
 test -c /dev/kvm
-if [ -x "$ANDROID_HOME/emulator/emulator" ]; then "$ANDROID_HOME/emulator/emulator" -accel-check; fi
+if [ -x "$ANDROID_HOME/emulator/emulator" ]; then timeout --signal=TERM --kill-after=2s 20s "$ANDROID_HOME/emulator/emulator" -accel-check; fi
 adb shell wm size 1080x2400
 adb shell wm density 440
 adb shell settings put system screen_off_timeout 1800000
@@ -111,7 +111,7 @@ sleep 7
 adb logcat -d -b main -t 1000 -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
-python3 - <<'PY'
+PYTHONUNBUFFERED=1 python3 -u - <<'PY'
 import hashlib
 import json
 import base64
@@ -122,10 +122,17 @@ import re
 import subprocess
 import sys
 import time
+import threading
+import faulthandler
 import traceback as traceback_module
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True, write_through=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True, write_through=True)
 
 out = Path("screenshots")
 startup_migration_log_path = Path("/tmp/nqv-browser-startup-media-migration.log")
@@ -147,6 +154,10 @@ active_section = None
 active_section_started_at = None
 active_section_deadline = None
 last_checkpoint = "python-acceptance-start"
+last_operation = "python-acceptance-start"
+active_subprocess_command = None
+watchdog_lock = threading.RLock()
+watchdog_stop = threading.Event()
 youtube_ui_source = "app-owned"
 youtube_uiautomator_fallback_used = False
 visual_uiautomator_fallback_used = False
@@ -181,7 +192,7 @@ def check_acceptance_deadline(operation):
         remaining = suite_deadline - now
         if active_section_deadline is not None:
             remaining = min(remaining, active_section_deadline - now)
-        return max(0.05, remaining)
+        return max(0.0, remaining)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     evidence = recent_evidence_lines()
     details = (
@@ -243,6 +254,197 @@ def section_done(name):
     active_section_deadline = None
     last_checkpoint = name + ":pass"
 
+def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
+    folder = Path(folder) if folder is not None else out
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    now = time.monotonic()
+    with watchdog_lock:
+        phase = active_section or "between-sections"
+        checkpoint_name = last_checkpoint
+        operation = last_operation
+        subprocess_name = active_subprocess_command or "<none>"
+        section_age = (
+            now - active_section_started_at
+            if active_section_started_at is not None else 0.0
+        )
+        section_remaining = (
+            active_section_deadline - now
+            if active_section_deadline is not None else None
+        )
+    evidence = recent_evidence_lines(40)
+    details = (
+        f"{stamp} WATCHDOG reason={reason} phase={phase!r} "
+        f"checkpoint={checkpoint_name!r} operation={operation!r} "
+        f"subprocess={subprocess_name!r} sectionAgeSeconds={section_age:.1f} "
+        f"sectionRemainingSeconds={section_remaining!r} "
+        f"suiteRemainingSeconds={suite_deadline - now:.1f}" + chr(10) +
+        "LATEST EVIDENCE (newest first):" + chr(10) + chr(10).join(evidence)
+    )
+    summary_path = folder / (prefix + "-timeout-evidence.txt")
+    stack_path = folder / (prefix + "-python-stack-trace.txt")
+    summary_path.write_text(details + chr(10), encoding="utf-8")
+    with stack_path.open("w", encoding="utf-8") as stack_file:
+        faulthandler.dump_traceback(file=stack_file, all_threads=True)
+        stack_file.flush()
+    if folder.resolve() == out.resolve():
+        with last_section_path.open("a", encoding="utf-8") as marker:
+            marker.write(details + chr(10))
+            marker.write("PYTHON STACK TRACE: " + stack_path.name + chr(10))
+    print("[acceptance][watchdog] " + details, flush=True)
+    print("[acceptance][watchdog] stack=" + str(stack_path), flush=True)
+    return summary_path, stack_path
+
+
+def _acceptance_deadline_expiration_reason(now, section_deadline, suite_deadline, phase):
+    if now >= suite_deadline:
+        return "suite-hard-deadline-exceeded"
+    if section_deadline is not None and now >= section_deadline:
+        return "section-deadline-exceeded:" + str(phase or "unnamed-section")
+    return None
+
+
+def _acceptance_watchdog_loop():
+    heartbeat_seconds = 20.0
+    next_heartbeat = time.monotonic() + heartbeat_seconds
+    while not watchdog_stop.wait(1.0):
+        now = time.monotonic()
+        with watchdog_lock:
+            section_deadline = active_section_deadline
+            phase = active_section or "between-sections"
+            checkpoint_name = last_checkpoint
+            operation = last_operation
+            subprocess_name = active_subprocess_command or "<none>"
+        deadline_reason = _acceptance_deadline_expiration_reason(
+            now, section_deadline, suite_deadline, phase
+        )
+        if deadline_reason is not None:
+            _write_watchdog_evidence(deadline_reason)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(124)
+        if now >= next_heartbeat:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            heartbeat = (
+                f"{stamp} HEARTBEAT phase={phase!r} checkpoint={checkpoint_name!r} "
+                f"operation={operation!r} subprocess={subprocess_name!r} "
+                f"suiteRemainingSeconds={suite_deadline - now:.1f} "
+                f"sectionRemainingSeconds=" +
+                (f"{section_deadline - now:.1f}" if section_deadline is not None else "n/a")
+            )
+            (out / "acceptance-heartbeat.txt").write_text(heartbeat + chr(10), encoding="utf-8")
+            with last_section_path.open("a", encoding="utf-8") as marker:
+                marker.write(heartbeat + chr(10))
+            print("[acceptance][heartbeat] " + heartbeat, flush=True)
+            next_heartbeat = now + heartbeat_seconds
+
+
+def _bounded_subprocess_run(*popenargs, default_timeout=30.0, **kwargs):
+    """Enforce a finite default wall-clock timeout and clamp commands to the live phase/suite deadline."""
+    global active_subprocess_command, last_operation, last_checkpoint
+    command = popenargs[0] if popenargs else kwargs.get("args", "<missing-command>")
+    if isinstance(command, (list, tuple)):
+        command_label = " ".join(str(part) for part in command[:7])
+    else:
+        command_label = str(command)[:240]
+    requested_timeout = kwargs.get("timeout")
+    if requested_timeout is None:
+        requested_timeout = default_timeout
+    remaining = check_acceptance_deadline("subprocess:" + command_label)
+    effective_timeout = min(float(requested_timeout), float(remaining))
+    if effective_timeout <= 0.05:
+        raise TimeoutError(
+            "Subprocess budget exhausted before spawn: " + command_label +
+            f"; remaining={remaining:.3f}s"
+        )
+    kwargs["timeout"] = effective_timeout
+    started = time.monotonic()
+    operation_result = "success"
+    with watchdog_lock:
+        active_subprocess_command = command_label
+        last_operation = "subprocess-start:" + command_label
+        last_checkpoint = "subprocess-start:" + command_label
+    try:
+        result = _original_subprocess_run(*popenargs, **kwargs)
+        return result
+    except subprocess.TimeoutExpired:
+        operation_result = "timeout"
+        with watchdog_lock:
+            last_operation = "subprocess-timeout:" + command_label
+            last_checkpoint = last_operation
+        raise
+    except Exception:
+        operation_result = "error"
+        raise
+    finally:
+        elapsed = time.monotonic() - started
+        with watchdog_lock:
+            active_subprocess_command = None
+            last_operation = "subprocess-" + operation_result + ":" + command_label + f"|elapsed={elapsed:.3f}s"
+            last_checkpoint = last_operation
+
+
+_original_subprocess_run = subprocess.run
+subprocess.run = _bounded_subprocess_run
+
+
+def _test_bounded_subprocess_and_watchdog_contract():
+    """A hung child must time out; buffered progress and section-deadline evidence must be durable."""
+    started = time.monotonic()
+    try:
+        _bounded_subprocess_run(
+            [sys.executable, "-c", "import time; time.sleep(8)"],
+            default_timeout=0.15,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - started
+        if elapsed > 2.0:
+            raise AssertionError("Subprocess default timeout fixture exceeded its 2s wall-clock budget")
+    else:
+        raise AssertionError("A deliberately stalled subprocess did not hit its finite default timeout")
+
+    if not getattr(sys.stdout, "write_through", False):
+        raise AssertionError("Acceptance stdout must be unbuffered before any section starts")
+
+    simulated_reason = _acceptance_deadline_expiration_reason(
+        now=120.1, section_deadline=120.0, suite_deadline=3600.0,
+        phase="fixture-section-deadline",
+    )
+    if simulated_reason != "section-deadline-exceeded:fixture-section-deadline":
+        raise AssertionError("Expired section deadline was not classified independently: " + repr(simulated_reason))
+    suite_reason = _acceptance_deadline_expiration_reason(
+        now=3600.1, section_deadline=None, suite_deadline=3600.0,
+        phase="between-sections",
+    )
+    if suite_reason != "suite-hard-deadline-exceeded":
+        raise AssertionError("Expired suite deadline was not classified independently: " + repr(suite_reason))
+    fixture_folder = out / "watchdog-fixtures"
+    summary, stack = _write_watchdog_evidence(
+        "fixture-section-deadline-exceeded",
+        folder=fixture_folder,
+        prefix="fixture-section",
+    )
+    summary_text = summary.read_text(encoding="utf-8")
+    stack_text = stack.read_text(encoding="utf-8")
+    if (
+        "fixture-section-deadline-exceeded" not in summary_text
+        or "checkpoint=" not in summary_text
+        or "LATEST EVIDENCE" not in summary_text
+        or not stack_text.strip()
+    ):
+        raise AssertionError("Section watchdog fixture did not preserve deadline evidence and Python stacks")
+    (out / "watchdog-fixtures.txt").write_text(
+        "PASS: stalled subprocess was terminated by a finite default timeout; "
+        "Python stdout is unbuffered; simulated section deadline persisted checkpoint/evidence "
+        "and all-thread Python stack before process termination.\n",
+        encoding="utf-8",
+    )
+    print("[acceptance][watchdog-fixtures] PASS subprocess-timeout stdout-unbuffered section-evidence-stack", flush=True)
+
+
 def acceptance_excepthook(error_type, error, traceback):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     phase = active_section or "pre-section-unassigned"
@@ -277,6 +479,12 @@ def acceptance_excepthook(error_type, error, traceback):
     _previous_excepthook(error_type, error, traceback)
 
 sys.excepthook = acceptance_excepthook
+_test_bounded_subprocess_and_watchdog_contract()
+threading.Thread(
+    target=_acceptance_watchdog_loop,
+    name="NQV-Acceptance-Watchdog",
+    daemon=True,
+).start()
 
 section("startup-and-home-launcher", timeout=360.0)
 
@@ -924,7 +1132,12 @@ def capture_held_coordinates(x, y, name, duration_ms=1400):
         time.sleep(0.18)
         capture(name)
     finally:
-        stdout, stderr = process.communicate(timeout=(duration_ms / 1000.0) + 12.0)
+        try:
+            stdout, stderr = process.communicate(timeout=(duration_ms / 1000.0) + 12.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate(timeout=5.0)
+            raise
     if process.returncode != 0:
         raise RuntimeError(
             "Held-touch injection failed for " + name + ": " + (stderr or stdout)[-1500:]
@@ -2849,6 +3062,9 @@ def _validate_published_progress(
     expected_process_instance = receipt_validation.get("processInstanceId")
     if expected_process_instance and progress.get("processInstanceId") != expected_process_instance:
         problems.append("progress-process-instance-mismatch")
+    expected_process_instance = receipt_validation.get("processInstanceId")
+    if expected_process_instance and progress.get("processInstanceId") != expected_process_instance:
+        problems.append("progress-process-instance-mismatch")
     if progress.get("activityResumed") is not True:
         problems.append("progress-activity-not-resumed")
     if progress.get("activityForeground") is not True:
@@ -2875,6 +3091,9 @@ def _validate_snapshot_progress_owner(
         problems.append("progress-activity-instance-mismatch")
     if progress.get("processId") != receipt_validation.get("pid"):
         problems.append("progress-process-pid-mismatch")
+    expected_process_instance = receipt_validation.get("processInstanceId")
+    if expected_process_instance and progress.get("processInstanceId") != expected_process_instance:
+        problems.append("progress-process-instance-mismatch")
     if progress.get("activityResumed") is not True:
         problems.append("progress-activity-not-resumed")
     if progress.get("activityForeground") is not True:
@@ -2894,8 +3113,9 @@ def _wait_for_published_snapshot_progress(
     poll_interval=0.12,
     clock=None,
     sleeper=None,
+    max_iterations=128,
 ):
-    """Poll one nonce through queued/started until published, terminal, or deadline."""
+    """Poll one nonce with owner validation, real section deadline and bounded iterations."""
     clock = clock or time.monotonic
     sleeper = sleeper or time.sleep
     started = clock()
@@ -2905,8 +3125,11 @@ def _wait_for_published_snapshot_progress(
     last_read_error = ""
     last_state = "progress-missing"
     reads = 0
-    while clock() < deadline:
+    stalled_clock_reads = 0
+    while clock() < deadline and reads < max_iterations:
+        check_acceptance_deadline("snapshot-progress-poll:" + request_id)
         remaining = deadline - clock()
+        before_read = clock()
         try:
             observation = progress_reader(max(0.05, remaining))
             reads += 1
@@ -2935,12 +3158,7 @@ def _wait_for_published_snapshot_progress(
                     "progressOutput": last_output, "lastReadError": last_read_error,
                     "reads": reads, "elapsedMs": int((clock() - started) * 1000),
                 }
-            sleeper(min(poll_interval, max(0.0, deadline - clock())))
-            continue
-        if last_state == "progress-missing":
-            sleeper(min(poll_interval, max(0.0, deadline - clock())))
-            continue
-        if last_state == "published":
+        elif last_state == "published":
             problems = _validate_published_progress(
                 last_progress, request_id, kind, expected_activity,
                 expected_process, receipt_validation, max_elapsed_ms,
@@ -2951,13 +3169,34 @@ def _wait_for_published_snapshot_progress(
                 "lastReadError": last_read_error, "reads": reads,
                 "elapsedMs": int((clock() - started) * 1000),
             }
-        return {
-            "published": False, "timedOut": False, "state": last_state,
-            "problems": ["progress-terminal-state:" + last_state],
-            "progress": last_progress, "progressOutput": last_output,
-            "lastReadError": last_read_error, "reads": reads,
-            "elapsedMs": int((clock() - started) * 1000),
-        }
+        elif last_state != "progress-missing":
+            return {
+                "published": False, "timedOut": False, "state": last_state,
+                "problems": ["progress-terminal-state:" + last_state],
+                "progress": last_progress, "progressOutput": last_output,
+                "lastReadError": last_read_error, "reads": reads,
+                "elapsedMs": int((clock() - started) * 1000),
+            }
+
+        sleep_for = min(max(0.0, poll_interval), max(0.0, deadline - clock()))
+        if sleep_for > 0:
+            sleeper(sleep_for)
+            after_sleep = clock()
+            if after_sleep <= before_read:
+                stalled_clock_reads += 1
+            else:
+                stalled_clock_reads = 0
+            if stalled_clock_reads >= 2:
+                return {
+                    "published": False, "timedOut": True, "state": "poll-clock-not-advancing",
+                    "problems": ["progress-poll-clock-did-not-advance-after-sleeper"],
+                    "progress": last_progress, "progressOutput": last_output,
+                    "lastReadError": last_read_error, "reads": reads,
+                    "elapsedMs": int((clock() - started) * 1000),
+                }
+
+    if reads >= max_iterations and clock() < deadline:
+        last_state = "poll-iteration-budget-exhausted"
     return {
         "published": False, "timedOut": True, "state": last_state,
         "problems": ["progress-wait-deadline-expired:" + last_state],
@@ -2965,7 +3204,6 @@ def _wait_for_published_snapshot_progress(
         "lastReadError": last_read_error, "reads": reads,
         "elapsedMs": int((clock() - started) * 1000),
     }
-
 
 def _is_uiautomator_dump_timeout(error):
     """Recognize bounded UIAutomator dump/hierarchy timeouts, not semantic assertion failures."""
@@ -3438,11 +3676,15 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     """Cover delayed publication, deadline expiry, wrong owner, UIA timeout and dual-source loss."""
     request_id = "fixture-ui-tree-delayed"
     package = "vn.nongquangvinh.nqvbrowser"
-    receipt = {"instance": 1234, "pid": 5678}
+    receipt = {
+        "instance": 1234, "pid": 5678,
+        "processInstanceId": "fixture-process-generation",
+    }
     base = {
         "requestId": request_id, "kind": "ui-tree", "activity": "MainActivity",
         "activityInstanceId": 1234, "activityResumed": True,
         "activityForeground": True, "processId": 5678, "processName": package,
+        "processInstanceId": "fixture-process-generation",
         "startedAtElapsedRealtimeMs": 100, "finishedAtElapsedRealtimeMs": 120,
     }
     states = (
@@ -3500,10 +3742,19 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         "progress-process-instance-mismatch" not in wrong_process_generation["problems"]:
         raise AssertionError("Wrong process generation progress was accepted: " + repr(wrong_process_generation))
 
+    stalled_clock = _wait_for_published_snapshot_progress(
+        lambda _remaining: ({**base, "state": "queued"}, "static-clock"),
+        request_id, "ui-tree", "MainActivity", package, receipt,
+        timeout=1.0, max_elapsed_ms=500, poll_interval=0.05,
+        clock=lambda: 0.0, sleeper=lambda _seconds: None,
+    )
+    if not stalled_clock["timedOut"] or stalled_clock["state"] != "poll-clock-not-advancing":
+        raise AssertionError("A non-advancing fake poll clock must fail closed: " + repr(stalled_clock))
+
     order = []
     def app_unavailable():
         order.append("app-owned-primary")
-        raise RuntimeError("uiautomator-ui-tree-queued-not-started fixture")
+        raise RuntimeError("app-owned unavailable before UIAutomator fallback fixture")
     def dump_timeout():
         order.append("uiautomator")
         raise RuntimeError("No valid UIAutomator hierarchy: TimeoutExpired(uiautomator dump)")
@@ -3584,7 +3835,8 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     print(
         "[acceptance][app-owned-ui-recovery-fixtures] PASS queued-started-published-delayed; "
         "queued-deadline-fail-closed; wrong-instance-rejected; wrong-process-generation-rejected; "
-        "bounded-main-looper-quiescence-two-fresh-nonces; UIAutomator-dump-timeout-fresh-nonce-success; "
+        "non-advancing-poll-clock-fail-closed; bounded-main-looper-quiescence-two-fresh-nonces; "
+        "UIAutomator-dump-timeout-fresh-nonce-success; "
         "both-sources-unavailable-fail-closed; no-reused-fallback-budget",
         flush=True,
     )
