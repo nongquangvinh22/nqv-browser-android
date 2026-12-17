@@ -2345,7 +2345,7 @@ def _test_acceptance_channel_readiness_retry_fixtures():
 _test_acceptance_channel_readiness_retry_fixtures()
 
 
-def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0):
+def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, require_web_dom=False):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     deadline = time.monotonic() + timeout
     package = "vn.nongquangvinh.nqvbrowser"
@@ -4535,6 +4535,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
 
 
 def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None):
+    global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
         trace = {}
@@ -10016,6 +10017,11 @@ screen_size = parse_wm_size(size_text)
 if screen_size is None:
     raise AssertionError("Could not read emulator dimensions for bottom dock layout check: " + size_text)
 screen_height = screen_size[1]
+density_text = adb("shell", "wm", "density")
+density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
+if not density_match:
+    raise AssertionError("Could not read display density: " + density_text)
+density = float(density_match.group(1))
 dock_labels = (
     "Quay lại", "Tiến tới", "Khiên bảo vệ NQV",
     "Thanh địa chỉ và tìm kiếm", "Tải lại trang",
@@ -10042,7 +10048,6 @@ for label in dock_labels:
     left, top, right, bottom = bounds
     dock_centers.append((top + bottom) / 2)
     dock_x_centers.append((left + right) / 2)
-    width_dp = (right - left) * 160.0 / density if "density" in locals() else 0
 if min(dock_centers) < screen_height * 0.80:
     raise AssertionError("Browser controls are not confined to the bottom dock row: " + repr(dock_centers))
 if max(dock_centers) - min(dock_centers) > screen_height * 0.035:
@@ -10082,11 +10087,6 @@ for left_box, right_box in zip(dock_order_boxes, dock_order_boxes[1:]):
 capture("45-top-overlay-free.png")
 (out / "45-bottom-dock-ui.xml").write_text(ET.tostring(tree, encoding="unicode"), encoding="utf-8")
 # Verify the tab/menu touch targets meet the 48dp minimum on a fresh new tab.
-density_text = adb("shell", "wm", "density")
-density_match = re.search(r"(?:Override )?density:\s*(\d+)", density_text)
-if not density_match:
-    raise AssertionError("Could not read display density: " + density_text)
-density = float(density_match.group(1))
 touch_rows = ["control\twidth_dp\theight_dp"]
 for label in ("Quay lại", "Tiến tới", "Khiên bảo vệ NQV", "Tải lại trang", "Mở trình quản lý tab", "Menu NQV Browser"):
     node = None

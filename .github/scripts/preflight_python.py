@@ -180,7 +180,7 @@ def lint(snippet):
     fatal_text = (
         "undefined name",
         "undefined export",
-        "local variable",
+        "defined in enclosing scope",
         "may be undefined",
         "referenced before assignment",
     )
@@ -198,6 +198,10 @@ def self_test():
         return [f"Preflight self-test fixture syntax error: {error}"]
     if not order_errors(tree, "preflight-use-before-import"):
         return ["Preflight self-test failed to detect a module-level use-before-import NameError"]
+
+    comprehension_tree = ast.parse("values = []\nitems = [node for node in values]\n")
+    if order_errors(comprehension_tree, "preflight-comprehension-fixture"):
+        return ["Preflight self-test incorrectly treated a comprehension target as a module-level name"]
 
     undefined = lint(Snippet("preflight-undefined", 1, "fixture", "def f():\n    return missing_name\n"))
     if not any("undefined name" in item.lower() for item in undefined):
