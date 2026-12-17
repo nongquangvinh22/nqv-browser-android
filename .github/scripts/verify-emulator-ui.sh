@@ -5811,7 +5811,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     error_path = "cache/nqv-navigation-error-" + request_id + ".json"
     progress_path = "cache/nqv-navigation-progress-" + request_id + ".json"
 
-    def read_cache_json(path, label, cap=1.0):
+    def read_cache_json(path, label, cap=1.0, retry_missing=False):
         lifecycle_names = _navigation_attempt_file_paths(request_id)
         matching_key = next(
             (key for key, candidate_path in lifecycle_names.items() if candidate_path == path),
@@ -5822,22 +5822,38 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 ("shell", "run-as", package, "cat", path),
                 cap, label,
             )
-        record = read_navigation_file(
-            request_id, matching_key, label, cap=cap,
-        )
-        if record["state"] == "present":
-            return record["raw"]
-        if record["state"] == "missing":
-            raise FileNotFoundError(path)
-        if record["state"] == "timeout":
-            raise BoundedAdbCommandTimeout(
-                "navigation lifecycle cat exhausted deadline: "
-                f"request={request_id}; key={matching_key}; attempts={record.get('attempts', [])!r}"
+        read_deadline = min(request_deadline - 0.30, time.monotonic() + cap)
+        missing_attempts = 0
+        while True:
+            record = read_navigation_file(
+                request_id,
+                matching_key,
+                label,
+                cap=max(0.001, read_deadline - time.monotonic()),
+                deadline=read_deadline,
             )
-        raise RuntimeError(
-            "navigation-dispatch-observation-read-file-error: "
-            f"request={request_id}; key={matching_key}; record={record!r}"
-        )
+            if record["state"] == "present":
+                return record["raw"]
+            if record["state"] == "missing":
+                if retry_missing and missing_attempts < 6 and time.monotonic() + 0.06 < read_deadline:
+                    missing_attempts += 1
+                    time.sleep(0.06)
+                    continue
+                raise FileNotFoundError(
+                    f"{path}; missingAttempts={missing_attempts + 1}; "
+                    f"label={label}; deadlineRemainingMs={max(0, int((read_deadline-time.monotonic())*1000))}"
+                )
+            if record["state"] == "timeout":
+                raise BoundedAdbCommandTimeout(
+                    "navigation lifecycle cat exhausted deadline: "
+                    f"request={request_id}; key={matching_key}; "
+                    f"attempts={record.get('attempts', [])!r}; "
+                    f"missingAttempts={missing_attempts}"
+                )
+            raise RuntimeError(
+                "navigation-dispatch-observation-read-file-error: "
+                f"request={request_id}; key={matching_key}; record={record!r}"
+            )
 
     progress = None
     progress_output = ""
@@ -5866,21 +5882,43 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     # Only genuinely off-main calls can return "queued"; for those, observe the
     # same nonce's progress state rather than repeatedly polling an empty payload.
     if dispatch_validation.get("published"):
-        try:
-            progress_output = read_cache_json(progress_path, "read-navigation-progress", 0.75)
+        # Reuse the exact same-nonce evidence already read above when available.
+        # If progress cat timed out, retry it under the original snapshot deadline;
+        # a published payload does not cause a second broadcast or a new nonce.
+        initial_progress = observation_files.get("progress")
+        if isinstance(initial_progress, dict):
+            progress_output = (observation_files.get("_raw") or {}).get("progress", "")
             progress = parse_progress(progress_output)
             if progress is None:
                 progress_read_error = "progress-file-invalid:" + progress_output[-500:]
-        except Exception as error:
-            progress_read_error = repr(error)
+        else:
+            try:
+                progress_output = read_cache_json(
+                    progress_path, "read-navigation-progress", 1.35, retry_missing=True
+                )
+                progress = parse_progress(progress_output)
+                if progress is None:
+                    progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+            except Exception as error:
+                progress_read_error = repr(error)
         progress_state = str(progress.get("state", "")) if progress else ""
-        try:
-            snapshot_output = read_cache_json(cache_path, "read-published-navigation-snapshot", 1.25)
+
+        initial_snapshot = observation_files.get("snapshot")
+        if isinstance(initial_snapshot, dict):
+            snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")
             snapshot = parse_progress(snapshot_output)
             if snapshot is None:
                 snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
-        except Exception as error:
-            snapshot_read_error = repr(error)
+        else:
+            try:
+                snapshot_output = read_cache_json(
+                    cache_path, "read-published-navigation-snapshot", 1.25, retry_missing=True
+                )
+                snapshot = parse_progress(snapshot_output)
+                if snapshot is None:
+                    snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
+            except Exception as error:
+                snapshot_read_error = repr(error)
     else:
         while time.monotonic() < progress_deadline:
             try:
