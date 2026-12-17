@@ -58,16 +58,18 @@ class AcceptanceSnapshotDispatchGateTest {
         val scheduler = Executors.newSingleThreadScheduledExecutor()
         val watchdogFired = CountDownLatch(1)
         try {
+            // Start the scheduler worker before measuring the dispatch race.
+            scheduler.submit { }.get(1, TimeUnit.SECONDS)
             val gate = AcceptanceSnapshotDispatchGate(
                 scheduler = scheduler,
-                timeoutMillis = 180L,
+                timeoutMillis = 300L,
                 onStartDeadline = { watchdogFired.countDown() }
             )
             assertTrue(gate.claimStart())
             assertFalse("a nonce can start only once", gate.claimStart())
             assertFalse(
                 "watchdog must be cancelled after Main-Looper start",
-                watchdogFired.await(300, TimeUnit.MILLISECONDS)
+                watchdogFired.await(400, TimeUnit.MILLISECONDS)
             )
         } finally {
             scheduler.shutdownNow()
