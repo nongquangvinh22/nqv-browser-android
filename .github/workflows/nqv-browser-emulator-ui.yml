@@ -378,6 +378,7 @@ jobs:
 
           private_focus_contract = (
               "private fun recordPrivateSnapshotFocusEvidence(",
+              "activityName = this@MainActivity.javaClass.simpleName",
               '"rootFocusOwnerClass"',
               '"webViewHasFocus"',
               '"webViewHasWindowFocus"',
@@ -394,6 +395,14 @@ jobs:
           missing_private_focus = [item for item in private_focus_contract if item not in source]
           if missing_private_focus:
               raise SystemExit("Private Activity focus recovery/runtime evidence contract mismatch: " + repr(missing_private_focus))
+          focus_recovery_start = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(")
+          focus_recovery_end = source.find("private fun updateHeader()", focus_recovery_start)
+          if focus_recovery_start < 0 or focus_recovery_end <= focus_recovery_start:
+              raise SystemExit("Private focus recovery owner-capture boundary is missing")
+          focus_recovery_source = source[focus_recovery_start:focus_recovery_end]
+          if ("activityName = this@MainActivity.javaClass.simpleName" not in focus_recovery_source
+                  or "activityName = javaClass.simpleName" in focus_recovery_source):
+              raise SystemExit("Private recovery must capture the enclosing Activity identity, not the anonymous Runnable class")
           dispatch_policy_contract = (
               "class AcceptanceSnapshotDispatchGate(",
               "scheduler.schedule(",

@@ -7555,7 +7555,7 @@ open class MainActivity : android.app.Activity() {
                     expectedProcessInstanceId = NQVBApplication.processInstanceId,
                     pid = processId,
                     expectedPid = processId,
-                    activityName = javaClass.simpleName,
+                    activityName = this@MainActivity.javaClass.simpleName,
                     expectedActivityName = "PrivateActivity",
                     activityInstanceId = activityInstanceId,
                     expectedActivityInstanceId = activityInstanceId
@@ -7593,7 +7593,7 @@ open class MainActivity : android.app.Activity() {
                 if (!PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(owner)) {
                     retryOrFinish(
                         "private-owner-identity-mismatch",
-                        "process=" + processName + ";pid=" + processId + ";activity=" + javaClass.simpleName +
+                        "process=" + processName + ";pid=" + processId + ";activity=" + this@MainActivity.javaClass.simpleName +
                             ";instance=" + activityInstanceId,
                         false
                     )

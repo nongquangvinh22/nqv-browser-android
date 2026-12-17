@@ -67,6 +67,32 @@ class PrivateNavigationSnapshotFocusRecoveryContractTest {
     }
 
     @Test
+    fun anonymousRecoveryRunnableMustUseTheEnclosingPrivateActivityIdentity() {
+        val state = resumedPrivateRootLayout()
+
+        // Class.simpleName for an anonymous Runnable is empty. That must remain a
+        // hard owner rejection rather than silently weakening the private-process gate.
+        val anonymousRunnableName = privateOwner(activityName = "")
+        assertFalse(PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(anonymousRunnableName))
+        assertFalse(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                anonymousRunnableName,
+                state
+            )
+        )
+
+        // The recovery callback must explicitly read the enclosing Activity's class.
+        val enclosingActivityName = privateOwner(activityName = "PrivateActivity")
+        assertTrue(PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(enclosingActivityName))
+        assertTrue(
+            PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(
+                enclosingActivityName,
+                state
+            )
+        )
+    }
+
+    @Test
     fun stalePendingMarkerCannotBeTreatedAsPublishedSnapshot() {
         val failures = AcceptanceSnapshotReadinessContract.validate(
             state = "not-ready",
