@@ -44,8 +44,11 @@ def classify_postmortem(adb_state: str, pid_probe_succeeded: bool,
     """Classify only what successful independent probes actually establish."""
     if anr_evidence:
         return "app-anr-evidence"
-    if adb_state.strip() != "device":
+    state = adb_state.strip().casefold()
+    if any(marker in state for marker in ("offline", "unauthorized", "no devices")):
         return "emulator-transport-unavailable"
+    if state != "device":
+        return "unknown-adb-state-probe-failed"
     if not pid_probe_succeeded:
         return "unknown-pid-probe-failed"
     if not app_pid.strip():
@@ -106,6 +109,9 @@ def run_fixtures() -> int:
     assert classify_postmortem("device", True, "1234", True) == "app-anr-evidence"
     assert classify_postmortem("offline", True, "1234", False) == (
         "emulator-transport-unavailable"
+    )
+    assert classify_postmortem("unknown", True, "1234", False) == (
+        "unknown-adb-state-probe-failed"
     )
     assert classify_postmortem("device", True, "", False) == "app-process-not-running"
     assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
