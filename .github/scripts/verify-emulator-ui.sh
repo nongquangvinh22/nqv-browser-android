@@ -995,7 +995,7 @@ class BoundedAdbCommandTimeout(RuntimeError):
     """An ADB command hit its explicit wall-clock limit; distinct from command failure."""
 
 
-def bounded_adb_command(args, timeout=4.0, check=True):
+def bounded_adb_command(args, timeout=4.0, check=True, return_result=False):
     """Run one ADB command with a hard wall-clock timeout and no hidden retries."""
     remaining = check_acceptance_deadline("bounded-adb:" + " ".join(args[:4]))
     timeout = min(timeout, remaining)
@@ -1014,7 +1014,7 @@ def bounded_adb_command(args, timeout=4.0, check=True):
             f"ADB command failed rc={result.returncode}: {' '.join(args)}; " +
             result.stdout[-1800:]
         )
-    return result.stdout
+    return result if return_result else result.stdout
 
 
 class DuplicateNavigationBroadcastNonce(RuntimeError):
@@ -1022,6 +1022,7 @@ class DuplicateNavigationBroadcastNonce(RuntimeError):
 
 
 _NAVIGATION_BROADCAST_NONCES_SENT = set()
+_NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = False
 
 
 def _navigation_request_id_from_args(args):
@@ -4801,7 +4802,7 @@ def _is_expected_youtube_provider_redirect(requested_url, final_url):
 
 def _navigation_attempt_file_paths(nonce):
     """Return the exact, nonce-scoped lifecycle files read by the dispatcher."""
-    if not re.fullmatch(r"[0-9]+-a[12]", nonce):
+    if not re.fullmatch(r"[0-9]+-(?:a[12]|reader-probe)", nonce):
         raise ValueError("invalid navigation snapshot nonce for lifecycle reader: " + repr(nonce))
     return {
         "ingress": "cache/nqv-navigation-ingress-" + nonce + ".json",
@@ -4812,140 +4813,69 @@ def _navigation_attempt_file_paths(nonce):
     }
 
 
-def _build_navigation_attempt_reader_command(nonce):
-    """
-    Build a POSIX-shell reader with an unambiguous, line-framed Base64 protocol.
-
-    Markers and states are emitted with printf's explicit %s format and at least
-    one argument. File payloads are Base64, so percent signs, quotes, newlines,
-    JSON delimiters, or strings resembling another marker cannot corrupt framing.
-    """
-    import shlex
-
-    names = _navigation_attempt_file_paths(nonce)
-    commands = []
-    for key, path in names.items():
-        quoted_path = shlex.quote(path)
-        marker = shlex.quote("__NQV_FILE__" + key)
-        commands.append(
-            "if [ ! -e " + quoted_path + " ]; then "
-            "printf '%s\\n' " + marker + " 'missing'; "
-            "elif [ ! -f " + quoted_path + " ]; then "
-            "printf '%s\\n' " + marker + " 'not-regular'; "
-            "else "
-            "encoded=$(base64 " + quoted_path + " 2>/dev/null); "
-            "read_status=$?; "
-            "if [ \"$read_status\" -eq 0 ]; then "
-            "printf '%s\\n' " + marker + " 'present' \"$encoded\"; "
-            "else printf '%s\\n' " + marker + " 'read-error'; fi; "
-            "fi"
-        )
-    return "; ".join(commands)
+def _navigation_attempt_file_cat_args(package, path):
+    """Build argv, never shell source: adb shell run-as PACKAGE cat PATH."""
+    if not re.fullmatch(r"[a-zA-Z0-9._/-]+", package):
+        raise ValueError("invalid package for navigation lifecycle read: " + repr(package))
+    if not re.fullmatch(r"cache/nqv-navigation-[a-z-]+-[0-9]+-(?:a[12]|reader-probe)\.json", path):
+        raise ValueError("invalid lifecycle cache path: " + repr(path))
+    return ("shell", "run-as", package, "cat", path)
 
 
-def _parse_navigation_attempt_file_output(raw, names, label):
-    """Validate every marker/state and decode each file without delimiter ambiguity."""
-    prefix = "__NQV_FILE__"
-    valid_states = {"present", "missing", "read-error", "not-regular"}
-    records = {}
-    active_key = None
-    active_state = None
-    active_payload = []
+def _classify_navigation_attempt_cat_result(key, path, result):
+    """Use the actual adb exit code; stdout remains opaque file data on success."""
+    output = result.stdout if isinstance(result.stdout, str) else ""
+    if result.returncode == 0:
+        return {"state": "present", "raw": output, "output": output}
+    folded = output.casefold()
+    if path.casefold() in folded and "no such file or directory" in folded:
+        return {"state": "missing", "raw": "", "output": output}
+    if path.casefold() in folded and "is a directory" in folded:
+        return {"state": "not-regular", "raw": "", "output": output}
+    return {"state": "read-error", "raw": "", "output": output}
 
-    def finish_record():
-        nonlocal active_key, active_state, active_payload
-        if active_key is None:
-            return
-        if active_state not in valid_states:
-            raise RuntimeError(
-                "navigation-dispatch-observation-read-incomplete: "
-                f"label={label}; key={active_key}; invalidState={active_state!r}"
-            )
-        if active_key in records:
-            raise RuntimeError(
-                "navigation-dispatch-observation-read-incomplete: "
-                f"label={label}; duplicateMarker={active_key!r}"
-            )
-        records[active_key] = (active_state, list(active_payload))
-        active_key = None
-        active_state = None
-        active_payload = []
 
-    normalized_output = raw.replace("\r\n", "\n").replace("\r", "\n")
-    output_lines = normalized_output.split("\n")
-    # Drop only the framing newline emitted after the final printf. A genuinely
-    # empty present file still has its own blank Base64 payload line before it.
-    if output_lines and output_lines[-1] == "":
-        output_lines.pop()
-    for line in output_lines:
-        if line.startswith(prefix):
-            finish_record()
-            key = line[len(prefix):]
-            if key not in names:
-                raise RuntimeError(
-                    "navigation-dispatch-observation-read-incomplete: "
-                    f"label={label}; unexpectedMarker={key!r}"
-                )
-            active_key = key
-        elif active_key is None:
-            if line:
-                raise RuntimeError(
-                    "navigation-dispatch-observation-read-incomplete: "
-                    f"label={label}; unexpectedOutput={line[:240]!r}"
-                )
-        elif active_state is None:
-            active_state = line
-        else:
-            active_payload.append(line)
-    finish_record()
-
-    missing_markers = [key for key in names if key not in records]
-    if missing_markers:
+def _parse_navigation_attempt_file_results(results, names, label):
+    """Require one result per path and distinguish missing, empty, and read failure."""
+    missing_markers = [key for key in names if key not in results]
+    unexpected_markers = [key for key in results if key not in names]
+    if missing_markers or unexpected_markers:
         raise RuntimeError(
             "navigation-dispatch-observation-read-incomplete: "
-            f"label={label}; missingMarkers={missing_markers!r}; raw={raw[-900:]!r}"
-        )
-
-    reader_failures = {
-        key: state for key, (state, _payload) in records.items()
-        if state in ("read-error", "not-regular")
-    }
-    if reader_failures:
-        raise RuntimeError(
-            "navigation-dispatch-observation-read-file-error: "
-            f"label={label}; states={reader_failures!r}; "
-            "the lifecycle reader found an existing but unreadable/non-regular path"
+            f"label={label}; missingMarkers={missing_markers!r}; "
+            f"unexpectedMarkers={unexpected_markers!r}"
         )
 
     parsed = {}
     raw_values = {}
     states = {}
-    for key in names:
-        state, payload_lines = records[key]
+    reader_failures = {}
+    for key, path in names.items():
+        record = results[key]
+        state = record["state"]
         states[key] = state
+        if state in ("read-error", "not-regular"):
+            reader_failures[key] = {
+                "state": state,
+                "path": path,
+                "output": str(record.get("output", ""))[-500:],
+            }
+            continue
         if state == "missing":
-            if payload_lines:
-                raise RuntimeError(
-                    "navigation-dispatch-observation-read-incomplete: "
-                    f"label={label}; missing-file-has-payload={key!r}"
-                )
             parsed[key] = None
             raw_values[key] = ""
             continue
         if state != "present":
             raise RuntimeError(
                 "navigation-dispatch-observation-read-incomplete: "
-                f"label={label}; unsupportedState={state!r}; key={key!r}"
+                f"label={label}; key={key}; invalidState={state!r}"
             )
-        encoded = re.sub(r"\s+", "", "".join(payload_lines))
-        try:
-            file_bytes = base64.b64decode(encoded, validate=True)
-            value = file_bytes.decode("utf-8")
-        except Exception as error:
+        value = record.get("raw", "")
+        if not isinstance(value, str):
             raise RuntimeError(
-                "navigation-dispatch-observation-read-decode-error: "
-                f"label={label}; key={key}; error={error!r}"
-            ) from error
+                "navigation-dispatch-observation-read-incomplete: "
+                f"label={label}; key={key}; non-text-payload={type(value).__name__}"
+            )
         raw_values[key] = value
         if value == "":
             parsed[key] = {
@@ -4964,83 +4894,86 @@ def _parse_navigation_attempt_file_output(raw, names, label):
                 "_parseError": repr(error),
             }
 
+    if reader_failures:
+        raise RuntimeError(
+            "navigation-dispatch-observation-read-file-error: "
+            f"label={label}; files={reader_failures!r}; "
+            "non-zero cat exit was not a confirmed missing-file response"
+        )
+
     parsed["_raw"] = raw_values
     parsed["_paths"] = names
     parsed["_states"] = states
     return parsed
 
 
-def _run_navigation_attempt_reader_fixture(nonce, files=None, fail_base64=False, directories=()):
-    """Execute the exact production shell reader against a temporary fixture tree."""
-    import tempfile
-
+def _run_navigation_attempt_reader_fixture(nonce, files=None, failures=None, unknown_output=None):
+    """Run the real cat-result classifier on deterministic adb result fixtures."""
     names = _navigation_attempt_file_paths(nonce)
     files = files or {}
-    with tempfile.TemporaryDirectory(prefix="nqv-navigation-reader-") as temporary:
-        root = Path(temporary)
-        for key, content in files.items():
-            target = root / names[key]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
-        for key in directories:
-            target = root / names[key]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.mkdir()
-        environment = os.environ.copy()
-        if fail_base64:
-            fake_bin = root / "fake-bin"
-            fake_bin.mkdir()
-            failing_base64 = fake_bin / "base64"
-            failing_base64.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
-            failing_base64.chmod(0o755)
-            environment["PATH"] = str(fake_bin) + os.pathsep + environment.get("PATH", "")
-        command = _build_navigation_attempt_reader_command(nonce)
-        completed = subprocess.run(
-            ["sh", "-c", command],
-            cwd=str(root),
-            env=environment,
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=5,
+    failures = failures or {}
+    results = {}
+    package = "vn.nongquangvinh.nqvbrowser"
+    for key, path in names.items():
+        argv = ["adb", "-s", "emulator-fixture", *_navigation_attempt_file_cat_args(package, path)]
+        if key in files:
+            payload = files[key]
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8")
+            result = subprocess.CompletedProcess(argv, 0, stdout=payload)
+        elif key in failures:
+            failure = failures[key]
+            if failure == "missing":
+                output = "cat: " + path + ": No such file or directory"
+            elif failure == "directory":
+                output = "cat: " + path + ": Is a directory"
+            else:
+                output = "cat: " + path + ": " + str(failure)
+            result = subprocess.CompletedProcess(argv, 1, stdout=output)
+        else:
+            output = "cat: " + path + ": No such file or directory"
+            result = subprocess.CompletedProcess(argv, 1, stdout=output)
+        results[key] = _classify_navigation_attempt_cat_result(key, path, result)
+
+    if unknown_output is not None:
+        path = names["ingress"]
+        result = subprocess.CompletedProcess(
+            ["adb", "-s", "emulator-fixture", *_navigation_attempt_file_cat_args(package, path)],
+            1,
+            stdout=unknown_output,
         )
-        if completed.returncode != 0:
-            raise AssertionError(
-                "Navigation lifecycle shell fixture command failed: "
-                f"rc={completed.returncode}; stderr={completed.stderr!r}; "
-                f"stdout={completed.stdout!r}"
-            )
-        return _parse_navigation_attempt_file_output(
-            completed.stdout, names, "reader-fixture-" + nonce
+        results["ingress"] = _classify_navigation_attempt_cat_result(
+            "ingress", path, result
         )
+    return _parse_navigation_attempt_file_results(results, names, "reader-fixture-" + nonce)
 
 
 def _test_navigation_attempt_reader_fixtures():
-    """Run real shell/encoding/parser fixtures for absent, empty, and hostile payloads."""
+    """Cover all five files and content cases without generating any shell program."""
+    package = "vn.nongquangvinh.nqvbrowser"
     names = _navigation_attempt_file_paths("700-a1")
-    ordinary = json.dumps({"state": "fixture"}, ensure_ascii=False).encode("utf-8")
+    ordinary = json.dumps({"state": "fixture"}, ensure_ascii=False)
 
-    ingress_missing_files = {
-        key: ordinary for key in ("receipt", "progress", "snapshot", "error")
-    }
     ingress_missing = _run_navigation_attempt_reader_fixture(
-        "700-a1", ingress_missing_files
+        "700-a1",
+        files={key: ordinary for key in ("receipt", "progress", "snapshot", "error")},
     )
     if ingress_missing["_states"]["ingress"] != "missing" or ingress_missing["ingress"] is not None:
         raise AssertionError("ingress-missing fixture did not preserve explicit missing state")
-    if any(ingress_missing["_states"][key] != "present" for key in ingress_missing_files):
-        raise AssertionError("ingress-missing fixture lost another present lifecycle file")
+    if any(ingress_missing["_states"][key] != "present" for key in ("receipt", "progress", "snapshot", "error")):
+        raise AssertionError("ingress-missing fixture lost a present lifecycle file")
 
-    all_missing = _run_navigation_attempt_reader_fixture("701-a1")
+    all_missing = _run_navigation_attempt_reader_fixture(
+        "701-a1", failures={key: "missing" for key in names}
+    )
     if any(state != "missing" for state in all_missing["_states"].values()):
         raise AssertionError("all-files-missing fixture did not classify every path as missing")
 
     empty_file = _run_navigation_attempt_reader_fixture(
-        "702-a1", {"ingress": b""}
+        "702-a1", files={"ingress": ""}
     )
     if empty_file["_states"]["ingress"] != "present" or empty_file["ingress"].get("_parseError") != "empty-file":
-        raise AssertionError("empty-file fixture was conflated with a genuinely missing file")
+        raise AssertionError("present-empty fixture was conflated with a genuinely missing file")
 
     unusual_text = (
         "percent=%s %n 100%; single='quote'; double=\"quote\"; "
@@ -5051,81 +4984,76 @@ def _test_navigation_attempt_reader_fixtures():
         {"message": unusual_text, "nested": {"line": "first\nsecond"}},
         ensure_ascii=False,
         indent=2,
-    ).encode("utf-8")
-    unusual = _run_navigation_attempt_reader_fixture(
-        "703-a1", {"snapshot": unusual_json}
     )
-    if unusual["_raw"]["snapshot"] != unusual_json.decode("utf-8"):
-        raise AssertionError("percent/quotes/newlines/delimiter fixture changed the exact file payload")
+    unusual = _run_navigation_attempt_reader_fixture(
+        "703-a1", files={"snapshot": unusual_json}
+    )
+    if unusual["_raw"]["snapshot"] != unusual_json:
+        raise AssertionError("percent/quotes/newlines/delimiter fixture changed file contents")
     if unusual["snapshot"].get("message") != unusual_text:
-        raise AssertionError("special-character fixture did not decode as the original JSON object")
+        raise AssertionError("special-character fixture did not decode the original JSON value")
+
+    content_that_looks_like_cat_error = "cat: " + names["snapshot"] + ": No such file or directory"
+    cat_error_text = _run_navigation_attempt_reader_fixture(
+        "704-a1", files={"snapshot": content_that_looks_like_cat_error}
+    )
+    if cat_error_text["_raw"]["snapshot"] != content_that_looks_like_cat_error:
+        raise AssertionError("successful cat payload was mistaken for stderr based on its text")
+
+    for nonce, failure, expected in (
+        ("705-a1", "Permission denied", "read-error"),
+        ("706-a1", "directory", "not-regular"),
+    ):
+        try:
+            _run_navigation_attempt_reader_fixture(
+                nonce, failures={"ingress": failure}
+            )
+        except RuntimeError as error:
+            if "navigation-dispatch-observation-read-file-error" not in str(error):
+                raise AssertionError("cat failure was misclassified: " + repr(error))
+            if expected not in str(error):
+                raise AssertionError("cat failure state was not preserved: " + repr(error))
+        else:
+            raise AssertionError("cat failure was silently treated as missing")
 
     try:
         _run_navigation_attempt_reader_fixture(
-            "704-a1", {"ingress": ordinary}, fail_base64=True
+            "707-a1", unknown_output="/system/bin/sh: syntax error: unexpected 'then'"
         )
     except RuntimeError as error:
         if "navigation-dispatch-observation-read-file-error" not in str(error):
-            raise AssertionError("base64 read failure was misclassified: " + repr(error))
-        if "ingress" not in str(error):
-            raise AssertionError("base64 read failure omitted the affected path: " + repr(error))
+            raise AssertionError("unexpected output was not fail-closed: " + repr(error))
     else:
-        raise AssertionError("base64 read failure was silently treated as an absent file")
+        raise AssertionError("unexpected output was silently treated as missing")
 
-    try:
-        _parse_navigation_attempt_file_output(
-            "__NQV_FILE__receipt\nmissing\n",
-            names,
-            "incomplete-marker-fixture",
-        )
-    except RuntimeError as error:
-        if "missingMarkers" not in str(error):
-            raise AssertionError("incomplete-marker fixture raised the wrong diagnostic: " + repr(error))
-    else:
-        raise AssertionError("incomplete-marker fixture did not fail closed")
-
-    try:
-        _run_navigation_attempt_reader_fixture(
-            "705-a1", directories=("ingress",)
-        )
-    except RuntimeError as error:
-        if "navigation-dispatch-observation-read-file-error" not in str(error):
-            raise AssertionError("non-regular lifecycle path was misclassified: " + repr(error))
-        if "ingress" not in str(error):
-            raise AssertionError("non-regular lifecycle path omitted the affected key: " + repr(error))
-    else:
-        raise AssertionError("non-regular lifecycle path was silently treated as missing")
-
-    command = _build_navigation_attempt_reader_command("706-a1")
-    printf_count = command.count("printf '%s\\n'")
-    marker_count = command.count("__NQV_FILE__")
-    if printf_count != 4 * len(names):
-        raise AssertionError(
-            "reader fixture expected four explicit printf branches per lifecycle file; "
-            f"expected={4 * len(names)} actual={printf_count}"
-        )
-    if marker_count != 4 * len(names):
-        raise AssertionError(
-            "reader fixture expected each lifecycle marker in every shell branch; "
-            f"expected={4 * len(names)} actual={marker_count}"
-        )
-    if "base64 " not in command:
-        raise AssertionError("reader command omitted Base64 payload framing")
+    for key, path in names.items():
+        expected_args = ("shell", "run-as", package, "cat", path)
+        actual_args = _navigation_attempt_file_cat_args(package, path)
+        if actual_args != expected_args:
+            raise AssertionError(
+                "Lifecycle cat argv contract changed: "
+                f"key={key}; expected={expected_args!r}; actual={actual_args!r}"
+            )
+        if any(token in ("sh", "-c", "printf", "base64") for token in actual_args):
+            raise AssertionError("Lifecycle reader unexpectedly generated shell program text")
 
     (out / "navigation-attempt-reader-fixtures.txt").write_text(
-        "PASS: ingress-missing; all-files-missing; present-empty; "
-        "percent/quotes/multiline/delimiter payload round-trip; Base64 read-error; "
-        "missing-marker fail-closed; one explicit marker per lifecycle file.\n",
+        "PASS: ingress/receipt/progress/snapshot/error; missing vs empty; "
+        "percent/quotes/multiline/delimiter round-trip; successful cat error-looking payload; "
+        "permission error; directory/non-regular; unknown output fail-closed; "
+        "direct argv has no shell program.\n",
         encoding="utf-8",
     )
     print(
         "[acceptance][navigation-reader-fixtures] PASS "
-        "ingress-missing all-files-missing empty-file special-payload read-error missing-marker",
+        "ingress receipt progress snapshot error missing empty special-payload "
+        "cat-read-error not-regular unknown-output direct-argv",
         flush=True,
     )
 
 
 _test_navigation_attempt_reader_fixtures()
+
 
 
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
@@ -5167,6 +5095,20 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             raise TimeoutError("Navigation snapshot budget expired at " + label)
         return bounded_adb_command(
             list(args), timeout=min(cap, remaining), check=False
+        )
+
+    def snapshot_adb_once_result(args, cap, label):
+        """Preserve ADB exit status so a missing file cannot masquerade as a read failure."""
+        remaining = request_deadline - time.monotonic()
+        if bounded:
+            remaining = min(
+                remaining,
+                check_acceptance_deadline("navigation-snapshot-cat-once:" + label),
+            )
+        if remaining <= 0.05:
+            raise TimeoutError("Navigation snapshot budget expired at " + label)
+        return bounded_adb_command(
+            list(args), timeout=min(cap, remaining), check=False, return_result=True
         )
 
     def activity_owner(dump):
@@ -5221,15 +5163,47 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     orphaned_request_ids = []
     dispatch_deadline = request_deadline
 
-    def read_navigation_attempt_files(nonce, label, cap=0.48):
-        """Read all lifecycle files using the fail-closed, Base64-framed protocol."""
+    def read_navigation_attempt_files(nonce, label, cap=1.5):
+        """Read each nonce-bound file via a standalone argv-only adb shell cat."""
         names = _navigation_attempt_file_paths(nonce)
-        command = _build_navigation_attempt_reader_command(nonce)
-        raw = snapshot_adb_once(
-            ("shell", "run-as", package, "sh", "-c", command),
-            cap, label,
+        results = {}
+        for key, file_path in names.items():
+            remaining = request_deadline - time.monotonic()
+            if bounded:
+                remaining = min(
+                    remaining,
+                    check_acceptance_deadline("navigation-lifecycle-cat:" + key),
+                )
+            if remaining <= 0.05:
+                raise TimeoutError("Navigation lifecycle read budget expired at " + key)
+            command_args = _navigation_attempt_file_cat_args(package, file_path)
+            result = snapshot_adb_once_result(
+                command_args,
+                min(0.35, remaining, cap),
+                label + ":" + key,
+            )
+            results[key] = _classify_navigation_attempt_cat_result(
+                key, file_path, result
+            )
+        return _parse_navigation_attempt_file_results(results, names, label)
+
+    global _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE
+    if not _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE:
+        probe_nonce = base_request_id + "-reader-probe"
+        probe = read_navigation_attempt_files(
+            probe_nonce, "navigation-reader-mksh-preflight", cap=1.5
         )
-        return _parse_navigation_attempt_file_output(raw, names, label)
+        if any(state != "missing" for state in probe["_states"].values()):
+            raise RuntimeError(
+                "navigation-reader-mksh-preflight expected five nonce-isolated missing files; "
+                f"observed={probe['_states']!r}"
+            )
+        _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = True
+        print(
+            "[acceptance][navigation-reader-mksh] PASS actual adb shell run-as cat "
+            "on Android guest; five confirmed missing paths; no compound shell source",
+            flush=True,
+        )
 
     def process_is_alive(label):
         output = snapshot_adb_once(
