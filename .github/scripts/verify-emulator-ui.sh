@@ -1655,7 +1655,6 @@ def _collect_ui_automator_failure_diagnostics(last_error):
     adb_probe = probes.get("adb-state", {})
     adb_state_output = str(adb_probe.get("stdout", "")).strip()
     adb_state = adb_state_output.splitlines()[0] if adb_state_output else "unknown"
-    logcat_probe = probes.get("logcat-main-system-crash", {})
 
     if app_pid.isdigit():
         try:
