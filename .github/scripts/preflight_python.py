@@ -16,6 +16,7 @@ PYTHON_COMMAND = re.compile(r"(?<![A-Za-z0-9_])python(?:[0-9]+(?:\.[0-9]+)*)?(?!
 HEREDOC_MARKER = re.compile(r"<<-?\s*(?P<quote>['\"]?)(?P<tag>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)")
 INLINE_COMMAND = re.compile(r"(?:^|\s)-c\s+(?P<quote>['\"])(?P<code>.*?)(?P=quote)")
 FATAL_PYFLAKES = {"F821", "F822", "F823", "F405"}
+FATAL_PYFLAKES_CLASSES = {"UndefinedName", "UndefinedExport", "UndefinedLocal", "ImportStarUsage"}
 
 
 @dataclass(frozen=True)
@@ -32,12 +33,53 @@ class ModuleOrderVisitor(ast.NodeVisitor):
     def __init__(self):
         self.loads = {}
         self.bindings = {}
+        self.comprehension_locals = []
 
     def visit_Name(self, node):
         if isinstance(node.ctx, ast.Load):
+            if any(node.id in local_names for local_names in self.comprehension_locals):
+                return
             self.loads.setdefault(node.id, node.lineno)
         elif isinstance(node.ctx, (ast.Store, ast.Del)):
+            if self.comprehension_locals:
+                return
             self.bindings.setdefault(node.id, node.lineno)
+
+    @staticmethod
+    def _target_names(target):
+        return {
+            name.id
+            for name in ast.walk(target)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+        }
+
+    def _visit_comprehension(self, generators, value_nodes):
+        local_names = set()
+        self.comprehension_locals.append(local_names)
+        try:
+            for generator in generators:
+                # The first iterable is evaluated outside the comprehension's local scope;
+                # later iterables can refer to targets bound by earlier generators.
+                self.visit(generator.iter)
+                local_names.update(self._target_names(generator.target))
+                for condition in generator.ifs:
+                    self.visit(condition)
+            for value in value_nodes:
+                self.visit(value)
+        finally:
+            self.comprehension_locals.pop()
+
+    def visit_ListComp(self, node):
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node):
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node):
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node):
+        self._visit_comprehension(node.generators, [node.key, node.value])
 
     def visit_Import(self, node):
         for alias in node.names:
@@ -134,10 +176,13 @@ def lint(snippet):
 
     class Reporter:
         def flake(self, message):
-            if getattr(message, "code", "") in FATAL_PYFLAKES:
+            code = getattr(message, "code", "")
+            message_class = type(message).__name__
+            if code in FATAL_PYFLAKES or message_class in FATAL_PYFLAKES_CLASSES:
+                label = code or message_class
                 errors.append(
                     f"{filename}:{getattr(message, 'lineno', '?')}: "
-                    f"{message.code}: {message.message}"
+                    f"{label}: {getattr(message, 'message', str(message))}"
                 )
 
         def unexpectedError(self, error_filename):
