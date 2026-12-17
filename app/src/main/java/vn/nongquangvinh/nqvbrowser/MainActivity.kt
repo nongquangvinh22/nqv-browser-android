@@ -10476,9 +10476,11 @@ open class MainActivity : android.app.Activity() {
                 }
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
                     // Capture only after WebView.onResume has restored its focus state.
-                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
-                        "activity-resumed-webview-ready", resumeGeneration
-                    )
+                    measureMainThreadPhase("navigation-cache-resume-entry") {
+                        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                            "activity-resumed-webview-ready", resumeGeneration
+                        )
+                    }
                 }
                 measureMainThreadPhase("media-monitor-resume") { activeTab?.let { startMediaMonitor(it) } }
                 if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
