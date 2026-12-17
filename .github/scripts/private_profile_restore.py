@@ -51,7 +51,7 @@ def normal_profile_restore_rejection_reasons(expected: dict[str, Any], candidate
         "imeAcceptingText": False, "homeSuggestionsPopupShowing": False,
     }
     reasons = [key + "=" + repr(candidate.get(key)) + " expected " + repr(value)
-               for key, value in required_flags.items() if candidate.get(key) is not value]
+               for key, value in required_flags.items() if candidate.get(key) != value]
     if candidate.get("modalKinds") != []:
         reasons.append("modalKinds=" + repr(candidate.get("modalKinds")))
     for key in ("tabId", "tabCount", "pageKind"):
