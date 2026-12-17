@@ -69,7 +69,6 @@ class NQVBApplication : Application() {
                             "CookieManager.removeAllCookies callback left its originating Looper"
                         }
                         privateCookies.flush()
-                        privateProfileCookieResetGate.markReady()
                         android.util.Log.i(
                             "NQV-PrivateProfile",
                             "STARTUP_COOKIES_CLEARED=$removed process=$processName" +
@@ -77,6 +76,8 @@ class NQVBApplication : Application() {
                                 "|hasLooper=" + (Looper.myLooper() != null) +
                                 "|elapsedMs=" + (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
                         )
+                        // Publish readiness only after the success evidence is durable in logcat.
+                        privateProfileCookieResetGate.markReady()
                     } catch (failure: Throwable) {
                         privateProfileCookieResetGate.markFailed(failure)
                         android.util.Log.e(

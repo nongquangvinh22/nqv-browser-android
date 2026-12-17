@@ -161,12 +161,13 @@ jobs:
           private_cookie_thread = application.find('HandlerThread("NQV-Private-Cookie-Init")')
           cookie_manager = application.find("CookieManager.getInstance()", private_cookie_thread)
           private_cookie_remove = application.find("privateCookies.removeAllCookies { removed ->")
+          private_cookie_success_log = application.find("STARTUP_COOKIES_CLEARED=$removed")
           private_cookie_callback_ready = application.find("privateProfileCookieResetGate.markReady()")
           private_cookie_failure = application.find("privateProfileCookieResetGate.markFailed(failure)")
           if receiver_registration < 0 or private_suffix < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < private_directory_cleanup < private_cookie_start < native_initialization) or "NativeAdBlockManager.initialize(this)" in application:
               raise SystemExit("Debug acceptance receiver must register in Application before cookie/ad-block startup, after selecting the private WebView suffix")
-          if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_callback_ready < private_cookie_failure):
-              raise SystemExit("Private CookieManager must use a Looper, complete its callback, and preserve callback failure")
+          if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_success_log < private_cookie_callback_ready < private_cookie_failure):
+              raise SystemExit("Private CookieManager must use a Looper, log successful callback completion before opening the Activity gate, and preserve callback failure")
           private_reset_helper_start = application.find("private fun startPrivateCookieReset(processName: String)")
           private_reset_helper_end = application.find("override fun onCreate()", private_reset_helper_start)
           if private_reset_helper_start < 0 or private_reset_helper_end <= private_reset_helper_start:
