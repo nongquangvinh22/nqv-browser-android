@@ -5352,10 +5352,20 @@ def _test_navigation_attempt_reader_fixtures():
     pending_progress = {
         "snapshot": {"state": "missing", "raw": ""},
         "receipt": {"state": "missing", "raw": ""},
+        "ingress": {"state": "present", "raw": '{"requestId":"733-a1","state":"receiver-entered"}'},
         "progress": {"state": "present", "raw": '{"requestId":"733-a1","state":"processing"}'},
     }
     if _navigation_attempt_poll_read_keys(pending_progress) != ("snapshot", "receipt", "progress"):
         raise AssertionError("delayed progress fixture did not preserve same-nonce terminal polling")
+    ingress_without_progress = {
+        "snapshot": {"state": "missing", "raw": ""},
+        "receipt": {"state": "missing", "raw": ""},
+        "ingress": {"state": "present", "raw": '{"requestId":"733-a1","state":"receiver-entered"}'},
+        "progress": {"state": "missing", "raw": ""},
+        "error": {"state": "not-read", "raw": ""},
+    }
+    if _navigation_attempt_poll_read_keys(ingress_without_progress) != ("snapshot", "receipt", "progress"):
+        raise AssertionError("receiver entry with delayed progress must not trigger an absent error-file read")
     failed_progress = {
         "snapshot": {"state": "missing", "raw": ""},
         "receipt": {"state": "missing", "raw": ""},
@@ -5697,11 +5707,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     ).casefold()
                     if progress.get("error"):
                         progress_status = "error"
-                ingress_present = results.get("ingress", {}).get("state") == "present"
-                if (
-                    progress_status in ("error", "failed", "failure", "rejected", "exception")
-                    or (ingress_present and results.get("progress", {}).get("state") == "missing")
-                ):
+                # The error sidecar is optional and commonly absent. Receiver entry
+                # alone is not a failure; read it only after progress explicitly reports
+                # a terminal write/dispatch failure. Missing progress remains pending.
+                if progress_status in ("error", "failed", "failure", "rejected", "exception", "write-failed"):
                     read_keys_now(("error",))
 
         parsed = _parse_navigation_attempt_file_results(results, names, label)
@@ -5797,9 +5806,12 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # Cat timeouts are unknown delivery evidence, not "no receiver entered".
         # Preserve the same nonce for a bounded second observation window.
         poll_window = 1.30 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
+        # Apply the measured lifecycle window after BOTH broadcast success and timeout.
+        # A valid ACK does not make a timed-out cat result final; a terminal sidecar
+        # may be arriving concurrently and must be observed under the same nonce.
         poll_deadline = min(
             dispatch_deadline,
-            time.monotonic() + (poll_window if broadcast_timeout is not None else 0.12),
+            time.monotonic() + poll_window,
         )
         while candidate_receipt is None and time.monotonic() < poll_deadline:
             ingress_present = isinstance(observation_files.get("ingress"), dict)
@@ -5821,7 +5833,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 observation_files = read_navigation_attempt_files(
                     request_id,
                     "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
-                    cap=min(1.45, remaining_poll),
+                    # read_navigation_attempt_files reserves 550ms for process/owner
+                    # checks; include that reserve in cap so a short valid poll window
+                    # does not expire before its first ADB read.
+                    cap=min(1.45, remaining_poll + 0.55),
                     deadline=poll_deadline,
                     read_keys=poll_keys,
                     previous=observation_files,
@@ -6145,8 +6160,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     progress_read_error = "progress-file-invalid:" + progress_output[-500:]
             except Exception as error:
                 progress_read_error = repr(error)
-        progress_state = str(progress.get("state", "")) if progress else ""
-
         initial_snapshot = observation_files.get("snapshot")
         if isinstance(initial_snapshot, dict):
             snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")
@@ -6155,8 +6168,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
         else:
             try:
-                # The published receipt follows the snapshot AtomicFile. A missing
-                # payload after that ACK must fail closed instead of spending six retries.
+                # The published receipt follows the snapshot AtomicFile. Read the
+                # critical payload before optional progress so a slow sidecar cannot
+                # consume the remaining observation phase.
+                # Missing payload after that ACK must fail closed, not be polled.
                 snapshot_output = read_cache_json(
                     cache_path, "read-published-navigation-snapshot", 1.25, retry_missing=False
                 )
@@ -6165,6 +6180,26 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     snapshot_read_error = "published-payload-invalid-json:" + snapshot_output[-700:]
             except Exception as error:
                 snapshot_read_error = repr(error)
+
+        # Receipt publication is terminal for progress too. It is a single read,
+        # after the payload; absent/corrupt progress becomes a protocol failure.
+        initial_progress = observation_files.get("progress")
+        if isinstance(initial_progress, dict):
+            progress_output = (observation_files.get("_raw") or {}).get("progress", "")
+            progress = parse_progress(progress_output)
+            if progress is None:
+                progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+        else:
+            try:
+                progress_output = read_cache_json(
+                    progress_path, "read-navigation-progress", 1.35, retry_missing=False
+                )
+                progress = parse_progress(progress_output)
+                if progress is None:
+                    progress_read_error = "progress-file-invalid:" + progress_output[-500:]
+            except Exception as error:
+                progress_read_error = repr(error)
+        progress_state = str(progress.get("state", "")) if progress else ""
     else:
         while time.monotonic() < progress_deadline:
             try:
