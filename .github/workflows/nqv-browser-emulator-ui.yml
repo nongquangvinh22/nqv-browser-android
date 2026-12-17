@@ -215,18 +215,21 @@ jobs:
               "navigation-receiver-not-entered-after-bounded-retry",
               "read_navigation_attempt_files",
               "_navigation_attempt_file_paths",
-              "_build_navigation_attempt_reader_command",
-              "_parse_navigation_attempt_file_output",
+              "_navigation_attempt_file_cat_args",
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
               "_run_navigation_attempt_reader_fixture",
               "_test_navigation_attempt_reader_fixtures",
               "navigation-dispatch-observation-read-file-error",
-              "read-error",
-              "not-regular",
+              "return_result=True",
+              "navigation-reader-mksh-preflight",
+              "actual adb shell run-as cat",
               "ingress-missing",
               "all-files-missing",
               "present-empty",
-              "delimiter payload round-trip",
-              "Base64 read-error",
+              "percent/quotes/multiline/delimiter round-trip",
+              "unknown output fail-closed",
+              "direct argv has no shell program",
               "navigation-dispatch-observation-read-incomplete",
               "orphanedSnapshotRequests",
               "[acceptance][navigation-dispatch]",
@@ -239,6 +242,25 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness does not classify Activity/dispatch/file failures: " + repr(missing_harness))
+          reader_start = harness.find("def _navigation_attempt_file_cat_args(")
+          reader_end = harness.find("def request_app_navigation_snapshot(", reader_start)
+          if reader_start < 0 or reader_end <= reader_start:
+              raise SystemExit("Standalone argv-only navigation reader helpers are missing")
+          reader_source = harness[reader_start:reader_end]
+          forbidden_reader_shell = ("_build_navigation_attempt_reader_command", "sh", "-c", "printf ", "base64 ")
+          stale_reader_shell = [item for item in forbidden_reader_shell if item in reader_source]
+          if stale_reader_shell:
+              raise SystemExit("Navigation lifecycle reader must not generate shell source: " + repr(stale_reader_shell))
+          for contract in (
+              'return bounded_adb_command(',
+              "return_result=True",
+              '("shell", "run-as", package, "cat", path)',
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
+              "navigation-reader-mksh-preflight",
+          ):
+              if contract not in harness:
+                  raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
           if "read_snapshot_file(" in harness:
               raise SystemExit("Harness still references a removed read_snapshot_file helper")
           print('PASS: app-owned snapshots publish native View nodes before WebView DOM enrichment, report source/counts truthfully, and route both Activity processes correctly')
