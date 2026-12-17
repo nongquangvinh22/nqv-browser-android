@@ -47,6 +47,8 @@ jobs:
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
+          readiness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
+          focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
@@ -83,8 +85,17 @@ jobs:
               "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
               "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
               "navigationAcceptanceWindowHasFocus &&",
-              "parsed.optBoolean(\"webViewHasFocus\", false)",
-              "parsed.optBoolean(\"webViewHasWindowFocus\", false)",
+              "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
+              'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
+              'latest?.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
+              "navigationAcceptanceUiStateRevision += 1L",
+              'expectedTabId = expectedTabId',
+              'expectedPageKind = expectedPageKind',
+              '.put("focusOwnerKind", focusOwnerKind)',
+              '.put("focusOwnerInstanceId", focusOwnerInstanceId)',
+              '.put("modalInstanceIds", JSONArray(modalInstanceIds))',
+              "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED",
               "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
               "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
@@ -145,6 +156,27 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed-Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          readiness_contract = (
+              'if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"',
+              'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
+              'if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"',
+              'else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"',
+          )
+          missing_readiness = [item for item in readiness_contract if item not in readiness_source]
+          if missing_readiness:
+              raise SystemExit("Readiness must reject stale UI/tab/page generations: " + repr(missing_readiness))
+          focus_owner_contract = (
+              "internal object AcceptanceSnapshotFocusOwnerContract",
+              'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
+              "ownerModalKind != modalKinds.lastOrNull()",
+              "ownerInstanceId != modalInstanceIds.lastOrNull()",
+              'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+              'if (!webViewHasFocus) failures += "webview-not-focused"',
+              'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
+          )
+          missing_focus_owner = [item for item in focus_owner_contract if item not in focus_owner_source]
+          if missing_focus_owner:
+              raise SystemExit("Focus-owner contract must retain conditional WebView and exact topmost-modal assertions: " + repr(missing_focus_owner))
           publisher_contract = (
               "maxAttempts in 1..4",
               "ConfirmationState.REVISION_CHANGED",

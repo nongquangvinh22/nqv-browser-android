@@ -53,6 +53,7 @@ jobs:
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
           dispatch_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotDispatchGate.kt").read_text(encoding="utf-8")
           readiness_contract_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
+          focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
           normal_focus_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContract.kt").read_text(encoding="utf-8")
           normal_focus_test_source = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContractTest.kt").read_text(encoding="utf-8")
           dollar = chr(36)
@@ -111,13 +112,17 @@ jobs:
               'if (cacheRevision <= 0L) failures += "cache-revision-missing"',
               'if (payloadRevision != cacheRevision) failures += "cache-revision-mismatch"',
               'if (tabId.isBlank()) failures += "active-tab-missing"',
+              'if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"',
+              'else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"',
               'if (modalCount < 0 || modalCount != modalKinds.size) failures += "modal-state-invalid"',
+              'if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"',
+              'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
           )
           missing_snapshot_readiness = [
               item for item in snapshot_readiness_contract if item not in readiness_contract_source
           ]
           if missing_snapshot_readiness:
-              raise SystemExit("Snapshot readiness must bind the cache to a focused current Activity/tab/modal revision: " + repr(missing_snapshot_readiness))
+              raise SystemExit("Snapshot readiness must bind process/Activity/tab/page/modal/cache/UI generations to the current focus owner: " + repr(missing_snapshot_readiness))
           missing_media_service = [item for item in media_service_contract if item not in media_service]
           if missing_media_service:
               raise SystemExit("Media foreground-service recovery must expose main-thread phase timings: " + repr(missing_media_service))
@@ -282,8 +287,17 @@ jobs:
               "inputValueExact=$inputValueExact",
               "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
               "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
-              "parsed.optBoolean(\"webViewHasFocus\", false)",
-              "parsed.optBoolean(\"webViewHasWindowFocus\", false)",
+              "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
+              'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
+              'latest?.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
+              "navigationAcceptanceUiStateRevision += 1L",
+              'expectedTabId = expectedTabId',
+              'expectedPageKind = expectedPageKind',
+              '.put("focusOwnerKind", focusOwnerKind)',
+              '.put("focusOwnerInstanceId", focusOwnerInstanceId)',
+              '.put("modalInstanceIds", JSONArray(modalInstanceIds))',
+              "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED",
               "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
               "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
@@ -367,6 +381,18 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          focus_owner_contract = (
+              "internal object AcceptanceSnapshotFocusOwnerContract",
+              'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
+              "ownerModalKind != modalKinds.lastOrNull()",
+              "ownerInstanceId != modalInstanceIds.lastOrNull()",
+              'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+              'if (!webViewHasFocus) failures += "webview-not-focused"',
+              'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
+          )
+          missing_focus_owner = [item for item in focus_owner_contract if item not in focus_owner_source]
+          if missing_focus_owner:
+              raise SystemExit("Focus-owner validation must retain exact modal identity and WebView-only focus assertions: " + repr(missing_focus_owner))
 
           readiness_start = source.find("private fun persistNavigationSnapshotReadiness(")
           readiness_end = source.find("private fun installMainLooperDiagnostics()", readiness_start)
@@ -404,6 +430,7 @@ jobs:
               "fun requestRejectionReasons(owner: Owner, state: ViewState): List<String>",
               'if (state.dockPageVisible) failures += "dock-page-visible"',
               'if (state.modalCount != 0) failures += "modal-present"',
+              'if (state.addressInputHasFocus) failures += "address-input-focused"',
               'if (state.suggestionPopupVisible) failures += "suggestion-popup-visible"',
               'if (state.imeVisible) failures += "ime-visible"',
               "fun needsTouchFocusFallback(webViewHasFocus: Boolean, webViewHasWindowFocus: Boolean): Boolean",
@@ -419,7 +446,7 @@ jobs:
               "dockPageModalSuggestionPopupAndVisibleImeKeepTheirFocus",
               "unattachedHiddenOrInactiveWebViewCannotReceiveFocus",
               "requestFocusSuccessWithoutWindowFocusStillUsesTouchFallback",
-              "visibleImeBlocksRecoveryEvenWhenNativeAddressFieldDoesNotOwnFocus",
+              "addressFieldRemainsFocusOwnerWhenImeIsHidden",
           )
           missing_normal_focus_tests = [
               item for item in normal_focus_test_contract if item not in normal_focus_test_source
@@ -454,7 +481,15 @@ jobs:
           normal_focus_attempt = normal_refresh_source.find("attemptNormalNavigationSnapshotFocusRecovery(")
           normal_focus_gate = normal_refresh_source.find("val focusReady =")
           if normal_focus_attempt < 0 or normal_focus_gate <= normal_focus_attempt:
-              raise SystemExit("Normal WebView focus recovery must run before the unchanged strict cache focus gate")
+              raise SystemExit("WebView recovery must run before the focus-owner-aware readiness gate")
+          for owner_marker in (
+              "val userOwnedOverlay = modalEntry != null || suggestionsVisible",
+              "AcceptanceSnapshotFocusOwnerContract.validate(",
+              "currentFocusFailures.isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(cached).isEmpty()",
+          ):
+              if owner_marker not in normal_refresh_source:
+                  raise SystemExit("Normal cache refresh lost focus-owner state validation: " + owner_marker)
           focus_recovery_start = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(")
           focus_recovery_end = source.find("private fun updateHeader()", focus_recovery_start)
           if focus_recovery_start < 0 or focus_recovery_end <= focus_recovery_start:
