@@ -74,7 +74,8 @@ open class MainActivity : android.app.Activity() {
         @Volatile private var recoveryProbeSuppressMediaBridge = false
         @Volatile private var navigationAcceptanceActivity: WeakReference<MainActivity>? = null
         @Volatile private var navigationAcceptanceActivityResumed = false
-        @Volatile private var navigationAcceptanceWindowHasFocus = false        @Volatile private var navigationAcceptanceSnapshotCache: String? = null
+        @Volatile private var navigationAcceptanceWindowHasFocus = false
+        @Volatile private var navigationAcceptanceSnapshotCache: String? = null
         @Volatile private var navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = 0L
         @Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L
         @Volatile private var mainLooperDiagnosticsInstalled = false
