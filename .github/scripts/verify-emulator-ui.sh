@@ -9520,9 +9520,12 @@ background_off_prefs = wait_for_background_playback_preference(
 )
 tap("Xong")
 tap("Menu")
-scroll_until_visible("Cài đặt", exact_only=True)
+scroll_menu_until_visible("Cài đặt", max_swipes=16, exact_only=True)
 tap("Cài đặt")
-scroll_until_visible(BACKGROUND_SWITCH_LABEL)
+scroll_until_visible(
+    BACKGROUND_SWITCH_LABEL,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+)
 if background_switch_checked():
     raise AssertionError("Explicit OFF did not persist in the Settings switch after reopening")
 background_off_reopened_prefs = wait_for_background_playback_preference(
@@ -9536,9 +9539,12 @@ background_on_prefs = wait_for_background_playback_preference(
 )
 tap("Xong")
 tap("Menu")
-scroll_until_visible("Cài đặt", exact_only=True)
+scroll_menu_until_visible("Cài đặt", max_swipes=16, exact_only=True)
 tap("Cài đặt")
-scroll_until_visible(BACKGROUND_SWITCH_LABEL)
+scroll_until_visible(
+    BACKGROUND_SWITCH_LABEL,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+)
 if not background_switch_checked():
     raise AssertionError("Explicit ON did not persist in the Settings switch after reopening")
 background_on_reopened_prefs = wait_for_background_playback_preference(
@@ -9556,7 +9562,10 @@ background_on_reopened_prefs = wait_for_background_playback_preference(
 )
 
 # Verify desktop/mobile UA is applied in both directions before reload.
-scroll_until_visible("Luôn yêu cầu trang web cho máy tính")
+scroll_until_visible(
+    "Luôn yêu cầu trang web cho máy tính",
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+)
 tap("Luôn yêu cầu trang web cho máy tính")
 time.sleep(2)
 desktop_on_log = adb("shell", "logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
