@@ -1312,7 +1312,7 @@ def youtube_ui_snapshot(timeout=8.0):
         command_timeout=14.0,
         collect_failure=False,
         require_web_dom=True,
-        app_owned_timeout=timeout,
+        app_owned_timeout=max(8.0, float(timeout)),
     )
     return ui_text(root), ET.tostring(root, encoding="unicode")
 
