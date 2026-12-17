@@ -5057,7 +5057,7 @@ def _navigation_attempt_poll_read_keys(records):
         if progress.get("error"):
             status = "error"
     keys = ["snapshot", "receipt", "progress"]
-    if status in ("error", "failed", "failure", "rejected", "exception"):
+    if status in ("error", "failed", "failure", "rejected", "exception", "write-failed"):
         keys.append("error")
     return tuple(keys)
 
@@ -5629,8 +5629,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         """
         names = _navigation_attempt_file_paths(nonce)
         started = time.monotonic()
-        # Retain the existing independent PID/resumed-owner verification reserve.
-        limits = [request_deadline, started + cap - 0.55]
+        # Reserve 550ms against the overall request deadline for independent PID
+        # and resumed-owner checks, not against a short poll sub-window.
+        limits = [request_deadline - 0.55, started + cap]
         if deadline is not None:
             limits.append(deadline)
         if bounded:
@@ -5833,10 +5834,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 observation_files = read_navigation_attempt_files(
                     request_id,
                     "poll-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
-                    # read_navigation_attempt_files reserves 550ms for process/owner
-                    # checks; include that reserve in cap so a short valid poll window
-                    # does not expire before its first ADB read.
-                    cap=min(1.45, remaining_poll + 0.55),
+                    # The reader reserves 550ms from the overall request deadline;
+                    # the poll cap itself is the exact remaining lifecycle window.
+                    cap=min(1.45, remaining_poll),
                     deadline=poll_deadline,
                     read_keys=poll_keys,
                     previous=observation_files,
