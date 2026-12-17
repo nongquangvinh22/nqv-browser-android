@@ -3230,16 +3230,24 @@ def _read_app_owned_ui_tree_with_recovery(
     evidence = trace if trace is not None else {}
     evidence.clear()
     quiescence_wait = quiescence_wait or time.sleep
+    # Python clears an ``except ... as name`` target when the handler exits.
+    # Keep the exception object in a distinct function-local before classifying
+    # the failure so every recovery path works on both CPython and CI runners.
+    primary_error = None
     try:
         root = app_owned_primary()
         evidence["appOwnedPrimary"] = "published"
         return root, "app-owned-primary", evidence
-    except Exception as error:
-        evidence["appOwnedPrimary"] = repr(error)
+    except Exception as caught_error:
+        primary_error = caught_error
+        evidence["appOwnedPrimary"] = repr(caught_error)
+
+    if primary_error is None:
+        raise AssertionError("UI-tree primary path returned neither a snapshot nor an exception")
 
     # Use a fresh nonce after a bounded quiet window if the request failed because
     # the main Looper was still dispatching startup/render work. Never reuse old bounds.
-    primary_detail = (str(error) + " " + repr(error)).casefold()
+    primary_detail = (str(primary_error) + " " + repr(primary_error)).casefold()
     looper_congestion = any(marker in primary_detail for marker in (
         "queued-not-started", "started-not-finished", "main-looper", "main looper",
         "progress-wait-deadline-expired", "navigation-snapshot-terminal-write-failed",
@@ -3676,6 +3684,31 @@ def _test_app_owned_ui_snapshot_recovery_contract():
     """Cover delayed publication, deadline expiry, wrong owner, UIA timeout and dual-source loss."""
     request_id = "fixture-ui-tree-delayed"
     package = "vn.nongquangvinh.nqvbrowser"
+
+    # The no-error path must return directly without touching either recovery source.
+    success_order = []
+    def primary_success():
+        success_order.append("primary")
+        return ET.Element("hierarchy", {"source": "primary-success"})
+    def forbidden_success_fallback():
+        success_order.append("uiautomator")
+        raise AssertionError("Successful app-owned snapshots must not invoke UIAutomator")
+    def forbidden_success_fresh_nonce():
+        success_order.append("fresh-nonce")
+        raise AssertionError("Successful app-owned snapshots must not allocate a recovery nonce")
+    success_root, success_source, success_trace = _read_app_owned_ui_tree_with_recovery(
+        primary_success, forbidden_success_fallback, forbidden_success_fresh_nonce,
+        allow_uiautomator_fallback=True, fallback_state={},
+    )
+    if (
+        success_source != "app-owned-primary"
+        or success_root.attrib.get("source") != "primary-success"
+        or success_order != ["primary"]
+        or success_trace.get("appOwnedPrimary") != "published"
+    ):
+        raise AssertionError("App-owned primary success/no-error fixture failed: " +
+                             repr((success_source, success_order, success_trace)))
+
     receipt = {
         "instance": 1234, "pid": 5678,
         "processInstanceId": "fixture-process-generation",
@@ -3800,6 +3833,7 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         or quiescence_waits != [0.18, 0.36]
         or quiescent_trace.get("mainLooperQuiescence") != "recovered"
         or quiescent_trace.get("freshAppOwnedQuiescenceRetry") != 2
+        or "main-looper-start-deadline-exceeded" not in quiescent_trace.get("appOwnedPrimary", "")
     ):
         raise AssertionError("Bounded UI-tree main-Looper quiescence recovery failed: " +
                              repr((quiescent_source, quiescence_order, quiescence_waits, quiescent_trace)))
@@ -3815,9 +3849,20 @@ def _test_app_owned_ui_snapshot_recovery_contract():
             app_missing, ui_missing, fresh_missing,
             allow_uiautomator_fallback=True, fallback_state={},
         )
-    except RuntimeError as error:
-        if "fresh app-owned nonce unavailable" not in str(error).casefold():
-            raise AssertionError("Dual-source failure fixture returned an unexpected error: " + repr(error))
+    except RuntimeError as terminal_error:
+        terminal_detail = str(terminal_error).casefold()
+        if "fresh app-owned nonce unavailable" not in terminal_detail:
+            raise AssertionError("Dual-source failure fixture returned an unexpected error: " + repr(terminal_error))
+        for required_evidence in (
+            "appownedprimary",
+            "uiautomatorfallback",
+            "freshappownedafteruiautomatortimeout",
+        ):
+            if required_evidence not in terminal_detail:
+                raise AssertionError(
+                    "Terminal fail-closed fixture lost recovery evidence " +
+                    required_evidence + ": " + repr(terminal_error)
+                )
     else:
         raise AssertionError("Both sources unavailable must remain fail-closed")
 
@@ -3833,7 +3878,8 @@ def _test_app_owned_ui_snapshot_recovery_contract():
         raise AssertionError("Spent UIAutomator fallback budget was reused: " + repr(skipped))
 
     print(
-        "[acceptance][app-owned-ui-recovery-fixtures] PASS queued-started-published-delayed; "
+        "[acceptance][app-owned-ui-recovery-fixtures] PASS primary-success-no-exception; "
+        "queued-started-published-delayed; main-looper-soft-recovery-after-primary-exception; "
         "queued-deadline-fail-closed; wrong-instance-rejected; wrong-process-generation-rejected; "
         "non-advancing-poll-clock-fail-closed; bounded-main-looper-quiescence-two-fresh-nonces; "
         "UIAutomator-dump-timeout-fresh-nonce-success; "
