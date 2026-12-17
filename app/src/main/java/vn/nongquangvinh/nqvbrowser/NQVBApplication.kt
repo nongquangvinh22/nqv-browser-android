@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.WebView
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.UUID
 
@@ -113,12 +114,17 @@ class NQVBApplication : Application() {
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(receiver, filter, null, handler, Context.RECEIVER_EXPORTED)
-            } else {
-                @Suppress("DEPRECATION")
-                registerReceiver(receiver, filter, null, handler)
-            }
+            // adb shell am broadcast runs as Android's shell UID, which is granted
+            // android.permission.DUMP. Require that privileged development permission
+            // from external senders; never expose an unprotected Debug receiver.
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                android.Manifest.permission.DUMP,
+                handler,
+                ContextCompat.RECEIVER_EXPORTED
+            )
             acceptanceReceiverThread = thread
             acceptanceReceiver = receiver
 

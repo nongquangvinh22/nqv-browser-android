@@ -102,6 +102,8 @@ jobs:
           private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
           debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
           for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              if "ApplicationInfo.FLAG_DEBUGGABLE" not in receiver_source:
+                  raise SystemExit(receiver_name + " debug receiver lacks its own FLAG_DEBUGGABLE guard")
               for contract in (
                   "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
                   "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
@@ -141,7 +143,9 @@ jobs:
           application_contract = (
               "registerAcceptanceReceiver(processName, isPrivateProcess)",
               "HandlerThread(threadName)",
-              "handler, Context.RECEIVER_EXPORTED",
+              "ContextCompat.registerReceiver(",
+              "android.Manifest.permission.DUMP",
+              "ContextCompat.RECEIVER_EXPORTED",
               "acceptanceReceiverThread = thread",
               "ACCEPTANCE_RECEIVER_READY",
               "nqv-acceptance-receiver-ready-main.json",
@@ -157,6 +161,27 @@ jobs:
           missing_application = [item for item in application_contract if item not in application]
           if missing_application:
               raise SystemExit("Application receiver HandlerThread/readiness contract mismatch: " + repr(missing_application))
+          debug_gate = application.find("if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0)")
+          thread_start = application.find("val thread = HandlerThread(threadName)")
+          receiver_class_load = application.find("Class.forName(receiverClassName)")
+          receiver_registration_call = application.find("ContextCompat.registerReceiver(")
+          if not (0 <= debug_gate < thread_start < receiver_class_load < receiver_registration_call):
+              raise SystemExit("Debug receiver must be gated before HandlerThread/class loading/registration")
+          registration_end = application.find("acceptanceReceiverThread = thread", receiver_registration_call)
+          registration_block = application[receiver_registration_call:registration_end]
+          registration_args = (
+              "this",
+              "receiver",
+              "filter",
+              "android.Manifest.permission.DUMP",
+              "handler",
+              "ContextCompat.RECEIVER_EXPORTED",
+          )
+          registration_positions = [registration_block.find(item) for item in registration_args]
+          if any(position < 0 for position in registration_positions) or registration_positions != sorted(registration_positions):
+              raise SystemExit("Debug ADB receiver must use ContextCompat + DUMP sender permission + Handler + EXPORTED flag")
+          if "registerReceiver(receiver, filter, null, handler)" in application or "registerReceiver(receiver, filter, null, handler, Context.RECEIVER_EXPORTED)" in application:
+              raise SystemExit("Unprotected/platform-only dynamic receiver registration must not return")
           receiver_registration = application.find("registerAcceptanceReceiver(processName, isPrivateProcess)")
           private_suffix = application.find('WebView.setDataDirectorySuffix("nqv_private")')
           cookie_manager = application.find("CookieManager.getInstance()")
