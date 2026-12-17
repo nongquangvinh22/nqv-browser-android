@@ -8539,7 +8539,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             failure_kind = "progress-invalid"
         elif "No such file" in file_state or "not found" in file_state.casefold():
             failure_kind = "missing-file-after-accepted-dispatch"
-        elif re.search(r"\\s0\\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
+        elif re.search(r"\s0\s+.*" + re.escape(cache_path.split("/")[-1]) + r"$", file_state):
             failure_kind = "empty-file-after-accepted-dispatch"
         elif snapshot_read_error:
             failure_kind = "published-payload-read-incomplete"
