@@ -1828,6 +1828,8 @@ open class MainActivity : android.app.Activity() {
             .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
             .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
+            .put("systemBottomInsetPx", systemBottomInsetPx)
+            .put("systemBottomInsetDp", (systemBottomInsetPx / density).toInt())
             .put("toolbarBottomMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
             .put("toolbarLeftMarginDp", (toolbarRoot.left / density).toInt())
             .put("toolbarRightMarginDp", ((root.width - toolbarRoot.right) / density).toInt())

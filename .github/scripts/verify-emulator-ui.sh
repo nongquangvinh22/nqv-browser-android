@@ -10424,6 +10424,15 @@ if not start_page_is_active(startup_root):
     capture("00-startup-foreground-failed.png")
     raise AssertionError("NQV Browser did not remain on its own start page after cold launch. See startup-foreground-diagnostics.txt")
 time.sleep(0.5)
+dock_order_runtime_marker = "DOCK_SLOT_ORDER|slots=back,forward,shield,address,reload,tabs,menu"
+dock_order_runtime_log = wait_log(dock_order_runtime_marker, timeout=6.0, tag="NQV-Dock:I")
+if dock_order_runtime_marker not in dock_order_runtime_log:
+    raise AssertionError("Production dock did not report its exact seven-slot child order at runtime: " + dock_order_runtime_log[-1800:])
+(out / "00-dock-order-runtime.txt").write_text(
+    "PASS actual toolbarRoot child order=" + dock_order_runtime_marker.split("slots=", 1)[1] + "\\n" +
+    dock_order_runtime_log,
+    encoding="utf-8"
+)
 capture("01-start-page.png")
 # Capture a genuine pressed state for the actual labelled home submit button.
 capture_pointer_press("NQV Browser home search submit", "46-home-liquid-touch-pressed.png")
@@ -10577,10 +10586,17 @@ if dock_snapshot.get("webViewportBottomMarginDp") != 0 or dock_snapshot.get("web
     raise AssertionError("Floating dock reserved permanent WebView space: " + json.dumps(dock_snapshot, ensure_ascii=False))
 if float(dock_snapshot.get("webViewportPercent", 0)) < 98.0:
     raise AssertionError("WebView does not fill the app viewport behind the dock: " + json.dumps(dock_snapshot, ensure_ascii=False))
-for metric, expected in (("toolbarBottomMarginDp", 16), ("toolbarLeftMarginDp", 16), ("toolbarRightMarginDp", 16)):
+system_bottom_inset_dp = dock_snapshot.get("systemBottomInsetDp")
+if not isinstance(system_bottom_inset_dp, (int, float)) or system_bottom_inset_dp < 0:
+    raise AssertionError("System navigation/gesture bottom inset was not exposed as a non-negative measurement: " + json.dumps(dock_snapshot, ensure_ascii=False))
+expected_dock_bottom_margin_dp = 16 + system_bottom_inset_dp
+for metric, expected in (("toolbarBottomMarginDp", expected_dock_bottom_margin_dp), ("toolbarLeftMarginDp", 16), ("toolbarRightMarginDp", 16)):
     actual = dock_snapshot.get(metric)
     if not isinstance(actual, (int, float)) or abs(actual - expected) > 1:
-        raise AssertionError(f"Bottom dock {metric} must be {expected}dp: " + json.dumps(dock_snapshot, ensure_ascii=False))
+        raise AssertionError(f"Bottom dock {metric} must be {expected}dp including actual system inset: " + json.dumps(dock_snapshot, ensure_ascii=False))
+dock_height_dp = dock_snapshot.get("toolbarHeightDp")
+if not isinstance(dock_height_dp, (int, float)) or abs(dock_height_dp - 64) > 1:
+    raise AssertionError("Fixed bottom dock height must remain 64dp on every viewport: " + json.dumps(dock_snapshot, ensure_ascii=False))
 dock_order_keys = ("dockBackButtonBounds", "dockForwardButtonBounds", "dockShieldBounds", "dockAddressBounds", "dockReloadBounds", "dockTabsBounds", "dockMenuBounds")
 dock_order_boxes = []
 for key in dock_order_keys:
@@ -12131,11 +12147,11 @@ if (
     window_dump = adb("shell", "dumpsys", "window", "windows", check=False)
     (out / "09-cold-relaunch-readiness-failed.txt").write_text(
         "MainActivity did not complete measured onCreate/onResume before the "
-        "navigation acceptance request.\\n"
-        + "am start output:\\n" + relaunch_output
-        + "\\nStartup/navigation/media log:\\n" + startup_log
-        + "\\nActivity dump:\\n" + activity_dump[-12000:]
-        + "\\nWindow dump:\\n" + window_dump[-8000:],
+        "navigation acceptance request.\n"
+        + "am start output:\n" + relaunch_output
+        + "\nStartup/navigation/media log:\n" + startup_log
+        + "\nActivity dump:\n" + activity_dump[-12000:]
+        + "\nWindow dump:\n" + window_dump[-8000:],
         encoding="utf-8"
     )
     raise AssertionError(
@@ -12145,7 +12161,7 @@ if (
     )
 slow_dispatches = [
     int(value) for value in re.findall(
-        r"MAIN_LOOPER_SLOW_DISPATCH\\|durationMs=(\\d+)",
+        r"MAIN_LOOPER_SLOW_DISPATCH\|durationMs=(\d+)",
         relaunch_timing
     )
 ]
@@ -12156,7 +12172,7 @@ if any(duration >= 2200 for duration in slow_dispatches):
     )
 (out / "09-cold-relaunch-readiness.txt").write_text(
     "PASS: MainActivity onCreate and first-frame onResume work completed before "
-    "the browser navigation acceptance request.\\n" + relaunch_timing,
+    "the browser navigation acceptance request.\n" + relaunch_timing,
     encoding="utf-8"
 )
 time.sleep(0.25)
@@ -13599,7 +13615,7 @@ if len(restart_switch_nodes) != 1 or restart_switch_nodes[0].attrib.get("checked
     raise AssertionError("Settings did not restore exactly one OFF switch after process restart: " + ui_text(restart_switch_tree))
 tap("Bật hoặc tắt thanh công cụ video")
 time.sleep(0.3)
-video_toolbar_reenabled_prefs = adb("shell", "run-as", "vn.nongquangvinh22.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
+video_toolbar_reenabled_prefs = adb("shell", "run-as", "vn.nongquangvinh.nqvbrowser", "cat", "shared_prefs/nqv_browser.xml", check=False)
 if 'name="video_toolbar_enabled" value="true"' not in video_toolbar_reenabled_prefs:
     raise AssertionError("Re-enabling after restart did not persist video_toolbar_enabled=true")
 tap("Xong")
