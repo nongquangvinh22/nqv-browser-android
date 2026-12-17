@@ -386,6 +386,7 @@ open class MainActivity : android.app.Activity() {
                 snapshot.optBoolean("activityForeground", false) &&
                 navigationAcceptanceWindowHasFocus &&
                 snapshot.optBoolean("windowHasFocus", false) &&
+                snapshot.optBoolean("webViewHasFocus", false) &&
                 snapshot.optBoolean("webViewHasWindowFocus", false)
             if (!ownerMatches) {
                 android.util.Log.w(

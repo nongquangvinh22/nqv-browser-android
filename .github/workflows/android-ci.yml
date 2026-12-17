@@ -67,6 +67,7 @@ jobs:
               "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
               "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
               "navigationAcceptanceWindowHasFocus &&",
+              "snapshot.optBoolean(\"webViewHasFocus\", false)",
               "snapshot.optBoolean(\"webViewHasWindowFocus\", false)",
               "@Volatile private var activityInBackground = false",
               "Looper.myLooper() === Looper.getMainLooper()",
