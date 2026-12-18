@@ -11541,6 +11541,60 @@ _test_scroll_progress_fixtures()
 _test_dispatch_identity_observation_fixtures()
 
 
+def capture_navigation_dispatch_postmortem(
+    reason, dispatch_attempts, expected_process, dispatch_validation=None
+):
+    """Collect bounded failure evidence only after dispatch has been classified as failed."""
+    attempts = list(dispatch_attempts)
+    diagnostics = {"reason": reason, "attempts": attempts}
+    commands = [
+        ("receiver-logcat", (
+            "logcat", "-d", "-b", "main", "-b", "system", "-t", "600", "-s",
+            "NQV-NavigationState:I", "NQV-StartupTiming:I",
+            "ActivityManager:I", "BroadcastQueue:I",
+        ), 1.0),
+        ("broadcast-queue", ("shell", "dumpsys", "activity", "broadcasts"), 0.7),
+    ]
+    dispatch_validation_pid = (
+        str(dispatch_validation.get("pid") or "").strip()
+        if isinstance(dispatch_validation, dict) else ""
+    )
+    pid = dispatch_validation_pid or next(
+        (
+            str(item.get("receiverPid") or item.get("processOutput", "")).strip()
+            for item in reversed(attempts)
+            if str(item.get("receiverPid") or item.get("processOutput", "")).strip().isdigit()
+        ),
+        "",
+    )
+    if pid:
+        commands.insert(0, ("process-threads", ("shell", "ps", "-T", "-p", pid), 0.6))
+        commands.insert(1, ("process-id", ("shell", "pidof", expected_process), 0.35))
+    for label, args, cap in commands:
+        try:
+            diagnostics[label] = bounded_adb_command(
+                list(args), timeout=cap, check=False,
+            )[-18000:]
+        except Exception as error:
+            diagnostics[label + "Error"] = repr(error)
+    try:
+        (out / "navigation-dispatch-postmortem.txt").write_text(
+            json.dumps(diagnostics, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as error:
+        print(
+            "[acceptance][navigation-dispatch-postmortem] write-failed "
+            + repr(error), flush=True,
+        )
+    print(
+        "[acceptance][navigation-dispatch-postmortem] captured "
+        f"attempts={len(attempts)} pid={pid or 'unknown'} "
+        "thread-list+receiver-logcat+broadcast-queue",
+        flush=True,
+    )
+
+
 def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     """
     Request a live snapshot only from the actually resumed MainActivity/PrivateActivity.
@@ -11681,55 +11735,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 + repr(error), flush=True,
             )
 
-    def capture_navigation_dispatch_postmortem(reason):
-        """Capture process/thread, Android broadcast queue and receiver log evidence after failure."""
-        diagnostics = {"reason": reason, "attempts": dispatch_attempts}
-        commands = [
-            ("receiver-logcat", (
-                "logcat", "-d", "-b", "main", "-b", "system", "-t", "600", "-s",
-                "NQV-NavigationState:I", "NQV-StartupTiming:I",
-                "ActivityManager:I", "BroadcastQueue:I",
-            ), 1.0),
-            ("broadcast-queue", ("shell", "dumpsys", "activity", "broadcasts"), 0.7),
-        ]
-        try:
-            dispatch_validation_pid = str(dispatch_validation.get("pid") or "").strip()
-        except NameError:
-            dispatch_validation_pid = ""
-        pid = dispatch_validation_pid or next(
-            (
-                str(item.get("receiverPid") or item.get("processOutput", "")).strip()
-                for item in reversed(dispatch_attempts)
-                if str(item.get("receiverPid") or item.get("processOutput", "")).strip().isdigit()
-            ),
-            "",
-        )
-        if pid:
-            commands.insert(0, ("process-threads", ("shell", "ps", "-T", "-p", pid), 0.6))
-            commands.insert(1, ("process-id", ("shell", "pidof", expected_process), 0.35))
-        for label, args, cap in commands:
-            try:
-                diagnostics[label] = bounded_adb_command(
-                    list(args), timeout=cap, check=False,
-                )[-18000:]
-            except Exception as error:
-                diagnostics[label + "Error"] = repr(error)
-        try:
-            (out / "navigation-dispatch-postmortem.txt").write_text(
-                json.dumps(diagnostics, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        except Exception as error:
-            print(
-                "[acceptance][navigation-dispatch-postmortem] write-failed "
-                + repr(error), flush=True,
-            )
-        print(
-            "[acceptance][navigation-dispatch-postmortem] captured "
-            f"attempts={len(dispatch_attempts)} pid={pid or 'unknown'} "
-            "thread-list+receiver-logcat+broadcast-queue",
-            flush=True,
-        )
 
     def fail_navigation_publish(reason):
         dispatch_attempts.append({
@@ -11745,7 +11750,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "snapshotReadError": snapshot_read_error,
         })
         persist_navigation_dispatch_attempts(reason)
-        capture_navigation_dispatch_postmortem(reason)
+        capture_navigation_dispatch_postmortem(reason, dispatch_attempts, expected_process, dispatch_validation)
         raise NavigationDispatchPublishFailure(
             "FAIL_APP_NAVIGATION_PUBLISH: receiver accepted request but no valid "
             "terminal app snapshot was published; request=" + request_id +
@@ -12198,7 +12203,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "receiptReadError": receipt_read_error,
                 })
                 persist_navigation_dispatch_attempts("ambiguous-broadcast-or-sidecar-timeout")
-                capture_navigation_dispatch_postmortem("ambiguous-broadcast-or-sidecar-timeout")
+                capture_navigation_dispatch_postmortem("ambiguous-broadcast-or-sidecar-timeout", dispatch_attempts, expected_process)
                 raise NavigationDispatchTransportTimeout(
                     "TIMEOUT_TRANSPORT: broadcast timed out and at least one lifecycle sidecar "
                     "could not be observed; receiver entry is unknown, so a second nonce is "
@@ -12268,7 +12273,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                         flush=True,
                     )
                     continue
-                capture_navigation_dispatch_postmortem("bounded-no-entry-dispatch-attempts-exhausted")
+                capture_navigation_dispatch_postmortem("bounded-no-entry-dispatch-attempts-exhausted", dispatch_attempts, expected_process)
                 raise NavigationDispatchTransportTimeout(
                     "TIMEOUT_TRANSPORT: navigation-receiver-not-entered-after-bounded-retry: "
                     "receiver entry was absent on every permitted attempt; the host transport "
@@ -12293,7 +12298,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "diagnostics": terminal_detail,
                 })
                 persist_navigation_dispatch_attempts("receiver-entered-publish-failed")
-                capture_navigation_dispatch_postmortem("receiver-entered-publish-failed")
+                capture_navigation_dispatch_postmortem("receiver-entered-publish-failed", dispatch_attempts, expected_process)
                 raise NavigationDispatchPublishFailure(
                     "FAIL_APP_NAVIGATION_PUBLISH: navigation-main-looper-start-failed: "
                     "the receiver entered but its app-owned snapshot did not publish; "
@@ -12334,7 +12339,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "sidecarStates": observation_files.get("_states", {}),
                 })
                 persist_navigation_dispatch_attempts("receiver-entered-processing-timeout")
-                capture_navigation_dispatch_postmortem("receiver-entered-processing-timeout")
+                capture_navigation_dispatch_postmortem("receiver-entered-processing-timeout", dispatch_attempts, expected_process)
                 raise NavigationDispatchPublishFailure(
                     "FAIL_APP_NAVIGATION_PUBLISH: navigation-receiver-processing-timeout: "
                     "the receiver entered and queued/started the same nonce, but did not "
@@ -12428,7 +12433,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 f"receipt={candidate_receipt!r}; attempts={dispatch_attempts!r}"
             )
         if broadcast_timeout is not None:
-            capture_navigation_dispatch_postmortem("broadcast-timeout-without-valid-receipt")
+            capture_navigation_dispatch_postmortem("broadcast-timeout-without-valid-receipt", dispatch_attempts, expected_process, dispatch_validation)
             raise NavigationDispatchTransportTimeout(
                 "TIMEOUT_TRANSPORT: broadcast client timed out without a validated receiver receipt; "
                 f"request={request_id}; observation={dispatch_attempts[-1].get('observation')}; "
