@@ -414,10 +414,12 @@ def _data_filesystem_ready(
     write_probe: dict,
     remove_probe: dict,
 ) -> bool:
+    # Both df and statfs must be real completed observations of /data.
+    # Choose the lower reading so a disagreement cannot inflate available space.
     available_bytes = (
-        df_available_bytes
-        if df_available_bytes is not None
-        else statfs_available_bytes
+        min(df_available_bytes, statfs_available_bytes)
+        if df_available_bytes is not None and statfs_available_bytes is not None
+        else None
     )
     device_matches = (
         bool(df_device)
@@ -721,6 +723,14 @@ def _base_checks(
             record.get("rc") == 0 and record.get("termination") == "completed"
             for record in (df_fallback, statfs, mounts, write_probe, remove_probe)
         ),
+        "statfsAndDfBothObserved": (
+            df_available is not None and statfs_available is not None
+        ),
+        "statfsDfAvailableBytes": {
+            "df": df_available,
+            "statfs": statfs_available,
+            "conservativeMinimum": available_bytes,
+        },
     }
 
     guest_epoch_text = probe(
@@ -751,6 +761,29 @@ def _base_checks(
             "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"
         )
     }
+
+    base_records = [
+        observations["bootCompleted"],
+        guest_uptime,
+        observations["bootAnimationService"],
+        observations["bootAnimationExitDiagnostic"],
+        observations["devBootCompleteDiagnostic"],
+        observations["packageManager"],
+        observations["windowManager"],
+        observations["inputManager"],
+        df_primary,
+        df_fallback,
+        statfs,
+        mounts,
+        write_probe,
+        remove_probe,
+        observations["guestClock"],
+        observations["guestMemory"],
+    ]
+    checks["baseCommandsComplete"] = all(
+        record.get("rc") == 0 and record.get("termination") == "completed"
+        for record in base_records
+    )
 
     if include_platform_diagnostics:
         diagnostic_checks, diagnostic_observations = _platform_diagnostics(serial, deadline)
