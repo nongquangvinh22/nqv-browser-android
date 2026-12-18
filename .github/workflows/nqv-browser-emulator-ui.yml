@@ -298,9 +298,17 @@ jobs:
               "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
               "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
               "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
-              'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
-              'latest?.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
-              "navigationAcceptanceUiStateRevision += 1L",
+              "acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(it, activity, currentOwner)",
+              "acceptanceSnapshotFocusOwnerChanged(it, currentOwner)",
+              "advanceNavigationAcceptanceUiStateRevision(event: String): Long",
+              "ACCEPTANCE_UI_REVISION_TRANSITION|event=",
+              "ACCEPTANCE_OWNER_TRANSITION|event=",
+              "ACCEPTANCE_FOCUS_TRANSITION|",
+              "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_PAYLOAD_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_READINESS_COMMIT_REJECTED|reason=",
+              "AcceptanceActivityOwnerStateContract.commitFailures(",
               'expectedTabId = expectedTabId',
               'expectedPageKind = expectedPageKind',
               '.put("focusOwnerKind", focusOwnerKind)',
@@ -390,6 +398,50 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
+          owner_state_contract = (
+              "internal object AcceptanceActivityOwnerStateContract",
+              "lifecycleGeneration",
+              "ownerStateSequence",
+              "confirmationFailures(",
+              "focusFailures(",
+              "commitFailures(",
+              "activity-no-longer-foreground",
+              "lifecycle-generation-changed",
+              "focus-owner-kind-changed",
+              "modal-identity-state-changed",
+              "ime-visibility-changed",
+              "owner-state-sequence-changed-before-commit",
+          )
+          missing_owner_state = [item for item in owner_state_contract if item not in owner_state_source]
+          if missing_owner_state:
+              raise SystemExit("Immutable owner/lifecycle/focus contract is incomplete: " + repr(missing_owner_state))
+
+          readiness_start = source.find("private fun persistNavigationSnapshotReadiness(")
+          readiness_end = source.find("private fun installMainLooperDiagnostics()", readiness_start)
+          if readiness_start < 0 or readiness_end <= readiness_start:
+              raise SystemExit("Asynchronous readiness writer boundary is missing")
+          readiness_writer = source[readiness_start:readiness_end]
+          sidecar_start = readiness_writer.find("val readinessWriteTask: () -> Unit = {")
+          sidecar_end = readiness_writer.find("val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", sidecar_start)
+          if sidecar_start < 0 or sidecar_end <= sidecar_start:
+              raise SystemExit("Readiness sidecar IO boundary is missing")
+          sidecar_source = readiness_writer[sidecar_start:sidecar_end]
+          forbidden_sidecar_reads = (
+              "activity.activityInBackground",
+              "activity.isFinishing",
+              "activity.isDestroyed",
+              "currentActivity?.activeTab",
+              "currentActivity.activeTab",
+              "navigationAcceptanceActivityResumed",
+          )
+          found_sidecar_reads = [item for item in forbidden_sidecar_reads if item in sidecar_source]
+          if found_sidecar_reads:
+              raise SystemExit("Readiness sidecar must consume immutable owner snapshot, not live Activity state: " + repr(found_sidecar_reads))
+          if "AcceptanceActivityOwnerStateContract.commitFailures(" not in sidecar_source:
+              raise SystemExit("Readiness AtomicFile commit must revalidate the exact owner snapshot before finishWrite")
+          if "atomic.failWrite(output)" not in sidecar_source:
+              raise SystemExit("Stale readiness payload must failWrite and never publish")
           focus_owner_contract = (
               "internal object AcceptanceSnapshotFocusOwnerContract",
               'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
