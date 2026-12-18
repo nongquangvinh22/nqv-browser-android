@@ -1696,6 +1696,106 @@ def self_test() -> int:
         statfs_user_data, write_ok, {"rc": 1},
     )))
 
+    # Exercise the complete core ADB sequence, including real df/statfs/write/remove receipts.
+    def run_base_fixture(statfs_override=None):
+        command_order = []
+        def fake_base_run(_serial, args, _deadline, command_limit=None):
+            if args == ["shell", "getprop", "sys.boot_completed"]:
+                key, output = "bootCompleted", "1\n"
+            elif args == ["shell", "cat", "/proc/uptime"]:
+                key, output = "guestUptime", "123.4 56.7\n"
+            elif args == ["shell", "getprop", "init.svc.bootanim"]:
+                key, output = "bootAnimationService", "stopped\n"
+            elif args == ["shell", "getprop", "service.bootanim.exit"]:
+                key, output = "bootAnimationExitDiagnostic", "1\n"
+            elif args == ["shell", "getprop", "dev.bootcomplete"]:
+                key, output = "devBootCompleteDiagnostic", "1\n"
+            elif len(args) == 4 and args[:3] == ["shell", "service", "check"]:
+                key, output = args[3] + "Manager", "Service " + args[3] + ": found\n"
+            elif args == ["shell", "df", "-kP", "/data"]:
+                key, output = "dfPrimary", df_user_data
+            elif args == ["shell", "df", "-k", "/data"]:
+                key, output = "dfFallback", df_user_data
+            elif args == ["shell", "stat", "-f", "-c", "%a:%S", "/data"]:
+                key, output = "statfs", "1221339:4096\n"
+                if statfs_override is not None:
+                    output = statfs_override.get("output", output)
+                    if statfs_override.get("rc") != 0:
+                        command_order.append(key)
+                        return {
+                            "rc": statfs_override["rc"],
+                            "output": output,
+                            "elapsedMs": statfs_override.get("elapsedMs", 0),
+                            "command": list(args),
+                            "deadlineRemainingMs": 12000,
+                            "commandTimeoutMs": 1250,
+                            "termination": statfs_override.get(
+                                "termination", "deadline-expired-before-command"
+                            ),
+                        }
+            elif args == ["shell", "cat", "/proc/mounts"]:
+                key, output = "mountsCommand", mounts_user_data
+            elif args[:2] == ["shell", "touch"]:
+                key, output = "writeProbe", ""
+            elif args[:3] == ["shell", "rm", "-f"]:
+                key, output = "removeProbe", ""
+            elif args == ["shell", "date", "+%s"]:
+                key, output = "guestClock", str(int(time.time())) + "\n"
+            elif args == ["shell", "cat", "/proc/meminfo"]:
+                key, output = "guestMemory", (
+                    "MemTotal:        2097152 kB\nMemAvailable:    1572864 kB\n"
+                    "SwapTotal:             0 kB\nSwapFree:              0 kB\n"
+                )
+            else:
+                raise AssertionError("Unexpected base ADB fixture command: " + repr(args))
+            command_order.append(key)
+            return {
+                "rc": 0,
+                "output": output,
+                "elapsedMs": 8,
+                "command": list(args),
+                "deadlineRemainingMs": 12000,
+                "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
+                "termination": "completed",
+            }
+
+        with patch(__name__ + "._run", side_effect=fake_base_run):
+            result_checks, result_observations = _base_checks(
+                "emulator-5554", time.monotonic() + 20.0,
+                include_platform_diagnostics=False,
+            )
+        return result_checks, result_observations, command_order
+
+    base_fixture_checks, base_fixture_observations, base_fixture_order = run_base_fixture()
+    checks.append(("base filesystem performs df/statfs/mount/write/remove as real commands", (
+        base_fixture_checks["dataFilesystem"]
+        and base_fixture_checks["baseCommandsComplete"]
+        and base_fixture_observations["dataFilesystem"]["filesystemCommandEvidenceComplete"]
+        and base_fixture_observations["dataFilesystem"]["statfsAndDfBothObserved"]
+        and base_fixture_order.index("dfPrimary") < base_fixture_order.index("statfs")
+        and base_fixture_order.index("statfs") < base_fixture_order.index("mountsCommand")
+        and base_fixture_order.index("mountsCommand") < base_fixture_order.index("writeProbe")
+        and base_fixture_order.index("writeProbe") < base_fixture_order.index("removeProbe")
+    )))
+    base_unrun_statfs_checks, base_unrun_statfs_observations, _ = run_base_fixture({
+        "rc": 124,
+        "output": "probe-deadline-expired-before-command",
+        "termination": "deadline-expired-before-command",
+        "elapsedMs": 0,
+    })
+    checks.append(("base filesystem unrun statfs is unknown and never mistaken for zero", (
+        not base_unrun_statfs_checks["dataFilesystem"]
+        and not base_unrun_statfs_checks["baseCommandsComplete"]
+        and base_unrun_statfs_observations["dataFilesystem"]["statfsAvailableBytes"] is None
+    )))
+    base_real_zero_checks, base_real_zero_observations, _ = run_base_fixture({
+        "rc": 0, "output": "0:4096\n", "termination": "completed",
+    })
+    checks.append(("base filesystem real statfs zero is preserved and rejected", (
+        not base_real_zero_checks["dataFilesystem"]
+        and base_real_zero_observations["dataFilesystem"]["statfsAvailableBytes"] == 0
+    )))
+
     # Command wrappers distinguish deadline-not-started from a real command timeout
     # and retain argv, remaining budget, timeout and elapsed duration.
     with patch(__name__ + ".time.monotonic", return_value=200.0), patch(
