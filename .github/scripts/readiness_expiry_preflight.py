@@ -326,6 +326,19 @@ def _replace_once_in_member(source: str, signature: str, old: str, new: str) -> 
     return source[:position] + new + source[position + len(old):]
 
 
+def _replace_all_in_member(source: str, signature: str, old: str, new: str) -> tuple[str, int]:
+    """Change every executable call-site for one repeated identity key and return its count."""
+    member = _extract_member(source, signature)
+    if member is None:
+        raise AssertionError(f"mutation member is missing: {signature}")
+    count = member.count(old)
+    if count < 1:
+        raise AssertionError(f"repeated mutation anchor is missing in {signature}: {old}")
+    start = source.find(signature)
+    updated_member = member.replace(old, new)
+    return source[:start] + updated_member + source[start + len(member):], count
+
+
 def _readiness_expiry_failures(main_source: str) -> list[str]:
     failures: list[str] = []
     method = _extract_member(main_source, METHOD_SIGNATURE)
@@ -604,7 +617,20 @@ def _run_mutation_fixtures(source: str) -> int:
     for cache_key in ("snapshotCacheRevision", "snapshotCapturedAtElapsedRealtimeMs"):
         old = f'lockedCache.optLong("{cache_key}"'
         new = f'lockedCache.optLong("wrong-{cache_key}"'
-        mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
+        mutated, changed_call_sites = _replace_all_in_member(source, METHOD_SIGNATURE, old, new)
+        before_method = _extract_member(source, METHOD_SIGNATURE) or ""
+        after_method = _extract_member(mutated, METHOD_SIGNATURE) or ""
+        before_calls = _string_argument_calls(before_method, "lockedCache.optLong(")
+        after_calls = _string_argument_calls(after_method, "lockedCache.optLong(")
+        changed_keys = {
+            key for key in set(before_calls) | set(after_calls)
+            if before_calls.count(key) != after_calls.count(key)
+        }
+        if changed_keys != {cache_key} or changed_call_sites != before_calls.count(cache_key):
+            raise AssertionError(
+                f"cache generation mutation did not exclusively change {cache_key}: "
+                f"changed={sorted(changed_keys)} callSites={changed_call_sites}"
+            )
         expected = "readiness-expiry-locked-revalidation-or-commit-stage-missing:lockedCache." + cache_key
         failures = _readiness_expiry_failures(mutated)
         if expected not in failures:
