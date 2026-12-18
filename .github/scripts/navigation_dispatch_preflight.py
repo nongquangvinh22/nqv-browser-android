@@ -274,7 +274,8 @@ def validate_owner_lifecycle_rebase_source() -> None:
     required_main = (
         'put("activityLifecycleGeneration", ownerNow.lifecycleGeneration)',
         'put("activityOwnerStateSequence", ownerNow.ownerStateSequence)',
-        'put("activeTabNavigationGeneration", ownerNow.activeTabNavigationGeneration)',
+        '"activeTabNavigationGeneration",',
+        "ownerNow.activeTabNavigationGeneration",
         "navigationAcceptanceOwnerState === ownerNow",
         "SNAPSHOT_OWNER_LIFECYCLE_REBASED",
         "activeTabNavigationGeneration = tab?.navigationGeneration ?: -1L",
