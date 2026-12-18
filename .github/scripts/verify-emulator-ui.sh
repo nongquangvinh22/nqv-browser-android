@@ -5330,6 +5330,35 @@ persistSnapshot(snapshot, "home-dom")
             )
 
 
+    def _test_webview_final_url_title_refresh_string_argument_fixtures():
+        source = r'''
+// scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")
+val textDecoy = "scheduleNavigationAcceptanceSnapshotCacheRefresh(\\"page-title-received\\")"
+scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")
+scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
+'''
+        page_finished = _find_kotlin_call_with_string_argument(
+            source, "scheduleNavigationAcceptanceSnapshotCacheRefresh(", "page-finished"
+        )
+        page_title = _find_kotlin_call_with_string_argument(
+            source, "scheduleNavigationAcceptanceSnapshotCacheRefresh(", "page-title-received"
+        )
+        expected_finished = source.index(
+            'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
+        )
+        expected_title = source.index(
+            'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
+        )
+        if page_finished != expected_finished or page_title != expected_title:
+            raise AssertionError(
+                "WebView final URL/title callback matcher accepted a comment/string decoy or lost its reason: "
+                + repr((page_finished, expected_finished, page_title, expected_title))
+            )
+
+
+    _test_webview_final_url_title_refresh_string_argument_fixtures()
+
+
     def _test_readiness_publication_order_fixtures():
         # Separate lexical match tokens from the real Kotlin fixture lines:
         # Kotlin string contents are masked as non-code by _kotlin_code_mask.
@@ -6188,12 +6217,12 @@ private fun afterProbe() { return }
     )
     if (
         page_finished_method is None
-        or _find_kotlin_code_token(
-            page_finished_method, 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
+        or _find_kotlin_call_with_string_argument(
+            page_finished_method, "scheduleNavigationAcceptanceSnapshotCacheRefresh(", "page-finished"
         ) < 0
         or title_received_method is None
-        or _find_kotlin_code_token(
-            title_received_method, 'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
+        or _find_kotlin_call_with_string_argument(
+            title_received_method, "scheduleNavigationAcceptanceSnapshotCacheRefresh(", "page-title-received"
         ) < 0
     ):
         raise AssertionError("Navigation cache does not refresh on final URL/title transitions")
