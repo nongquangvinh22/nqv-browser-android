@@ -302,7 +302,18 @@ sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
 from ui_observation_recovery import (
-    classify_postmortem, diagnostic_timeout_budget, ui_attempt_timeout,
+    LAUNCHER_COMMAND_TIMEOUT_SECONDS,
+    LAUNCHER_MIN_ATTEMPT_SECONDS,
+    LAUNCHER_OBSERVATION_ATTEMPTS,
+    LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
+    LAUNCHER_MAX_GESTURES,
+    app_owned_fallback_allowed,
+    classify_launcher_hierarchy,
+    classify_postmortem,
+    diagnostic_timeout_budget,
+    launcher_attempt_timeout,
+    launcher_drawer_outcome,
+    ui_attempt_timeout,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -637,6 +648,14 @@ def _test_bounded_subprocess_and_watchdog_contract():
     print("[acceptance][watchdog-fixtures] PASS subprocess-timeout stdout-unbuffered section-evidence-stack", flush=True)
 
 
+class UiObservationUnavailableError(RuntimeError):
+    """No valid external UI hierarchy was acquired within the observation budget."""
+
+
+class LauncherStateUnavailableError(RuntimeError):
+    """The launcher did not reach the expected app-drawer state after bounded gestures."""
+
+
 def acceptance_excepthook(error_type, error, traceback):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     phase = active_section or "pre-section-unassigned"
@@ -659,7 +678,11 @@ def acceptance_excepthook(error_type, error, traceback):
         }
         for frame in traceback_frames
     )
-    if "TIMEOUT_NETWORK:" in str(error):
+    if isinstance(error, UiObservationUnavailableError):
+        failure_class = "TIMEOUT_UI_OBSERVATION"
+    elif isinstance(error, LauncherStateUnavailableError):
+        failure_class = "FAIL_LAUNCHER_STATE"
+    elif "TIMEOUT_NETWORK:" in str(error):
         failure_class = "TIMEOUT_NETWORK"
     elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         failure_class = "TIMEOUT_APP" if active_section else "TIMEOUT_INFRA"
@@ -2045,7 +2068,7 @@ def resumed_browser_activity_component():
 
 def uiautomator_snapshot(
     remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0,
-    retry_transient_only=False
+    retry_transient_only=False, minimum_attempt_seconds=1.25
 ):
     """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
     Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
@@ -2074,12 +2097,13 @@ def uiautomator_snapshot(
         if remaining <= 0.05:
             break
         attempt_timeout = ui_attempt_timeout(
-            remaining, attempts - attempt, command_timeout
+            remaining, attempts - attempt, command_timeout,
+            minimum_attempt_seconds=minimum_attempt_seconds
         )
         if attempt_timeout is None:
             last_error = (
                 f"fair per-attempt budget unavailable: remaining={remaining:.3f}s "
-                f"attempts_remaining={attempts - attempt}; yielding to the app-owned fallback"
+                f"attempts_remaining={attempts - attempt}; no observation attempt was started"
             )
             print("[acceptance][uiautomator-recovery] " + last_error, flush=True)
             break
@@ -14171,45 +14195,200 @@ def wait_for_resumed_package(label, package_name, timeout=5.0, stable_samples=2)
     )
 
 
-def wait_for_ui_text(needle, timeout=3.0, stable_samples=1, label="launcher app drawer"):
-    deadline = time.monotonic() + timeout
-    backoffs = (0.20, 0.35, 0.50, 0.75)
-    stable = 0
-    attempt = 0
-    last_visible = ""
-    last_error = ""
-    while time.monotonic() < deadline:
-        check_acceptance_deadline("ui-text:" + label)
+def save_launcher_hierarchy(root, name):
+    target = out / name
+    target.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+    print(
+        "[acceptance][launcher-evidence] hierarchy=" + name
+        + " nodes=" + str(sum(1 for _ in root.iter("node"))),
+        flush=True,
+    )
+
+
+def observe_launcher_hierarchy(label):
+    try:
+        # #1018 measured 2.359s for the dump alone, before XML pull/parse. Three
+        # observations each receive at least 3.25s within a 12s state deadline.
+        return uiautomator_snapshot(
+            "nqv-launcher-window",
+            attempts=LAUNCHER_OBSERVATION_ATTEMPTS,
+            command_timeout=LAUNCHER_COMMAND_TIMEOUT_SECONDS,
+            total_timeout=LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
+            retry_transient_only=True,
+            minimum_attempt_seconds=LAUNCHER_MIN_ATTEMPT_SECONDS,
+        )
+    except Exception as error:
+        activity_dump = ""
         try:
-            command_budget = min(2.4, max(0.05, deadline - time.monotonic()))
-            root = uiautomator_snapshot(
-                "nqv-launcher-window", attempts=1,
-                command_timeout=command_budget,
-                total_timeout=command_budget,
-                retry_transient_only=True,
+            activity_dump = adb(
+                "shell", "dumpsys", "activity", "activities", timeout=2.0
             )
-            last_visible = ui_text(root)
-            stable = stable + 1 if needle.casefold() in last_visible.casefold() else 0
+        except Exception as diagnostic_error:
+            activity_dump = "activity-dump-unavailable=" + repr(diagnostic_error)
+        resumed_line = next((
+            line.strip() for line in activity_dump.splitlines()
+            if ("topResumedActivity" in line or "mResumedActivity" in line)
+        ), "")
+        app_fallback_eligible = app_owned_fallback_allowed(
+            resumed_line, "vn.nongquangvinh.nqvbrowser"
+        )
+        if not app_fallback_eligible:
+            fallback_note = (
+                "app-owned snapshot fallback skipped: foreground is external launcher, "
+                "not NQV MainActivity/PrivateActivity"
+            )
+        else:
+            fallback_note = (
+                "app-owned snapshot fallback not used: launcher hierarchy must come from "
+                "the launcher window, not an in-app snapshot"
+            )
+        print(
+            "[acceptance][launcher-observation] failure=" + repr(error)
+            + " resumed=" + repr(resumed_line)
+            + " " + fallback_note,
+            flush=True,
+        )
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: " + label
+            + "; no valid launcher hierarchy acquired; "
+            + fallback_note
+            + "; resumed=" + repr(resumed_line)
+            + "; cause=" + repr(error)
+        ) from error
+
+
+def launcher_state_from_hierarchy(root, visible_text):
+    packages = [
+        node.attrib.get("package", "")
+        for node in root.iter("node")
+    ]
+    resource_ids = [
+        node.attrib.get("resource-id", "")
+        for node in root.iter("node")
+    ]
+    return classify_launcher_hierarchy(
+        launcher_package=launcher_package,
+        node_packages=packages,
+        resource_ids=resource_ids,
+        visible_text=visible_text,
+        target_prefix="NQV Brow",
+    )
+
+
+# The launcher comment below is backed by the earlier visual observation that
+# Pixel/NexusLauncher truncates the icon label to "NQV Brow..." at 1080x2400.
+# Require that visible prefix only inside a positively identified app drawer,
+# and independently resolve the NQV launcher component after the UI assertion.
+def wait_for_launcher_app_drawer():
+    home_root = observe_launcher_hierarchy("launcher home before app-drawer gesture")
+    home_text = ui_text(home_root)
+    home_state = launcher_state_from_hierarchy(home_root, home_text)
+    save_launcher_hierarchy(home_root, "01-home-launcher.xml")
+    capture("01-home-launcher.png")
+    print(
+        "[acceptance][launcher-state] checkpoint=before-gesture state="
+        + home_state + " resumedPackage=" + launcher_package,
+        flush=True,
+    )
+    if home_state == "app-drawer-target-visible":
+        raise UiObservationUnavailableError(
+            "Launcher unexpectedly exposed the app label before a drawer gesture; "
+            "refusing to infer that the app drawer opened"
+        )
+    if home_state == "app-drawer":
+        save_launcher_hierarchy(home_root, "02-app-drawer.xml")
+        capture("02-app-drawer.png")
+        return home_root, home_text
+    if home_state != "home":
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: launcher home hierarchy was valid but did not "
+            "identify workspace/hotseat or app-drawer state"
+        )
+
+    max_gestures = LAUNCHER_MAX_GESTURES
+    for gesture_attempt in range(1, max_gestures + 1):
+        # A retry is permitted only after a valid launcher hierarchy proved the
+        # previous gesture left the workspace visible (drawer never opened).
+        adb(
+            "shell", "input", "swipe",
+            "540", "2200", "540", "650", "700",
+        )
+        print(
+            "[acceptance][launcher-gesture] upward-swipe attempt="
+            + str(gesture_attempt) + "/" + str(max_gestures)
+            + " from=540,2200 to=540,650 durationMs=700",
+            flush=True,
+        )
+        try:
+            root = observe_launcher_hierarchy(
+                "launcher app drawer after upward gesture " + str(gesture_attempt)
+            )
+        except UiObservationUnavailableError as error:
+            # A screenshot is useful post-mortem evidence, but cannot replace a
+            # missing hierarchy or prove that the icon is present.
+            try:
+                capture("02-launcher-after-swipe-observation-failed.png")
+            except Exception as capture_error:
+                print(
+                    "[acceptance][launcher-evidence] post-failure screenshot unavailable: "
+                    + repr(capture_error),
+                    flush=True,
+                )
+            raise error
+
+        visible = ui_text(root)
+        state = launcher_state_from_hierarchy(root, visible)
+        if state == "app-drawer-target-visible":
+            save_launcher_hierarchy(root, "02-app-drawer.xml")
+            capture("02-app-drawer.png")
             print(
-                "[acceptance][readiness-poll] label=" + label
-                + " attempt=" + str(attempt + 1)
-                + " stable=" + str(stable) + "/" + str(stable_samples)
-                + " needleObserved=" + str(needle.casefold() in last_visible.casefold()),
+                "[acceptance][launcher-state] checkpoint=drawer-target-visible "
+                + "attempt=" + str(gesture_attempt),
                 flush=True,
             )
-            if stable >= stable_samples:
-                return root, last_visible
-        except Exception as error:
-            last_error = repr(error)
-            stable = 0
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
-        attempt += 1
-    raise AssertionError(
-        "TIMEOUT_APP: " + label + " did not expose " + repr(needle)
-        + " within " + str(timeout) + "s; lastObserved="
-        + repr(last_visible[-1800:]) + "; lastError=" + last_error
+            return root, visible
+        if state == "app-drawer":
+            save_launcher_hierarchy(root, "02-app-drawer.xml")
+            capture("02-app-drawer.png")
+            raise AssertionError(
+                "FAIL_ASSERT: a valid NexusLauncher app-drawer hierarchy was observed, "
+                "but the required NQV Browser launcher label prefix 'NQV Brow' was absent; "
+                "visibleText=" + repr(visible[-2400:])
+            )
+        if state == "home":
+            save_launcher_hierarchy(
+                root, "02-launcher-workspace-after-swipe-" + str(gesture_attempt) + ".xml"
+            )
+            capture(
+                "02-launcher-workspace-after-swipe-"
+                + str(gesture_attempt) + ".png"
+            )
+            print(
+                "[acceptance][launcher-state] drawer-not-open; workspace remains visible "
+                "after gesture " + str(gesture_attempt),
+                flush=True,
+            )
+            if gesture_attempt < max_gestures:
+                continue
+            raise LauncherStateUnavailableError(
+                "FAIL_LAUNCHER_STATE: NexusLauncher remained on workspace after "
+                + str(max_gestures) + " bounded upward-swipe attempts; NQV app-drawer "
+                "assertion was not evaluated"
+            )
+        save_launcher_hierarchy(
+            root, "02-launcher-unknown-after-swipe-" + str(gesture_attempt) + ".xml"
+        )
+        capture(
+            "02-launcher-unknown-after-swipe-"
+            + str(gesture_attempt) + ".png"
+        )
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: a valid UI hierarchy was returned, but its "
+            "launcher window did not expose a recognized app-drawer or workspace state"
+        )
+
+    raise LauncherStateUnavailableError(
+        "FAIL_LAUNCHER_STATE: launcher app drawer did not open after bounded gestures"
     )
 
 
@@ -14218,10 +14397,7 @@ wait_for_resumed_package(
     "HOME launcher after HOME key", launcher_package, timeout=6.0
 )
 dismiss_system_anr(max_attempts=8)
-adb("shell", "input", "swipe", "540", "2200", "540", "650", "700")
-launcher_root, launcher_text = wait_for_ui_text(
-    "NQV Browser", timeout=3.0, stable_samples=1
-)
+launcher_root, launcher_text = wait_for_launcher_app_drawer()
 dismiss_system_anr(max_attempts=8)
 capture("00-launcher-icon.png")
 # The launcher truncates the visible app label to "NQV Brow..." on this

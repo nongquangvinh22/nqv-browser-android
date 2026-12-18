@@ -47,6 +47,7 @@ jobs:
             .github/scripts/verify-emulator-ui.sh \
             .github/scripts/private_profile_restore.py \
             .github/scripts/home_input_contract.py \
+            .github/scripts/ui_observation_recovery.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py \
@@ -59,6 +60,9 @@ jobs:
 
       - name: Test animation-scale output parsing fixtures
         run: python3 .github/scripts/animation_scale_restore.py --self-test
+
+      - name: Test bounded UI observation and launcher fixtures
+        run: python3 .github/scripts/ui_observation_recovery.py
 
       - name: Test Android 15 API-35 readiness output fixtures
         run: python3 .github/scripts/emulator_readiness_probe.py --self-test
