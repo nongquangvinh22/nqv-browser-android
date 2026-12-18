@@ -6388,6 +6388,10 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             failures.append("readiness-expiry-owner-matcher-missing")
             owner_matcher = ""
         owner_tokens = (
+            "val capturedOwner = acceptanceOwnerSnapshotFromJson(cache)",
+            "val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(",
+            "current = owner",
+            "weakReferenceMatches = weakReferenceMatches",
             "owner.activityInstanceId == cache.optInt(",
             "owner.activityInstanceId == System.identityHashCode(activity)",
             "owner.activityName == cache.optString(",
@@ -6396,10 +6400,11 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             "owner.processInstanceId == NQVBApplication.processInstanceId",
             "owner.processId == cache.optInt(",
             "owner.processId == android.os.Process.myPid()",
-            "owner.lifecycleGeneration == cache.optLong(",
-            "owner.ownerStateSequence == cache.optLong(",
+            "owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration",
+            "owner.ownerStateSequence == normalizedOwner.ownerStateSequence",
             "owner.uiStateRevision == cache.optLong(",
             "owner.activeTabId == cache.optString(",
+            "owner.activeTabNavigationGeneration ==",
             "owner.pageKind == cache.optString(",
             "owner.activityResumed == cache.optBoolean(",
             "owner.activityForeground == cache.optBoolean(",
@@ -6418,9 +6423,8 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             ("cache.optString(", "pageKind"),
             ("cache.optInt(", "activityInstanceId"),
             ("cache.optInt(", "processId"),
-            ("cache.optLong(", "activityLifecycleGeneration"),
-            ("cache.optLong(", "activityOwnerStateSequence"),
             ("cache.optLong(", "uiStateRevision"),
+            ("cache.optLong(", "activeTabNavigationGeneration"),
             ("cache.optBoolean(", "activityResumed"),
             ("cache.optBoolean(", "activityForeground"),
             ("cache.optBoolean(", "ready"),
@@ -6432,6 +6436,49 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
                 missing_owner.append(call_prefix + expected)
         if missing_owner:
             failures.append("readiness-expiry-owner-must-match-cache-and-immutable-owner:" + repr(missing_owner))
+
+        stale_owner_epoch_tokens = (
+            "owner.lifecycleGeneration == cache.optLong(",
+            "owner.ownerStateSequence == cache.optLong(",
+        )
+        stale_owner_epoch = [
+            token for token in stale_owner_epoch_tokens
+            if _find_kotlin_code_token(owner_matcher, token) >= 0
+        ]
+        if stale_owner_epoch:
+            failures.append(
+                "readiness-expiry-owner-must-not-require-captured-Activity-epoch:"
+                + repr(stale_owner_epoch)
+            )
+
+        owner_contract_path = Path(
+            "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt"
+        )
+        try:
+            owner_contract_source = owner_contract_path.read_text(encoding="utf-8")
+        except OSError as error:
+            failures.append("readiness-expiry-owner-rebase-contract-unreadable:" + str(error))
+            owner_contract_source = ""
+        owner_rebase = _extract_kotlin_braced_member(
+            owner_contract_source, "fun rebaseSameResumedActivityLifecycle("
+        )
+        if owner_rebase is None:
+            failures.append("readiness-expiry-owner-rebase-contract-missing")
+            owner_rebase = ""
+        rebase_tokens = (
+            "current.lifecycleGeneration < captured.lifecycleGeneration",
+            "captured.activeTabNavigationGeneration < 0L",
+            "current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration",
+            "current.activityInstanceId != captured.activityInstanceId",
+            "current.processInstanceId != captured.processInstanceId",
+            "!captured.activityForeground || !current.activityForeground",
+        )
+        missing_rebase = [
+            token for token in rebase_tokens
+            if _find_kotlin_code_token(owner_rebase, token) < 0
+        ]
+        if missing_rebase:
+            failures.append("readiness-expiry-owner-rebase-must-fail-closed:" + repr(missing_rebase))
 
         required_flow = (
             "val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock)",
@@ -6892,6 +6939,26 @@ private fun publishOtherCacheFile(snapshotFile: java.io.File) {
                           "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration + 1L", "stale lifecycle generation"),
             mutate_expiry("expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence",
                           "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence + 1L", "stale owner state sequence"),
+            mutate_expiry("val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(",
+                          "val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycleRemoved(",
+                          "missing same-Activity lifecycle rebase"),
+            mutate_expiry("current = owner", "current = capturedOwner",
+                          "rebase uses captured owner instead of live owner"),
+            mutate_expiry("weakReferenceMatches = weakReferenceMatches", "weakReferenceMatches = false",
+                          "rebase disables weak-reference identity"),
+            mutate_expiry(
+                "owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration",
+                'owner.lifecycleGeneration == cache.optLong("activityLifecycleGeneration", 0L)',
+                "reintroduced stale Activity lifecycle equality"
+            ),
+            mutate_expiry(
+                "owner.ownerStateSequence == normalizedOwner.ownerStateSequence",
+                'owner.ownerStateSequence == cache.optLong("activityOwnerStateSequence", 0L)',
+                "reintroduced stale Activity owner sequence equality"
+            ),
+            mutate_expiry('owner.activeTabNavigationGeneration ==\n                        cache.optLong("activeTabNavigationGeneration", -1L)',
+                          'owner.activeTabNavigationGeneration ==\n                        cache.optLong("wrongActiveTabNavigationGeneration", -1L)',
+                          "wrong active tab navigation generation"),
             mutate_expiry('owner.processName == cache.optString("processName")',
                           'owner.processName == cache.optString("otherProcessName")', "cache process identity mismatch"),
             mutate_expiry('owner.activityName == cache.optString("activity")',

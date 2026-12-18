@@ -7,8 +7,13 @@ import org.junit.Test
 class AcceptanceSnapshotReadinessContractTest {
     private fun readyEvidence(
         state: String = "ready",
+        processName: String = "vn.nongquangvinh.nqvbrowser",
+        expectedProcessName: String = processName,
         processInstanceId: String = "process-generation-2",
         pid: Int = 12339,
+        expectedPid: Int = 12339,
+        activityName: String = "MainActivity",
+        expectedActivityName: String = activityName,
         activityInstanceId: Int = 59512194,
         cacheRevision: Long = 9L,
         payloadRevision: Long = cacheRevision,
@@ -28,14 +33,14 @@ class AcceptanceSnapshotReadinessContractTest {
         expectedUiStateRevision: Long = uiStateRevision
     ): List<String> = AcceptanceSnapshotReadinessContract.validate(
         state = state,
-        processName = "vn.nongquangvinh.nqvbrowser",
-        expectedProcessName = "vn.nongquangvinh.nqvbrowser",
+        processName = processName,
+        expectedProcessName = expectedProcessName,
         processInstanceId = processInstanceId,
         expectedProcessInstanceId = "process-generation-2",
         pid = pid,
-        expectedPid = 12339,
-        activityName = "MainActivity",
-        expectedActivityName = "MainActivity",
+        expectedPid = expectedPid,
+        activityName = activityName,
+        expectedActivityName = expectedActivityName,
         activityInstanceId = activityInstanceId,
         expectedActivityInstanceId = 59512194,
         activityResumed = activityResumed,
@@ -108,6 +113,28 @@ class AcceptanceSnapshotReadinessContractTest {
         assertTrue(failures.contains("process-instance-mismatch"))
         assertTrue(failures.contains("pid-mismatch"))
         assertTrue(failures.contains("activity-instance-mismatch"))
+    }
+
+    @Test
+    fun delegatedIdentityGuardRejectsWrongProcessIdProcessNameAndActivityName() {
+        assertTrue(
+            readyEvidence(pid = 2301).contains("pid-mismatch")
+        )
+        assertTrue(
+            readyEvidence(
+                processName = "vn.old.process",
+                expectedProcessName = "vn.nongquangvinh.nqvbrowser"
+            ).contains("process-name-mismatch")
+        )
+        assertTrue(
+            readyEvidence(
+                activityName = "PrivateActivity",
+                expectedActivityName = "MainActivity"
+            ).contains("activity-name-mismatch")
+        )
+        assertTrue(
+            readyEvidence().isEmpty()
+        )
     }
 
     @Test

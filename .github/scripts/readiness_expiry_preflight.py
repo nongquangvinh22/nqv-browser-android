@@ -2,10 +2,12 @@
 """Fail-closed static contract and mutation fixtures for readiness-marker expiry."""
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+HARNESS_PATH = ROOT / ".github/scripts/verify-emulator-ui.sh"
 METHOD_SIGNATURE = "private fun scheduleAcceptanceSnapshotReadinessExpiry("
 MAY_EXPIRE_CALL = "AcceptanceSnapshotReadinessWriteContract.mayExpire("
 EXPECTED_ARGUMENTS = {
@@ -396,6 +398,330 @@ def _assert_missing_named_argument_mutation(original: str, mutated: str, name: s
         raise AssertionError(
             f"missing {name} did not reject for {expected_failure}: {failures!r}"
         )
+
+
+def _split_top_level_arguments(call_source: str) -> list[str]:
+    """Split call/signature arguments without splitting nested Kotlin expressions."""
+    mask = _code_mask(call_source)
+    opening = next(
+        (i for i, char in enumerate(call_source) if char == "(" and mask[i]),
+        -1,
+    )
+    if opening < 0:
+        return []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
+    start = opening + 1
+    values: list[str] = []
+    for index in range(opening, len(call_source)):
+        if not mask[index]:
+            continue
+        char = call_source[index]
+        if char in "([{":
+            stack.append(char)
+        elif char in ")]}":
+            if stack and stack[-1] == pairs[char]:
+                stack.pop()
+            if not stack:
+                tail = call_source[start:index].strip()
+                if tail:
+                    values.append(tail)
+                return values
+        elif char == "," and len(stack) == 1:
+            value = call_source[start:index].strip()
+            if value:
+                values.append(value)
+            start = index + 1
+    return values
+
+
+def _top_level_named_value(argument: str) -> tuple[str | None, str]:
+    """Return a Kotlin named argument's name/value; positional args stay unnamed."""
+    mask = _code_mask(argument)
+    stack: list[str] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for index, char in enumerate(argument):
+        if not mask[index]:
+            continue
+        if char in "([{":
+            stack.append(char)
+        elif char in ")]}":
+            if stack and stack[-1] == pairs[char]:
+                stack.pop()
+        elif char == "=" and not stack:
+            if index + 1 < len(argument) and argument[index + 1] == "=":
+                continue
+            if index > 0 and argument[index - 1] in "!<>=":
+                continue
+            name = argument[:index].strip()
+            if name.isidentifier():
+                return name, argument[index + 1:].strip()
+            break
+    return None, argument.strip()
+
+
+def validate_identity_guard_source(
+    source: str,
+    validation_signature: str,
+    helper_signature: str = "private fun identityMatches("
+) -> list[str]:
+    """
+    Validate an identity guard by following helper arguments and helper body.
+    A direct three-field guard is also accepted. A present but incorrect helper
+    call is never rescued by unrelated direct checks.
+    """
+    failures: list[str] = []
+    validation = _extract_member(source, validation_signature)
+    if validation is None:
+        return ["identity-validation-method-missing:" + validation_signature]
+
+    helper_call = _extract_call(validation, "identityMatches(")
+    if helper_call is not None:
+        arguments = _split_top_level_arguments(helper_call)
+        named = dict(
+            pair for pair in (_top_level_named_value(argument) for argument in arguments)
+            if pair[0] is not None
+        )
+        if named:
+            if len(named) != len(arguments) or set(named) != {
+                "state", "expectedProcessId", "expectedProcessName", "expectedActivityName"
+            }:
+                failures.append("identity-helper-call-arguments-missing-or-duplicate")
+            else:
+                state_expression = named["state"]
+                if not all(token in state_expression for token in (
+                    "processId = ", "processName = ", "activityName = "
+                )) and state_expression.strip() != "state":
+                    failures.append("identity-helper-state-does-not-bind-process-and-activity")
+                if named["expectedProcessId"] not in ("expectedPid", "expectedProcessId"):
+                    failures.append("identity-helper-expectedProcessId-mismatch")
+                if named["expectedProcessName"] != "expectedProcessName":
+                    failures.append("identity-helper-expectedProcessName-mismatch")
+                if named["expectedActivityName"] != "expectedActivityName":
+                    failures.append("identity-helper-expectedActivityName-mismatch")
+        elif len(arguments) != 4 or arguments[1:] != [
+            "expectedProcessId", "expectedProcessName", "expectedActivityName"
+        ] or arguments[0] != "state":
+            failures.append("identity-helper-positional-arguments-mismatch")
+
+        helper = _extract_member(source, helper_signature)
+        if helper is None:
+            failures.append("identity-helper-implementation-missing")
+        else:
+            for token in (
+                "state.processId == expectedProcessId",
+                "state.processName == expectedProcessName",
+                "state.activityName == expectedActivityName",
+            ):
+                if _find_code(helper, token) < 0:
+                    failures.append("identity-helper-implementation-mismatch:" + token)
+            signature = _extract_call(source, helper_signature)
+            if signature is None:
+                failures.append("identity-helper-signature-missing")
+            else:
+                parameters = [
+                    value.split(":", 1)[0].strip()
+                    for value in _split_top_level_arguments(signature)
+                ]
+                required = ["state", "expectedProcessId", "expectedProcessName", "expectedActivityName"]
+                if parameters != required:
+                    failures.append(
+                        "identity-helper-signature-parameters-mismatch:"
+                        + repr(parameters)
+                    )
+        return failures
+
+    # No helper call: accept only complete, direct comparisons against all three
+    # expected owner identity inputs in the validating method.
+    direct_checks = (
+        ("process-id", "state.processId != expectedProcessId"),
+        ("process-name", "state.processName != expectedProcessName"),
+        ("activity-name", "state.activityName != expectedActivityName"),
+    )
+    for label, token in direct_checks:
+        if _find_code(validation, token) < 0:
+            failures.append("identity-direct-guard-missing:" + label)
+    return failures
+
+
+def _identity_guard_semantic_fixtures() -> int:
+    valid_helper = r''' 
+class DebugReceiverReadinessContract {
+    override fun isValid(
+        state: ReceiverState,
+        expectedProcessId: Int,
+        expectedProcessName: String,
+        expectedActivityName: String,
+        nowElapsedRealtimeMs: Long
+    ): Boolean {
+        if (state.protocolVersion != PROTOCOL_VERSION) return false
+        if (state.expiresAtElapsedRealtimeMs <= nowElapsedRealtimeMs) return false
+        return identityMatches(
+            state,
+            expectedProcessId,
+            expectedProcessName,
+            expectedActivityName
+        )
+    }
+
+    private fun identityMatches(
+        state: ReceiverState,
+        expectedProcessId: Int,
+        expectedProcessName: String,
+        expectedActivityName: String
+    ): Boolean {
+        return state.processId == expectedProcessId &&
+            state.processName == expectedProcessName &&
+            state.activityName == expectedActivityName
+    }
+}
+''' .strip()
+    valid_direct = r'''
+class DebugReceiverReadinessContract {
+    override fun isValid(
+        state: ReceiverState,
+        expectedProcessId: Int,
+        expectedProcessName: String,
+        expectedActivityName: String,
+        nowElapsedRealtimeMs: Long
+    ): Boolean {
+        if (state.protocolVersion != PROTOCOL_VERSION) return false
+        if (state.expiresAtElapsedRealtimeMs <= nowElapsedRealtimeMs) return false
+        if (state.processId != expectedProcessId) return false
+        if (state.processName != expectedProcessName) return false
+        if (state.activityName != expectedActivityName) return false
+        return true
+    }
+}
+''' .strip()
+    failures = validate_identity_guard_source(
+        valid_helper, "override fun isValid(", "private fun identityMatches("
+    )
+    if failures:
+        raise AssertionError("valid helper delegation was rejected: " + repr(failures))
+    failures = validate_identity_guard_source(
+        valid_direct, "override fun isValid(", "private fun identityMatches("
+    )
+    if failures:
+        raise AssertionError("valid direct identity guard was rejected: " + repr(failures))
+
+    mutations = (
+        (
+            valid_helper.replace(
+                "            expectedProcessName,",
+                '            "wrong.process",',
+                1,
+            ),
+            "identity-helper-positional-arguments-mismatch",
+        ),
+        (
+            valid_helper.replace(
+                "            expectedActivityName\n",
+                "",
+                1,
+            ),
+            "identity-helper-positional-arguments-mismatch",
+        ),
+        (
+            valid_helper.replace(
+                "state.activityName == expectedActivityName",
+                "state.activityName == expectedProcessName",
+                1,
+            ),
+            "identity-helper-implementation-mismatch:state.activityName == expectedActivityName",
+        ),
+        (
+            valid_helper.replace(
+                "    private fun identityMatches(\n        state: ReceiverState,\n        expectedProcessId: Int,\n        expectedProcessName: String,\n        expectedActivityName: String",
+                "    private fun identityMatches(\n        state: ReceiverState,\n        expectedProcessId: Int,\n        expectedProcessName: String",
+                1,
+            ),
+            "identity-helper-signature-parameters-mismatch",
+        ),
+        (
+            valid_helper.replace(
+                "            expectedProcessId,\n",
+                "            expectedActivityName,\n",
+                1,
+            ),
+            "identity-helper-positional-arguments-mismatch",
+        ),
+    )
+    checked = 2
+    for candidate, expected in mutations:
+        observed = validate_identity_guard_source(
+            candidate, "override fun isValid(", "private fun identityMatches("
+        )
+        if not any(item == expected or item.startswith(expected + ":") for item in observed):
+            raise AssertionError(
+                "invalid helper identity fixture was accepted; "
+                + expected + " missing from " + repr(observed)
+            )
+        checked += 1
+    return checked
+
+
+def _embedded_expiry_checker_errors() -> list[str]:
+    try:
+        harness = HARNESS_PATH.read_text(encoding="utf-8")
+    except OSError as error:
+        return ["cannot-read-emulator-harness:" + str(error)]
+    try:
+        lines = harness.splitlines()
+        launch = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'"
+        if lines.count(launch) != 1:
+            return ["emulator-harness-python-entrypoint-missing-or-duplicate"]
+        start = lines.index(launch) + 1
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == "PY")
+        embedded = "\n".join(lines[start:end])
+    except (ValueError, StopIteration) as error:
+        return ["emulator-harness-python-payload-boundary-invalid:" + str(error)]
+    parsed = ast.parse(embedded, filename=str(HARNESS_PATH))
+    matching = [
+        node for node in ast.walk(parsed)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_readiness_expiry_contract_failures"
+    ]
+    if len(matching) != 1:
+        return ["embedded-readiness-expiry-contract-checker-missing-or-duplicate"]
+    function = ast.get_source_segment(embedded, matching[0]) or ""
+    fixture_nodes = [
+        node for node in ast.walk(parsed)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "_test_evidence_pipeline_contract_fixtures"
+    ]
+    if len(fixture_nodes) != 1:
+        return ["embedded-readiness-expiry-fixture-function-missing-or-duplicate"]
+    fixture_source = ast.get_source_segment(embedded, fixture_nodes[0]) or ""
+    required = (
+        "val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(",
+        "owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration",
+        "owner.ownerStateSequence == normalizedOwner.ownerStateSequence",
+        "owner.activeTabNavigationGeneration ==",
+        '("cache.optLong(", "activeTabNavigationGeneration")',
+        "fun rebaseSameResumedActivityLifecycle(",
+        "current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration",
+    )
+    missing = [token for token in required if token not in function]
+    if missing:
+        return ["embedded-readiness-expiry-checker-does-not-follow-owner-rebase:" + repr(missing)]
+    if "stale_owner_epoch_tokens = (" not in function or (
+        "_find_kotlin_code_token(owner_matcher, token) >= 0" not in function
+    ) or (
+        "readiness-expiry-owner-must-not-require-captured-Activity-epoch:" not in function
+    ):
+        return ["embedded-readiness-expiry-checker-does-not-reject-stale-Activity-epoch-equality"]
+    for fixture in (
+        "missing same-Activity lifecycle rebase",
+        "wrong active tab navigation generation",
+        "rebase uses captured owner instead of live owner",
+        "reintroduced stale Activity lifecycle equality",
+        "reintroduced stale Activity owner sequence equality",
+    ):
+        if fixture not in fixture_source:
+            return ["embedded-readiness-expiry-negative-fixture-missing:" + fixture]
+    return []
+
 
 def _readiness_expiry_failures(main_source: str) -> list[str]:
     failures: list[str] = []
@@ -790,11 +1116,28 @@ def readiness_expiry_preflight_errors(source_path: Path) -> list[str]:
         return [f"{source_path}: unable to read MainActivity expiry source: {error}"]
     try:
         checked = _run_mutation_fixtures(source)
+        identity_checked = _identity_guard_semantic_fixtures()
     except AssertionError as error:
-        return [f"FAIL_HARNESS_ASSERT readiness-expiry preflight fixture failure: {error}"]
+        return [f"FAIL_HARNESS_ASSERT readiness-expiry/identity preflight fixture failure: {error}"]
+    embedded_errors = _embedded_expiry_checker_errors()
+    if embedded_errors:
+        return ["FAIL_HARNESS_ASSERT embedded startup expiry checker: " + repr(embedded_errors)]
+    readiness_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt"
+    try:
+        readiness_source = readiness_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"FAIL_HARNESS_ASSERT readiness identity source unreadable: {error}"]
+    identity_errors = validate_identity_guard_source(
+        readiness_source,
+        "fun validate(",
+        "private fun identityMatches("
+    )
+    if identity_errors:
+        return ["FAIL_HARNESS_ASSERT readiness identity guard: " + repr(identity_errors)]
     print(
         "[preflight][readiness-expiry] PASS "
-        f"valid implementation plus {checked} targeted invalid mutations rejected by exact field/reason."
+        f"valid implementation + {checked} expiry mutations + {identity_checked} identity-helper fixtures; "
+        "embedded startup expiry checker follows Activity/tab rebase and rejects stale owner guards."
     )
     return []
 
