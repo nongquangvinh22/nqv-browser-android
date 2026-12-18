@@ -622,14 +622,21 @@ def _run_mutation_fixtures(source: str) -> int:
         after_method = _extract_member(mutated, METHOD_SIGNATURE) or ""
         before_calls = _string_argument_calls(before_method, "lockedCache.optLong(")
         after_calls = _string_argument_calls(after_method, "lockedCache.optLong(")
-        changed_keys = {
-            key for key in set(before_calls) | set(after_calls)
+        other_keys = (set(before_calls) | set(after_calls)) - {cache_key, "wrong-" + cache_key}
+        other_key_changes = {
+            key for key in other_keys
             if before_calls.count(key) != after_calls.count(key)
         }
-        if changed_keys != {cache_key} or changed_call_sites != before_calls.count(cache_key):
+        if (
+            before_calls.count(cache_key) != changed_call_sites
+            or after_calls.count(cache_key) != 0
+            or after_calls.count("wrong-" + cache_key) != changed_call_sites
+            or other_key_changes
+        ):
             raise AssertionError(
                 f"cache generation mutation did not exclusively change {cache_key}: "
-                f"changed={sorted(changed_keys)} callSites={changed_call_sites}"
+                f"original={before_calls!r} mutated={after_calls!r} "
+                f"callSites={changed_call_sites} otherChanges={sorted(other_key_changes)}"
             )
         expected = "readiness-expiry-locked-revalidation-or-commit-stage-missing:lockedCache." + cache_key
         failures = _readiness_expiry_failures(mutated)
