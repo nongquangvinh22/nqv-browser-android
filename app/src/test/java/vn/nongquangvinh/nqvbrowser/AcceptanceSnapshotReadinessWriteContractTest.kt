@@ -207,4 +207,94 @@ class AcceptanceSnapshotReadinessWriteContractTest {
             current.uiStateRevision
         ))
     }
+
+    @Test
+    fun liveOwnerIdentityIsValidatedBeforeSequenceAllocation() {
+        assertTrue(AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(marker(), live()).allowed)
+        assertEquals(
+            "candidate-process-identity-stale",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                marker(processInstanceId = "previous-process"), live()
+            ).reason
+        )
+        assertEquals(
+            "candidate-pid-stale",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(marker(pid = 12338), live()).reason
+        )
+        assertEquals(
+            "candidate-activity-identity-stale",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                marker(activityInstanceId = 59512193), live()
+            ).reason
+        )
+        assertEquals(
+            "candidate-expected-tab-stale",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                marker(expectedTabId = "tab-before"), live(activeTabId = "tab-after")
+            ).reason
+        )
+        assertEquals(
+            "candidate-ui-state-revision-stale",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                marker(uiStateRevision = 21L), live()
+            ).reason
+        )
+        assertEquals(
+            "live-cache-identity-or-revision-changed",
+            AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                marker(cacheRevision = 41L, payloadRevision = 41L),
+                live(cacheRevision = 42L, cachePayloadRevision = 42L)
+            ).reason
+        )
+    }
+
+    @Test
+    fun sameProcessSequenceAllocationAdvancesBeyondPersistedMarker() {
+        val candidate = marker(writeSequence = 0L)
+        val existing = marker(writeSequence = 12L)
+        assertEquals(
+            13L,
+            AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+                currentSequence = 3L,
+                existing = existing,
+                candidate = candidate
+            )
+        )
+        assertEquals(
+            14L,
+            AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+                currentSequence = 13L,
+                existing = existing,
+                candidate = candidate
+            )
+        )
+    }
+
+    @Test
+    fun newProcessGenerationCanResetSequenceDespiteOlderHighSequence() {
+        val candidate = marker(
+            processInstanceId = "process-generation-3",
+            pid = 12340,
+            writeSequence = 0L
+        )
+        val previousProcess = marker(writeSequence = 900L)
+        assertEquals(
+            1L,
+            AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+                currentSequence = 0L,
+                existing = previousProcess,
+                candidate = candidate
+            )
+        )
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun sequenceAllocationFailsClosedAtLongOverflow() {
+        AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+            currentSequence = Long.MAX_VALUE,
+            existing = null,
+            candidate = marker(writeSequence = 0L)
+        )
+    }
+
 }

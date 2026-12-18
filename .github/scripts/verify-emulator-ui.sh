@@ -5184,6 +5184,92 @@ def _test_cold_start_navigation_main_looper_contract():
             cursor = found + 1
 
 
+    def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument):
+        """Find a code call whose next argument is an exact Kotlin string literal."""
+        code_mask = _kotlin_code_mask(source)
+        cursor = 0
+        while True:
+            call_start = _find_kotlin_code_token(
+                source, call_prefix, cursor, code_mask=code_mask
+            )
+            if call_start < 0:
+                return -1
+            index = call_start + len(call_prefix)
+            while index < len(source) and source[index].isspace():
+                index += 1
+            if index >= len(source) or source[index] != '"' or code_mask[index]:
+                cursor = call_start + 1
+                continue
+
+            index += 1
+            value = []
+            escaped = False
+            closed = False
+            invalid = False
+            escape_values = {
+                "t": "\t", "b": "\b", "n": "\n", "r": "\r",
+                "'": "'", '"': '"', "\\": "\\",
+            }
+            while index < len(source):
+                char = source[index]
+                if escaped:
+                    value.append(escape_values.get(char, char))
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    closed = True
+                    index += 1
+                    break
+                elif char == "$":
+                    invalid = True
+                    break
+                else:
+                    value.append(char)
+                index += 1
+
+            while index < len(source) and source[index].isspace():
+                index += 1
+            if (
+                closed and not invalid and "".join(value) == expected_argument
+                and index < len(source) and source[index] == ")"
+                and code_mask[index]
+            ):
+                return call_start
+            cursor = call_start + 1
+
+
+    def _test_kotlin_call_string_argument_fixtures():
+        source = r'''
+// java.io.RandomAccessFile(lockFile, "rw")
+val stringDecoy = "java.io.RandomAccessFile(lockFile, \\"rw\\")"
+/* outer { /* nested } */ still comment } */
+java.io.RandomAccessFile(lockFile, "r\\"w")
+run {
+    val nestedRaw = """braces } { and // and /* are literal text"""
+    java.io.RandomAccessFile(
+        lockFile,
+        "rw"
+    )
+}
+'''
+        prefix = "java.io.RandomAccessFile(lockFile,"
+        found = _find_kotlin_call_with_string_argument(source, prefix, "rw")
+        expected = source.rfind("java.io.RandomAccessFile(")
+        if found < 0 or found != expected:
+            raise AssertionError(
+                "Kotlin call matcher confused comments, escaped strings or nested braces: "
+                + repr((found, expected))
+            )
+        escaped = _find_kotlin_call_with_string_argument(source, prefix, 'r"w')
+        escaped_expected = source.find("java.io.RandomAccessFile(lockFile,", source.find("still comment"))
+        if escaped < 0 or escaped != escaped_expected:
+            raise AssertionError(
+                "Kotlin call matcher failed to decode an escaped quote argument: "
+                + repr((escaped, escaped_expected))
+            )
+
+
     def _extract_kotlin_braced_member(source, signature):
         """Extract a Kotlin braced member using lexical code positions, not raw brace counting."""
         code_mask = _kotlin_code_mask(source)
@@ -5268,6 +5354,7 @@ private fun afterProbe() { return }
             raise AssertionError("Kotlin extractor accepted an unterminated braced member")
 
     _test_kotlin_braced_member_extractor_fixtures()
+    _test_kotlin_call_string_argument_fixtures()
 
     lifecycle_method = _extract_kotlin_braced_member(
         main_source,
@@ -5312,35 +5399,47 @@ private fun afterProbe() { return }
         raise AssertionError("Navigation readiness writer boundary is missing")
     readiness_positions = (
         _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessContract.validate("),
-        _find_kotlin_code_token(readiness_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
         _find_kotlin_code_token(readiness_method, "navigationAcceptanceEvidenceExecutor.execute {"),
-        _find_kotlin_code_token(readiness_method, "java.io.RandomAccessFile(lockFile, \"rw\")"),
+        _find_kotlin_call_with_string_argument(
+            readiness_method, "java.io.RandomAccessFile(lockFile,", "rw"
+        ),
         _find_kotlin_code_token(readiness_method, "lockHandle.channel.lock()"),
         _find_kotlin_code_token(readiness_method, "val existing = if (file.isFile)"),
         _find_kotlin_code_token(readiness_method, "acceptanceReadinessMarkerFromJson(existing)"),
+        _find_kotlin_code_token(readiness_method, "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("),
+        _find_kotlin_code_token(readiness_method, "activityInstanceId = currentActivity?.takeIf { it === activity }"),
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner("),
+        _find_kotlin_code_token(readiness_method, "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {"),
         _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluate("),
         _find_kotlin_code_token(readiness_method, "if (!writeDecision.allowed)"),
         _find_kotlin_code_token(readiness_method, "val atomic = android.util.AtomicFile(file)"),
         _find_kotlin_code_token(readiness_method, "val output = atomic.startWrite()"),
         _find_kotlin_code_token(readiness_method, "atomic.finishWrite(output)"),
         readiness_method.find("SNAPSHOT_READINESS_WRITE_COMPLETE"),
-        _find_kotlin_code_token(readiness_method, "if (ready && enqueued && snapshot != null)"),
+        _find_kotlin_code_token(readiness_method, "scheduleAcceptanceSnapshotReadinessExpiry("),
     )
     if any(position < 0 for position in readiness_positions) or readiness_positions != tuple(sorted(readiness_positions)):
         raise AssertionError(
-            "Readiness publication must validate, sequence, lock, re-read marker, evaluate live process/Activity/tab/UI/cache identity, "
-            "then AtomicFile-write and schedule expiry: " + repr(readiness_positions)
+            "Readiness publication must validate, enqueue, lock, re-read marker, verify live identity, "
+            "assign sequence, then AtomicFile-write and schedule expiry: " + repr(readiness_positions)
         )
     readiness_identity_tokens = (
         "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)",
-        "currentActivityInstanceId = currentActivity?.let { System.identityHashCode(it) }",
+        "activityName = currentActivity?.javaClass?.simpleName.orEmpty()",
+        "activityInstanceId = currentActivity?.takeIf { it === activity }",
+        "activityResumed = currentActivity === activity &&",
+        "activityForeground = currentActivity?.let {",
         "uiStateRevision = navigationAcceptanceUiStateRevision",
-        "activeTabId = activity.activeTab?.id.orEmpty()",
+        "activeTabId = currentActivity?.activeTab?.id.orEmpty()",
         "cacheRevision = cacheState.first",
         'cachePayloadRevision = currentCache?.optLong("snapshotCacheRevision", -1L) ?: -1L',
         "candidate = candidateMarker",
         "existing = existingMarker",
         "liveOwner = liveOwner",
+        "ownerDecision.reason",
+        "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {",
+        "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(",
+        "payload.put(\\"writeSequence\\", assignedWriteSequence)",
         "writeDecision.reason",
         "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=",
     )
@@ -5408,6 +5507,10 @@ private fun afterProbe() { return }
         "delayedSameOwnerWriteCannotReplaceNewerSequence",
         "newLiveProcessCanReplaceStalePreviousProcessMarkerWithResetSequence",
         "staleExpiryCannotInvalidateAReplacedReadinessMarker",
+        "liveOwnerIdentityIsValidatedBeforeSequenceAllocation",
+        "sameProcessSequenceAllocationAdvancesBeyondPersistedMarker",
+        "newProcessGenerationCanResetSequenceDespiteOlderHighSequence",
+        "sequenceAllocationFailsClosedAtLongOverflow",
     )
     missing_readiness_fixtures = [name for name in readiness_fixture_cases if name not in readiness_contract_tests]
     if missing_readiness_fixtures:

@@ -402,13 +402,12 @@ open class MainActivity : android.app.Activity() {
                 .put("webViewHasFocus", snapshot?.optBoolean("webViewHasFocus", false) ?: false)
                 .put("webViewHasWindowFocus", snapshot?.optBoolean("webViewHasWindowFocus", false) ?: false)
                 .put("validationFailures", JSONArray(contractFailures))
-            val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
-            payload.put("writeSequence", writeSequence)
-                .put("writeEnqueuedAtElapsedRealtimeMs", now)
-            val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+            payload.put("writeEnqueuedAtElapsedRealtimeMs", now)
             val enqueued = runCatching {
                 navigationAcceptanceEvidenceExecutor.execute {
                     val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+                    var writeSequence = 0L
+                    var scheduleExpiryAfterWrite = false
                     val written = runCatching {
                         // Serialize sidecar read/decision/write and compare the queued marker
                         // against the live process, Activity, tab, UI revision and cache while
@@ -418,11 +417,11 @@ open class MainActivity : android.app.Activity() {
                         var didWrite = false
                         java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->
                             lockHandle.channel.lock().use {
+                                // The marker is re-read only after the inter-process lock is held.
                                 val existing = if (file.isFile) {
                                     runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
                                 } else null
                                 val existingMarker = acceptanceReadinessMarkerFromJson(existing)
-                                val candidateMarker = acceptanceReadinessMarkerFromJson(payload)
                                 val cacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
                                     navigationAcceptanceSnapshotCacheRevision to navigationAcceptanceSnapshotCache
                                 }
@@ -434,13 +433,16 @@ open class MainActivity : android.app.Activity() {
                                     processName = processName,
                                     processInstanceId = NQVBApplication.processInstanceId,
                                     pid = android.os.Process.myPid(),
-                                    activityName = activity.javaClass.simpleName,
-                                    activityInstanceId = currentActivity?.let { System.identityHashCode(it) },
-                                    activityResumed = navigationAcceptanceActivityResumed,
-                                    activityForeground = !activity.activityInBackground &&
-                                        !activity.isFinishing && !activity.isDestroyed,
+                                    activityName = currentActivity?.javaClass?.simpleName.orEmpty(),
+                                    activityInstanceId = currentActivity?.takeIf { it === activity }
+                                        ?.let { System.identityHashCode(it) },
+                                    activityResumed = currentActivity === activity &&
+                                        navigationAcceptanceActivityResumed,
+                                    activityForeground = currentActivity?.let {
+                                        !it.activityInBackground && !it.isFinishing && !it.isDestroyed
+                                    } == true,
                                     uiStateRevision = navigationAcceptanceUiStateRevision,
-                                    activeTabId = activity.activeTab?.id.orEmpty(),
+                                    activeTabId = currentActivity?.activeTab?.id.orEmpty(),
                                     cacheRequestId = currentCache?.optString("requestId").orEmpty(),
                                     cacheCapturedAtElapsedRealtimeMs =
                                         currentCache?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L,
@@ -456,10 +458,10 @@ open class MainActivity : android.app.Activity() {
                                     cachePageKind = currentCache?.optString("pageKind").orEmpty(),
                                     cacheReady = currentCache?.optBoolean("ready", false) == true
                                 )
-                                val writeDecision = if (candidateMarker != null) {
-                                    AcceptanceSnapshotReadinessWriteContract.evaluate(
+                                val candidateMarker = acceptanceReadinessMarkerFromJson(payload)
+                                val ownerDecision = if (candidateMarker != null) {
+                                    AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
                                         candidate = candidateMarker,
-                                        existing = existingMarker,
                                         liveOwner = liveOwner
                                     )
                                 } else {
@@ -467,11 +469,11 @@ open class MainActivity : android.app.Activity() {
                                         false, "candidate-marker-invalid"
                                     )
                                 }
-                                if (!writeDecision.allowed) {
+                                if (!ownerDecision.allowed || candidateMarker == null) {
                                     android.util.Log.w(
                                         "NQV-NavigationState",
-                                        "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=" + writeDecision.reason +
-                                            "|sequence=" + writeSequence +
+                                        "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=" + ownerDecision.reason +
+                                            "|sequence=not-assigned" +
                                             "|existingSequence=" + (existingMarker?.writeSequence ?: 0L) +
                                             "|candidateActivity=" + (candidateMarker?.activityInstanceId ?: 0) +
                                             "|currentActivity=" + (liveOwner.activityInstanceId ?: 0) +
@@ -482,16 +484,56 @@ open class MainActivity : android.app.Activity() {
                                             "|pid=" + liveOwner.pid
                                     )
                                 } else {
-                                    val atomic = android.util.AtomicFile(file)
-                                    val output = atomic.startWrite()
-                                    try {
-                                        output.write(payloadBytes)
-                                        atomic.finishWrite(output)
-                                    } catch (error: Throwable) {
-                                        atomic.failWrite(output)
-                                        throw error
+                                    // Assign at the publication boundary, after live identity is proven.
+                                    // updateAndGet also respects a persisted same-generation sequence.
+                                    val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {
+                                        currentSequence ->
+                                        AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+                                            currentSequence, existingMarker, candidateMarker
+                                        )
                                     }
-                                    didWrite = file.isFile && file.length() > 0L
+                                    writeSequence = assignedWriteSequence
+                                    payload.put("writeSequence", assignedWriteSequence)
+                                    val sequencedCandidateMarker = acceptanceReadinessMarkerFromJson(payload)
+                                    val writeDecision = if (sequencedCandidateMarker != null) {
+                                        AcceptanceSnapshotReadinessWriteContract.evaluate(
+                                            candidate = sequencedCandidateMarker,
+                                            existing = existingMarker,
+                                            liveOwner = liveOwner
+                                        )
+                                    } else {
+                                        AcceptanceSnapshotReadinessWriteContract.Decision(
+                                            false, "candidate-marker-invalid-after-sequence"
+                                        )
+                                    }
+                                    if (!writeDecision.allowed) {
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=" + writeDecision.reason +
+                                                "|sequence=" + writeSequence +
+                                                "|existingSequence=" + (existingMarker?.writeSequence ?: 0L) +
+                                                "|candidateActivity=" + (sequencedCandidateMarker?.activityInstanceId ?: 0) +
+                                                "|currentActivity=" + (liveOwner.activityInstanceId ?: 0) +
+                                                "|candidateTab=" + (sequencedCandidateMarker?.expectedTabId.orEmpty()) +
+                                                "|currentTab=" + liveOwner.activeTabId +
+                                                "|candidateUiRevision=" + (sequencedCandidateMarker?.uiStateRevision ?: -1L) +
+                                                "|currentUiRevision=" + liveOwner.uiStateRevision +
+                                                "|pid=" + liveOwner.pid
+                                        )
+                                    } else {
+                                        val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+                                        val atomic = android.util.AtomicFile(file)
+                                        val output = atomic.startWrite()
+                                        try {
+                                            output.write(payloadBytes)
+                                            atomic.finishWrite(output)
+                                        } catch (error: Throwable) {
+                                            atomic.failWrite(output)
+                                            throw error
+                                        }
+                                        didWrite = file.isFile && file.length() > 0L
+                                        scheduleExpiryAfterWrite = didWrite && ready && snapshot != null
+                                    }
                                 }
                             }
                         }
@@ -517,26 +559,28 @@ open class MainActivity : android.app.Activity() {
                             "|activity=" + expectedActivity +
                             "|instance=" + System.identityHashCode(activity)
                     )
+                    if (scheduleExpiryAfterWrite && snapshot != null && writeSequence > 0L) {
+                        scheduleAcceptanceSnapshotReadinessExpiry(
+                            activity, snapshot, file, writeSequence
+                        )
+                    }
                 }
                 true
             }.getOrElse { error ->
                 android.util.Log.e(
                     "NQV-NavigationState",
                     "SNAPSHOT_READINESS_ENQUEUE_FAILED|path=" + file.name +
-                        "|sequence=" + writeSequence,
+                        "|sequence=not-assigned",
                     error
                 )
                 false
-            }
-            if (ready && enqueued && snapshot != null) {
-                scheduleAcceptanceSnapshotReadinessExpiry(activity, snapshot, file, writeSequence)
             }
             android.util.Log.i(
                 "NQV-NavigationState",
                 "SNAPSHOT_READINESS_ENQUEUED|state=" + (if (ready && enqueued) "ready" else "not-ready") +
                     "|reason=" + reason +
                     "|path=" + file.name +
-                    "|sequence=" + writeSequence +
+                    "|sequence=assigned-after-live-owner-validation-under-file-lock" +
                     "|revision=" + cacheRevision +
                     "|payloadRevision=" + payloadRevision +
                     "|cacheAgeMs=" + (now - capturedAt).coerceAtLeast(0L) +

@@ -54,7 +54,7 @@ internal object AcceptanceSnapshotReadinessWriteContract {
 
     data class Decision(val allowed: Boolean, val reason: String)
 
-    fun evaluate(candidate: Marker, existing: Marker?, liveOwner: LiveOwner): Decision {
+    fun evaluateLiveOwner(candidate: Marker, liveOwner: LiveOwner): Decision {
         fun reject(reason: String) = Decision(false, reason)
 
         if (candidate.state != "ready" && candidate.state != "not-ready") {
@@ -73,9 +73,6 @@ internal object AcceptanceSnapshotReadinessWriteContract {
             candidate.activityInstanceId <= 0 ||
             liveOwner.activityInstanceId != candidate.activityInstanceId
         ) return reject("candidate-activity-identity-stale")
-        if (candidate.writeSequence <= 0L || candidate.writeEnqueuedAtElapsedRealtimeMs <= 0L) {
-            return reject("candidate-write-sequence-invalid")
-        }
         if (candidate.uiStateRevision < 0L ||
             candidate.uiStateRevision != liveOwner.uiStateRevision
         ) return reject("candidate-ui-state-revision-stale")
@@ -113,6 +110,39 @@ internal object AcceptanceSnapshotReadinessWriteContract {
                 liveOwner.cachePageKind != candidate.pageKind
             ) return reject("live-cache-identity-or-revision-changed")
         }
+        return Decision(true, "live-owner-identity-current")
+    }
+
+    /**
+     * Allocate a sequence only after the caller has re-read the marker and validated
+     * the candidate against the live owner while holding the marker file lock.
+     * The persisted same-generation sequence is a floor in case the in-memory counter
+     * was recreated or another writer used the marker before this process observed it.
+     */
+    fun nextWriteSequence(currentSequence: Long, existing: Marker?, candidate: Marker): Long {
+        require(currentSequence >= 0L) { "currentSequence must be non-negative" }
+        val existingSequenceFloor = if (
+            existing != null &&
+            existing.processName == candidate.processName &&
+            existing.processInstanceId == candidate.processInstanceId &&
+            existing.pid == candidate.pid
+        ) {
+            existing.writeSequence.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val floor = maxOf(currentSequence, existingSequenceFloor)
+        check(floor < Long.MAX_VALUE) { "readiness write sequence exhausted" }
+        return floor + 1L
+    }
+
+    fun evaluate(candidate: Marker, existing: Marker?, liveOwner: LiveOwner): Decision {
+        fun reject(reason: String) = Decision(false, reason)
+        val liveDecision = evaluateLiveOwner(candidate, liveOwner)
+        if (!liveDecision.allowed) return liveDecision
+        if (candidate.writeSequence <= 0L || candidate.writeEnqueuedAtElapsedRealtimeMs <= 0L) {
+            return reject("candidate-write-sequence-invalid")
+        }
 
         if (existing != null) {
             val sameProcess = existing.processName == candidate.processName &&
@@ -140,6 +170,7 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         }
         return Decision(true, "current-owner-and-generation")
     }
+
 
     fun mayExpire(
         existing: Marker?,
