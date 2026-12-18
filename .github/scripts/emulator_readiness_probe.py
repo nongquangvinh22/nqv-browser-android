@@ -52,6 +52,14 @@ HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
 HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
 HOME_STATE_COMMAND_LIMIT_SECONDS = 0.9
 HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.9
+NEXUS_LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher"
+# HOME dumps are large; bound full samples and progressively space failed observations.
+HOME_MAX_FULL_SAMPLES = 4
+HOME_SAMPLE_BACKOFF_SECONDS = (0.35, 0.75, 1.15)
+HOME_ANR_RECOVERY_BUDGET_SECONDS = 4.0
+HOME_ANR_SELF_CLEAR_INTERVALS_SECONDS = (0.20, 0.45)
+HOME_ANR_STATUS_COMMAND_LIMIT_SECONDS = 0.75
+HOME_ANR_ACTION_COMMAND_LIMIT_SECONDS = 0.9
 HOME_DUMP_OUTPUT_LIMIT_CHARS = 48000
 HOME_DUMP_OUTPUT_HEAD_CHARS = 24000
 # Reserve the worst-case first HOME sample, including one bounded keyguard
@@ -483,6 +491,205 @@ def _window_focus_line(dump: str, package: str) -> str:
     return records[0][2]
 
 
+def _current_focus_anr_record(dump: str) -> dict | None:
+    """Recognize an ANR only when it is the current focused window on display 0."""
+    for field, value, line in _focus_window_records(dump):
+        if field.casefold() != "mcurrentfocus":
+            continue
+        match = re.search(
+            r"\bApplication\s+Not\s+Responding\s*:\s*([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)\b",
+            value,
+            re.IGNORECASE,
+        )
+        if match:
+            return {"field": field, "package": match.group(1), "value": value, "line": line}
+    return None
+
+
+def _capture_home_anr_diagnostics(serial: str, deadline: float, package: str) -> dict:
+    """Take one bounded logcat and launcher process/CPU snapshot after a confirmed ANR."""
+    evidence = {
+        "capturedAtUtc": datetime.now(timezone.utc).isoformat(),
+        "package": package,
+        "commands": {},
+    }
+    evidence["commands"]["logcatAnr"] = _shell(
+        serial, deadline, "logcat", "-d", "-b", "main", "-b", "system", "-b", "crash",
+        "-v", "threadtime", "-t", "450", "-s",
+        "ActivityManager:V", "ActivityTaskManager:V",
+        "InputDispatcher:V", "WindowManager:V", "AndroidRuntime:E",
+        command_limit=0.9, output_limit=10000, output_head_limit=6500,
+    )
+    pid = _shell(
+        serial, deadline, "pidof", "-s", package,
+        command_limit=0.45, output_limit=1000, output_head_limit=1000,
+    )
+    evidence["commands"]["launcherPid"] = pid
+    match = re.search(r"(?m)^\s*(\d+)\s*$", str(pid.get("output", "")))
+    if pid.get("rc") == 0 and match:
+        evidence["commands"]["launcherProcessCpu"] = _shell(
+            serial, deadline, "ps", "-p", match.group(1),
+            "-o", "PID,PPID,STAT,%CPU,%MEM,ARGS",
+            command_limit=0.65, output_limit=2500, output_head_limit=2500,
+        )
+    else:
+        evidence["commands"]["launcherProcessCpu"] = {
+            "rc": None,
+            "termination": "not-run-no-verified-launcher-pid",
+            "pidLookupRc": pid.get("rc"),
+        }
+    return evidence
+
+
+def _home_anr_window_status(serial: str, deadline: float) -> dict:
+    """Poll only WindowManager's compact display-0 projection during recovery."""
+    command = _shell(
+        serial, deadline, "dumpsys", "window", "displays",
+        command_limit=HOME_ANR_STATUS_COMMAND_LIMIT_SECONDS,
+        output_limit=4000, output_head_limit=4000,
+    )
+    return {
+        "command": command,
+        "currentFocusAnr": _current_focus_anr_record(str(command.get("output", ""))),
+    }
+
+
+def _recover_nexus_launcher_anr(
+    serial: str,
+    deadline: float,
+    home_package: str,
+    anr_record: dict,
+    home_state: dict,
+) -> dict:
+    """Conditionally recover one confirmed Nexus Launcher ANR; never clear app data."""
+    started = time.monotonic()
+    recovery_deadline = min(deadline, started + HOME_ANR_RECOVERY_BUDGET_SECONDS)
+    history = home_state.setdefault("homeAnrRecoveryHistory", [])
+    result = {
+        "trigger": "display-0-mCurrentFocus-Application-Not-Responding",
+        "package": home_package,
+        "maxForceStopRestartAttempts": 1,
+        "attempts": [],
+    }
+
+    def finish(status: str) -> dict:
+        result["status"] = status
+        result["elapsedMs"] = round((time.monotonic() - started) * 1000)
+        result["finishedAtUtc"] = datetime.now(timezone.utc).isoformat()
+        history.append(result)
+        home_state["homeAnrRecovery"] = result
+        return result
+
+    if home_package != NEXUS_LAUNCHER_PACKAGE or anr_record.get("package") != NEXUS_LAUNCHER_PACKAGE:
+        return finish("not-eligible-package-mismatch")
+    if int(home_state.get("homeAnrRestartAttempts", 0)) >= 1:
+        return finish("exhausted-restart-limit-already-used")
+
+    # Two state observations allow an ANR dialog to disappear naturally.
+    # These polls avoid the much larger InputDispatcher dump entirely.
+    for index, interval in enumerate(HOME_ANR_SELF_CLEAR_INTERVALS_SECONDS, start=1):
+        remaining = recovery_deadline - time.monotonic()
+        if remaining <= 0.05:
+            return finish("unverified-recovery-budget-expired")
+        wait_seconds = min(interval, max(0.0, remaining - 0.05))
+        if wait_seconds:
+            time.sleep(wait_seconds)
+        status = _home_anr_window_status(serial, recovery_deadline)
+        result["attempts"].append({
+            "kind": "self-clear-observation",
+            "index": index,
+            "waitMs": round(wait_seconds * 1000),
+            "windowStatus": status,
+            "atUtc": datetime.now(timezone.utc).isoformat(),
+        })
+        command = status["command"]
+        if command.get("rc") != 0 or command.get("termination") != "completed":
+            return finish("unverified-self-clear-observation")
+        current = status["currentFocusAnr"]
+        if current is None:
+            return finish("self-cleared-or-focus-transitioned")
+        if current.get("package") != NEXUS_LAUNCHER_PACKAGE:
+            return finish("unexpected-anr-owner-during-recovery")
+
+    # Restart only after both observations confirm this exact ANR still owns focus.
+    home_state["homeAnrRestartAttempts"] = int(home_state.get("homeAnrRestartAttempts", 0)) + 1
+    force_stop = _shell(
+        serial, recovery_deadline, "am", "force-stop", NEXUS_LAUNCHER_PACKAGE,
+        command_limit=HOME_ANR_ACTION_COMMAND_LIMIT_SECONDS,
+        output_limit=2000, output_head_limit=2000,
+    )
+    result["attempts"].append({
+        "kind": "targeted-force-stop",
+        "attempt": home_state["homeAnrRestartAttempts"],
+        "command": force_stop,
+        "atUtc": datetime.now(timezone.utc).isoformat(),
+    })
+    if force_stop.get("rc") != 0 or force_stop.get("termination") != "completed":
+        return finish("force-stop-command-failed")
+
+    start = _shell(
+        serial, recovery_deadline,
+        "am", "start", "-W", "-a", "android.intent.action.MAIN",
+        "-c", "android.intent.category.HOME",
+        command_limit=HOME_START_COMMAND_LIMIT_SECONDS,
+        output_limit=3000, output_head_limit=3000,
+    )
+    start_text = str(start.get("output", ""))
+    component = _started_component(start_text)
+    status_ok = bool(re.search(r"(?im)^\s*Status:\s*ok\s*$", start_text))
+    topmost = bool(re.search(
+        r"(?im)^\s*Warning:\s*Activity not started, intent has been delivered to currently running top-most instance\.?\s*$",
+        start_text,
+    ))
+    wait_match = re.search(r"(?im)^\s*WaitTime:\s*(\d+)\s*$", start_text)
+    start_ok = (
+        start.get("rc") == 0 and start.get("termination") == "completed"
+        and (status_ok or topmost) and wait_match is not None
+        and bool(re.search(r"(?im)^\s*Complete\s*$", start_text))
+        and bool(component)
+        and _normalize_component(component) == _normalize_component(str(home_state.get("homeComponent", "")))
+    )
+    result["attempts"].append({
+        "kind": "targeted-home-restart",
+        "command": start,
+        "reportedComponent": component,
+        "waitTimeMs": int(wait_match.group(1)) if wait_match else None,
+        "accepted": start_ok,
+        "atUtc": datetime.now(timezone.utc).isoformat(),
+    })
+    if not start_ok:
+        return finish("launcher-restart-not-accepted")
+
+    remaining = recovery_deadline - time.monotonic()
+    if remaining <= 0.05:
+        return finish("unverified-post-restart-observation")
+    wait_seconds = min(0.25, max(0.0, remaining - 0.05))
+    if wait_seconds:
+        time.sleep(wait_seconds)
+    post = _home_anr_window_status(serial, recovery_deadline)
+    result["attempts"].append({
+        "kind": "post-restart-anr-observation",
+        "waitMs": round(wait_seconds * 1000),
+        "windowStatus": post,
+        "atUtc": datetime.now(timezone.utc).isoformat(),
+    })
+    command = post["command"]
+    if command.get("rc") != 0 or command.get("termination") != "completed":
+        return finish("unverified-post-restart-observation")
+    current = post["currentFocusAnr"]
+    if current and current.get("package") == NEXUS_LAUNCHER_PACKAGE:
+        return finish("exhausted-anr-persists-after-restart")
+    if current:
+        return finish("unexpected-anr-owner-after-restart")
+    return finish("restarted-anr-overlay-cleared")
+
+
+def _home_sample_backoff_seconds(sample_index: int) -> float:
+    if sample_index <= 0:
+        return 0.0
+    return HOME_SAMPLE_BACKOFF_SECONDS[min(sample_index - 1, len(HOME_SAMPLE_BACKOFF_SECONDS) - 1)]
+
+
 def _keyguard_showing(dump: str) -> bool | None:
     """Parse explicit keyguard booleans across API 35 policy-dump layouts."""
     lines = dump.splitlines()
@@ -517,7 +724,7 @@ def _focus_diagnostic_lines(dump: str) -> list[str]:
     markers = (
         "resumedactivity", "topresumedactivity", "mcurrentfocus",
         "mfocusedwindow", "mfocusedapp", "focusedwindow", "focusedwindows", "display: mdisplayid=",
-        "keyguard", "lockscreen", "showinglockscreen", "setupwizard",
+        "application not responding", "keyguard", "lockscreen", "showinglockscreen", "setupwizard",
     )
     return [
         line.strip()[:1200] for line in dump.splitlines()
@@ -1445,18 +1652,48 @@ def _home_checks(
     focused_app_records = _focused_app_records(str(window["output"]))
     focused_app_consistent = bool(focused_app_records) and bool(focused_app)
     input_focus = _input_focus_region(str(input_dump["output"]), home_package)
-    window_records = _focus_window_records(str(window["output"]))
-    # All three sources must independently identify the same display-0 owner.
-    # Missing mCurrentFocus, mFocusedApp, or InputDispatcher focus is unknown,
-    # never a reason to fall back to a weaker pair of observations.
+    anr_record = _current_focus_anr_record(str(window["output"])) if (
+        window.get("rc") == 0 and window.get("termination") == "completed"
+    ) else None
+    home_anr_detected = (
+        home_package == NEXUS_LAUNCHER_PACKAGE
+        and anr_record is not None
+        and anr_record.get("package") == NEXUS_LAUNCHER_PACKAGE
+    )
+    other_package_anr = bool(
+        anr_record is not None and anr_record.get("package") != home_package
+    )
+    home_sample_index = int(home_state.get("homeSampleIndex", 0)) + 1
+    home_state["homeSampleIndex"] = home_sample_index
+    if home_anr_detected and not home_state.get("homeAnrFirstDetectedAtUtc"):
+        home_state["homeAnrFirstDetectedAtUtc"] = datetime.now(timezone.utc).isoformat()
+        home_state["homeAnrFirstDetectedSample"] = home_sample_index
+        probe_started_at = home_state.get("probeStartedAtMonotonic")
+        home_state["homeAnrFirstDetectedElapsedMs"] = (
+            round((time.monotonic() - probe_started_at) * 1000)
+            if isinstance(probe_started_at, (int, float)) else None
+        )
+    # The ANR overlay is diagnostic evidence, never a valid focused HOME window.
+    # All three independent display-0 focus sources must still agree.
     window_focus_ok = (
-        bool(focused) and focused_app_consistent and bool(input_focus)
+        not home_anr_detected and not other_package_anr
+        and bool(focused) and focused_app_consistent and bool(input_focus)
     )
     focus_source = (
-        "window-manager+input-dispatcher"
+        "nexus-launcher-anr" if home_anr_detected
+        else "unexpected-package-anr" if other_package_anr
+        else "window-manager+input-dispatcher"
         if window_focus_ok else "window-manager-input-disagreement"
     )
 
+    observations["homeAnrDetected"] = home_anr_detected
+    observations["homeAnrWindow"] = anr_record.get("line", "") if anr_record else ""
+    observations["homeAnrPackage"] = anr_record.get("package", "") if anr_record else ""
+    observations["homeAnrOtherPackageDetected"] = other_package_anr
+    observations["homeAnrFirstDetectedAtUtc"] = home_state.get("homeAnrFirstDetectedAtUtc")
+    observations["homeAnrFirstDetectedSample"] = home_state.get("homeAnrFirstDetectedSample")
+    observations["homeAnrFirstDetectedElapsedMs"] = home_state.get("homeAnrFirstDetectedElapsedMs")
+    observations["homeSampleIndex"] = home_sample_index
     observations["homeTopResumedLine"] = resumed
     observations["homeFocusedWindowLine"] = focused
     observations["homeFocusedAppLine"] = focused_app
@@ -1516,6 +1753,8 @@ def _home_checks(
         "homeTopResumed": activity["rc"] == 0 and bool(resumed),
         "homeFocusedAppConsistent": window["rc"] == 0 and focused_app_consistent,
         "homeWindowFocus": window["rc"] == 0 and input_dump["rc"] == 0 and window_focus_ok,
+        "homeLauncherAnrClear": not home_anr_detected,
+        "homeUnexpectedAnrClear": not other_package_anr,
         "homeKeyguardClear": policy["rc"] == 0 and final_keyguard is False,
         "homeObservationCommandsComplete": commands_complete,
     })
@@ -1584,7 +1823,18 @@ def _failure_output(checks: dict, observations: dict) -> None:
             "homeResolve", "homeStart", "homeWindow", "homeInput",
             "homeFocusedWindowLine", "homeWindowFocusCandidates",
             "homeInputFocusRegion", "homeFocusEvidenceSource",
+            "homeAnrDetected", "homeAnrWindow", "homeAnrFirstDetectedAtUtc",
+            "homeAnrFirstDetectedSample", "homeAnrFirstDetectedElapsedMs",
+            "homeAnrDiagnostics", "homeAnrRecoveryHistory",
             "homeProbeOrder", "homeProbeDeadlineRemainingMsAfterCommands",
+        ),
+        "homeLauncherAnrClear": (
+            "homeAnrDetected", "homeAnrWindow", "homeAnrDiagnostics",
+            "homeAnrRecoveryHistory", "homeAnrFirstDetectedAtUtc",
+        ),
+        "homeUnexpectedAnrClear": (
+            "homeAnrOtherPackageDetected", "homeAnrWindow",
+            "homeWindow", "homeInput",
         ),
         "homeKeyguardClear": (
             "homeWindowPolicy", "homeKeyguardDismissal",
@@ -1693,6 +1943,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         # core-infrastructure slice. If HOME passes early, core receives the
         # entire remaining stage budget; if HOME is slow, core still gets the
         # remainder after its own deadline.
+        home_state["probeStartedAtMonotonic"] = started
         home_started_at = time.monotonic()
         home_deadline, core_deadline = _infra_phase_deadlines(
             home_started_at, deadline, INFRA_HOME_BUDGET_SECONDS
@@ -1721,9 +1972,63 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             home_samples += 1
             last_home_checks = checks
             last_home_observations = observations
+            if home_state.get("homeAnrDiagnostics"):
+                observations["homeAnrDiagnostics"] = home_state["homeAnrDiagnostics"]
+            if home_state.get("homeAnrRecoveryHistory"):
+                observations["homeAnrRecoveryHistory"] = home_state["homeAnrRecoveryHistory"]
             record_sample("home", checks, observations, home_streak, complete)
+
+            if observations.get("homeAnrOtherPackageDetected") is True:
+                classification = "FAIL_HOME_UNEXPECTED_ANR"
+                break
+
+            if observations.get("homeAnrDetected") is True:
+                if not home_state.get("homeAnrDiagnostics"):
+                    home_state["homeAnrDiagnostics"] = _capture_home_anr_diagnostics(
+                        serial, home_deadline, NEXUS_LAUNCHER_PACKAGE
+                    )
+                recovery = _recover_nexus_launcher_anr(
+                    serial, home_deadline, str(home_state.get("homePackage", "")),
+                    {
+                        "field": "mCurrentFocus",
+                        "package": observations.get("homeAnrPackage", ""),
+                        "line": observations.get("homeAnrWindow", ""),
+                    },
+                    home_state,
+                )
+                observations["homeAnrDiagnostics"] = home_state["homeAnrDiagnostics"]
+                observations["homeAnrRecovery"] = recovery
+                observations["homeAnrRecoveryHistory"] = home_state["homeAnrRecoveryHistory"]
+                last_home_observations = observations
+                if recovery["status"] in (
+                    "exhausted-restart-limit-already-used",
+                    "exhausted-anr-persists-after-restart",
+                ):
+                    classification = "FAIL_HOME_ANR_RECOVERY_EXHAUSTED"
+                    break
+                if recovery["status"] not in (
+                    "self-cleared-or-focus-transitioned",
+                    "restarted-anr-overlay-cleared",
+                ):
+                    classification = "FAIL_HOME_ANR_RECOVERY_UNVERIFIED"
+                    break
+
             if home_streak >= STABLE_SAMPLES:
                 break
+            if home_samples >= HOME_MAX_FULL_SAMPLES:
+                break
+            backoff_seconds = _home_sample_backoff_seconds(home_samples)
+            remaining_home = home_deadline - time.monotonic()
+            if backoff_seconds > 0 and remaining_home > 0:
+                actual_backoff = min(backoff_seconds, remaining_home)
+                print(
+                    "[readiness][home-backoff] sample=" + str(home_samples)
+                    + "/" + str(HOME_MAX_FULL_SAMPLES)
+                    + " delayMs=" + str(round(actual_backoff * 1000))
+                    + " reason=bounded-display0-observation-spacing",
+                    flush=True,
+                )
+                time.sleep(actual_backoff)
             heartbeat()
         phase_timing["home"] = phase_record(
             "home", home_started_at, home_deadline, home_started_utc,
@@ -2316,6 +2621,28 @@ def self_test() -> int:
         and not _input_focus_region(projected_secondary_input, home_pkg)
     )))
 
+    anr_window_dump = api35_window_dump(
+        "Window{c34e9ff u0 Application Not Responding: " + home_pkg + "}",
+        "ActivityRecord{9f2 u0 " + home_component + " t1}",
+    )
+    projected_anr_window, _ = _project_focus_dump(window_args, anr_window_dump)
+    anr_record_fixture = _current_focus_anr_record(projected_anr_window or "")
+    checks.append(("Nexus Launcher ANR mCurrentFocus is detected but never accepted as a window owner", (
+        anr_record_fixture is not None
+        and anr_record_fixture["package"] == home_pkg
+        and not _window_focus_line(projected_anr_window or "", home_pkg)
+    )))
+    foreign_anr_dump = api35_window_dump(
+        "Window{cc12 u0 Application Not Responding: com.android.systemui}",
+        "ActivityRecord{9f2 u0 " + home_component + " t1}",
+    )
+    projected_foreign_anr, _ = _project_focus_dump(window_args, foreign_anr_dump)
+    foreign_anr_record = _current_focus_anr_record(projected_foreign_anr or "")
+    checks.append(("SystemUI ANR is identified as foreign and cannot be treated as Nexus Launcher", (
+        foreign_anr_record is not None
+        and foreign_anr_record["package"] == "com.android.systemui"
+        and not _window_focus_line(projected_foreign_anr or "", home_pkg)
+    )))
     null_focus_dump = api35_window_dump(
         "null",
         "ActivityRecord{9f2 u0 " + home_component + " t1}",
@@ -2560,6 +2887,98 @@ def self_test() -> int:
         and home_observations["homeWindow"]["output"]
         and home_observations["homeInput"]["output"]
         and home_observations["homeWindowPolicy"]["output"]
+    )))
+    anr_home_checks, anr_home_observations, _, _, _, _ = run_home_fixture({
+        "window": {"rc": 0, "output": anr_window_dump},
+        "input": {"rc": 0, "output": "FocusedWindows:\r\n"},
+    })
+    checks.append(("Nexus ANR + mFocusedApp Nexus + InputDispatcher none is explicit and remains failed", (
+        not anr_home_checks["homeWindowFocus"]
+        and not anr_home_checks["homeLauncherAnrClear"]
+        and anr_home_checks["homeUnexpectedAnrClear"]
+        and anr_home_checks["homeFocusedAppConsistent"]
+        and anr_home_observations["homeAnrDetected"] is True
+        and anr_home_observations["homeAnrWindow"].startswith("mCurrentFocus=Window")
+        and anr_home_observations["homeInputFocusRegion"] == ""
+    )))
+    foreign_anr_checks, foreign_anr_observations, _, _, _, _ = run_home_fixture({
+        "window": {"rc": 0, "output": foreign_anr_dump},
+        "input": {"rc": 0, "output": "FocusedWindows:\r\n"},
+    })
+    checks.append(("foreign SystemUI ANR fails closed and is not classified as Launcher recovery", (
+        not foreign_anr_checks["homeWindowFocus"]
+        and foreign_anr_checks["homeLauncherAnrClear"]
+        and not foreign_anr_checks["homeUnexpectedAnrClear"]
+        and foreign_anr_observations["homeAnrDetected"] is False
+        and foreign_anr_observations["homeAnrOtherPackageDetected"] is True
+        and foreign_anr_observations["homeAnrPackage"] == "com.android.systemui"
+    )))
+    self_clear_state = {"homeComponent": home_component}
+    self_clear_calls = []
+    def self_clear_shell(_serial, _deadline, *args, **kwargs):
+        self_clear_calls.append(args)
+        return {"rc": 0, "termination": "completed", "output": home_window_dump, "elapsedMs": 10}
+    with patch(__name__ + "._shell", side_effect=self_clear_shell), patch(__name__ + ".time.sleep"):
+        self_clear_result = _recover_nexus_launcher_anr(
+            "emulator-5554", time.monotonic() + 5.0, home_pkg,
+            {"package": home_pkg, "line": "mCurrentFocus=Application Not Responding"},
+            self_clear_state,
+        )
+    checks.append(("ANR auto-clear is observed before recovery and does not force-stop Launcher", (
+        self_clear_result["status"] == "self-cleared-or-focus-transitioned"
+        and len(self_clear_calls) == 1
+        and all(args[:2] != ("am", "force-stop") for args in self_clear_calls)
+        and self_clear_result["attempts"][0]["windowStatus"]["command"]["rc"] == 0
+    )))
+    auto_clear_followup = run_home_fixture({
+        "window": [
+            {"rc": 0, "output": anr_window_dump},
+            {"rc": 0, "output": home_window_dump},
+        ],
+        "input": [
+            {"rc": 0, "output": "FocusedWindows:\r\n"},
+            {"rc": 0, "output": home_input_dump},
+        ],
+    }, repeat=True)
+    checks.append(("after ANR auto-clear a fresh sample still requires all three display-0 owners", (
+        auto_clear_followup[0]["homeAnrDetected"] is True
+        and auto_clear_followup[0]["homeWindowFocus"] is False
+        and auto_clear_followup[5] is not None
+        and auto_clear_followup[5][0]["homeAnrDetected"] is False
+        and auto_clear_followup[5][0]["homeWindowFocus"] is True
+        and bool(auto_clear_followup[5][1]["homeFocusedWindowLine"])
+        and bool(auto_clear_followup[5][1]["homeFocusedAppLine"])
+        and bool(auto_clear_followup[5][1]["homeInputFocusRegion"])
+    )))
+    persistent_state = {"homeComponent": home_component}
+    persistent_calls = []
+    def persistent_anr_shell(_serial, _deadline, *args, **kwargs):
+        persistent_calls.append(args)
+        if args[:3] == ("dumpsys", "window", "displays"):
+            return {"rc": 0, "termination": "completed", "output": anr_window_dump, "elapsedMs": 10}
+        if args[:2] == ("am", "force-stop"):
+            return {"rc": 0, "termination": "completed", "output": "", "elapsedMs": 10}
+        if args[:2] == ("am", "start"):
+            return {"rc": 0, "termination": "completed", "output": home_start_output, "elapsedMs": 10}
+        raise AssertionError("Unexpected persistent ANR fixture command: " + repr(args))
+    with patch(__name__ + "._shell", side_effect=persistent_anr_shell), patch(__name__ + ".time.sleep"):
+        persistent_result = _recover_nexus_launcher_anr(
+            "emulator-5554", time.monotonic() + 8.0, home_pkg,
+            {"package": home_pkg, "line": "mCurrentFocus=Application Not Responding"},
+            persistent_state,
+        )
+        exhausted_again = _recover_nexus_launcher_anr(
+            "emulator-5554", time.monotonic() + 8.0, home_pkg,
+            {"package": home_pkg, "line": "mCurrentFocus=Application Not Responding"},
+            persistent_state,
+        )
+    checks.append(("persistent Launcher ANR fails after exactly one targeted force-stop/restart", (
+        persistent_result["status"] == "exhausted-anr-persists-after-restart"
+        and exhausted_again["status"] == "exhausted-restart-limit-already-used"
+        and persistent_calls.count(("am", "force-stop", NEXUS_LAUNCHER_PACKAGE)) == 1
+        and sum(1 for args in persistent_calls if args[:2] == ("am", "start")) == 1
+        and persistent_state["homeAnrRestartAttempts"] == 1
+        and persistent_result["attempts"][-1]["windowStatus"]["currentFocusAnr"]["package"] == home_pkg
     )))
     repeated_checks, repeated_observations, _, repeated_order, _, repeated_result = run_home_fixture(
         repeat=True
@@ -2886,6 +3305,13 @@ def self_test() -> int:
         not slow_activity_checks["homeObservationCommandsComplete"]
         and not slow_activity_checks["homeTopResumed"]
         and slow_activity_observations["homeActivity"]["termination"] == "command-timeout"
+    )))
+    checks.append(("HOME observation backoff caps full dumpsys frequency without weakening stable streak", (
+        HOME_MAX_FULL_SAMPLES == 4
+        and [_home_sample_backoff_seconds(i) for i in range(5)] == [0.0, 0.35, 0.75, 1.15, 1.15]
+        and HOME_ANR_RECOVERY_BUDGET_SECONDS == 4.0
+        and HOME_ANR_SELF_CLEAR_INTERVALS_SECONDS == (0.20, 0.45)
+        and STABLE_SAMPLES == 3
     )))
     checks.append(("HOME sample reserve prevents a partial last observation", (
         abs(_home_sample_reserve_seconds({}) - 11.9) < 1e-6
