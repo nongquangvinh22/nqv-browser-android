@@ -5242,31 +5242,76 @@ def _test_cold_start_navigation_main_looper_contract():
     def _test_kotlin_call_string_argument_fixtures():
         source = r'''
 // java.io.RandomAccessFile(lockFile, "rw")
-val stringDecoy = "java.io.RandomAccessFile(lockFile, \\"rw\\")"
+val stringDecoy = "java.io.RandomAccessFile(lockFile, \"rw\")"
 /* outer { /* nested } */ still comment } */
-java.io.RandomAccessFile(lockFile, "r\\"w")
+java.io.RandomAccessFile(lockFile, "r\"w")
 run {
     val nestedRaw = """braces } { and // and /* are literal text"""
-    java.io.RandomAccessFile(
-        lockFile,
-        "rw"
-    )
+    java.io.RandomAccessFile(lockFile, "rw")
 }
 '''
         prefix = "java.io.RandomAccessFile(lockFile,"
         found = _find_kotlin_call_with_string_argument(source, prefix, "rw")
-        expected = source.rfind("java.io.RandomAccessFile(")
+        expected = source.rfind(prefix)
         if found < 0 or found != expected:
             raise AssertionError(
                 "Kotlin call matcher confused comments, escaped strings or nested braces: "
                 + repr((found, expected))
             )
         escaped = _find_kotlin_call_with_string_argument(source, prefix, 'r"w')
-        escaped_expected = source.find("java.io.RandomAccessFile(lockFile,", source.find("still comment"))
+        escaped_expected = source.find(prefix, source.find("still comment"))
         if escaped < 0 or escaped != escaped_expected:
             raise AssertionError(
                 "Kotlin call matcher failed to decode an escaped quote argument: "
                 + repr((escaped, escaped_expected))
+            )
+
+
+    def _test_readiness_publication_order_fixtures():
+        ordered_tokens = (
+            ("code", "AcceptanceSnapshotReadinessContract.validate("),
+            ("code", "navigationAcceptanceEvidenceExecutor.execute {"),
+            ("string-call", "java.io.RandomAccessFile(lockFile,"),
+            ("code", "lockHandle.channel.lock()"),
+            ("code", "val existing = if (file.isFile)"),
+            ("code", "acceptanceReadinessMarkerFromJson(existing)"),
+            ("code", "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("),
+            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner("),
+            ("code", "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {"),
+            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluate("),
+            ("code", "val atomic = android.util.AtomicFile(file)"),
+            ("code", "val output = atomic.startWrite()"),
+            ("code", "atomic.finishWrite(output)"),
+            ("code", "scheduleAcceptanceSnapshotReadinessExpiry("),
+        )
+
+        def positions(source):
+            result = []
+            for kind, token in ordered_tokens:
+                if kind == "string-call":
+                    result.append(_find_kotlin_call_with_string_argument(source, token, "rw"))
+                else:
+                    result.append(_find_kotlin_code_token(source, token))
+            return tuple(result)
+
+        valid_fixture = "\n".join(token for _, token in ordered_tokens)
+        valid_positions = positions(valid_fixture)
+        if any(position < 0 for position in valid_positions) or valid_positions != tuple(sorted(valid_positions)):
+            raise AssertionError(
+                "Valid readiness publication-order fixture was rejected: " + repr(valid_positions)
+            )
+
+        reordered_tokens = list(ordered_tokens)
+        sequence_entry = reordered_tokens.pop(8)
+        reordered_tokens.insert(2, sequence_entry)
+        invalid_fixture = "\n".join(token for _, token in reordered_tokens)
+        invalid_positions = positions(invalid_fixture)
+        if (
+            any(position < 0 for position in invalid_positions)
+            or invalid_positions == tuple(sorted(invalid_positions))
+        ):
+            raise AssertionError(
+                "Out-of-order readiness sequence allocation was accepted: " + repr(invalid_positions)
             )
 
 
@@ -5355,6 +5400,7 @@ private fun afterProbe() { return }
 
     _test_kotlin_braced_member_extractor_fixtures()
     _test_kotlin_call_string_argument_fixtures()
+    _test_readiness_publication_order_fixtures()
 
     lifecycle_method = _extract_kotlin_braced_member(
         main_source,
@@ -5439,7 +5485,7 @@ private fun afterProbe() { return }
         "ownerDecision.reason",
         "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {",
         "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(",
-        "payload.put(\\"writeSequence\\", assignedWriteSequence)",
+        'payload.put("writeSequence", assignedWriteSequence)',
         "writeDecision.reason",
         "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=",
     )
