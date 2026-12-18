@@ -5294,6 +5294,7 @@ payload.put("writeSequence", assignedWriteSequence)
         emitter_source = r'''
 // Call-looking text in comments and strings is not executable Kotlin.
 val decoy = "persistSnapshot(snapshot, \\"home-dom\\")"
+persistSnapshot(snapshot, "home-dom")
 persistSnapshot(snapshot, "activity")
 snapshot.put("snapshotCacheRevision", refinedRevision)
 persistSnapshot(snapshot, "home-dom")
@@ -5315,11 +5316,17 @@ persistSnapshot(snapshot, "home-dom")
             emitter_source, "persistSnapshot(snapshot,", "home-dom",
             start=emitter_source.index('persistSnapshot(snapshot, "activity")') + 1
         )
+        early_dom_expected = emitter_source.index('persistSnapshot(snapshot, "home-dom")')
         right_dom_expected = emitter_source.rindex('persistSnapshot(snapshot, "home-dom")')
-        if wrong_early_dom >= 0 or right_dom < 0 or right_dom != right_dom_expected:
+        if (
+            wrong_early_dom != early_dom_expected
+            or right_dom < 0
+            or right_dom != right_dom_expected
+            or right_dom <= wrong_early_dom
+        ):
             raise AssertionError(
                 "Start-aware matcher did not select the post-skip home-dom write: "
-                + repr((wrong_early_dom, right_dom, right_dom_expected))
+                + repr((wrong_early_dom, early_dom_expected, right_dom, right_dom_expected))
             )
 
 
