@@ -339,6 +339,64 @@ def _replace_all_in_member(source: str, signature: str, old: str, new: str) -> t
     return source[:start] + updated_member + source[start + len(member):], count
 
 
+
+def _remove_named_argument_from_call(
+    source: str, signature: str, call_prefix: str, argument_name: str
+) -> str:
+    """Remove exactly one named-argument line without consuming adjacent syntax."""
+    member = _extract_member(source, signature)
+    if member is None:
+        raise AssertionError(f"mutation member is missing: {signature}")
+    call_start = _find_code(member, call_prefix)
+    call = _extract_call(member, call_prefix)
+    if call_start < 0 or call is None:
+        raise AssertionError(f"mutation call is missing: {call_prefix}")
+    mask = _code_mask(call)
+    matches: list[tuple[int, int]] = []
+    offset = 0
+    for raw_line in call.splitlines(keepends=True):
+        line = raw_line.rstrip("\r\n")
+        before, separator, _ = line.partition("=")
+        if separator and before.strip() == argument_name:
+            name_start = offset + len(before) - len(before.lstrip())
+            name_end = name_start + len(argument_name)
+            if all(mask[name_start:name_end]):
+                matches.append((offset, offset + len(raw_line)))
+        offset += len(raw_line)
+    if len(matches) != 1:
+        raise AssertionError(
+            f"named-argument removal must identify exactly one field {argument_name}: "
+            f"matches={len(matches)}"
+        )
+    line_start, line_end = matches[0]
+    updated_call = call[:line_start] + call[line_end:]
+    updated_member = member[:call_start] + updated_call + member[call_start + len(call):]
+    member_start = source.find(signature)
+    if member_start < 0:
+        raise AssertionError(f"mutation member is outside source: {signature}")
+    return source[:member_start] + updated_member + source[member_start + len(member):]
+
+
+def _assert_missing_named_argument_mutation(original: str, mutated: str, name: str) -> None:
+    before = _extract_current_may_expire_arguments(original)
+    after = _extract_current_may_expire_arguments(mutated)
+    if name not in before or name in after:
+        raise AssertionError(
+            f"mutation did not remove exactly {name}: before={before!r} after={after!r}"
+        )
+    expected_other_arguments = {key: value for key, value in before.items() if key != name}
+    if after != expected_other_arguments:
+        raise AssertionError(
+            f"removing {name} changed an adjacent or unrelated argument: "
+            f"expected={expected_other_arguments!r} actual={after!r}"
+        )
+    expected_failure = "readiness-expiry-identity-argument-value-mismatch:" + name
+    failures = _readiness_expiry_failures(mutated)
+    if expected_failure not in failures:
+        raise AssertionError(
+            f"missing {name} did not reject for {expected_failure}: {failures!r}"
+        )
+
 def _readiness_expiry_failures(main_source: str) -> list[str]:
     failures: list[str] = []
     method = _extract_member(main_source, METHOD_SIGNATURE)
@@ -528,6 +586,15 @@ def _run_mutation_fixtures(source: str) -> int:
         )
         checked += 1
 
+    # Cover first, middle, and final named arguments. The final argument has no
+    # trailing comma; removing a line must preserve every adjacent argument.
+    for name in EXPECTED_ARGUMENTS:
+        mutated = _remove_named_argument_from_call(
+            source, METHOD_SIGNATURE, MAY_EXPIRE_CALL, name
+        )
+        _assert_missing_named_argument_mutation(source, mutated, name)
+        checked += 1
+
     owner_mutations = (
         ('owner.processName == cache.optString("processName")', 'owner.processName == cache.optString("wrongProcessName")', "processName"),
         ('owner.processInstanceId == cache.optString("processInstanceId")', 'owner.processInstanceId == cache.optString("wrongProcessInstanceId")', "processInstanceId"),
@@ -699,7 +766,7 @@ def readiness_expiry_preflight_errors(source_path: Path) -> list[str]:
     try:
         checked = _run_mutation_fixtures(source)
     except AssertionError as error:
-        return [f"readiness-expiry preflight fixture failure: {error}"]
+        return [f"FAIL_HARNESS_ASSERT readiness-expiry preflight fixture failure: {error}"]
     print(
         "[preflight][readiness-expiry] PASS "
         f"valid implementation plus {checked} targeted invalid mutations rejected by exact field/reason."
