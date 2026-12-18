@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       refresh_dependency_baseline:
-        description: "Deliberately regenerate Gradle lockfiles and SHA-256 verification metadata for review"
+        description: "On main only: generate dependency locks and open a review PR; never commit or merge main"
         required: false
         type: boolean
         default: false
@@ -22,6 +22,7 @@ concurrency:
 
 jobs:
   build-and-test:
+    if: ${{ inputs.refresh_dependency_baseline != true }}
     name: Kiểm thử và đóng gói APK
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -869,14 +870,6 @@ jobs:
           fi
           echo "PASS: no baseline, lockfile-only, lockfile+verification-metadata, and printf marker fixtures."
 
-      - name: Deliberately regenerate Gradle dependency baseline
-        if: github.event_name == 'workflow_dispatch' && inputs.refresh_dependency_baseline == true
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./gradlew --version
-          ./gradlew --no-daemon --stacktrace :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
-
       - name: Resolve dependencies, verify committed baseline when present, test and build
         if: success() && inputs.refresh_dependency_baseline != true
         shell: bash
@@ -908,7 +901,7 @@ jobs:
           fi
           ./gradlew --no-daemon --stacktrace clean testDebugUnitTest lintDebug assembleDebug
 
-      - name: Export generated dependency locks and SHA-256 metadata for review
+      - name: Report committed dependency baseline inventory (read-only)
         if: success()
         shell: bash
         run: |
@@ -924,22 +917,19 @@ jobs:
               */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
               */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
             esac
-            stat --printf='LOCK_FILE_BYTES %n %s\n' "$file"
+            stat --printf='BASELINE_FILE_BYTES %n %s\n' "$file"
             sha256sum "$file"
           done
-          if (( lock_count == 0 || verification_count == 0 )); then
-            echo "::warning::No complete dependency baseline to export; exact blocker is missing lockfile and/or verification-metadata.xml."
-            if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.refresh_dependency_baseline }}" == "true" ]]; then
-              echo "::error::Explicit baseline refresh did not generate both required file classes."
-              exit 1
+          {
+            echo "### Dependency baseline inventory (read-only)"
+            echo "- gradle.lockfile: $lock_count"
+            echo "- verification-metadata.xml: $verification_count"
+            if (( lock_count == 0 || verification_count == 0 )); then
+              echo "- P0 pending: baseline refresh must run from main with refresh_dependency_baseline=true; generated files will be proposed in a separate PR."
+            else
+              echo "- A committed baseline is present; this build did not write either file class."
             fi
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.refresh_dependency_baseline }}" == "true" ]]; then
-            for file in "${lock_files[@]}"; do
-              printf 'NQV_LOCKFILE_BEGIN %s\n' "$file"
-              base64 --wrap=2400 "$file" | sed "s|^|NQV_LOCKFILE_CHUNK $file |"
-              printf 'NQV_LOCKFILE_END %s\n' "$file"
-            done
-          fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Kiểm tra APK đầu ra
         shell: bash
@@ -1015,3 +1005,155 @@ jobs:
             app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
           retention-days: 14
+ 
+  refresh-dependency-baseline:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.refresh_dependency_baseline == true && github.ref == 'refs/heads/main' }}
+    name: Tạo PR review Gradle dependency baseline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Lấy mã nguồn main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Cài Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cài Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          cmdline-tools-version: 15859902
+          packages: platform-tools
+
+      - name: Cài Android API 37 preview và Build Tools 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          yes | sdkmanager --licenses > "$RUNNER_TEMP/android-sdk-licenses.log" 2>&1
+          license_status=( "${PIPESTATUS[@]}" )
+          set -e
+          cat "$RUNNER_TEMP/android-sdk-licenses.log"
+          if (( license_status[1] != 0 )); then
+            exit "${license_status[1]}"
+          fi
+          sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+          sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
+
+      - name: Set up Gradle from the checked-in wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
+
+      - name: Regenerate, validate and stage only dependency baseline files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          ./gradlew --version
+          ./gradlew --no-daemon --stacktrace :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+
+          mapfile -d '' baseline_files < <(
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path './.gradle/*' -print0 | sort -z
+          )
+          lock_count=0
+          verification_count=0
+          for file in "${baseline_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              *) echo "::error::Refusing to stage unrelated file: $file"; exit 1 ;;
+            esac
+          done
+          if (( lock_count == 0 || verification_count == 0 )); then
+            echo "::error::Refresh did not produce both gradle.lockfile and verification-metadata.xml."
+            exit 1
+          fi
+
+          git add -- "${baseline_files[@]}"
+          if git diff --cached --quiet; then
+            {
+              echo "### Gradle dependency baseline refresh"
+              echo "- Gradle generated no dependency-baseline diff; no branch or PR was created."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mapfile -t staged_files < <(git diff --cached --name-only)
+          for file in "${staged_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile|gradle.lockfile|*/verification-metadata.xml|verification-metadata.xml) ;;
+              *) echo "::error::Staging boundary violation: $file"; exit 1 ;;
+            esac
+          done
+          staged_lock_count=0
+          staged_verification_count=0
+          for file in "${staged_files[@]}"; do
+            case "$file" in
+              */gradle.lockfile|gradle.lockfile) staged_lock_count=$((staged_lock_count + 1)) ;;
+              */verification-metadata.xml|verification-metadata.xml) staged_verification_count=$((staged_verification_count + 1)) ;;
+            esac
+          done
+          if (( staged_lock_count == 0 || staged_verification_count == 0 )); then
+            echo "::error::Staged diff must include both baseline file classes."
+            exit 1
+          fi
+          echo "===== Exact staged dependency baseline diff ====="
+          git diff --cached --stat
+          git diff --cached --name-only
+          git diff --cached --check
+          while IFS= read -r file; do
+            stat --printf='BASELINE_FILE_BYTES %n %s\n' "$file"
+            sha256sum "$file"
+          done < <(git diff --cached --name-only)
+          {
+            echo "### Gradle dependency baseline refresh"
+            echo "- Lockfiles staged: $staged_lock_count"
+            echo "- Verification metadata files staged: $staged_verification_count"
+            echo "- Only the two approved dependency-baseline file classes are staged."
+            echo "- No direct commit to main and no automatic merge."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tạo nhánh và commit baseline để review
+        id: commit-baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --cached --quiet; then
+            echo "No staged baseline changes; skipping branch creation."
+            exit 0
+          fi
+          branch="automation/gradle-dependency-baseline-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "build: add reviewed Gradle dependency lock baseline"
+          git push --set-upstream origin "$branch"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Mở Pull Request review baseline (không tự merge)
+        if: steps.commit-baseline.outputs.branch != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_REVIEW_BRANCH: ${{ steps.commit-baseline.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh --version
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BASELINE_REVIEW_BRANCH" \
+            --title "build: review Gradle dependency baseline" \
+            --body "## Gradle dependency baseline review
+
+          - Generated only by an explicit workflow_dispatch with refresh_dependency_baseline=true on main.
+          - Contains only gradle.lockfile and verification-metadata.xml files.
+          - Please inspect dependency versions, repository origins, checksums and the complete diff.
+          - The workflow does not commit to main and does not merge this PR.
+          - Regular Android CI remains read-only and verifies the committed baseline after review."
