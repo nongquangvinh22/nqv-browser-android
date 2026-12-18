@@ -7,6 +7,21 @@ package vn.nongquangvinh.nqvbrowser
  * own focus without borrowing focus from the covered WebView.
  */
 internal object AcceptanceSnapshotFocusOwnerContract {
+    fun resolveOwnerKind(
+        modalVisible: Boolean,
+        suggestionPopupVisible: Boolean,
+        addressInputHasFocus: Boolean,
+        imeVisible: Boolean,
+        dockPageVisible: Boolean
+    ): String = when {
+        modalVisible -> "modal"
+        suggestionPopupVisible -> "suggestion"
+        addressInputHasFocus && imeVisible -> "ime"
+        dockPageVisible -> "dock-page"
+        addressInputHasFocus -> "address"
+        else -> "webview"
+    }
+
     fun validate(
         effectiveWindowHasFocus: Boolean,
         activityWindowHasFocus: Boolean,

@@ -23,11 +23,16 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         cacheRevision: Long = 42L,
         payloadRevision: Long = cacheRevision,
         writeSequence: Long = 8L,
-        enqueuedAt: Long = 60_120L
+        enqueuedAt: Long = 60_120L,
+        focusOwnerKind: String = "webview",
+        focusOwnerInstanceId: Long = 26738895L,
+        focusOwnerHasFocus: Boolean = true,
+        focusOwnerHasWindowFocus: Boolean = true
     ) = AcceptanceSnapshotReadinessWriteContract.Marker(
         state, processName, processInstanceId, pid, activityName, activityInstanceId,
         tabId, expectedTabId, pageKind, expectedPageKind, uiStateRevision, cacheRequestId,
-        cacheCapturedAt, cacheRevision, payloadRevision, writeSequence, enqueuedAt
+        cacheCapturedAt, cacheRevision, payloadRevision, writeSequence, enqueuedAt,
+        focusOwnerKind, focusOwnerInstanceId, focusOwnerHasFocus, focusOwnerHasWindowFocus
     )
 
     private fun live(
@@ -52,13 +57,18 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         cacheUiStateRevision: Long = 22L,
         cacheTabId: String = "tab-current",
         cachePageKind: String = "website",
-        cacheReady: Boolean = true
+        cacheReady: Boolean = true,
+        cacheFocusOwnerKind: String = "webview",
+        cacheFocusOwnerInstanceId: Long = 26738895L,
+        cacheFocusOwnerHasFocus: Boolean = true,
+        cacheFocusOwnerHasWindowFocus: Boolean = true
     ) = AcceptanceSnapshotReadinessWriteContract.LiveOwner(
         processName, processInstanceId, pid, activityName, activityInstanceId,
         activityResumed, activityForeground, uiStateRevision, activeTabId, cacheRequestId,
         cacheCapturedAt, cacheRevision, cachePayloadRevision, cacheProcessName,
         cacheProcessInstanceId, cachePid, cacheActivityName, cacheActivityInstanceId,
-        cacheUiStateRevision, cacheTabId, cachePageKind, cacheReady
+        cacheUiStateRevision, cacheTabId, cachePageKind, cacheReady,
+        cacheFocusOwnerKind, cacheFocusOwnerInstanceId, cacheFocusOwnerHasFocus, cacheFocusOwnerHasWindowFocus
     )
 
     @Test
@@ -66,6 +76,30 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         val decision = AcceptanceSnapshotReadinessWriteContract.evaluate(marker(), null, live())
         assertTrue(decision.allowed)
         assertEquals("current-owner-and-generation", decision.reason)
+    }
+
+    @Test
+    fun readyMarkerRejectsMissingOrUnfocusedOwnerIdentity() {
+        val cases = listOf(
+            marker(focusOwnerKind = "") to "candidate-focus-owner-missing",
+            marker(focusOwnerInstanceId = 0L) to "candidate-focus-owner-instance-missing",
+            marker(focusOwnerHasFocus = false) to "candidate-focus-owner-not-focused",
+            marker(focusOwnerHasWindowFocus = false) to "candidate-focus-owner-window-not-focused"
+        )
+        cases.forEach { (candidate, expectedReason) ->
+            val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(candidate, live())
+            assertFalse(result.allowed)
+            assertEquals(expectedReason, result.reason)
+        }
+    }
+
+    @Test
+    fun readyMarkerRequiresOwnerIdentityToMatchTheCurrentImmutableCache() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            marker(focusOwnerInstanceId = 111L), live(cacheFocusOwnerInstanceId = 222L)
+        )
+        assertFalse(result.allowed)
+        assertEquals("live-cache-focus-owner-changed", result.reason)
     }
 
     @Test
@@ -344,6 +378,15 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         assertFalse(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
             "candidate-activity-identity-stale"
         ))
+    }
+
+    @Test
+    fun delayedReadyWriteCannotReplaceLatestNotReadyInvalidation() {
+        val latestNotReady = marker(state = "not-ready", writeSequence = 19L)
+        val delayedReady = marker(state = "ready", writeSequence = 18L)
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(delayedReady, latestNotReady, live())
+        assertFalse(result.allowed)
+        assertEquals("existing-write-sequence-is-newer-or-equal", result.reason)
     }
 
     @Test

@@ -1,5 +1,6 @@
 package vn.nongquangvinh.nqvbrowser
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,6 +24,27 @@ class AcceptanceSnapshotFocusOwnerContractTest {
         addressInputHasFocus = address, imeVisible = ime,
         suggestionPopupVisible = suggestion, dockPageVisible = dock
     )
+
+    @Test fun ownerResolutionRejectsStaleImeInsetsAfterAddressLosesFocus() {
+        fun owner(modal: Boolean = false, suggestion: Boolean = false, addressFocused: Boolean = false,
+                  imeVisible: Boolean = false, dock: Boolean = false) = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = modal, suggestionPopupVisible = suggestion, addressInputHasFocus = addressFocused,
+            imeVisible = imeVisible, dockPageVisible = dock
+        )
+        // Private close -> normal restore -> bookmarks dialog shown and dismissed.
+        assertEquals("webview", owner())
+        assertEquals("modal", owner(modal = true))
+        assertEquals("webview", owner())
+        assertEquals("ime", owner(addressFocused = true, imeVisible = true))
+        // A stale WindowInsets bit after dismiss/submit cannot relabel the focused WebView.
+        assertEquals("webview", owner(imeVisible = true))
+        assertEquals("webview", owner(addressFocused = false, imeVisible = true))
+    }
+
+    @Test fun blankFocusOwnerIsRejectedInsteadOfImplicitlyAcceptingWebView() {
+        assertTrue(validate(ownerKind = "").contains("focus-owner-missing"))
+        assertTrue(validate(ownerKind = "unknown").contains("focus-owner-missing"))
+    }
 
     @Test fun webViewOwnerRequiresRealWebViewAndActivityWindowFocus() {
         assertTrue(validate().isEmpty())

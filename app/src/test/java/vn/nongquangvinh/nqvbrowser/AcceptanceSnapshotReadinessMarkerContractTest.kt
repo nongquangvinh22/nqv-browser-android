@@ -73,6 +73,19 @@ class AcceptanceSnapshotReadinessMarkerContractTest {
     }
 
     @Test
+    fun notReadyMarkerUsesLiveOwnerInsteadOfStaleCapturedModalIdentity() {
+        val staleCaptured = modalIdentity()
+        val liveRestored = webViewIdentity().copy(focusOwnerInstanceId = 712345L)
+        val resolved = AcceptanceSnapshotReadinessMarkerContract.resolve(
+            snapshot = staleCaptured, live = liveRestored, snapshotValidatedReady = false
+        )
+        assertEquals(liveRestored, resolved)
+        assertEquals("webview", resolved.focusOwnerKind)
+        assertEquals(712345L, resolved.focusOwnerInstanceId)
+        assertEquals(emptyList<String>(), resolved.modalKinds)
+    }
+
+    @Test
     fun capturedSnapshotIdentityIsNeverReplacedByLaterLiveState() {
         val captured = webViewIdentity()
         val live = modalIdentity()

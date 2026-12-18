@@ -162,7 +162,11 @@ open class MainActivity : android.app.Activity() {
                 cacheRevision = marker.optLong("cacheRevision", 0L),
                 payloadRevision = marker.optLong("payloadRevision", -1L),
                 writeSequence = marker.optLong("writeSequence", 0L),
-                writeEnqueuedAtElapsedRealtimeMs = marker.optLong("writeEnqueuedAtElapsedRealtimeMs", 0L)
+                writeEnqueuedAtElapsedRealtimeMs = marker.optLong("writeEnqueuedAtElapsedRealtimeMs", 0L),
+                focusOwnerKind = marker.optString("focusOwnerKind"),
+                focusOwnerInstanceId = marker.optLong("focusOwnerInstanceId", 0L),
+                focusOwnerHasFocus = marker.optBoolean("focusOwnerHasFocus", false),
+                focusOwnerHasWindowFocus = marker.optBoolean("focusOwnerHasWindowFocus", false)
             )
         }
 
@@ -365,19 +369,18 @@ open class MainActivity : android.app.Activity() {
             val liveFocusedView = livePopupContent?.findFocus()
                 ?: activity.window.decorView.findFocus()
                 ?: if (activity::root.isInitialized) activity.root.findFocus() else null
-            val liveFocusOwnerKind = when {
-                liveActiveModal != null -> "modal"
-                liveSuggestionPopupVisible -> "suggestion"
-                liveImeVisible -> "ime"
-                liveDockPageVisible -> "dock-page"
-                liveAddressInputHasFocus -> "address"
-                else -> "webview"
-            }
+            val liveFocusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+                modalVisible = liveActiveModal != null,
+                suggestionPopupVisible = liveSuggestionPopupVisible,
+                addressInputHasFocus = liveAddressInputHasFocus,
+                imeVisible = liveImeVisible,
+                dockPageVisible = liveDockPageVisible
+            )
             fun identityOf(value: Any?): Long =
                 value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
             val liveFocusOwnerInstanceId = when (liveFocusOwnerKind) {
                 "modal" -> identityOf(liveActiveModal?.key)
-                "ime" -> identityOf(liveFocusedView ?: liveAddressInput ?: liveWebView)
+                "ime" -> identityOf(liveAddressInput)
                 "dock-page" -> if (activity::dockPageHost.isInitialized) identityOf(activity.dockPageHost) else 0L
                 "suggestion" -> identityOf(liveSuggestionPopup)
                 "address" -> identityOf(liveAddressInput)
@@ -454,12 +457,6 @@ open class MainActivity : android.app.Activity() {
                     webViewHasWindowFocus = captured.optBoolean("webViewHasWindowFocus", false)
                 )
             }
-            val markerIdentity = AcceptanceSnapshotReadinessMarkerContract.resolve(
-                snapshot = snapshotIdentity,
-                live = liveIdentity
-            )
-            val modalKinds = JSONArray().apply { markerIdentity.modalKinds.forEach { put(it) } }
-            val modalInstanceIds = JSONArray().apply { markerIdentity.modalInstanceIds.forEach { put(it) } }
             val contractFailures = if (snapshot == null) {
                 listOf(if (priorCache == null) "snapshot-refresh-pending-no-cache" else "snapshot-refresh-pending")
             } else {
@@ -499,6 +496,11 @@ open class MainActivity : android.app.Activity() {
                 ) + acceptanceSnapshotFocusOwnerFailures(snapshot)
             }
             val ready = readinessRequested && contractFailures.isEmpty()
+            val markerIdentity = AcceptanceSnapshotReadinessMarkerContract.resolve(
+                snapshot = snapshotIdentity, live = liveIdentity, snapshotValidatedReady = ready
+            )
+            val modalKinds = JSONArray().apply { markerIdentity.modalKinds.forEach { put(it) } }
+            val modalInstanceIds = JSONArray().apply { markerIdentity.modalInstanceIds.forEach { put(it) } }
             val fileName = PrivateNavigationSnapshotFocusRecoveryContract.readinessMarkerFileName(
                 activity.privateMode
             )
@@ -526,8 +528,10 @@ open class MainActivity : android.app.Activity() {
                 .put("imeVisible", markerIdentity.imeVisible)
                 .put("suggestionPopupVisible", markerIdentity.suggestionPopupVisible)
                 .put("dockPageVisible", markerIdentity.dockPageVisible)
-                .put("uiStateRevision", snapshot?.optLong("uiStateRevision", navigationAcceptanceUiStateRevision)
-                    ?: navigationAcceptanceUiStateRevision)
+                .put("uiStateRevision", if (ready) {
+                    snapshot?.optLong("uiStateRevision", navigationAcceptanceUiStateRevision)
+                        ?: navigationAcceptanceUiStateRevision
+                } else navigationAcceptanceUiStateRevision)
                 .put("observedAtElapsedRealtimeMs", now)
                 .put("cacheRequestId", cacheRequestId)
                 .put("cacheState", cacheStateLabel)
@@ -652,7 +656,11 @@ open class MainActivity : android.app.Activity() {
                                     cacheUiStateRevision = currentCache?.optLong("uiStateRevision", -1L) ?: -1L,
                                     cacheTabId = currentCache?.optString("tabId").orEmpty(),
                                     cachePageKind = currentCache?.optString("pageKind").orEmpty(),
-                                    cacheReady = currentCache?.optBoolean("ready", false) == true
+                                    cacheReady = currentCache?.optBoolean("ready", false) == true,
+                                    cacheFocusOwnerKind = currentCache?.optString("focusOwnerKind").orEmpty(),
+                                    cacheFocusOwnerInstanceId = currentCache?.optLong("focusOwnerInstanceId", 0L) ?: 0L,
+                                    cacheFocusOwnerHasFocus = currentCache?.optBoolean("focusOwnerHasFocus", false) == true,
+                                    cacheFocusOwnerHasWindowFocus = currentCache?.optBoolean("focusOwnerHasWindowFocus", false) == true
                                 )
                                 val candidateMarker = acceptanceReadinessMarkerFromJson(payload)
                                 val ownerDecision = if (candidateMarker != null) {
@@ -2815,17 +2823,16 @@ open class MainActivity : android.app.Activity() {
         val addressInputHasFocus = addressInput.hasFocus()
         val dockPageVisible = ::dockPageHost.isInitialized &&
             dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
-        val focusOwnerKind = when {
-            activeModalEntry != null -> "modal"
-            suggestionPopupVisible -> "suggestion"
-            imeVisible -> "ime"
-            dockPageVisible -> "dock-page"
-            addressInputHasFocus -> "address"
-            else -> "webview"
-        }
+        val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = activeModalEntry != null,
+            suggestionPopupVisible = suggestionPopupVisible,
+            addressInputHasFocus = addressInputHasFocus,
+            imeVisible = imeVisible,
+            dockPageVisible = dockPageVisible
+        )
         val focusOwnerInstanceId = when (focusOwnerKind) {
             "modal" -> (System.identityHashCode(activeModalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
-            "ime" -> (System.identityHashCode(focusedView ?: addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
             "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
             "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
             "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
@@ -8446,14 +8453,13 @@ open class MainActivity : android.app.Activity() {
         val identitySuggestion = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
             ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
         val identityDock = dockPageIsVisible()
-        val identityOwnerKind = when {
-            identityModal != null -> "modal"
-            identitySuggestion != null -> "suggestion"
-            identityIme -> "ime"
-            identityDock -> "dock-page"
-            identityAddressFocus -> "address"
-            else -> "webview"
-        }
+        val identityOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = identityModal != null,
+            suggestionPopupVisible = identitySuggestion != null,
+            addressInputHasFocus = identityAddressFocus,
+            imeVisible = identityIme,
+            dockPageVisible = identityDock
+        )
         fun identityOf(value: Any?): Long =
             value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
         val identityFocused = identitySuggestion?.contentView?.findFocus()
@@ -8462,7 +8468,7 @@ open class MainActivity : android.app.Activity() {
         val identityOwnerId = when (identityOwnerKind) {
             "modal" -> identityOf(identityModal?.key)
             "suggestion" -> identityOf(identitySuggestion)
-            "ime" -> identityOf(identityFocused ?: if (::addressInput.isInitialized) addressInput else identityWeb)
+            "ime" -> identityOf(addressInput)
             "dock-page" -> if (::dockPageHost.isInitialized) identityOf(dockPageHost) else 0L
             "address" -> if (::addressInput.isInitialized) identityOf(addressInput) else 0L
             else -> identityOf(identityWeb)
@@ -8583,17 +8589,16 @@ open class MainActivity : android.app.Activity() {
                 val popupContent = suggestionPopup?.contentView
                 val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
                 val popupWindowFocus = popupContent?.hasWindowFocus() == true
-                val focusOwnerKind = when {
-                    modalEntry != null -> "modal"
-                    suggestionsVisible -> "suggestion"
-                    imeVisible -> "ime"
-                    dockPageVisible -> "dock-page"
-                    addressFocused -> "address"
-                    else -> "webview"
-                }
+                val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+                    modalVisible = modalEntry != null,
+                    suggestionPopupVisible = suggestionsVisible,
+                    addressInputHasFocus = addressFocused,
+                    imeVisible = imeVisible,
+                    dockPageVisible = dockPageVisible
+                )
                 val focusOwnerInstanceId = when (focusOwnerKind) {
                     "modal" -> (System.identityHashCode(modalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
-                    "ime" -> (System.identityHashCode(focusedView ?: addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
@@ -8828,7 +8833,10 @@ open class MainActivity : android.app.Activity() {
      * immutable cache publication to the unchanged focused-cache validator.
      */
     private fun isAddressEditorImeVisible(): Boolean {
-        if (!::root.isInitialized) return false
+        // WindowInsets may retain the IME-visible bit after the editor loses focus.
+        // Only classify the IME as this browser's address-editor owner while the
+        // actual EditText still owns focus.
+        if (!::root.isInitialized || !::addressInput.isInitialized || !addressInput.hasFocus()) return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.rootWindowInsets?.let { return it.isVisible(WindowInsets.Type.ime()) }
         }

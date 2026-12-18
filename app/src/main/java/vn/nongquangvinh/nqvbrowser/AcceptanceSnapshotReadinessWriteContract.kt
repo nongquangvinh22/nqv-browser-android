@@ -24,7 +24,11 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         val cacheRevision: Long,
         val payloadRevision: Long,
         val writeSequence: Long,
-        val writeEnqueuedAtElapsedRealtimeMs: Long
+        val writeEnqueuedAtElapsedRealtimeMs: Long,
+        val focusOwnerKind: String = "",
+        val focusOwnerInstanceId: Long = 0L,
+        val focusOwnerHasFocus: Boolean = false,
+        val focusOwnerHasWindowFocus: Boolean = false
     )
 
     data class LiveOwner(
@@ -49,7 +53,11 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         val cacheUiStateRevision: Long,
         val cacheTabId: String,
         val cachePageKind: String,
-        val cacheReady: Boolean
+        val cacheReady: Boolean,
+        val cacheFocusOwnerKind: String = "",
+        val cacheFocusOwnerInstanceId: Long = 0L,
+        val cacheFocusOwnerHasFocus: Boolean = false,
+        val cacheFocusOwnerHasWindowFocus: Boolean = false
     )
 
     data class Decision(val allowed: Boolean, val reason: String)
@@ -94,6 +102,15 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         }
 
         if (candidate.state == "ready") {
+            if (candidate.focusOwnerKind !in setOf("webview", "modal", "suggestion", "ime", "dock-page", "address")) return reject("candidate-focus-owner-missing")
+            if (candidate.focusOwnerInstanceId <= 0L) return reject("candidate-focus-owner-instance-missing")
+            if (!candidate.focusOwnerHasFocus) return reject("candidate-focus-owner-not-focused")
+            if (!candidate.focusOwnerHasWindowFocus) return reject("candidate-focus-owner-window-not-focused")
+            if (liveOwner.cacheFocusOwnerKind != candidate.focusOwnerKind ||
+                liveOwner.cacheFocusOwnerInstanceId != candidate.focusOwnerInstanceId ||
+                liveOwner.cacheFocusOwnerHasFocus != candidate.focusOwnerHasFocus ||
+                liveOwner.cacheFocusOwnerHasWindowFocus != candidate.focusOwnerHasWindowFocus
+            ) return reject("live-cache-focus-owner-changed")
             if (!liveOwner.activityResumed || !liveOwner.activityForeground) {
                 return reject("candidate-activity-not-foreground")
             }

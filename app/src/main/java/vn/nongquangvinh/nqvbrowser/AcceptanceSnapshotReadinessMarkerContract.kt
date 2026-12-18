@@ -29,6 +29,14 @@ internal object AcceptanceSnapshotReadinessMarkerContract {
         val webViewHasWindowFocus: Boolean
     )
 
-    /** Prefer a captured immutable snapshot; use live identity only for pending markers. */
-    fun resolve(snapshot: Identity?, live: Identity): Identity = snapshot ?: live
+    /**
+     * A ready marker certifies the immutable captured owner. A pending/not-ready marker
+     * describes the current live Activity so stale snapshot identity cannot hide the
+     * owner needed to recover after modal dismissal or an IME transition.
+     */
+    fun resolve(
+        snapshot: Identity?,
+        live: Identity,
+        snapshotValidatedReady: Boolean = snapshot != null
+    ): Identity = if (snapshotValidatedReady) snapshot ?: live else live
 }
