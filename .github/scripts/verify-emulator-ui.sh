@@ -1476,6 +1476,35 @@ def _navigation_request_id_from_args(args):
     return None
 
 
+def _parse_broadcast_result(output):
+    """Extract the ordered-broadcast result and safely unquote Android's data string."""
+    line = next(
+        (item.strip() for item in str(output or "").splitlines()
+         if "Broadcast completed: result=" in item),
+        "",
+    )
+    if not line:
+        return None, ""
+    match = re.search(
+        r"Broadcast completed: result=(-?[0-9]+)(?:, data=(.*?))?(?:, extras:.*)?$",
+        line,
+    )
+    if not match:
+        return None, ""
+    try:
+        result_code = int(match.group(1))
+    except (TypeError, ValueError):
+        return None, ""
+    detail = (match.group(2) or "").strip()
+    if detail.startswith('"') and detail.endswith('"'):
+        try:
+            detail = json.loads(detail)
+        except (TypeError, ValueError):
+            detail = detail[1:-1].replace(r'\"', '"')
+    return result_code, str(detail or "")
+
+
+
 def _run_navigation_broadcast_once(args, timeout, runner=None):
     """
     Dispatch one read-only snapshot operation once per nonce. The Activity state is
@@ -3828,34 +3857,6 @@ def _parse_dispatch_detail(detail):
         if key:
             fields[key] = value
     return status, fields
-
-
-def _parse_broadcast_result(output):
-    """Extract the ordered-broadcast result and safely unquote Android's data string."""
-    line = next(
-        (item.strip() for item in str(output or "").splitlines()
-         if "Broadcast completed: result=" in item),
-        "",
-    )
-    if not line:
-        return None, ""
-    match = re.search(
-        r"Broadcast completed: result=(-?[0-9]+)(?:, data=(.*?))?(?:, extras:.*)?$",
-        line,
-    )
-    if not match:
-        return None, ""
-    try:
-        result_code = int(match.group(1))
-    except (TypeError, ValueError):
-        return None, ""
-    detail = (match.group(2) or "").strip()
-    if detail.startswith('"') and detail.endswith('"'):
-        try:
-            detail = json.loads(detail)
-        except (TypeError, ValueError):
-            detail = detail[1:-1].replace(r'\"', '"')
-    return result_code, str(detail or "")
 
 
 def _validate_dispatch_result_data(
