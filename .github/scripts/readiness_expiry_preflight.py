@@ -28,10 +28,9 @@ OWNER_CACHE_ARGUMENTS = (
     ("processId", "optInt"),
     ("activity", "optString"),
     ("activityInstanceId", "optInt"),
-    ("activityLifecycleGeneration", "optLong"),
-    ("activityOwnerStateSequence", "optLong"),
     ("uiStateRevision", "optLong"),
     ("tabId", "optString"),
+    ("activeTabNavigationGeneration", "optLong"),
     ("pageKind", "optString"),
     ("activityResumed", "optBoolean"),
     ("activityForeground", "optBoolean"),
@@ -424,11 +423,32 @@ def _readiness_expiry_failures(main_source: str) -> list[str]:
         failures.append("readiness-expiry-marker-write-outside-lock")
         lock_block = ""
 
+    owner_contract_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt"
+    try:
+        owner_contract = owner_contract_path.read_text(encoding="utf-8")
+    except OSError as error:
+        failures.append("readiness-expiry-owner-contract-unreadable:" + str(error))
+        owner_contract = ""
+    for token in (
+        "fun rebaseSameResumedActivityLifecycle(",
+        "current.lifecycleGeneration < captured.lifecycleGeneration",
+        "!captured.activityForeground || !current.activityForeground",
+        "current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration",
+        "current.processInstanceId != captured.processInstanceId",
+        "current.activityInstanceId != captured.activityInstanceId",
+    ):
+        if token not in owner_contract:
+            failures.append("readiness-expiry-same-activity-rebase-contract-missing:" + token)
+
     owner_matcher = _extract_member(method, "fun ownerMatchesCache(")
     if owner_matcher is None:
         failures.append("readiness-expiry-owner-matcher-missing")
         owner_matcher = ""
     owner_code = (
+        "val capturedOwner = acceptanceOwnerSnapshotFromJson(cache)",
+        "val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(",
+        "current = owner",
+        "weakReferenceMatches = weakReferenceMatches",
         "owner.activityInstanceId == cache.optInt(",
         "owner.activityInstanceId == System.identityHashCode(activity)",
         "owner.activityName == cache.optString(",
@@ -437,10 +457,11 @@ def _readiness_expiry_failures(main_source: str) -> list[str]:
         "owner.processInstanceId == NQVBApplication.processInstanceId",
         "owner.processId == cache.optInt(",
         "owner.processId == android.os.Process.myPid()",
-        "owner.lifecycleGeneration == cache.optLong(",
-        "owner.ownerStateSequence == cache.optLong(",
+        "owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration",
+        "owner.ownerStateSequence == normalizedOwner.ownerStateSequence",
         "owner.uiStateRevision == cache.optLong(",
         "owner.activeTabId == cache.optString(",
+        "owner.activeTabNavigationGeneration ==",
         "owner.pageKind == cache.optString(",
         "owner.activityResumed == cache.optBoolean(",
         "owner.activityForeground == cache.optBoolean(",
@@ -597,14 +618,14 @@ def _run_mutation_fixtures(source: str) -> int:
         checked += 1
 
     owner_mutations = (
+        ('val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(', 'val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycleRemoved(', "lifecycle-rebase-policy"),
         ('owner.processName == cache.optString("processName")', 'owner.processName == cache.optString("wrongProcessName")', "processName"),
         ('owner.processInstanceId == cache.optString("processInstanceId")', 'owner.processInstanceId == cache.optString("wrongProcessInstanceId")', "processInstanceId"),
         ('owner.processId == cache.optInt("processId", 0)', 'owner.processId == cache.optInt("wrongProcessId", 0)', "processId"),
         ('owner.activityName == cache.optString("activity")', 'owner.activityName == cache.optString("wrongActivity")', "activity"),
         ('owner.activityInstanceId == cache.optInt("activityInstanceId", 0)', 'owner.activityInstanceId == cache.optInt("wrongActivityInstanceId", 0)', "activityInstanceId"),
-        ('owner.lifecycleGeneration == cache.optLong("activityLifecycleGeneration", 0L)', 'owner.lifecycleGeneration == cache.optLong("wrongLifecycleGeneration", 0L)', "activityLifecycleGeneration"),
-        ('owner.ownerStateSequence == cache.optLong("activityOwnerStateSequence", 0L)', 'owner.ownerStateSequence == cache.optLong("wrongOwnerStateSequence", 0L)', "activityOwnerStateSequence"),
         ('owner.uiStateRevision == cache.optLong("uiStateRevision", -1L)', 'owner.uiStateRevision == cache.optLong("wrongUiStateRevision", -1L)', "uiStateRevision"),
+        ('owner.activeTabNavigationGeneration ==\n                        cache.optLong("activeTabNavigationGeneration", -1L)', 'owner.activeTabNavigationGeneration ==\n                        cache.optLong("wrongActiveTabNavigationGeneration", -1L)', "activeTabNavigationGeneration"),
         ('owner.activeTabId == cache.optString("tabId")', 'owner.activeTabId == cache.optString("wrongTabId")', "tabId"),
         ('owner.pageKind == cache.optString("pageKind")', 'owner.pageKind == cache.optString("wrongPageKind")', "pageKind"),
         ('owner.activityResumed == cache.optBoolean("activityResumed", false)', 'owner.activityResumed == cache.optBoolean("wrongActivityResumed", false)', "activityResumed"),
@@ -615,7 +636,10 @@ def _run_mutation_fixtures(source: str) -> int:
         mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
         failures = _readiness_expiry_failures(mutated)
         prefix = "readiness-expiry-owner-must-match-cache-and-immutable-owner:"
-        if not any(item.startswith(prefix) and field in item for item in failures):
+        if field == "lifecycle-rebase-policy":
+            if not any(item.startswith(prefix) and "rebaseSameResumedActivityLifecycle" in item for item in failures):
+                raise AssertionError("removing same-Activity lifecycle rebase was not rejected: " + repr(failures))
+        elif not any(item.startswith(prefix) and field in item for item in failures):
             raise AssertionError(f"owner/cache mutation did not reject the exact {field} field: {failures!r}")
         checked += 1
 
