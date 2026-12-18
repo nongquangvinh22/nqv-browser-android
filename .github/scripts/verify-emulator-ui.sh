@@ -5686,25 +5686,39 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             failures.append("lifecycle-writer-not-enqueued-to-serialized-diagnostics-executor")
             writer = ""
 
-        ordered_tokens = (
-            ("timestamp", lifecycle_method, "val now = android.os.SystemClock.elapsedRealtime()"),
-            ("sequence", lifecycle_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
-            ("immutable-payload", lifecycle_method, "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
-            ("enqueue", lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute"),
-            ("worker-start-timestamp", writer, "val writeStartedAt = android.os.SystemClock.elapsedRealtime()"),
-            ("current-activity-snapshot", writer, "val currentOwnerInstanceId = navigationAcceptanceActivity?.get()"),
-            ("sequence-identity-guard", writer, "AcceptanceActivityLifecycleWriteContract.mayPublish("),
-            ("atomic-file", writer, "val atomic = android.util.AtomicFile(file)"),
-            ("atomic-start", writer, "val output = atomic.startWrite()"),
-            ("atomic-complete", writer, "atomic.finishWrite(output)"),
+        method_ordered_tokens = (
+            ("timestamp", "val now = android.os.SystemClock.elapsedRealtime()"),
+            ("sequence", "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
+            ("immutable-payload", "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
+            ("enqueue", "navigationAcceptanceDiagnosticsExecutor.execute"),
         )
-        positions = []
-        for label, scope, token in ordered_tokens:
-            position = _find_kotlin_code_token(scope, token)
+        worker_ordered_tokens = (
+            ("worker-start-timestamp", "val writeStartedAt = android.os.SystemClock.elapsedRealtime()"),
+            ("current-activity-snapshot", "val currentOwnerInstanceId = navigationAcceptanceActivity?.get()"),
+            ("sequence-identity-guard", "AcceptanceActivityLifecycleWriteContract.mayPublish("),
+            ("atomic-file", "val atomic = android.util.AtomicFile(file)"),
+            ("atomic-start", "val output = atomic.startWrite()"),
+            ("atomic-complete", "atomic.finishWrite(output)"),
+        )
+        method_positions = []
+        for label, token in method_ordered_tokens:
+            position = _find_kotlin_code_token(lifecycle_method, token)
             if position < 0:
                 failures.append("lifecycle-" + label + "-missing")
-            positions.append(position)
-        if all(position >= 0 for position in positions) and positions != sorted(positions):
+            method_positions.append(position)
+        worker_positions = []
+        for label, token in worker_ordered_tokens:
+            position = _find_kotlin_code_token(writer, token)
+            if position < 0:
+                failures.append("lifecycle-" + label + "-missing")
+            worker_positions.append(position)
+        if (
+            all(position >= 0 for position in method_positions)
+            and method_positions != sorted(method_positions)
+        ) or (
+            all(position >= 0 for position in worker_positions)
+            and worker_positions != sorted(worker_positions)
+        ):
             failures.append("lifecycle-enqueue-guard-and-AtomicFile-order-invalid")
 
         for token in (
@@ -5716,14 +5730,14 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             if _find_kotlin_code_token(writer, token) < 0:
                 failures.append("lifecycle-live-owner-guard-incomplete:" + token)
         if _find_kotlin_call_with_string_argument(
-            writer, "existing?.optLong(", "writeSequence"
+            writer, "existing?.optLong(", "writeSequence", allow_trailing_arguments=True
         ) < 0:
             failures.append("lifecycle-existing-sequence-not-read-from-sidecar")
         if _find_kotlin_call_with_string_argument(
-            lifecycle_method, "payload.put(", "activityLifecycleElapsedRealtimeMs",
+            lifecycle_method, ".put(", "activityLifecycleElapsedRealtimeMs",
             allow_trailing_arguments=True
         ) < 0 or _find_kotlin_call_with_string_argument(
-            lifecycle_method, "payload.put(", "writeEnqueuedAtElapsedRealtimeMs",
+            lifecycle_method, ".put(", "writeEnqueuedAtElapsedRealtimeMs",
             allow_trailing_arguments=True
         ) < 0:
             failures.append("lifecycle-capture-timestamp-not-published")
@@ -5741,9 +5755,14 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             failures.append("lifecycle-completion-evidence-missing-or-before-AtomicFile-finish")
         if enqueued < 0 or dispatch < 0 or enqueued <= dispatch:
             failures.append("lifecycle-enqueue-evidence-missing-or-before-submit")
-        if _kotlin_code_occurrences(lifecycle_method, "android.util.AtomicFile(file)") != \
-                _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)"):
-            failures.append("lifecycle-AtomicFile-call-outside-worker")
+        lifecycle_atomic_calls = _kotlin_code_occurrences(
+            lifecycle_method, "android.util.AtomicFile(file)"
+        )
+        worker_atomic_calls = _kotlin_code_occurrences(
+            writer, "android.util.AtomicFile(file)"
+        )
+        if len(lifecycle_atomic_calls) != 1 or len(worker_atomic_calls) != 1:
+            failures.append("lifecycle-AtomicFile-call-outside-worker-or-ambiguous")
         for mutable in (
             "var now =",
             "var writeSequence =",
@@ -5751,7 +5770,9 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         ):
             if _find_kotlin_code_token(lifecycle_method, mutable) >= 0:
                 failures.append("lifecycle-writer-capture-mutable:" + mutable)
-        if _kotlin_code_occurrences(lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute") != 1:
+        if len(_kotlin_code_occurrences(
+            lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute"
+        )) != 1:
             failures.append("lifecycle-writer-has-ambiguous-executor-call-sites")
         return failures
 
@@ -5843,9 +5864,14 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         finish = _find_kotlin_code_token(writer, "atomic.finishWrite(output)")
         if completion < 0 or finish < 0 or completion <= finish:
             failures.append("readiness-completion-evidence-missing-or-before-AtomicFile-finish")
-        if _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)") != \
-                _kotlin_code_occurrences(lock_block, "android.util.AtomicFile(file)"):
-            failures.append("readiness-AtomicFile-call-outside-file-lock")
+        readiness_atomic_calls = _kotlin_code_occurrences(
+            writer, "android.util.AtomicFile(file)"
+        )
+        locked_atomic_calls = _kotlin_code_occurrences(
+            lock_block, "android.util.AtomicFile(file)"
+        )
+        if len(readiness_atomic_calls) != 1 or len(locked_atomic_calls) != 1:
+            failures.append("readiness-AtomicFile-call-outside-file-lock-or-ambiguous")
         if _find_kotlin_code_token(writer, "var writeStartedAt =") >= 0:
             failures.append("readiness-worker-timestamp-is-mutable")
         return failures
@@ -5949,14 +5975,19 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
              "missing lifecycle enqueue"),
             (valid.replace("private val navigationAcceptanceDiagnosticsExecutor", "private var navigationAcceptanceDiagnosticsExecutor", 1),
              "mutable lifecycle executor"),
-            (valid.replace("val payloadBytes = payload.toString()", "var payloadBytes = payload.toString()", 1),
+            (valid.replace("val payloadBytes =", "var payloadBytes =", 1),
              "mutable lifecycle payload"),
             (valid.replace("AcceptanceActivityLifecycleWriteContract.mayPublish(", "true && (", 1),
              "missing lifecycle sequence and Activity guard"),
             (valid.replace("ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE", "LIFECYCLE_COMPLETE_MISSING", 1),
              "missing lifecycle completion evidence"),
-            (valid.replace("val atomic = android.util.AtomicFile(file)\n            val output = atomic.startWrite()", "val output = atomic.startWrite()", 1)
-                 .replace("val writeStartedAt = android.os.SystemClock.elapsedRealtime()", "val atomic = android.util.AtomicFile(file)\n            val writeStartedAt = android.os.SystemClock.elapsedRealtime()", 1),
+            (valid.replace(
+                "            val atomic = android.util.AtomicFile(file)\n            val output = atomic.startWrite()",
+                "            val output = atomic.startWrite()", 1
+             ).replace(
+                "        navigationAcceptanceDiagnosticsExecutor.execute {",
+                "        val atomic = android.util.AtomicFile(file)\n        navigationAcceptanceDiagnosticsExecutor.execute {", 1
+             ),
              "AtomicFile outside lifecycle worker"),
         )
         for candidate, label in lifecycle_mutations:
