@@ -1432,6 +1432,8 @@ open class MainActivity : android.app.Activity() {
                         parsed.optString("processInstanceId") == NQVBApplication.processInstanceId &&
                         parsed.optBoolean("activityResumed", false) &&
                         parsed.optBoolean("activityForeground", false) &&
+                        parsed.optLong("uiStateRevision", -1L) > 0L &&
+                        parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
                         acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty() &&
                         acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty() &&
                         acceptanceSnapshotFocusOwnerChanged(parsed, currentOwnerState).isEmpty() &&

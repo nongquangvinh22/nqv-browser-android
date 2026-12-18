@@ -50,7 +50,15 @@ jobs:
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py \
-            .github/scripts/emulator_readiness_probe.py
+            .github/scripts/emulator_readiness_probe.py \
+            .github/scripts/navigation_cache_contract.py \
+            .github/scripts/animation_scale_restore.py
+
+      - name: Validate cold-start navigation cache contract before device startup
+        run: python3 .github/scripts/navigation_cache_contract.py
+
+      - name: Test animation-scale output parsing fixtures
+        run: python3 .github/scripts/animation_scale_restore.py --self-test
 
       - name: Test Android 15 API-35 readiness output fixtures
         run: python3 .github/scripts/emulator_readiness_probe.py --self-test

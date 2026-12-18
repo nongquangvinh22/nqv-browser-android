@@ -141,6 +141,11 @@ adb() {
   done
   return "$status"
 }
+read_animation_scale_setting() {
+  local key="$1" raw
+  raw="$(adb shell settings get global "$key")" || return $?
+  printf '%s' "$raw" | python3 .github/scripts/animation_scale_restore.py --parse-stdin
+}
 adb_capture() {
   local target="$1" attempt status errfile details
   errfile="$(mktemp)"
@@ -189,7 +194,13 @@ restore_animation_scales() {
     else
       if adb shell settings put global "$key" "$value" >/dev/null; then :; else ANIMATION_RESTORE_STATUS=1; fi
     fi
-    actual="$(adb shell settings get global "$key" 2>&1)" || ANIMATION_RESTORE_STATUS=1
+    if actual="$(read_animation_scale_setting "$key")"; then
+      :
+    else
+      read_status=$?
+      ANIMATION_RESTORE_STATUS=1
+      actual="<invalid:exit-${read_status}>"
+    fi
     expected_label="$value"
     if [[ -z "$expected_label" || "$expected_label" == "null" ]]; then expected_label="<default>"; fi
     printf '[animation-scale][restore] key=%s expected=%s actual=%s\n' \
@@ -211,9 +222,9 @@ restore_animation_scales() {
   ANIMATION_SETTINGS_CAPTURED=0
 }
 configure_acceptance_animation_scales() {
-  ANIMATION_WINDOW_ORIGINAL="$(adb shell settings get global window_animation_scale)"
-  ANIMATION_TRANSITION_ORIGINAL="$(adb shell settings get global transition_animation_scale)"
-  ANIMATION_ANIMATOR_ORIGINAL="$(adb shell settings get global animator_duration_scale)"
+  ANIMATION_WINDOW_ORIGINAL="$(read_animation_scale_setting window_animation_scale)"
+  ANIMATION_TRANSITION_ORIGINAL="$(read_animation_scale_setting transition_animation_scale)"
+  ANIMATION_ANIMATOR_ORIGINAL="$(read_animation_scale_setting animator_duration_scale)"
   for value in "$ANIMATION_WINDOW_ORIGINAL" "$ANIMATION_TRANSITION_ORIGINAL" "$ANIMATION_ANIMATOR_ORIGINAL"; do
     if [[ "$value" != "null" && ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
       echo "[animation-scale] invalid original value: $value" >&2
@@ -232,9 +243,9 @@ configure_acceptance_animation_scales() {
   adb shell settings put global transition_animation_scale 0
   adb shell settings put global animator_duration_scale 1
   local window_value transition_value animator_value
-  window_value="$(adb shell settings get global window_animation_scale)"
-  transition_value="$(adb shell settings get global transition_animation_scale)"
-  animator_value="$(adb shell settings get global animator_duration_scale)"
+  window_value="$(read_animation_scale_setting window_animation_scale)"
+  transition_value="$(read_animation_scale_setting transition_animation_scale)"
+  animator_value="$(read_animation_scale_setting animator_duration_scale)"
   printf '[animation-scale][configured] window=%s transition=%s animator=%s\n' \
     "$window_value" "$transition_value" "$animator_value" | tee -a screenshots/animation-scale-evidence.txt
   [[ "$window_value" == "0" || "$window_value" == "0.0" ]]
