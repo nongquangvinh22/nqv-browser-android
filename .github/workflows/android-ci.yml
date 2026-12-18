@@ -187,7 +187,6 @@ jobs:
               "confirmationFailures(",
               "focusFailures(",
               "commitFailures(",
-              "owner-state-changed-during-readiness-write",
               "activity-no-longer-foreground",
               "lifecycle-generation-changed",
               "focus-owner-kind-changed",
@@ -197,6 +196,14 @@ jobs:
           missing_owner_state = [item for item in owner_contract_markers if item not in owner_state_source]
           if missing_owner_state:
               raise SystemExit("Immutable acceptance owner contract is incomplete: " + repr(missing_owner_state))
+          main_owner_commit_markers = (
+              "SNAPSHOT_READINESS_COMMIT_REJECTED|reason=",
+              "owner-state-changed-during-readiness-write",
+              "AcceptanceActivityOwnerStateContract.commitFailures(",
+          )
+          missing_owner_commit = [item for item in main_owner_commit_markers if item not in source]
+          if missing_owner_commit:
+              raise SystemExit("MainActivity readiness commit guard is incomplete: " + repr(missing_owner_commit))
 
           sidecar_start = source.find("val readinessWriteTask: () -> Unit = {")
           sidecar_end = source.find("val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", sidecar_start)
