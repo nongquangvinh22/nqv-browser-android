@@ -119,25 +119,123 @@ def _boot_animation_stopped(service_state: str) -> bool:
     return service_state.strip().casefold() in ("stopped", "disabled")
 
 
+def _component_package(value: str) -> str:
+    match = COMPONENT_RE.search(value)
+    return match.group(1).split("/", 1)[0] if match else ""
+
+
+def _normalize_component(component: str) -> str:
+    match = COMPONENT_RE.fullmatch(component.strip())
+    if not match:
+        return ""
+    package, activity = match.group(1).split("/", 1)
+    if activity.startswith("."):
+        activity = package + activity
+    return package + "/" + activity
+
+
+def _resolved_home_component(output: str) -> str:
+    """Accept one unambiguous component-only line; ignore diagnostic noise."""
+    components = []
+    for line in output.splitlines():
+        candidate = line.strip().lstrip("\ufeff")
+        if COMPONENT_RE.fullmatch(candidate):
+            normalized = _normalize_component(candidate)
+            if normalized and normalized not in components:
+                components.append(normalized)
+    return components[0] if len(components) == 1 else ""
+
+
+def _started_component(output: str) -> str:
+    """Parse the Activity field emitted by am start -W, not arbitrary log noise."""
+    components = []
+    for line in output.splitlines():
+        match = re.match(r"^\s*Activity:\s*(.*?)\s*$", line, re.IGNORECASE)
+        if match:
+            normalized = _normalize_component(match.group(1))
+            if normalized and normalized not in components:
+                components.append(normalized)
+    return components[0] if len(components) == 1 else ""
+
+
 def _resumed_line(dump: str, package: str) -> str:
-    # API 35 ActivityTaskManager dumps this as "ResumedActivity:".
-    # Keep the older aliases for emulator images whose dump format differs.
-    markers = ("resumedactivity:", "mresumedactivity", "topresumedactivity")
+    # Accept the API 35 ResumedActivity key and known older top-resumed aliases.
+    markers = (
+        "ResumedActivity", "mResumedActivity",
+        "topResumedActivity", "mTopResumedActivity",
+    )
+    marker_pattern = "|".join(re.escape(marker) for marker in markers)
+    pattern = re.compile(
+        r"^\s*(?:" + marker_pattern + r")\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
     for line in dump.splitlines():
-        lower = line.casefold()
-        if any(marker in lower for marker in markers) and package in line:
+        match = pattern.match(line)
+        if match and _component_package(match.group(1)) == package:
             return line.strip()
     return ""
+
+
+def _focus_window_records(dump: str) -> list[tuple[str, str, str]]:
+    pattern = re.compile(
+        r"^\s*(mCurrentFocus|mFocusedWindow|FocusedWindow)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    records = []
+    for line in dump.splitlines():
+        match = pattern.match(line)
+        if match:
+            records.append((match.group(1), match.group(2).strip(), line.strip()))
+    return records
+
+
+def _focused_app_records(dump: str) -> list[tuple[str, str, str]]:
+    pattern = re.compile(r"^\s*(mFocusedApp)\s*[:=]\s*(.*?)\s*$", re.IGNORECASE)
+    records = []
+    for line in dump.splitlines():
+        match = pattern.match(line)
+        if match:
+            records.append((match.group(1), match.group(2).strip(), line.strip()))
+    return records
+
+
+def _focused_app_line(dump: str, package: str) -> str:
+    records = _focused_app_records(dump)
+    if not records or any(_component_package(value) != package for _, value, _ in records):
+        return ""
+    return records[0][2]
 
 
 def _window_focus_line(dump: str, package: str) -> str:
-    # Require the focused-window record itself to belong to the resolved HOME package.
-    markers = ("mcurrentfocus=", "mfocusedwindow=", "focusedwindow=")
+    # A real focused-window record is mandatory. Explicit null/other-app focus
+    # cannot be overridden by a matching mFocusedApp diagnostic.
+    records = _focus_window_records(dump)
+    if not records or any(_component_package(value) != package for _, value, _ in records):
+        return ""
+    app_records = _focused_app_records(dump)
+    if app_records and any(_component_package(value) != package for _, value, _ in app_records):
+        return ""
+    return records[0][2]
+
+
+def _keyguard_showing(dump: str) -> bool | None:
+    """Return True/False only when keyguard state is explicitly observable."""
+    state_pattern = re.compile(
+        r"\b(?:m?showing(?:lockscreen)?|m?keyguardshowing|m?isshowing)\s*[:=]\s*(true|false)\b",
+        re.IGNORECASE,
+    )
+    states = []
     for line in dump.splitlines():
         lower = line.casefold()
-        if any(marker in lower for marker in markers) and package in line:
-            return line.strip()
-    return ""
+        if "keyguard" not in lower and "lockscreen" not in lower:
+            continue
+        states.extend(
+            match.group(1).casefold() == "true"
+            for match in state_pattern.finditer(line)
+        )
+    if not states:
+        return None
+    return any(states)
 
 
 def _focus_diagnostic_lines(dump: str) -> list[str]:
@@ -159,7 +257,6 @@ def _input_focus_region(dump: str, package: str) -> str:
             if package in region:
                 return region[-1200:]
     return ""
-
 
 def _size_to_bytes(value: str) -> int | None:
     match = SIZE_RE.fullmatch(value.strip().replace(",", ""))
@@ -616,14 +713,16 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
         "cmd", "package", "resolve-activity", "--brief",
         "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
     )
-    home_match = COMPONENT_RE.search(str(home_resolve["output"]))
-    home_component = home_match.group(1) if home_match else ""
+    home_component = (
+        _resolved_home_component(str(home_resolve["output"]))
+        if home_resolve["rc"] == 0 else ""
+    )
     home_package = home_component.split("/", 1)[0] if home_component else ""
     checks = {
-        "homeResolution": home_resolve["rc"] == 0 and bool(home_package),
+        "homeResolution": home_resolve["rc"] == 0 and bool(home_component),
     }
 
-    if not home_started and home_package:
+    if not home_started and home_component:
         home_start = observe(
             "homeStart",
             "am", "start", "-W",
@@ -632,20 +731,26 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             command_limit=8.0,
         )
         home_start_text = str(home_start["output"])
-        home_started = (
+        status_ok = (
             home_start["rc"] == 0
-            and bool(re.search(r"(?m)^Status:\\s*ok\\s*$", home_start_text))
+            and bool(re.search(r"(?im)^\s*Status:\s*ok\s*$", home_start_text))
         )
-        wait_time_match = re.search(r"(?m)^WaitTime:\s*(\d+)", home_start_text)
+        wait_time_match = re.search(
+            r"(?im)^\s*WaitTime:\s*(\d+)\s*$", home_start_text
+        )
+        started_component = _started_component(home_start_text)
+        home_started = (
+            status_ok
+            and bool(started_component)
+            and _normalize_component(started_component) == _normalize_component(home_component)
+        )
+        observations["homeStartStatusAccepted"] = status_ok
+        observations["homeStartReportedActivity"] = started_component
         observations["homeStartWaitTimeMs"] = (
             int(wait_time_match.group(1)) if wait_time_match else None
         )
         observations["homeStartWaitObservable"] = (
-            home_start["rc"] == 0
-            and bool(
-                re.search(r"(?m)^Status:\s*ok\s*$", home_start_text)
-                or wait_time_match
-            )
+            status_ok and wait_time_match is not None
         )
     elif home_started:
         observations["homeStart"] = {
@@ -654,6 +759,8 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             "elapsedMs": 0,
             "termination": "previous-sample-accepted",
         }
+        observations["homeStartStatusAccepted"] = True
+        observations["homeStartReportedActivity"] = home_component
         observations["homeStartWaitObservable"] = True
         observations["homeStartWaitTimeMs"] = None
     else:
@@ -663,6 +770,8 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             "elapsedMs": 0,
             "termination": "not-run-prerequisite-failed",
         }
+        observations["homeStartStatusAccepted"] = False
+        observations["homeStartReportedActivity"] = ""
         observations["homeStartWaitObservable"] = False
         observations["homeStartWaitTimeMs"] = None
 
@@ -671,13 +780,31 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
     window_policy = observe("homeWindowPolicy", "dumpsys", "window", "policy")
     resumed = _resumed_line(str(activity["output"]), home_package)
     focused = _window_focus_line(str(window["output"]), home_package)
+    focused_app = _focused_app_line(str(window["output"]), home_package)
+    focused_app_records = _focused_app_records(str(window["output"]))
+    focused_app_consistent = (
+        not focused_app_records or bool(focused_app)
+    )
+    keyguard_showing = (
+        _keyguard_showing(str(window_policy["output"]))
+        if window_policy["rc"] == 0 else None
+    )
+
     observations["homeTopResumedLine"] = resumed
     observations["homeFocusedWindowLine"] = focused
+    observations["homeFocusedAppLine"] = focused_app
+    observations["homeFocusedAppConsistent"] = focused_app_consistent
     observations["homeWindowFocusCandidates"] = _focus_diagnostic_lines(str(window["output"]))
     observations["homeKeyguardCandidates"] = [
         line.strip()[:1200] for line in str(window_policy["output"]).splitlines()
         if any(token in line.casefold() for token in ("keyguard", "lockscreen", "showing", "occluded"))
     ][:60]
+    observations["homeKeyguardShowing"] = keyguard_showing
+    observations["homeKeyguardState"] = (
+        "showing" if keyguard_showing is True
+        else "not-showing" if keyguard_showing is False
+        else "unknown"
+    )
     observations["homeResolvedComponent"] = home_component
     observations["homeResolvedPackage"] = home_package
     observations["homeProbeOrder"] = probe_order
@@ -689,10 +816,11 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
         "homeLaunchAccepted": home_started,
         "homeStartWaitObservable": bool(observations["homeStartWaitObservable"]),
         "homeTopResumed": activity["rc"] == 0 and bool(resumed),
+        "homeFocusedAppConsistent": window["rc"] == 0 and focused_app_consistent,
         "homeWindowFocus": window["rc"] == 0 and bool(focused),
+        "homeKeyguardClear": window_policy["rc"] == 0 and keyguard_showing is False,
     })
     return checks, observations, home_started
-
 
 def _infra_sample(serial: str, deadline: float, home_started: bool):
     home_checks, home_observations, home_started = _home_checks(
@@ -1142,65 +1270,262 @@ def self_test() -> int:
         and "partial" in timed_out["output"]
     )))
 
-    # HOME must resolve/start/wait before slow diagnostics; all checks are live ADB evidence.
-    home_api35_fixture = (
-        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n"
-        "  ResumedActivity: ActivityRecord{9f2 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\n"
+    # HOME fixtures model real multi-line Android output, CRLF, and harmless command noise.
+    home_pkg = "com.google.android.apps.nexuslauncher"
+    home_component = home_pkg + "/.NexusLauncherActivity"
+    home_activity_dump = (
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\r\n"
+        "  Display #0 (activities from top to bottom):\r\n"
+        "  ResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  mFocusedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
     )
-    focus_api35_fixture = (
-        "WINDOW MANAGER WINDOWS (dumpsys window windows)\n"
-        "  mCurrentFocus=Window{aa12 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"
-        "  mFocusedApp=ActivityRecord{9f2 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\n"
+    home_window_dump = (
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)\r\n"
+        "  Window #0 Window{aa12 u0 NavigationBar}:\r\n"
+        "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+        "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
     )
-    home_command_order = []
-    def fake_home_shell(_serial, _deadline, *args, command_limit=None):
-        home_command_order.append(tuple(args))
-        if args[:3] == ("cmd", "package", "resolve-activity"):
-            result_output = "com.google.android.apps.nexuslauncher/.NexusLauncherActivity\n"
-        elif args[:2] == ("am", "start"):
-            result_output = (
-                "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }\n"
-                "Status: ok\nLaunchState: COLD\nActivity: com.google.android.apps.nexuslauncher/.NexusLauncherActivity\n"
-                "WaitTime: 183\nComplete\n"
+    home_start_output = (
+        "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }\r\n"
+        "Warning: Activity task state was checked before launch\r\n"
+        "Status: ok\r\n"
+        "LaunchState: COLD\r\n"
+        "Activity: " + home_component + "\r\n"
+        "TotalTime: 179\r\n"
+        "WaitTime: 183\r\n"
+        "Complete\r\n"
+    )
+    home_fixture_defaults = {
+        "resolve": {
+            "rc": 0,
+            "output": (
+                "Package manager resolver diagnostics\r\n"
+                "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\r\n"
+                + home_component + "\r\n"
+            ),
+        },
+        "start": {"rc": 0, "output": home_start_output},
+        "activity": {"rc": 0, "output": home_activity_dump},
+        "window": {"rc": 0, "output": home_window_dump},
+        "policy": {
+            "rc": 0,
+            "output": "WINDOW MANAGER POLICY\r\n  KeyguardController: showing=false occluded=false\r\n",
+        },
+    }
+
+    def run_home_fixture(overrides=None):
+        fixture = {key: dict(value) for key, value in home_fixture_defaults.items()}
+        if overrides:
+            for key, value in overrides.items():
+                fixture[key] = dict(value)
+        command_order = []
+
+        def fake_home_shell(_serial, _deadline, *args, command_limit=None):
+            if args[:3] == ("cmd", "package", "resolve-activity"):
+                key = "resolve"
+            elif args[:2] == ("am", "start"):
+                key = "start"
+            elif args[:3] == ("dumpsys", "activity", "activities"):
+                key = "activity"
+            elif args[:3] == ("dumpsys", "window", "policy"):
+                key = "policy"
+            elif args[:2] == ("dumpsys", "window"):
+                key = "window"
+            else:
+                raise AssertionError("Unexpected HOME fixture command: " + repr(args))
+            command_order.append(key)
+            response = fixture[key]
+            return {
+                "rc": response["rc"],
+                "output": response["output"],
+                "elapsedMs": 7,
+                "command": ["shell", *args],
+                "deadlineRemainingMs": 5000,
+                "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
+                "termination": "completed",
+            }
+
+        with patch(__name__ + "._shell", side_effect=fake_home_shell):
+            result_checks, result_observations, result_started = _home_checks(
+                "emulator-5554", time.monotonic() + 20.0, False
             )
-        elif args[:3] == ("dumpsys", "activity", "activities"):
-            result_output = home_api35_fixture
-        elif args[:2] == ("dumpsys", "window"):
-            result_output = focus_api35_fixture
-        elif args[:3] == ("dumpsys", "window", "policy"):
-            result_output = "KeyguardController: showing=false occluded=false\n"
-        else:
-            result_output = ""
-        return {
-            "rc": 0, "output": result_output, "elapsedMs": 7,
-            "command": ["shell", *args], "deadlineRemainingMs": 5000,
-            "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
-            "termination": "completed",
-        }
-    with patch(__name__ + "._shell", side_effect=fake_home_shell):
-        home_fixture_checks, home_fixture_observations, home_fixture_started = _home_checks(
-            "emulator-5554", time.monotonic() + 20.0, False
-        )
-    checks.append(("HOME resolves, am start -W completes, Activity resumes and window focuses", (
-        home_fixture_started
-        and all(home_fixture_checks.get(key) for key in (
+        return result_checks, result_observations, result_started, command_order
+
+    home_checks, home_observations, home_started, home_order = run_home_fixture()
+    checks.append(("HOME multiline CRLF/noise resolves, launches, waits, resumes and focuses", (
+        home_started
+        and all(home_checks.get(key) for key in (
             "homeResolution", "homeLaunchAccepted", "homeStartWaitObservable",
-            "homeTopResumed", "homeWindowFocus"
+            "homeTopResumed", "homeFocusedAppConsistent", "homeWindowFocus",
+            "homeKeyguardClear",
         ))
-        and home_fixture_observations["homeStartWaitTimeMs"] == 183
-        and home_fixture_observations["homeStart"]["commandTimeoutMs"] == 8000
+        and home_observations["homeStartWaitTimeMs"] == 183
+        and home_observations["homeStartReportedActivity"] == home_component
+        and home_observations["homeStart"]["commandTimeoutMs"] == 8000
     )))
-    checks.append(("HOME probe command order is priority-first", (
-        len(home_command_order) == 5
-        and home_command_order[0][:3] == ("cmd", "package", "resolve-activity")
-        and home_command_order[1][:2] == ("am", "start")
-        and home_command_order[2][:3] == ("dumpsys", "activity", "activities")
-        and home_command_order[3][:2] == ("dumpsys", "window")
-        and home_command_order[4][:3] == ("dumpsys", "window", "policy")
+    checks.append(("HOME fake ADB command sequence is resolve/start/activity/window/policy", (
+        home_order == ["resolve", "start", "activity", "window", "policy"]
+        and home_observations["homeProbeOrder"] == [
+            "homeResolution", "homeStart", "homeActivity", "homeWindow", "homeWindowPolicy"
+        ]
     )))
+
+    missing_resolve_checks, _, missing_resolve_started, missing_resolve_order = run_home_fixture({
+        "resolve": {"rc": 0, "output": "Warning: HOME query returned no match\r\nNo activity found\r\n"},
+    })
+    checks.append(("HOME missing resolution fails closed and suppresses am start", (
+        not missing_resolve_started
+        and not missing_resolve_checks["homeResolution"]
+        and not missing_resolve_checks["homeLaunchAccepted"]
+        and "start" not in missing_resolve_order
+    )))
+    ambiguous_resolve_checks, _, ambiguous_resolve_started, ambiguous_resolve_order = run_home_fixture({
+        "resolve": {
+            "rc": 0,
+            "output": "resolver warning\r\ncom.android.launcher3/.Launcher\r\n"
+                      "com.google.android.apps.nexuslauncher/.NexusLauncherActivity\r\n",
+        },
+    })
+    checks.append(("HOME ambiguous resolution output is rejected", (
+        not ambiguous_resolve_started
+        and not ambiguous_resolve_checks["homeResolution"]
+        and "start" not in ambiguous_resolve_order
+    )))
+    wrong_resolve_checks, wrong_resolve_observations, wrong_resolve_started, _ = run_home_fixture({
+        "resolve": {"rc": 0, "output": "com.android.systemui/.KeyguardActivity\r\n"},
+    })
+    checks.append(("HOME resolved component must match the Activity actually started", (
+        wrong_resolve_checks["homeResolution"]
+        and not wrong_resolve_started
+        and not wrong_resolve_checks["homeLaunchAccepted"]
+        and wrong_resolve_observations["homeResolvedPackage"] == "com.android.systemui"
+    )))
+
+    rejected_start_checks, _, rejected_start_started, _ = run_home_fixture({
+        "start": {
+            "rc": 0,
+            "output": "Starting: Intent { act=android.intent.action.MAIN }\r\n"
+                      "Status: timeout\r\nWaitTime: 183\r\nComplete\r\n",
+        },
+    })
+    checks.append(("am start rejection cannot pass from WaitTime alone", (
+        not rejected_start_started
+        and not rejected_start_checks["homeLaunchAccepted"]
+        and not rejected_start_checks["homeStartWaitObservable"]
+    )))
+    failed_start_rc_checks, _, failed_start_rc_started, _ = run_home_fixture({
+        "start": {"rc": 1, "output": home_start_output},
+    })
+    checks.append(("am start nonzero exit is rejected despite Status ok text", (
+        not failed_start_rc_started
+        and not failed_start_rc_checks["homeLaunchAccepted"]
+        and not failed_start_rc_checks["homeStartWaitObservable"]
+    )))
+    wrong_started_checks, wrong_started_observations, wrong_started, _ = run_home_fixture({
+        "start": {
+            "rc": 0,
+            "output": home_start_output.replace(home_component, "com.android.systemui/.KeyguardActivity"),
+        },
+    })
+    checks.append(("am start must report the exact resolved HOME activity", (
+        not wrong_started
+        and not wrong_started_checks["homeLaunchAccepted"]
+        and wrong_started_observations["homeStartWaitObservable"]
+    )))
+
+    wrong_resumed_checks, wrong_resumed_observations, _, _ = run_home_fixture({
+        "activity": {
+            "rc": 0,
+            "output": (
+                "ACTIVITY MANAGER ACTIVITIES\r\n"
+                "  ResumedActivity: ActivityRecord{abc u0 com.android.systemui/.StatusBar t1}\r\n"
+            ),
+        },
+    })
+    checks.append(("different top-resumed Activity is rejected", (
+        not wrong_resumed_checks["homeTopResumed"]
+        and wrong_resumed_observations["homeTopResumedLine"] == ""
+    )))
+    checks.append(("topResumedActivity alias is parsed after multiline noise", bool(_resumed_line(
+        "dump header\r\n  topResumedActivity=ActivityRecord{abc u0 com.android.launcher3/.Launcher t1}\r\n",
+        "com.android.launcher3",
+    ))))
+    checks.append(("resumed Activity package comparison is exact", not _resumed_line(
+        "ResumedActivity: ActivityRecord{abc u0 com.google.android.apps.nexuslauncher.fake/.Launcher t1}\r\n",
+        home_pkg,
+    )))
+
+    focus_null_checks, focus_null_observations, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": "WINDOW MANAGER WINDOWS\r\n  mCurrentFocus=null\r\n"
+                      "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+        },
+    })
+    checks.append(("null mCurrentFocus is rejected even when mFocusedApp names HOME", (
+        not focus_null_checks["homeWindowFocus"]
+        and focus_null_observations["homeFocusedWindowLine"] == ""
+        and focus_null_checks["homeFocusedAppConsistent"]
+    )))
+    focus_other_checks, _, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": "WINDOW MANAGER WINDOWS\r\n"
+                      "  mCurrentFocus=Window{bb34 u0 com.android.systemui/.StatusBar}\r\n"
+                      "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+        },
+    })
+    checks.append(("focus owned by another app is rejected despite HOME mFocusedApp", (
+        not focus_other_checks["homeWindowFocus"]
+    )))
+    focused_app_other_checks, focused_app_other_observations, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": "WINDOW MANAGER WINDOWS\r\n"
+                      "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+                      "  mFocusedApp=ActivityRecord{abc u0 com.android.systemui/.StatusBar t1}\r\n",
+        },
+    })
+    checks.append(("mFocusedApp mismatch invalidates otherwise matching current window", (
+        not focused_app_other_checks["homeWindowFocus"]
+        and not focused_app_other_checks["homeFocusedAppConsistent"]
+        and focused_app_other_observations["homeFocusedAppLine"] == ""
+    )))
+    app_only_focus_checks, _, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": "WINDOW MANAGER WINDOWS\r\n"
+                      "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+        },
+    })
+    checks.append(("mFocusedApp alone is not proof of a focused window", (
+        not app_only_focus_checks["homeWindowFocus"]
+    )))
+
+    keyguard_checks, keyguard_observations, _, _ = run_home_fixture({
+        "policy": {
+            "rc": 0,
+            "output": "WINDOW MANAGER POLICY\r\n  KeyguardController: showing=true occluded=false\r\n",
+        },
+    })
+    checks.append(("visible keyguard blocks HOME-ready focus", (
+        keyguard_checks["homeWindowFocus"]
+        and not keyguard_checks["homeKeyguardClear"]
+        and keyguard_observations["homeKeyguardState"] == "showing"
+    )))
+    unknown_keyguard_checks, unknown_keyguard_observations, _, _ = run_home_fixture({
+        "policy": {"rc": 0, "output": "WINDOW MANAGER POLICY\r\n  policy dump completed\r\n"},
+    })
+    checks.append(("missing keyguard state is not treated as unlocked", (
+        not unknown_keyguard_checks["homeKeyguardClear"]
+        and unknown_keyguard_observations["homeKeyguardState"] == "unknown"
+    )))
+    checks.append(("keyguard evidence parser recognizes explicit lockscreen state", (
+        _keyguard_showing("KeyguardServiceDelegate: mShowingLockscreen=true\r\n") is True
+        and _keyguard_showing("KeyguardServiceDelegate: mShowingLockscreen=false\r\n") is False
+        and _keyguard_showing("empty policy output") is None
+    )))
+
     infra_order = []
     def fake_priority_home(_serial, _deadline, _home_started):
         infra_order.append("home-priority")
@@ -1215,40 +1540,6 @@ def self_test() -> int:
     checks.append(("infra HOME probes precede filesystem/core and slow diagnostics", infra_order == [
         "home-priority", "core-filesystem-checks"
     ]))
-
-    # Android 15 ActivityTaskManager output uses ResumedActivity:, not only legacy aliases.
-    home_api35 = (
-        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n"
-        "  ResumedActivity: ActivityRecord{9f2 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\n"
-    )
-    home_pkg = "com.google.android.apps.nexuslauncher"
-    checks.append(("API35 ResumedActivity parser", bool(_resumed_line(home_api35, home_pkg))))
-    checks.append(("wrong resumed package rejected", not _resumed_line(home_api35, "com.android.systemui")))
-    checks.append(("legacy topResumed alias", bool(_resumed_line(
-        "topResumedActivity=ActivityRecord{abc u0 com.android.launcher3/.Launcher t1}",
-        "com.android.launcher3",
-    ))))
-    focus_api35 = (
-        "WINDOW MANAGER WINDOWS (dumpsys window windows)\n"
-        "  mCurrentFocus=Window{aa12 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"
-        "  mFocusedApp=ActivityRecord{9f2 u0 "
-        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\n"
-    )
-    checks.append(("API35 mCurrentFocus parser", bool(_window_focus_line(focus_api35, home_pkg))))
-    checks.append(("system keyguard focus rejected", not _window_focus_line(
-        "mCurrentFocus=Window{aa12 u0 com.android.systemui/.Keyguard}",
-        home_pkg,
-    )))
-    checks.append(("focus diagnostic includes keyguard", bool(_focus_diagnostic_lines(
-        "mCurrentFocus=Window{aa12 u0 com.android.systemui/.Keyguard}\nKeyguardShowing=true"
-    ))))
-    checks.append(("input focus API35 shape", bool(_input_focus_region(
-        "FocusedWindows:\n  0: name='Window{aa12 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}'",
-        home_pkg,
-    ))))
-
     # Emulator NAT gateway and /proc/net/route format.
     route_api35 = "default via 10.0.2.1 dev eth0 proto static metric 100\n"
     checks.append(("API35 emulator default route", _default_route(route_api35)))
