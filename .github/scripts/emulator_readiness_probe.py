@@ -47,13 +47,13 @@ NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
 NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
 NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
 HOME_RESOLVE_COMMAND_LIMIT_SECONDS = 0.8
-HOME_START_COMMAND_LIMIT_SECONDS = 3.0
+HOME_START_COMMAND_LIMIT_SECONDS = 2.5
 HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
 HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
-HOME_STATE_COMMAND_LIMIT_SECONDS = 0.7
-HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.7
-HOME_FIRST_SAMPLE_RESERVE_SECONDS = 7.6
-HOME_NEXT_SAMPLE_RESERVE_SECONDS = 2.8
+HOME_STATE_COMMAND_LIMIT_SECONDS = 0.9
+HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.9
+HOME_FIRST_SAMPLE_RESERVE_SECONDS = 8.5
+HOME_NEXT_SAMPLE_RESERVE_SECONDS = 3.4
 
 
 def _infra_phase_deadlines(
@@ -77,6 +77,10 @@ def _home_sample_reserve_seconds(home_state: dict) -> float:
         if home_state.get("homeObservationSampleCompleted")
         else HOME_FIRST_SAMPLE_RESERVE_SECONDS
     )
+
+
+def _home_sample_can_start(deadline: float, now: float, home_state: dict) -> bool:
+    return deadline - now >= _home_sample_reserve_seconds(home_state)
 
 
 def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
@@ -1482,7 +1486,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         while time.monotonic() < home_deadline:
             remaining_home_budget = home_deadline - time.monotonic()
             required_reserve = _home_sample_reserve_seconds(home_state)
-            if remaining_home_budget < required_reserve:
+            if not _home_sample_can_start(home_deadline, time.monotonic(), home_state):
                 last_home_observations["homeSampleSkippedForInsufficientReserve"] = {
                     "remainingMs": round(max(0.0, remaining_home_budget) * 1000),
                     "requiredReserveMs": round(required_reserve * 1000),
@@ -2119,11 +2123,11 @@ def self_test() -> int:
         and "KeyguardServiceDelegate" in home_observations["homeWindowPolicy"]["command"][3]
     )))
     checks.append(("HOME Activity/Window/Input/Keyguard each receive a bounded command timeout", (
-        home_observations["homeActivity"]["commandTimeoutMs"] == 700
-        and home_observations["homeWindow"]["commandTimeoutMs"] == 700
-        and home_observations["homeInput"]["commandTimeoutMs"] == 700
+        home_observations["homeActivity"]["commandTimeoutMs"] == 900
+        and home_observations["homeWindow"]["commandTimeoutMs"] == 900
+        and home_observations["homeInput"]["commandTimeoutMs"] == 900
         and home_observations["homeWindowPolicy"]["commandTimeoutMs"] == 500
-        and home_observations["homeStart"]["commandTimeoutMs"] == 3000
+        and home_observations["homeStart"]["commandTimeoutMs"] == 2500
     )))
     repeated_checks, repeated_observations, _, repeated_order, _, repeated_result = run_home_fixture(
         repeat=True
@@ -2355,10 +2359,16 @@ def self_test() -> int:
         and slow_activity_observations["homeActivity"]["termination"] == "command-timeout"
     )))
     checks.append(("HOME sample reserve prevents a partial last observation", (
-        _home_sample_reserve_seconds({}) == HOME_FIRST_SAMPLE_RESERVE_SECONDS
-        and _home_sample_reserve_seconds({"homeObservationSampleCompleted": True})
-        == HOME_NEXT_SAMPLE_RESERVE_SECONDS
-        and HOME_FIRST_SAMPLE_RESERVE_SECONDS > HOME_NEXT_SAMPLE_RESERVE_SECONDS
+        _home_sample_reserve_seconds({}) == 8.5
+        and _home_sample_reserve_seconds({"homeObservationSampleCompleted": True}) == 3.4
+        and _home_sample_can_start(100.0, 91.5, {}) is True
+        and _home_sample_can_start(100.0, 91.6, {}) is False
+        and _home_sample_can_start(
+            100.0, 96.6, {"homeObservationSampleCompleted": True}
+        ) is False
+        and _home_sample_can_start(
+            100.0, 96.5, {"homeObservationSampleCompleted": True}
+        ) is True
     )))
 
     # Core and HOME use separate slices of the same infra deadline; incomplete
