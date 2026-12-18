@@ -5801,13 +5801,25 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         return failures
 
 
-    def _readiness_writer_contract_failures(main_source):
-        failures = []
+    def _extract_readiness_writer_scope(main_source):
         readiness_method = _extract_kotlin_braced_member(
             main_source, "private fun persistNavigationSnapshotReadiness("
         )
         if readiness_method is None:
+            return None
+        writer = _extract_kotlin_braced_member(
+            readiness_method, "val readinessWriteTask: () -> Unit ="
+        )
+        lock_block = _extract_kotlin_braced_member(writer or "", "lockHandle.channel.lock()")
+        return {"method": readiness_method, "worker": writer, "lock": lock_block}
+
+
+    def _readiness_writer_contract_failures(main_source, readiness_scope=None):
+        failures = []
+        scope = readiness_scope if readiness_scope is not None else _extract_readiness_writer_scope(main_source)
+        if scope is None:
             return ["readiness-writer-boundary-missing"]
+        readiness_method = scope["method"]
         evidence_executor = _extract_kotlin_braced_member(
             main_source,
             "private val navigationAcceptanceEvidenceExecutor by lazy("
@@ -5841,18 +5853,12 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             if _find_kotlin_code_token(drain, token) < 0:
                 failures.append("readiness-drain-execution-path-missing:" + token)
 
-        writer = _extract_kotlin_braced_member(
-            readiness_method, "val readinessWriteTask: () -> Unit ="
-        )
-        if writer is None:
+        writer = scope["worker"] or ""
+        if scope["worker"] is None:
             failures.append("readiness-writer-must-be-an-immutable-val")
-            writer = ""
-        lock_block = _extract_kotlin_braced_member(
-            writer, "lockHandle.channel.lock()"
-        )
-        if lock_block is None:
+        lock_block = scope["lock"] or ""
+        if scope["lock"] is None:
             failures.append("readiness-AtomicFile-writer-not-inside-file-lock")
-            lock_block = ""
         for token in (
             "val existing = if (file.isFile)",
             "acceptanceReadinessMarkerFromJson(existing)",
@@ -5910,16 +5916,91 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         finish = _find_kotlin_code_token(writer, "atomic.finishWrite(output)")
         if completion < 0 or finish < 0 or completion <= finish:
             failures.append("readiness-completion-evidence-missing-or-before-AtomicFile-finish")
-        readiness_atomic_calls = _kotlin_code_occurrences(
-            writer, "android.util.AtomicFile(file)"
-        )
-        locked_atomic_calls = _kotlin_code_occurrences(
-            lock_block, "android.util.AtomicFile(file)"
-        )
-        if len(readiness_atomic_calls) != 1 or len(locked_atomic_calls) != 1:
-            failures.append("readiness-AtomicFile-call-outside-file-lock-or-ambiguous")
+        readiness_atomic_calls = _kotlin_code_occurrences(writer, "android.util.AtomicFile(")
+        readiness_marker_calls = _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)")
+        locked_atomic_calls = _kotlin_code_occurrences(lock_block, "android.util.AtomicFile(")
+        locked_marker_calls = _kotlin_code_occurrences(lock_block, "android.util.AtomicFile(file)")
+        start_write_calls = _kotlin_code_occurrences(writer, "atomic.startWrite()")
+        payload_write_calls = _kotlin_code_occurrences(writer, "output.write(payloadBytes)")
+        finish_write_calls = _kotlin_code_occurrences(writer, "atomic.finishWrite(output)")
+        locked_start_write_calls = _kotlin_code_occurrences(lock_block, "atomic.startWrite()")
+        locked_payload_write_calls = _kotlin_code_occurrences(lock_block, "output.write(payloadBytes)")
+        locked_finish_write_calls = _kotlin_code_occurrences(lock_block, "atomic.finishWrite(output)")
+        if (
+            len(readiness_atomic_calls) != 1 or len(readiness_marker_calls) != 1
+            or len(locked_atomic_calls) != 1 or len(locked_marker_calls) != 1
+        ):
+            failures.append("readiness-AtomicFile-marker-scope-invalid:" + repr({
+                "workerConstructors": len(readiness_atomic_calls),
+                "workerMarkerConstructors": len(readiness_marker_calls),
+                "lockedConstructors": len(locked_atomic_calls),
+                "lockedMarkerConstructors": len(locked_marker_calls),
+            }))
+        if any(count != 1 for count in (
+            len(start_write_calls), len(payload_write_calls), len(finish_write_calls),
+            len(locked_start_write_calls), len(locked_payload_write_calls), len(locked_finish_write_calls)
+        )):
+            failures.append("readiness-single-commit-scope-invalid:" + repr({
+                "workerStartWrite": len(start_write_calls),
+                "workerPayloadWrite": len(payload_write_calls),
+                "workerFinishWrite": len(finish_write_calls),
+                "lockedStartWrite": len(locked_start_write_calls),
+                "lockedPayloadWrite": len(locked_payload_write_calls),
+                "lockedFinishWrite": len(locked_finish_write_calls),
+            }))
         if _find_kotlin_code_token(writer, "var writeStartedAt =") >= 0:
             failures.append("readiness-worker-timestamp-is-mutable")
+        return failures
+
+
+    def _readiness_expiry_contract_failures(main_source):
+        failures = []
+        expiry_method = _extract_kotlin_braced_member(
+            main_source, "private fun scheduleAcceptanceSnapshotReadinessExpiry("
+        )
+        if expiry_method is None:
+            return ["readiness-expiry-method-missing"]
+        required_identity = (
+            'expectedProcessName = currentCache.optString("processName")',
+            "expectedProcessInstanceId = NQVBApplication.processInstanceId",
+            "expectedPid = android.os.Process.myPid()",
+            'expectedActivityName = currentCache.optString("activity")',
+            "expectedActivityInstanceId = System.identityHashCode(activity)",
+            "expectedWriteSequence = readyWriteSequence",
+            "expectedCacheRevision = cacheRevision",
+            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
+            "expectedUiStateRevision = uiRevision",
+        )
+        missing_identity = [token for token in required_identity
+                            if _find_kotlin_code_token(expiry_method, token) < 0]
+        if missing_identity:
+            failures.append("readiness-expiry-identity-guard-incomplete:" + repr(missing_identity))
+        ordered_tokens = (
+            "if (!AcceptanceSnapshotReadinessWriteContract.mayExpire(",
+            "val markerToInvalidate = existing ?: return@execute",
+            "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()",
+            '.put("state", "not-ready")',
+            '.put("writeSequence", invalidationSequence)',
+            "val atomic = android.util.AtomicFile(markerFile)",
+            "val output = atomic.startWrite()",
+            "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+            "atomic.finishWrite(output)",
+            '"SNAPSHOT_READINESS_EXPIRED|reason="',
+        )
+        positions = [_find_kotlin_code_token(expiry_method, token) for token in ordered_tokens]
+        if any(position < 0 for position in positions) or positions != sorted(positions):
+            failures.append("readiness-expiry-guard-sequence-invalid:" + repr(positions))
+        counts = (
+            len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(")),
+            len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(markerFile)")),
+            len(_kotlin_code_occurrences(expiry_method, "atomic.startWrite()")),
+            len(_kotlin_code_occurrences(expiry_method, "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))")),
+            len(_kotlin_code_occurrences(expiry_method, "atomic.finishWrite(output)")),
+        )
+        if counts != (1, 1, 1, 1, 1):
+            failures.append("readiness-expiry-must-have-one-separate-marker-commit:" + repr(counts))
+        if _find_kotlin_code_token(expiry_method, "navigationAcceptanceEvidenceExecutor.execute") < 0:
+            failures.append("readiness-expiry-must-serialize-on-evidence-executor")
         return failures
 
 
@@ -6001,7 +6082,19 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
                 val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
                 val atomic = android.util.AtomicFile(file)
                 val output = atomic.startWrite()
-                atomic.finishWrite(output)
+                try {
+                    output.write(payloadBytes)
+                    val commitOwnerFailures = AcceptanceActivityOwnerStateContract.commitFailures(
+                        captured = currentOwnerState,
+                        current = navigationAcceptanceOwnerState,
+                        weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                    )
+                    check(commitOwnerFailures.isEmpty())
+                    atomic.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomic.failWrite(output)
+                    throw error
+                }
             }
         }
         android.util.Log.i("NQV-NavigationState", "SNAPSHOT_READINESS_WRITE_COMPLETE|state=ready")
@@ -6038,6 +6131,32 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
             raise AssertionError("Valid lifecycle writer fixture was rejected: " + repr(_lifecycle_writer_contract_failures(valid)))
         if _readiness_writer_contract_failures(valid):
             raise AssertionError("Valid readiness writer fixture was rejected: " + repr(_readiness_writer_contract_failures(valid)))
+
+        # A separate cache/lifecycle/expiry writer is valid and must not inflate
+        # the AtomicFile count for this readiness marker.
+        valid_with_separate_file_writers = valid + r'''
+private fun persistNavigationSnapshotCache(snapshotFile: java.io.File) {
+    val cacheAtomic = android.util.AtomicFile(snapshotFile)
+    val cacheOutput = cacheAtomic.startWrite()
+    cacheOutput.write(cacheBytes)
+    cacheAtomic.finishWrite(cacheOutput)
+}
+private fun persistAcceptanceActivityLifecycle(lifecycleFile: java.io.File) {
+    val lifecycleAtomic = android.util.AtomicFile(lifecycleFile)
+    val lifecycleOutput = lifecycleAtomic.startWrite()
+    lifecycleOutput.write(lifecycleBytes)
+    lifecycleAtomic.finishWrite(lifecycleOutput)
+}
+private fun expireReadinessMarker(markerFile: java.io.File) {
+    val expiryAtomic = android.util.AtomicFile(markerFile)
+    val expiryOutput = expiryAtomic.startWrite()
+    expiryOutput.write(invalidatedBytes)
+    expiryAtomic.finishWrite(expiryOutput)
+}
+'''
+        if _readiness_writer_contract_failures(valid_with_separate_file_writers):
+            raise AssertionError("Separate file writers contaminated readiness scope: "
+                                 + repr(_readiness_writer_contract_failures(valid_with_separate_file_writers)))
 
         lifecycle_mutations = (
             (replace_once_in_member(
@@ -6120,6 +6239,24 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
             (replace_once_in_member(valid, readiness_signature,
                                     "navigationAcceptanceEvidenceExecutor.execute {", "missingEvidenceDispatch {"),
              "missing readiness worker dispatch"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "val atomic = android.util.AtomicFile(file)", ""),
+             "zero AtomicFile constructors for readiness marker"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "val atomic = android.util.AtomicFile(file)",
+                                    "val atomic = android.util.AtomicFile(file); val duplicateAtomic = android.util.AtomicFile(file)"),
+             "two AtomicFile constructors for the same readiness marker"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "val atomic = android.util.AtomicFile(file)",
+                                    "val atomic = android.util.AtomicFile(otherFile)"),
+             "AtomicFile targets a different file"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "atomic.finishWrite(output)", ""),
+             "missing readiness finishWrite"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "atomic.finishWrite(output)",
+                                    "atomic.finishWrite(output); atomic.finishWrite(output)"),
+             "duplicate readiness finishWrite"),
             (replace_once_in_member(
                 replace_once_in_member(
                     valid, readiness_signature,
@@ -6204,19 +6341,28 @@ private fun afterProbe() { return }
     if missing_lifecycle_policy:
         raise AssertionError("Lifecycle write ownership/sequence guard is incomplete: " + repr(missing_lifecycle_policy))
 
-    readiness_writer_failures = _readiness_writer_contract_failures(main_source)
+    readiness_writer_scope = _extract_readiness_writer_scope(main_source)
+    readiness_writer_failures = _readiness_writer_contract_failures(main_source, readiness_writer_scope)
     if readiness_writer_failures:
         raise AssertionError(
             "Readiness writer must drain on evidence IO and hold file lock across snapshot/AtomicFile: "
             + repr(readiness_writer_failures)
         )
+    readiness_expiry_failures = _readiness_expiry_contract_failures(main_source)
+    if readiness_expiry_failures:
+        raise AssertionError(
+            "Post-commit readiness expiry must retain its guarded separate marker commit: "
+            + repr(readiness_expiry_failures)
+        )
 
 
-    readiness_method = _extract_kotlin_braced_member(
-        main_source, "private fun persistNavigationSnapshotReadiness("
-    )
-    if readiness_method is None:
+    if readiness_writer_scope is None:
         raise AssertionError("Navigation readiness writer boundary is missing")
+    readiness_method = readiness_writer_scope["method"]
+    writer = readiness_writer_scope["worker"]
+    lock_block = readiness_writer_scope["lock"]
+    if writer is None or lock_block is None:
+        raise AssertionError("Readiness worker/lock scope could not be extracted")
 
     def require_order(scope, tokens, label):
         positions = [_find_kotlin_code_token(scope, token) for token in tokens]
@@ -6251,18 +6397,10 @@ private fun afterProbe() { return }
         "Readiness single-thread queue drain",
     )
 
-    writer = _extract_kotlin_braced_member(
-        readiness_method, "val readinessWriteTask: () -> Unit ="
-    )
-    if writer is None:
-        raise AssertionError("Readiness immutable worker task is missing")
     lock_open = _find_kotlin_call_with_string_argument(writer, "java.io.RandomAccessFile(lockFile,", "rw")
     lock_acquire = _find_kotlin_code_token(writer, "lockHandle.channel.lock()")
     if lock_open < 0 or lock_acquire < lock_open:
         raise AssertionError("Readiness worker must acquire its inter-process lock before reading")
-    lock_block = _extract_kotlin_braced_member(writer, "lockHandle.channel.lock()")
-    if lock_block is None:
-        raise AssertionError("Readiness worker lock scope could not be extracted")
 
     require_order(
         lock_block,
@@ -6357,10 +6495,28 @@ private fun afterProbe() { return }
 
     if _find_kotlin_code_token(writer, "val writeStartedAt = android.os.SystemClock.elapsedRealtime()") < 0:
         raise AssertionError("Readiness worker start timestamp is missing")
-    if _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)") != 1:
-        raise AssertionError("Readiness worker must create exactly one AtomicFile")
-    if _kotlin_code_occurrences(lock_block, "android.util.AtomicFile(file)") != 1:
-        raise AssertionError("Readiness AtomicFile escaped the file lock")
+    atomic_diagnostics = {
+        "workerConstructors": len(_kotlin_code_occurrences(writer, "android.util.AtomicFile(")),
+        "workerReadinessMarkerConstructors": len(_kotlin_code_occurrences(writer, "android.util.AtomicFile(file)")),
+        "lockedConstructors": len(_kotlin_code_occurrences(lock_block, "android.util.AtomicFile(")),
+        "lockedReadinessMarkerConstructors": len(_kotlin_code_occurrences(lock_block, "android.util.AtomicFile(file)")),
+        "workerStartWrite": len(_kotlin_code_occurrences(writer, "atomic.startWrite()")),
+        "workerPayloadWrite": len(_kotlin_code_occurrences(writer, "output.write(payloadBytes)")),
+        "workerFinishWrite": len(_kotlin_code_occurrences(writer, "atomic.finishWrite(output)")),
+        "lockedStartWrite": len(_kotlin_code_occurrences(lock_block, "atomic.startWrite()")),
+        "lockedPayloadWrite": len(_kotlin_code_occurrences(lock_block, "output.write(payloadBytes)")),
+        "lockedFinishWrite": len(_kotlin_code_occurrences(lock_block, "atomic.finishWrite(output)")),
+    }
+    if any(atomic_diagnostics[key] != 1 for key in (
+        "workerConstructors", "workerReadinessMarkerConstructors",
+        "lockedConstructors", "lockedReadinessMarkerConstructors",
+        "workerStartWrite", "workerPayloadWrite", "workerFinishWrite",
+        "lockedStartWrite", "lockedPayloadWrite", "lockedFinishWrite",
+    )):
+        raise AssertionError(
+            "Readiness marker must have exactly one AtomicFile/commit, all inside the same lock: "
+            + repr(atomic_diagnostics)
+        )
 
     completion = _find_kotlin_log_event(writer, "SNAPSHOT_READINESS_WRITE_COMPLETE")
     expiry_guard = _find_kotlin_code_token(
