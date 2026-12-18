@@ -675,7 +675,15 @@ jobs:
               "acceptance-timeout-evidence.txt",
               "acceptance-heartbeat.txt",
               "35s \"$ADB_BIN\" -s \"$ADB_DEVICE\" \"$@\"",
-              "180s curl --connect-timeout 10 --max-time 25",
+              # The in-app HTTPS fixture is intercepted locally in Debug; require
+              # the real DownloadManager route and bounded file/payload completion,
+              # not a redundant fetch from raw.githubusercontent.com before launch.
+              'enter_url("https://nqv-fixture.test/download-test.txt")',
+              'download_listing_deadline = time.monotonic() + 90.0',
+              'download_pull_deadline = time.monotonic() + 60.0',
+              'expected_payload = "NQV Browser 1.3.1 DownloadManager acceptance fixture"',
+              'id="download-link"',
+              'href="/download-test.txt"',
               "readiness-processInstanceId-mismatch",
               "readiness-receiverPid-mismatch",
               "readiness-receiverInstanceId-mismatch",
