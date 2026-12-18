@@ -6259,6 +6259,14 @@ private fun expireReadinessMarker(markerFile: java.io.File) {
              "duplicate readiness finishWrite"),
             (replace_once_in_member(
                 replace_once_in_member(
+                    valid, readiness_signature, "output.write(payloadBytes)", ""
+                ),
+                readiness_signature,
+                'java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+                'output.write(payloadBytes); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+             ), "readiness payload write outside file lock"),
+            (replace_once_in_member(
+                replace_once_in_member(
                     valid, readiness_signature,
                     "    val now = android.os.SystemClock.elapsedRealtime()", ""
                 ),
