@@ -263,6 +263,30 @@ open class MainActivity : android.app.Activity() {
             val delayMs = NavigationSnapshotFreshnessContract.expiryDelayMs(
                 ageAtSchedule, NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS
             )
+            fun ownerMatchesCache(
+                cache: JSONObject,
+                owner: AcceptanceActivityOwnerStateContract.Snapshot?,
+                weakReferenceMatches: Boolean
+            ): Boolean {
+                if (owner == null || !weakReferenceMatches) return false
+                return owner.activityInstanceId == cache.optInt("activityInstanceId", 0) &&
+                    owner.activityInstanceId == System.identityHashCode(activity) &&
+                    owner.activityName == cache.optString("activity") &&
+                    owner.processName == cache.optString("processName") &&
+                    owner.processInstanceId == cache.optString("processInstanceId") &&
+                    owner.processInstanceId == NQVBApplication.processInstanceId &&
+                    owner.processId == cache.optInt("processId", 0) &&
+                    owner.processId == android.os.Process.myPid() &&
+                    owner.lifecycleGeneration == cache.optLong("activityLifecycleGeneration", 0L) &&
+                    owner.ownerStateSequence == cache.optLong("activityOwnerStateSequence", 0L) &&
+                    owner.uiStateRevision == cache.optLong("uiStateRevision", -1L) &&
+                    owner.activeTabId == cache.optString("tabId") &&
+                    owner.pageKind == cache.optString("pageKind") &&
+                    owner.activityResumed == cache.optBoolean("activityResumed", false) &&
+                    owner.activityForeground == cache.optBoolean("activityForeground", false) &&
+                    owner.activityResumed && owner.activityForeground &&
+                    cache.optBoolean("ready", false)
+            }
             navigationAcceptanceFreshnessScheduler.schedule({
                 runCatching {
                     navigationAcceptanceEvidenceExecutor.execute {
@@ -279,15 +303,10 @@ open class MainActivity : android.app.Activity() {
                         ) return@execute
 
                         val currentOwnerState = navigationAcceptanceOwnerState
-                        val ownerMatches = navigationAcceptanceActivity?.get() === activity &&
-                            currentOwnerState?.activityInstanceId == System.identityHashCode(activity) &&
-                            currentOwnerState.activityResumed &&
-                            currentOwnerState.activityForeground &&
-                            currentOwnerState.lifecycleGeneration == currentCache.optLong("activityLifecycleGeneration", -1L) &&
-                            currentOwnerState.ownerStateSequence == currentCache.optLong("activityOwnerStateSequence", -1L) &&
-                            currentOwnerState.uiStateRevision == currentCache.optLong("uiStateRevision", -1L) &&
-                            currentOwnerState.processInstanceId == currentCache.optString("processInstanceId") &&
-                            currentOwnerState.processId == currentCache.optInt("processId", 0)
+                        val currentWeakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                        val ownerMatches = ownerMatchesCache(
+                            currentCache, currentOwnerState, currentWeakReferenceMatches
+                        )
                         val now = android.os.SystemClock.elapsedRealtime()
                         val freshness = NavigationSnapshotFreshnessContract.evaluate(
                             capturedAtElapsedRealtimeMs = capturedAt,
@@ -305,77 +324,158 @@ open class MainActivity : android.app.Activity() {
                             return@execute
                         }
 
-                        val existing = if (markerFile.isFile) {
-                            runCatching { JSONObject(markerFile.readText(Charsets.UTF_8)) }.getOrNull()
-                        } else null
-                        val existingMarker = acceptanceReadinessMarkerFromJson(existing)
-                        if (!AcceptanceSnapshotReadinessWriteContract.mayExpire(
-                            existing = existingMarker,
-                            expectedProcessName = currentCache.optString("processName"),
-                            expectedProcessInstanceId = NQVBApplication.processInstanceId,
-                            expectedPid = android.os.Process.myPid(),
-                            expectedActivityName = currentCache.optString("activity"),
-                            expectedActivityInstanceId = System.identityHashCode(activity),
-                            expectedWriteSequence = readyWriteSequence,
-                            expectedCacheRevision = cacheRevision,
-                            expectedCapturedAtElapsedRealtimeMs = capturedAt,
-                            expectedUiStateRevision = uiRevision
-                        )) return@execute
-                        val markerToInvalidate = existing ?: return@execute
-
-                        val failures = ArrayList<String>()
-                        val oldFailures = markerToInvalidate.optJSONArray("validationFailures") ?: JSONArray()
-                        for (index in 0 until oldFailures.length()) failures += oldFailures.optString(index)
-                        val reason = when (freshness) {
-                            NavigationSnapshotFreshnessContract.Status.CACHE_EXPIRED -> {
-                                if ("cache-stale" !in failures) failures += "cache-stale"
-                                "cache-expired"
+                        // Readiness publication and expiry share the same marker lock. A
+                        // timer that checked an older marker must never overwrite a newer
+                        // ready marker between mayExpire() and AtomicFile.finishWrite().
+                        val lockFile = java.io.File(markerFile.parentFile, markerFile.name + ".lock")
+                        var refreshAfterLock: JSONObject? = null
+                        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->
+                            lockHandle.channel.lock().use {
+                                val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                                    navigationAcceptanceSnapshotCache?.let {
+                                        navigationAcceptanceSnapshotCacheRevision to it
+                                    }
+                                }
+                                if (lockedCacheState != null && lockedCacheState.first == cacheRevision) {
+                                    val lockedCache = runCatching {
+                                        JSONObject(lockedCacheState.second)
+                                    }.getOrNull()
+                                    if (lockedCache != null &&
+                                        lockedCache.optLong("snapshotCacheRevision", -1L) == cacheRevision &&
+                                        lockedCache.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) == capturedAt
+                                    ) {
+                                        val lockedOwnerState = navigationAcceptanceOwnerState
+                                        val lockedWeakReferenceMatches =
+                                            navigationAcceptanceActivity?.get() === activity
+                                        val lockedOwnerMatches = ownerMatchesCache(
+                                            lockedCache, lockedOwnerState, lockedWeakReferenceMatches
+                                        )
+                                        val lockedNow = android.os.SystemClock.elapsedRealtime()
+                                        val lockedFreshness = NavigationSnapshotFreshnessContract.evaluate(
+                                            capturedAtElapsedRealtimeMs = capturedAt,
+                                            nowElapsedRealtimeMs = lockedNow,
+                                            uiStateRevision = lockedCache.optLong("uiStateRevision", -1L),
+                                            expectedUiStateRevision = navigationAcceptanceUiStateRevision,
+                                            cacheRevision = cacheRevision,
+                                            payloadRevision = lockedCache.optLong("snapshotCacheRevision", -1L),
+                                            ownerMatches = lockedOwnerMatches
+                                        )
+                                        if (lockedOwnerMatches && lockedFreshness ==
+                                            NavigationSnapshotFreshnessContract.Status.FRESH
+                                        ) {
+                                            refreshAfterLock = lockedCache
+                                        } else if (lockedOwnerMatches && lockedOwnerState != null &&
+                                            lockedFreshness != NavigationSnapshotFreshnessContract.Status.FRESH
+                                        ) {
+                                            // Marker re-read and every identity comparison happen
+                                            // after acquiring the same lock as the readiness writer.
+                                            val existing = if (markerFile.isFile) {
+                                                runCatching {
+                                                    JSONObject(markerFile.readText(Charsets.UTF_8))
+                                                }.getOrNull()
+                                            } else null
+                                            val existingMarker = acceptanceReadinessMarkerFromJson(existing)
+                                            val mayExpire = AcceptanceSnapshotReadinessWriteContract.mayExpire(
+                                                existing = existingMarker,
+                                                expectedProcessName = lockedOwnerState.processName,
+                                                expectedProcessInstanceId = lockedOwnerState.processInstanceId,
+                                                expectedPid = lockedOwnerState.processId,
+                                                expectedActivityName = lockedOwnerState.activityName,
+                                                expectedActivityInstanceId = lockedOwnerState.activityInstanceId,
+                                                expectedWriteSequence = readyWriteSequence,
+                                                expectedCacheRevision = cacheRevision,
+                                                expectedCapturedAtElapsedRealtimeMs = capturedAt,
+                                                expectedUiStateRevision = uiRevision,
+                                                expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration,
+                                                expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence
+                                            )
+                                            if (mayExpire && existing != null && existingMarker != null) {
+                                                // Advance beyond the exact persisted marker while the lock is held.
+                                                val invalidationSequence =
+                                                    navigationAcceptanceEvidenceSequence.updateAndGet { currentSequence ->
+                                                        val floor = maxOf(
+                                                            currentSequence,
+                                                            existingMarker.writeSequence.coerceAtLeast(0L)
+                                                        )
+                                                        check(floor < Long.MAX_VALUE) {
+                                                            "readiness invalidation sequence exhausted"
+                                                        }
+                                                        floor + 1L
+                                                    }
+                                                val failures = ArrayList<String>()
+                                                val oldFailures = existing.optJSONArray("validationFailures") ?: JSONArray()
+                                                for (index in 0 until oldFailures.length()) failures += oldFailures.optString(index)
+                                                val (reason, validationFailure) = when (lockedFreshness) {
+                                                    NavigationSnapshotFreshnessContract.Status.CACHE_EXPIRED -> "cache-expired" to "cache-stale"
+                                                    NavigationSnapshotFreshnessContract.Status.UI_STATE_CHANGED -> "cache-ui-state-changed" to "ui-state-revision-mismatch"
+                                                    NavigationSnapshotFreshnessContract.Status.CACHE_REVISION_MISMATCH -> "cache-revision-invalid" to "cache-revision-mismatch"
+                                                    NavigationSnapshotFreshnessContract.Status.CAPTURE_TIME_INVALID -> "cache-capture-time-invalid" to "cache-capture-time-invalid"
+                                                    NavigationSnapshotFreshnessContract.Status.OWNER_CHANGED -> "cache-owner-changed" to "activity-not-foreground"
+                                                    NavigationSnapshotFreshnessContract.Status.FRESH -> "cache-still-fresh" to "cache-still-fresh"
+                                                }
+                                                if (validationFailure !in failures) failures += validationFailure
+                                                val invalidated = JSONObject(existing.toString())
+                                                    .put("state", "not-ready")
+                                                    .put("reason", reason)
+                                                    .put("validationFailures", JSONArray(failures))
+                                                    .put("observedAtElapsedRealtimeMs", lockedNow)
+                                                    .put("writeSequence", invalidationSequence)
+                                                    .put("writeEnqueuedAtElapsedRealtimeMs", lockedNow)
+                                                val atomic = android.util.AtomicFile(markerFile)
+                                                val output = atomic.startWrite()
+                                                try {
+                                                    output.write(invalidated.toString().toByteArray(Charsets.UTF_8))
+                                                    val commitOwnerFailures =
+                                                        AcceptanceActivityOwnerStateContract.commitFailures(
+                                                            captured = lockedOwnerState,
+                                                            current = navigationAcceptanceOwnerState,
+                                                            weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                                        )
+                                                    val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                                                        navigationAcceptanceSnapshotCacheRevision to navigationAcceptanceSnapshotCache
+                                                    }
+                                                    val cacheStillCurrent =
+                                                        cacheAtCommit.first == lockedCacheState.first &&
+                                                            cacheAtCommit.second === lockedCacheState.second
+                                                    if (commitOwnerFailures.isNotEmpty() || !cacheStillCurrent) {
+                                                        atomic.failWrite(output)
+                                                        android.util.Log.w(
+                                                            "NQV-NavigationState",
+                                                            "SNAPSHOT_READINESS_EXPIRY_COMMIT_REJECTED|reason=" +
+                                                                (if (commitOwnerFailures.isNotEmpty()) {
+                                                                    commitOwnerFailures.joinToString(",")
+                                                                } else "cache-revision-changed-before-commit") +
+                                                                "|sequence=" + invalidationSequence +
+                                                                "|path=" + markerFile.name
+                                                        )
+                                                    } else {
+                                                        atomic.finishWrite(output)
+                                                        android.util.Log.i(
+                                                            "NQV-NavigationState",
+                                                            "SNAPSHOT_READINESS_EXPIRED|reason=" + reason +
+                                                                "|cacheRevision=" + cacheRevision +
+                                                                "|uiStateRevision=" + uiRevision +
+                                                                "|sequence=" + invalidationSequence +
+                                                                "|previousReadySequence=" + readyWriteSequence +
+                                                                "|ageMs=" + (lockedNow - capturedAt).coerceAtLeast(0L) +
+                                                                "|path=" + markerFile.name
+                                                        )
+                                                    }
+                                                } catch (error: Throwable) {
+                                                    atomic.failWrite(output)
+                                                    throw error
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            NavigationSnapshotFreshnessContract.Status.UI_STATE_CHANGED -> {
-                                if ("ui-state-revision-mismatch" !in failures) failures += "ui-state-revision-mismatch"
-                                "cache-ui-state-changed"
-                            }
-                            NavigationSnapshotFreshnessContract.Status.CACHE_REVISION_MISMATCH -> {
-                                if ("cache-revision-mismatch" !in failures) failures += "cache-revision-mismatch"
-                                "cache-revision-invalid"
-                            }
-                            NavigationSnapshotFreshnessContract.Status.CAPTURE_TIME_INVALID -> {
-                                if ("cache-capture-time-invalid" !in failures) failures += "cache-capture-time-invalid"
-                                "cache-capture-time-invalid"
-                            }
-                            NavigationSnapshotFreshnessContract.Status.OWNER_CHANGED -> {
-                                if ("activity-not-foreground" !in failures) failures += "activity-not-foreground"
-                                "cache-owner-changed"
-                            }
-                            NavigationSnapshotFreshnessContract.Status.FRESH -> return@execute
                         }
-                        val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
-                        val invalidated = JSONObject(markerToInvalidate.toString())
-                            .put("state", "not-ready")
-                            .put("reason", reason)
-                            .put("validationFailures", JSONArray(failures))
-                            .put("observedAtElapsedRealtimeMs", now)
-                            .put("writeSequence", invalidationSequence)
-                            .put("writeEnqueuedAtElapsedRealtimeMs", now)
-                        val atomic = android.util.AtomicFile(markerFile)
-                        val output = atomic.startWrite()
-                        try {
-                            output.write(invalidated.toString().toByteArray(Charsets.UTF_8))
-                            atomic.finishWrite(output)
-                        } catch (error: Throwable) {
-                            atomic.failWrite(output)
-                            throw error
+                        refreshAfterLock?.let { latestCache ->
+                            scheduleAcceptanceSnapshotReadinessExpiry(
+                                activity, latestCache, markerFile, readyWriteSequence
+                            )
                         }
-                        android.util.Log.i(
-                            "NQV-NavigationState",
-                            "SNAPSHOT_READINESS_EXPIRED|reason=" + reason +
-                                "|cacheRevision=" + cacheRevision +
-                                "|uiStateRevision=" + uiRevision +
-                                "|sequence=" + invalidationSequence +
-                                "|previousReadySequence=" + readyWriteSequence +
-                                "|ageMs=" + (now - capturedAt).coerceAtLeast(0L) +
-                                "|path=" + markerFile.name
-                        )
                     }
                 }.onFailure { error ->
                     android.util.Log.e(
@@ -386,7 +486,6 @@ open class MainActivity : android.app.Activity() {
                 }
             }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
-
         private fun persistNavigationSnapshotReadiness(
             activity: MainActivity,
             snapshot: JSONObject?,

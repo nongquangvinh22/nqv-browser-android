@@ -5960,56 +5960,190 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         )
         if expiry_method is None:
             return ["readiness-expiry-method-missing"]
-        required_identity = (
-            'expectedProcessName = currentCache.optString("processName")',
-            "expectedProcessInstanceId = NQVBApplication.processInstanceId",
-            "expectedPid = android.os.Process.myPid()",
-            'expectedActivityName = currentCache.optString("activity")',
-            "expectedActivityInstanceId = System.identityHashCode(activity)",
+
+        executor_block = _extract_kotlin_braced_member(
+            expiry_method, "navigationAcceptanceEvidenceExecutor.execute"
+        )
+        if executor_block is None:
+            return ["readiness-expiry-must-use-evidence-executor"]
+        lock_file_prefix = "val lockFile = java.io.File(markerFile.parentFile, markerFile.name +"
+        if (
+            _find_kotlin_code_token(expiry_method, lock_file_prefix) < 0
+            or _kotlin_string_literals(expiry_method).count(".lock") != 1
+        ):
+            failures.append("readiness-expiry-must-use-the-readiness-marker-lock-file")
+        lock_open = _find_kotlin_call_with_string_argument(
+            expiry_method, "java.io.RandomAccessFile(lockFile,", "rw"
+        )
+        if lock_open < 0:
+            failures.append("readiness-expiry-file-lock-open-missing")
+        lock_acquire = _find_kotlin_code_token(expiry_method, "lockHandle.channel.lock()")
+        if lock_open < 0 or lock_acquire < lock_open:
+            failures.append("readiness-expiry-file-lock-order-invalid")
+        lock_block = _extract_kotlin_braced_member(
+            expiry_method, "lockHandle.channel.lock()"
+        )
+        if lock_block is None:
+            failures.append("readiness-expiry-marker-write-outside-lock")
+            lock_block = ""
+
+        owner_matcher = _extract_kotlin_braced_member(expiry_method, "fun ownerMatchesCache(")
+        if owner_matcher is None:
+            failures.append("readiness-expiry-owner-matcher-missing")
+            owner_matcher = ""
+        owner_tokens = (
+            "owner.activityInstanceId == cache.optInt(",
+            "owner.activityInstanceId == System.identityHashCode(activity)",
+            "owner.activityName == cache.optString(",
+            "owner.processName == cache.optString(",
+            "owner.processInstanceId == cache.optString(",
+            "owner.processInstanceId == NQVBApplication.processInstanceId",
+            "owner.processId == cache.optInt(",
+            "owner.processId == android.os.Process.myPid()",
+            "owner.lifecycleGeneration == cache.optLong(",
+            "owner.ownerStateSequence == cache.optLong(",
+            "owner.uiStateRevision == cache.optLong(",
+            "owner.activeTabId == cache.optString(",
+            "owner.pageKind == cache.optString(",
+            "owner.activityResumed == cache.optBoolean(",
+            "owner.activityForeground == cache.optBoolean(",
+            "owner.activityResumed && owner.activityForeground",
+            "cache.optBoolean(",
+        )
+        missing_owner = [
+            token for token in owner_tokens
+            if _find_kotlin_code_token(owner_matcher, token) < 0
+        ]
+        for call_prefix, expected in (
+            ("cache.optString(", "activity"),
+            ("cache.optString(", "processName"),
+            ("cache.optString(", "processInstanceId"),
+            ("cache.optString(", "tabId"),
+            ("cache.optString(", "pageKind"),
+            ("cache.optInt(", "activityInstanceId"),
+            ("cache.optInt(", "processId"),
+            ("cache.optLong(", "activityLifecycleGeneration"),
+            ("cache.optLong(", "activityOwnerStateSequence"),
+            ("cache.optLong(", "uiStateRevision"),
+            ("cache.optBoolean(", "activityResumed"),
+            ("cache.optBoolean(", "activityForeground"),
+            ("cache.optBoolean(", "ready"),
+        ):
+            needs_trailing = call_prefix in ("cache.optInt(", "cache.optLong(", "cache.optBoolean(")
+            if _find_kotlin_call_with_string_argument(
+                owner_matcher, call_prefix, expected, allow_trailing_arguments=needs_trailing
+            ) < 0:
+                missing_owner.append(call_prefix + expected)
+        if missing_owner:
+            failures.append("readiness-expiry-owner-must-match-cache-and-immutable-owner:" + repr(missing_owner))
+
+        required_flow = (
+            "val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock)",
+            "lockedCacheState.first == cacheRevision",
+            "val lockedOwnerState = navigationAcceptanceOwnerState",
+            "val lockedOwnerMatches = ownerMatchesCache(",
+            "val lockedFreshness = NavigationSnapshotFreshnessContract.evaluate(",
+            "val existing = if (markerFile.isFile)",
+            "val existingMarker = acceptanceReadinessMarkerFromJson(existing)",
+            "val mayExpire = AcceptanceSnapshotReadinessWriteContract.mayExpire(",
+            "navigationAcceptanceEvidenceSequence.updateAndGet {",
+            "val atomic = android.util.AtomicFile(markerFile)",
+            "val output = atomic.startWrite()",
+            "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+            "AcceptanceActivityOwnerStateContract.commitFailures(",
+            "val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
+            "val cacheStillCurrent =",
+            "atomic.finishWrite(output)",
+        )
+        missing_flow = [
+            token for token in required_flow
+            if _find_kotlin_code_token(lock_block, token) < 0
+        ]
+        for call_prefix, expected in (
+            ("lockedCache.optLong(", "snapshotCacheRevision"),
+            ("lockedCache.optLong(", "snapshotCapturedAtElapsedRealtimeMs"),
+        ):
+            if _find_kotlin_call_with_string_argument(
+                lock_block, call_prefix, expected, allow_trailing_arguments=True
+            ) < 0:
+                missing_flow.append(call_prefix + expected)
+        if missing_flow:
+            failures.append("readiness-expiry-locked-revalidation-or-commit-stage-missing:" + repr(missing_flow))
+
+        may_expire_call = _extract_kotlin_call(
+            lock_block, "AcceptanceSnapshotReadinessWriteContract.mayExpire("
+        )
+        may_expire_source = may_expire_call[1] if may_expire_call is not None else ""
+        if may_expire_call is None:
+            failures.append("readiness-expiry-mayExpire-call-missing")
+        expected_owner_arguments = (
+            "expectedProcessName = lockedOwnerState.processName",
+            "expectedProcessInstanceId = lockedOwnerState.processInstanceId",
+            "expectedPid = lockedOwnerState.processId",
+            "expectedActivityName = lockedOwnerState.activityName",
+            "expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
             "expectedWriteSequence = readyWriteSequence",
             "expectedCacheRevision = cacheRevision",
             "expectedCapturedAtElapsedRealtimeMs = capturedAt",
             "expectedUiStateRevision = uiRevision",
+            "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
+            "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence",
         )
-        missing_identity = [token for token in required_identity
-                            if _find_kotlin_code_token(expiry_method, token) < 0]
+        missing_identity = [
+            token for token in expected_owner_arguments
+            if _find_kotlin_code_token(may_expire_source, token) < 0
+        ]
         if missing_identity:
             failures.append("readiness-expiry-identity-guard-incomplete:" + repr(missing_identity))
-        guard_positions = [
-            _find_kotlin_code_token(expiry_method, token)
-            for token in (
-                "if (!AcceptanceSnapshotReadinessWriteContract.mayExpire(",
-                "val markerToInvalidate = existing ?: return@execute",
-                "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()",
-                "val atomic = android.util.AtomicFile(markerFile)",
-                "val output = atomic.startWrite()",
-                "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
-                "atomic.finishWrite(output)",
-            )
-        ]
-        state_put = _find_kotlin_call_with_string_argument(
-            expiry_method, ".put(", "state", allow_trailing_arguments=True
-        )
-        sequence_put = _find_kotlin_call_with_string_argument(
-            expiry_method, ".put(", "writeSequence", allow_trailing_arguments=True
-        )
-        completion = _find_kotlin_log_event(expiry_method, "SNAPSHOT_READINESS_EXPIRED")
-        ordered_positions = guard_positions[:3] + [state_put, sequence_put] + guard_positions[3:] + [completion]
-        if any(position < 0 for position in ordered_positions) or ordered_positions != sorted(ordered_positions):
-            failures.append("readiness-expiry-guard-sequence-invalid:" + repr(ordered_positions))
-        counts = (
-            len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(")),
-            len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(markerFile)")),
-            len(_kotlin_code_occurrences(expiry_method, "atomic.startWrite()")),
-            len(_kotlin_code_occurrences(expiry_method, "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))")),
-            len(_kotlin_code_occurrences(expiry_method, "atomic.finishWrite(output)")),
-        )
-        if counts != (1, 1, 1, 1, 1):
-            failures.append("readiness-expiry-must-have-one-separate-marker-commit:" + repr(counts))
-        if _find_kotlin_code_token(expiry_method, "navigationAcceptanceEvidenceExecutor.execute") < 0:
-            failures.append("readiness-expiry-must-serialize-on-evidence-executor")
-        return failures
 
+        commit_gate = _find_kotlin_code_token(lock_block, "AcceptanceActivityOwnerStateContract.commitFailures(")
+        cache_gate = _find_kotlin_code_token(lock_block, "val cacheAtCommit = synchronized(")
+        commit_finish = _find_kotlin_code_token(lock_block, "atomic.finishWrite(output)")
+        if not (0 <= commit_gate < cache_gate < commit_finish):
+            failures.append("readiness-expiry-owner-and-cache-must-be-rechecked-before-finishWrite")
+        for token in (
+            "captured = lockedOwnerState",
+            "current = navigationAcceptanceOwnerState",
+            "weakReferenceMatches = navigationAcceptanceActivity?.get() === activity",
+            "cacheAtCommit.first == lockedCacheState.first",
+            "cacheAtCommit.second === lockedCacheState.second",
+            "atomic.failWrite(output)",
+        ):
+            if _find_kotlin_code_token(lock_block, token) < 0:
+                failures.append("readiness-expiry-commit-barrier-incomplete:" + token)
+
+        counts = {
+            "workerAtomicConstructors": len(_kotlin_code_occurrences(executor_block, "android.util.AtomicFile(")),
+            "lockedAtomicConstructors": len(_kotlin_code_occurrences(lock_block, "android.util.AtomicFile(")),
+            "markerFileConstructors": len(_kotlin_code_occurrences(lock_block, "android.util.AtomicFile(markerFile)")),
+            "startWrite": len(_kotlin_code_occurrences(lock_block, "atomic.startWrite()")),
+            "payloadWrite": len(_kotlin_code_occurrences(
+                lock_block, "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))"
+            )),
+            "finishWrite": len(_kotlin_code_occurrences(lock_block, "atomic.finishWrite(output)")),
+        }
+        if counts != {
+            "workerAtomicConstructors": 1,
+            "lockedAtomicConstructors": 1,
+            "markerFileConstructors": 1,
+            "startWrite": 1,
+            "payloadWrite": 1,
+            "finishWrite": 1,
+        }:
+            failures.append("readiness-expiry-must-have-one-locked-marker-commit:" + repr(counts))
+        for token in (
+            "expectedWriteSequence = readyWriteSequence",
+            "expectedCacheRevision = cacheRevision",
+            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
+            "expectedUiStateRevision = uiRevision",
+        ):
+            if _find_kotlin_code_token(may_expire_source, token) < 0:
+                failures.append("readiness-expiry-stale-generation-guard-missing:" + token)
+        log_position = _find_kotlin_log_event(lock_block, "SNAPSHOT_READINESS_EXPIRED")
+        finish_position = _find_kotlin_code_token(lock_block, "atomic.finishWrite(output)")
+        if log_position < 0 or log_position <= finish_position:
+            failures.append("readiness-expiry-success-evidence-must-follow-finishWrite")
+        return failures
 
     def _test_evidence_pipeline_contract_fixtures():
         # Mutations are scoped to one extracted Kotlin member so comment/string decoys
@@ -6285,6 +6419,138 @@ private fun expireReadinessMarker(markerFile: java.io.File) {
         for candidate, label in readiness_mutations:
             if not _readiness_writer_contract_failures(candidate):
                 raise AssertionError("Invalid readiness fixture was accepted: " + label)
+
+        expiry_signature = "private fun scheduleAcceptanceSnapshotReadinessExpiry("
+        valid_expiry = _extract_kotlin_braced_member(main_source, expiry_signature)
+        if valid_expiry is None or _readiness_expiry_contract_failures(valid_expiry):
+            raise AssertionError(
+                "Valid locked readiness expiry implementation was rejected: "
+                + repr(_readiness_expiry_contract_failures(valid_expiry or ""))
+            )
+        separate_expiry_writer = valid_expiry + r'''
+private fun publishOtherCacheFile(snapshotFile: java.io.File) {
+    val cacheAtomic = android.util.AtomicFile(snapshotFile)
+    val cacheOutput = cacheAtomic.startWrite()
+    cacheOutput.write(cacheBytes)
+    cacheAtomic.finishWrite(cacheOutput)
+}
+'''
+        if _readiness_expiry_contract_failures(separate_expiry_writer):
+            raise AssertionError("Independent cache AtomicFile contaminated expiry scope")
+
+        def mutate_expiry(old, new, label):
+            return (
+                replace_once_in_member(valid_expiry, expiry_signature, old, new),
+                label
+            )
+
+        expiry_mutations = (
+            mutate_expiry("expectedProcessName = lockedOwnerState.processName",
+                          'expectedProcessName = "previous.process"', "wrong process name"),
+            mutate_expiry("expectedProcessInstanceId = lockedOwnerState.processInstanceId",
+                          'expectedProcessInstanceId = "old-process-instance"', "wrong process instance"),
+            mutate_expiry("expectedPid = lockedOwnerState.processId",
+                          "expectedPid = lockedOwnerState.processId + 1", "wrong PID"),
+            mutate_expiry("expectedActivityName = lockedOwnerState.activityName",
+                          'expectedActivityName = "OtherActivity"', "wrong Activity name"),
+            mutate_expiry("expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
+                          "expectedActivityInstanceId = lockedOwnerState.activityInstanceId + 1", "wrong Activity instance"),
+            mutate_expiry("expectedWriteSequence = readyWriteSequence",
+                          "expectedWriteSequence = readyWriteSequence - 1L", "stale write sequence"),
+            mutate_expiry("expectedCacheRevision = cacheRevision",
+                          "expectedCacheRevision = cacheRevision + 1L", "stale cache revision"),
+            mutate_expiry("expectedCapturedAtElapsedRealtimeMs = capturedAt",
+                          "expectedCapturedAtElapsedRealtimeMs = capturedAt + 1L", "stale capture time"),
+            mutate_expiry("expectedUiStateRevision = uiRevision",
+                          "expectedUiStateRevision = uiRevision + 1L", "stale UI revision"),
+            mutate_expiry("expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
+                          "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration + 1L", "stale lifecycle generation"),
+            mutate_expiry("expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence",
+                          "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence + 1L", "stale owner state sequence"),
+            mutate_expiry('owner.processName == cache.optString("processName")',
+                          'owner.processName == cache.optString("otherProcessName")', "cache process identity mismatch"),
+            mutate_expiry('owner.activityName == cache.optString("activity")',
+                          'owner.activityName == cache.optString("otherActivity")', "cache Activity identity mismatch"),
+            mutate_expiry('owner.activityInstanceId == cache.optInt("activityInstanceId", 0)',
+                          'owner.activityInstanceId == cache.optInt("wrongActivityInstanceId", 0)', "cache Activity instance mismatch"),
+            mutate_expiry('owner.activeTabId == cache.optString("tabId")',
+                          'owner.activeTabId == cache.optString("wrongTabId")', "cache active tab mismatch"),
+            mutate_expiry('owner.pageKind == cache.optString("pageKind")',
+                          'owner.pageKind == cache.optString("wrongPageKind")', "cache page kind mismatch"),
+            mutate_expiry('owner.activityResumed == cache.optBoolean("activityResumed", false)',
+                          'owner.activityResumed == cache.optBoolean("wrongActivityResumed", false)', "cache resumed state mismatch"),
+            mutate_expiry('owner.activityForeground == cache.optBoolean("activityForeground", false)',
+                          'owner.activityForeground == cache.optBoolean("wrongActivityForeground", false)', "cache foreground state mismatch"),
+            mutate_expiry('java.io.File(markerFile.parentFile, markerFile.name + ".lock")',
+                          'java.io.File(markerFile.parentFile, markerFile.name + ".other-lock")', "wrong marker lock file"),
+            mutate_expiry("val atomic = android.util.AtomicFile(markerFile)",
+                          "val atomic = android.util.AtomicFile(otherFile)", "AtomicFile targets wrong marker"),
+            mutate_expiry("atomic.finishWrite(output)", "", "missing finishWrite"),
+            mutate_expiry("atomic.finishWrite(output)",
+                          "atomic.finishWrite(output); atomic.finishWrite(output)", "duplicate finishWrite"),
+            mutate_expiry("AcceptanceActivityOwnerStateContract.commitFailures(",
+                          "AcceptanceActivityOwnerStateContract.commitFailuresRemoved(", "missing owner commit barrier"),
+            mutate_expiry("val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
+                          "val cacheAtCommit = lockedCacheState", "missing cache commit barrier"),
+        )
+        for candidate, label in expiry_mutations:
+            if not _readiness_expiry_contract_failures(candidate):
+                raise AssertionError("Invalid readiness expiry fixture was accepted: " + label)
+
+        # Removing each identity argument independently must be rejected, not just a
+        # mismatched value. This protects against a future refactor silently dropping a field.
+        missing_identity_arguments = (
+            "expectedProcessName = lockedOwnerState.processName",
+            "expectedProcessInstanceId = lockedOwnerState.processInstanceId",
+            "expectedPid = lockedOwnerState.processId",
+            "expectedActivityName = lockedOwnerState.activityName",
+            "expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
+            "expectedWriteSequence = readyWriteSequence",
+            "expectedCacheRevision = cacheRevision",
+            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
+            "expectedUiStateRevision = uiRevision",
+            "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
+            "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence"
+        )
+        for identity_argument in missing_identity_arguments:
+            candidate = replace_once_in_member(
+                valid_expiry, expiry_signature, identity_argument + ",", ""
+            )
+            if not _readiness_expiry_contract_failures(candidate):
+                raise AssertionError("Expiry fixture accepted a missing identity argument: " + identity_argument)
+
+        marker_read_outside_lock = replace_once_in_member(
+            replace_once_in_member(
+                valid_expiry, expiry_signature, "val existing = if (markerFile.isFile)", ""
+            ),
+            expiry_signature,
+            'java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+            'val existing = if (markerFile.isFile); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+        )
+        if not _readiness_expiry_contract_failures(marker_read_outside_lock):
+            raise AssertionError("Expiry fixture accepted marker re-read outside the inter-process lock")
+        zero_expiry_atomic = replace_once_in_member(
+            valid_expiry, expiry_signature, "val atomic = android.util.AtomicFile(markerFile)", ""
+        )
+        if not _readiness_expiry_contract_failures(zero_expiry_atomic):
+            raise AssertionError("Expiry fixture accepted zero AtomicFile constructors")
+        duplicate_expiry_atomic = replace_once_in_member(
+            valid_expiry, expiry_signature,
+            "val atomic = android.util.AtomicFile(markerFile)",
+            "val atomic = android.util.AtomicFile(markerFile); val duplicateAtomic = android.util.AtomicFile(markerFile)"
+        )
+        if not _readiness_expiry_contract_failures(duplicate_expiry_atomic):
+            raise AssertionError("Expiry fixture accepted two AtomicFiles for the same marker")
+        outside_lock_expiry_atomic = replace_once_in_member(
+            replace_once_in_member(
+                valid_expiry, expiry_signature, "val atomic = android.util.AtomicFile(markerFile)", ""
+            ),
+            expiry_signature,
+            'java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+            'val atomic = android.util.AtomicFile(markerFile); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+        )
+        if not _readiness_expiry_contract_failures(outside_lock_expiry_atomic):
+            raise AssertionError("Expiry fixture accepted AtomicFile construction outside marker lock")
 
     def _test_kotlin_braced_member_extractor_fixtures():
         # Fake declarations, braces and comment delimiters occur in every Kotlin
@@ -6609,6 +6875,8 @@ private fun afterProbe() { return }
         'marker.optLong("payloadRevision", -1L)',
         'marker.optLong("writeSequence", 0L)',
         'marker.optLong("writeEnqueuedAtElapsedRealtimeMs", 0L)',
+        'marker.optLong("activityLifecycleGeneration", 0L)',
+        'marker.optLong("activityOwnerStateSequence", 0L)',
     )
     missing_marker_parser = [token for token in marker_parser_tokens if token not in marker_parser]
     if missing_marker_parser:
@@ -6628,6 +6896,8 @@ private fun afterProbe() { return }
         "existing.writeSequence >= candidate.writeSequence",
         "existing.uiStateRevision > candidate.uiStateRevision",
         "existing.writeSequence == expectedWriteSequence",
+        "existing.lifecycleGeneration == expectedLifecycleGeneration",
+        "existing.ownerStateSequence == expectedOwnerStateSequence",
     )
     missing_readiness_contract = [token for token in readiness_contract_tokens if token not in readiness_contract_source]
     if missing_readiness_contract:
@@ -6646,6 +6916,7 @@ private fun afterProbe() { return }
         "delayedSameOwnerWriteCannotReplaceNewerSequence",
         "newLiveProcessCanReplaceStalePreviousProcessMarkerWithResetSequence",
         "staleExpiryCannotInvalidateAReplacedReadinessMarker",
+        "expiryRequiresExactProcessPidActivitySequenceCacheUiLifecycleAndOwnerIdentity",
         "liveOwnerIdentityIsValidatedBeforeSequenceAllocation",
         "sameProcessSequenceAllocationAdvancesBeyondPersistedMarker",
         "newProcessGenerationCanResetSequenceDespiteOlderHighSequence",
@@ -6665,12 +6936,22 @@ private fun afterProbe() { return }
         _find_kotlin_code_token(expiry_method, "navigationAcceptanceEvidenceExecutor.execute {"),
         _find_kotlin_code_token(expiry_method, "synchronized(navigationAcceptanceSnapshotCacheLock)"),
         _find_kotlin_code_token(expiry_method, "if (cacheState.first != cacheRevision) return@execute"),
-        _find_kotlin_code_token(expiry_method, "val ownerMatches = currentOwner === activity"),
+        _find_kotlin_code_token(expiry_method, "val ownerMatches = ownerMatchesCache("),
         _find_kotlin_code_token(expiry_method, "NavigationSnapshotFreshnessContract.evaluate("),
-        _find_kotlin_code_token(expiry_method, "AcceptanceSnapshotReadinessWriteContract.mayExpire("),
-        _find_kotlin_code_token(expiry_method, "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
+        _find_kotlin_code_token(expiry_method, "val lockFile = java.io.File(markerFile.parentFile, markerFile.name +"),
+        _find_kotlin_code_token(expiry_method, "java.io.RandomAccessFile(lockFile,"),
+        _find_kotlin_code_token(expiry_method, "lockHandle.channel.lock()"),
+        _find_kotlin_code_token(expiry_method, "val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock)"),
+        _find_kotlin_code_token(expiry_method, "val lockedOwnerState = navigationAcceptanceOwnerState"),
+        _find_kotlin_code_token(expiry_method, "val lockedOwnerMatches = ownerMatchesCache("),
+        _find_kotlin_code_token(expiry_method, "val lockedFreshness = NavigationSnapshotFreshnessContract.evaluate("),
+        _find_kotlin_code_token(expiry_method, "val existing = if (markerFile.isFile)"),
+        _find_kotlin_code_token(expiry_method, "val mayExpire = AcceptanceSnapshotReadinessWriteContract.mayExpire("),
+        _find_kotlin_code_token(expiry_method, "navigationAcceptanceEvidenceSequence.updateAndGet {"),
         _find_kotlin_code_token(expiry_method, "val atomic = android.util.AtomicFile(markerFile)"),
         _find_kotlin_code_token(expiry_method, "val output = atomic.startWrite()"),
+        _find_kotlin_code_token(expiry_method, "AcceptanceActivityOwnerStateContract.commitFailures("),
+        _find_kotlin_code_token(expiry_method, "val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)"),
         _find_kotlin_code_token(expiry_method, "atomic.finishWrite(output)"),
         expiry_method.find("SNAPSHOT_READINESS_EXPIRED|reason="),
     )
@@ -6680,15 +6961,17 @@ private fun afterProbe() { return }
             "before sequenced AtomicFile invalidation: " + repr(expiry_positions)
         )
     expiry_identity_tokens = (
-        'expectedProcessName = currentCache.optString("processName")',
-        "expectedProcessInstanceId = NQVBApplication.processInstanceId",
-        "expectedPid = android.os.Process.myPid()",
-        'expectedActivityName = if (activity.privateMode) "PrivateActivity" else "MainActivity"',
-        "expectedActivityInstanceId = System.identityHashCode(activity)",
+        "expectedProcessName = lockedOwnerState.processName",
+        "expectedProcessInstanceId = lockedOwnerState.processInstanceId",
+        "expectedPid = lockedOwnerState.processId",
+        "expectedActivityName = lockedOwnerState.activityName",
+        "expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
         "expectedWriteSequence = readyWriteSequence",
         "expectedCacheRevision = cacheRevision",
         "expectedCapturedAtElapsedRealtimeMs = capturedAt",
         "expectedUiStateRevision = uiRevision",
+        "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
+        "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence",
     )
     missing_expiry_identity = [token for token in expiry_identity_tokens if token not in expiry_method]
     if missing_expiry_identity:

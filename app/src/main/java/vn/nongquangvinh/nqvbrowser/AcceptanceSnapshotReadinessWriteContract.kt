@@ -232,7 +232,9 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         expectedWriteSequence: Long,
         expectedCacheRevision: Long,
         expectedCapturedAtElapsedRealtimeMs: Long,
-        expectedUiStateRevision: Long
+        expectedUiStateRevision: Long,
+        expectedLifecycleGeneration: Long,
+        expectedOwnerStateSequence: Long
     ): Boolean {
         if (existing == null) return false
         return existing.state == "ready" &&
@@ -245,6 +247,8 @@ internal object AcceptanceSnapshotReadinessWriteContract {
             existing.writeSequence == expectedWriteSequence &&
             existing.cacheRevision == expectedCacheRevision &&
             existing.cacheCapturedAtElapsedRealtimeMs == expectedCapturedAtElapsedRealtimeMs &&
-            existing.uiStateRevision == expectedUiStateRevision
+            existing.uiStateRevision == expectedUiStateRevision &&
+            existing.lifecycleGeneration == expectedLifecycleGeneration &&
+            existing.ownerStateSequence == expectedOwnerStateSequence
     }
 }

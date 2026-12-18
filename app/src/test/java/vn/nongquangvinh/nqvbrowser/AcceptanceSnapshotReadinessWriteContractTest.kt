@@ -278,25 +278,45 @@ class AcceptanceSnapshotReadinessWriteContractTest {
             current, current.processName, current.processInstanceId, current.pid,
             current.activityName, current.activityInstanceId, 11L,
             current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
-            current.uiStateRevision
+            current.uiStateRevision, current.lifecycleGeneration, current.ownerStateSequence
         ))
     }
 
     @Test
-    fun expiryRequiresExactProcessActivitySequenceCacheAndUiIdentity() {
+    fun expiryRequiresExactProcessPidActivitySequenceCacheUiLifecycleAndOwnerIdentity() {
         val current = marker(writeSequence = 12L)
-        assertTrue(AcceptanceSnapshotReadinessWriteContract.mayExpire(
-            current, current.processName, current.processInstanceId, current.pid,
-            current.activityName, current.activityInstanceId, current.writeSequence,
-            current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
-            current.uiStateRevision
-        ))
-        assertFalse(AcceptanceSnapshotReadinessWriteContract.mayExpire(
-            current, current.processName, "old-process", current.pid,
-            current.activityName, current.activityInstanceId, current.writeSequence,
-            current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
-            current.uiStateRevision
-        ))
+        fun mayExpire(
+            processName: String = current.processName,
+            processInstanceId: String = current.processInstanceId,
+            pid: Int = current.pid,
+            activityName: String = current.activityName,
+            activityInstanceId: Int = current.activityInstanceId,
+            sequence: Long = current.writeSequence,
+            cacheRevision: Long = current.cacheRevision,
+            capturedAt: Long = current.cacheCapturedAtElapsedRealtimeMs,
+            uiRevision: Long = current.uiStateRevision,
+            lifecycleGeneration: Long = current.lifecycleGeneration,
+            ownerStateSequence: Long = current.ownerStateSequence,
+            state: String = current.state
+        ) = AcceptanceSnapshotReadinessWriteContract.mayExpire(
+            current.copy(state = state),
+            processName, processInstanceId, pid, activityName, activityInstanceId,
+            sequence, cacheRevision, capturedAt, uiRevision, lifecycleGeneration, ownerStateSequence
+        )
+
+        assertTrue(mayExpire())
+        assertFalse(mayExpire(processName = "vn.other.process"))
+        assertFalse(mayExpire(processInstanceId = "old-process"))
+        assertFalse(mayExpire(pid = current.pid + 1))
+        assertFalse(mayExpire(activityName = "PrivateActivity"))
+        assertFalse(mayExpire(activityInstanceId = current.activityInstanceId + 1))
+        assertFalse(mayExpire(sequence = current.writeSequence - 1L))
+        assertFalse(mayExpire(cacheRevision = current.cacheRevision + 1L))
+        assertFalse(mayExpire(capturedAt = current.cacheCapturedAtElapsedRealtimeMs + 1L))
+        assertFalse(mayExpire(uiRevision = current.uiStateRevision + 1L))
+        assertFalse(mayExpire(lifecycleGeneration = current.lifecycleGeneration + 1L))
+        assertFalse(mayExpire(ownerStateSequence = current.ownerStateSequence + 1L))
+        assertFalse(mayExpire(state = "not-ready"))
     }
 
     @Test
@@ -453,7 +473,8 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         assertFalse(AcceptanceSnapshotReadinessWriteContract.mayExpire(
             latest, oldMarker.processName, oldMarker.processInstanceId, oldMarker.pid,
             oldMarker.activityName, oldMarker.activityInstanceId, oldMarker.writeSequence,
-            oldMarker.cacheRevision, oldMarker.cacheCapturedAtElapsedRealtimeMs, oldMarker.uiStateRevision
+            oldMarker.cacheRevision, oldMarker.cacheCapturedAtElapsedRealtimeMs, oldMarker.uiStateRevision,
+            oldMarker.lifecycleGeneration, oldMarker.ownerStateSequence
         ))
         val delayed = AcceptanceSnapshotReadinessWriteContract.evaluate(
             oldMarker, latest, live(cacheRevision = 41L, cachePayloadRevision = 41L)
