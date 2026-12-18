@@ -37,6 +37,32 @@ def _adb_executable() -> str:
     return shutil.which("adb") or "adb"
 
 
+OUTPUT_LIMIT_CHARS = 14000
+OUTPUT_HEAD_CHARS = 9500
+OUTPUT_TAIL_CHARS = OUTPUT_LIMIT_CHARS - OUTPUT_HEAD_CHARS
+INFRA_HOME_BUDGET_SECONDS = 12.0
+INFRA_COMMAND_LIMIT_SECONDS = 1.25
+NETWORK_ROUTE_COMMAND_LIMIT_SECONDS = 1.2
+NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
+NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
+NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
+
+
+def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
+    text = str(output or "").strip()
+    if len(text) <= limit:
+        return text
+    head = min(OUTPUT_HEAD_CHARS, limit - 512)
+    tail = limit - head
+    omitted = len(text) - head - tail
+    return (
+        text[:head]
+        + "\n...[readiness output truncated; omitted "
+        + str(omitted) + " characters]...\n"
+        + text[-tail:]
+    )
+
+
 def _run(serial: str, args: list[str], deadline: float, command_limit: float | None = None) -> dict:
     started = time.monotonic()
     remaining = deadline - started
@@ -68,7 +94,7 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
         return {
             **metadata,
             "rc": result.returncode,
-            "output": result.stdout.strip()[-7000:],
+            "output": _bounded_output(result.stdout),
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "completed",
         }
@@ -79,7 +105,7 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
         return {
             **metadata,
             "rc": 124,
-            "output": str(output)[-1500:] + " command-timeout",
+            "output": _bounded_output(str(output)[-OUTPUT_LIMIT_CHARS:]) + " command-timeout",
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "command-timeout",
         }
@@ -334,6 +360,13 @@ def _statfs_available_bytes(output: str) -> int | None:
     return available_blocks * block_size
 
 
+def _statfs_record_bytes(record: dict) -> int | None:
+    """An unrun/failed statfs command is unknown, never a numeric zero."""
+    if record.get("rc") != 0 or record.get("termination") != "completed":
+        return None
+    return _statfs_available_bytes(str(record.get("output", "")))
+
+
 def _data_mount_info(mounts_output: str) -> dict:
     candidates = []
     for line in mounts_output.splitlines():
@@ -383,7 +416,9 @@ def _data_filesystem_ready(
         and available_bytes is not None
         and available_bytes >= DATA_FREE_SPACE_MIN_BYTES
         and write_probe.get("rc") == 0
+        and write_probe.get("termination") == "completed"
         and remove_probe.get("rc") == 0
+        and remove_probe.get("termination") == "completed"
     )
 
 
