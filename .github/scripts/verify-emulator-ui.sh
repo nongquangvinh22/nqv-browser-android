@@ -5687,10 +5687,16 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             writer = ""
 
         method_ordered_tokens = (
-            ("timestamp", "val now = android.os.SystemClock.elapsedRealtime()"),
-            ("sequence", "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
-            ("immutable-payload", "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
-            ("enqueue", "navigationAcceptanceDiagnosticsExecutor.execute"),
+            ("timestamp", _find_kotlin_code_token(lifecycle_method, "val now = android.os.SystemClock.elapsedRealtime()")),
+            ("activity-timestamp-published", _find_kotlin_call_with_string_argument(
+                lifecycle_method, ".put(", "activityLifecycleElapsedRealtimeMs", allow_trailing_arguments=True
+            )),
+            ("sequence", _find_kotlin_code_token(lifecycle_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()")),
+            ("enqueue-timestamp-published", _find_kotlin_call_with_string_argument(
+                lifecycle_method, ".put(", "writeEnqueuedAtElapsedRealtimeMs", allow_trailing_arguments=True
+            )),
+            ("immutable-payload", _find_kotlin_code_token(lifecycle_method, "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)")),
+            ("enqueue", _find_kotlin_code_token(lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute")),
         )
         worker_ordered_tokens = (
             ("worker-start-timestamp", "val writeStartedAt = android.os.SystemClock.elapsedRealtime()"),
@@ -5701,8 +5707,7 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             ("atomic-complete", "atomic.finishWrite(output)"),
         )
         method_positions = []
-        for label, token in method_ordered_tokens:
-            position = _find_kotlin_code_token(lifecycle_method, token)
+        for label, position in method_ordered_tokens:
             if position < 0:
                 failures.append("lifecycle-" + label + "-missing")
             method_positions.append(position)
@@ -5844,20 +5849,42 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             writer, "java.io.RandomAccessFile(lockFile,", "rw"
         ) < 0:
             failures.append("readiness-file-lock-open-missing")
-        if _find_kotlin_code_token(writer, "val writeStartedAt = android.os.SystemClock.elapsedRealtime()") < 0:
-            failures.append("readiness-write-timestamp-not-captured-in-worker")
-        if _find_kotlin_code_token(readiness_method, "val now = android.os.SystemClock.elapsedRealtime()") < 0:
-            failures.append("readiness-request-timestamp-missing")
-        if _find_kotlin_code_token(readiness_method, "val readinessWriteTask: () -> Unit =") < 0:
-            failures.append("readiness-writer-is-not-immutable")
-        if _find_kotlin_code_token(
-            readiness_method, "navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)"
-        ) < 0:
-            failures.append("readiness-writer-not-enqueued")
-        if _find_kotlin_code_token(
-            readiness_method, "if (scheduleDrain) scheduleReadinessWriteDrain()"
-        ) < 0:
-            failures.append("readiness-drain-not-scheduled-after-enqueue")
+        readiness_method_order = (
+            ("request-timestamp", "val now = android.os.SystemClock.elapsedRealtime()"),
+            ("immutable-writer", "val readinessWriteTask: () -> Unit ="),
+            ("queue-offer", "navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)"),
+            ("drain-schedule", "if (scheduleDrain) scheduleReadinessWriteDrain()"),
+        )
+        readiness_method_positions = []
+        for label, token in readiness_method_order:
+            position = _find_kotlin_code_token(readiness_method, token)
+            if position < 0:
+                failures.append("readiness-" + label + "-missing")
+            readiness_method_positions.append(position)
+        if all(position >= 0 for position in readiness_method_positions) and (
+            readiness_method_positions != sorted(readiness_method_positions)
+        ):
+            failures.append("readiness-request-timestamp-writer-enqueue-order-invalid")
+        readiness_worker_order = (
+            ("worker-timestamp", "val writeStartedAt = android.os.SystemClock.elapsedRealtime()"),
+            ("file-lock-open", "java.io.RandomAccessFile(lockFile,"),
+            ("lock-acquire", "lockHandle.channel.lock()"),
+            ("snapshot", "val existing = if (file.isFile)"),
+            ("payload-snapshot", "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
+            ("atomic-file", "val atomic = android.util.AtomicFile(file)"),
+            ("atomic-start", "val output = atomic.startWrite()"),
+            ("atomic-complete", "atomic.finishWrite(output)"),
+        )
+        readiness_worker_positions = []
+        for label, token in readiness_worker_order:
+            position = _find_kotlin_code_token(writer, token)
+            if position < 0:
+                failures.append("readiness-" + label + "-missing")
+            readiness_worker_positions.append(position)
+        if all(position >= 0 for position in readiness_worker_positions) and (
+            readiness_worker_positions != sorted(readiness_worker_positions)
+        ):
+            failures.append("readiness-worker-timestamp-lock-snapshot-AtomicFile-order-invalid")
         completion = _find_kotlin_log_event(
             writer, "SNAPSHOT_READINESS_WRITE_COMPLETE"
         )
@@ -5878,8 +5905,8 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
 
 
     def _test_evidence_pipeline_contract_fixtures():
-        # These snippets deliberately include nested lambdas, comments, strings and
-        # a second similarly named call site. Only real Kotlin code may satisfy a contract.
+        # Mutations are scoped to one extracted Kotlin member so comment/string decoys
+        # cannot consume a replace() intended for an executable call site.
         valid = r'''
 private val navigationAcceptanceDiagnosticsExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
     java.util.concurrent.ThreadPoolExecutor(
@@ -5965,54 +5992,114 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
 }
 '''.strip("\n")
 
+        lifecycle_signature = "private fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)"
+        readiness_signature = "private fun persistNavigationSnapshotReadiness(file: java.io.File)"
+
+        def replace_once_in_member(source, signature, old, new):
+            member = _extract_kotlin_braced_member(source, signature)
+            if member is None:
+                raise AssertionError("Fixture member was not extractable: " + signature)
+            start = source.find(signature)
+            position = source.find(old, start, start + len(member))
+            if position < 0:
+                raise AssertionError("Fixture mutation anchor was not found inside member: " + old)
+            return source[:position] + new + source[position + len(old):]
+
         if _lifecycle_writer_contract_failures(valid):
             raise AssertionError("Valid lifecycle writer fixture was rejected: " + repr(_lifecycle_writer_contract_failures(valid)))
         if _readiness_writer_contract_failures(valid):
             raise AssertionError("Valid readiness writer fixture was rejected: " + repr(_readiness_writer_contract_failures(valid)))
 
         lifecycle_mutations = (
-            (valid.replace("navigationAcceptanceDiagnosticsExecutor.execute {", "runOnUiThread {", 1),
-             "missing lifecycle enqueue"),
+            (replace_once_in_member(
+                valid, lifecycle_signature,
+                "        navigationAcceptanceDiagnosticsExecutor.execute {",
+                "        runOnUiThread {"
+             ), "missing lifecycle enqueue"),
             (valid.replace("private val navigationAcceptanceDiagnosticsExecutor", "private var navigationAcceptanceDiagnosticsExecutor", 1),
              "mutable lifecycle executor"),
-            (valid.replace("val payloadBytes =", "var payloadBytes =", 1),
+            (replace_once_in_member(valid, lifecycle_signature, "val payloadBytes =", "var payloadBytes ="),
              "mutable lifecycle payload"),
-            (valid.replace("AcceptanceActivityLifecycleWriteContract.mayPublish(", "true && (", 1),
-             "missing lifecycle sequence and Activity guard"),
-            (valid.replace("ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE", "LIFECYCLE_COMPLETE_MISSING", 1),
-             "missing lifecycle completion evidence"),
-            (valid.replace(
-                "            val atomic = android.util.AtomicFile(file)\n            val output = atomic.startWrite()",
-                "            val output = atomic.startWrite()", 1
-             ).replace(
+            (replace_once_in_member(
+                valid, lifecycle_signature,
+                "AcceptanceActivityLifecycleWriteContract.mayPublish(",
+                "AcceptanceActivityLifecycleWriteContract.mayPublishRemoved("
+             ), "missing lifecycle sequence and Activity guard"),
+            (replace_once_in_member(
+                valid, lifecycle_signature,
+                '"ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE|state="',
+                '"LIFECYCLE_COMPLETE_MISSING|state="'
+             ), "missing lifecycle completion evidence"),
+            (replace_once_in_member(
+                replace_once_in_member(
+                    valid, lifecycle_signature,
+                    "            val atomic = android.util.AtomicFile(file)\\n", ""
+                ),
+                lifecycle_signature,
                 "        navigationAcceptanceDiagnosticsExecutor.execute {",
-                "        val atomic = android.util.AtomicFile(file)\n        navigationAcceptanceDiagnosticsExecutor.execute {", 1
-             ),
-             "AtomicFile outside lifecycle worker"),
+                "        val atomic = android.util.AtomicFile(file)\\n        navigationAcceptanceDiagnosticsExecutor.execute {"
+             ), "AtomicFile outside lifecycle worker"),
+            (replace_once_in_member(
+                replace_once_in_member(
+                    valid, lifecycle_signature,
+                    '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)\\n', ""
+                ),
+                lifecycle_signature,
+                '    android.util.Log.i("NQV-Acceptance",\\n        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state)',
+                '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)\\n    android.util.Log.i("NQV-Acceptance",\\n        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state)'
+             ), "lifecycle timestamp captured after enqueue"),
+            (replace_once_in_member(
+                valid, lifecycle_signature,
+                'existing?.optLong("writeSequence", 0L)',
+                'existing?.optLong("wrongSequenceField", 0L)'
+             ), "lifecycle existing sequence not read"),
         )
         for candidate, label in lifecycle_mutations:
             if not _lifecycle_writer_contract_failures(candidate):
                 raise AssertionError("Invalid lifecycle fixture was accepted: " + label)
 
         readiness_mutations = (
-            (valid.replace("val readinessWriteTask: () -> Unit =", "var readinessWriteTask: () -> Unit =", 1),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "val readinessWriteTask: () -> Unit =", "var readinessWriteTask: () -> Unit ="),
              "mutable readiness writer"),
             (valid.replace("private val navigationAcceptanceEvidenceExecutor", "private var navigationAcceptanceEvidenceExecutor", 1),
              "mutable evidence executor"),
-            (valid.replace("val writeStartedAt = android.os.SystemClock.elapsedRealtime()", "var writeStartedAt = android.os.SystemClock.elapsedRealtime()", 1),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "val writeStartedAt =", "var writeStartedAt ="),
              "mutable readiness timestamp"),
-            (valid.replace("SNAPSHOT_READINESS_WRITE_COMPLETE", "READINESS_COMPLETE_MISSING", 1),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "SNAPSHOT_READINESS_WRITE_COMPLETE", "READINESS_COMPLETE_MISSING"),
              "missing readiness completion evidence"),
-            (valid.replace("val existing = if (file.isFile) JSONObject(file.readText()) else null\n                val existingMarker",
-                           "val existingMarker", 1)
-                 .replace("java.io.RandomAccessFile(lockFile, \"rw\").use { lockHandle ->",
-                           "val existing = if (file.isFile) JSONObject(file.readText()) else null\n        java.io.RandomAccessFile(lockFile, \"rw\").use { lockHandle ->", 1),
-             "readiness snapshot outside file lock"),
-            (valid.replace("val atomic = android.util.AtomicFile(file)\n                val output = atomic.startWrite()",
-                           "val output = android.util.AtomicFile(file).startWrite()", 1),
-             "AtomicFile outside readiness lock"),
-            (valid.replace("navigationAcceptanceEvidenceExecutor.execute {", "/* navigationAcceptanceEvidenceExecutor.execute { */", 1),
+            (replace_once_in_member(
+                replace_once_in_member(
+                    valid, readiness_signature,
+                    "                val existing = if (file.isFile) JSONObject(file.readText()) else null\\n", ""
+                ),
+                readiness_signature,
+                '        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+                '        val existing = if (file.isFile) JSONObject(file.readText()) else null\\n        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+             ), "readiness snapshot outside file lock"),
+            (replace_once_in_member(
+                replace_once_in_member(
+                    valid, readiness_signature,
+                    "                val atomic = android.util.AtomicFile(file)\\n", ""
+                ),
+                readiness_signature,
+                '        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+                '        val atomic = android.util.AtomicFile(file)\\n        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+             ), "AtomicFile outside readiness lock"),
+            (replace_once_in_member(valid, readiness_signature,
+                                    "navigationAcceptanceEvidenceExecutor.execute {", "missingEvidenceDispatch {"),
              "missing readiness worker dispatch"),
+            (replace_once_in_member(
+                replace_once_in_member(
+                    valid, readiness_signature,
+                    "    val now = android.os.SystemClock.elapsedRealtime()\\n", ""
+                ),
+                readiness_signature,
+                "    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)",
+                "    val now = android.os.SystemClock.elapsedRealtime()\\n    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)"
+             ), "readiness request timestamp captured after enqueue"),
         )
         for candidate, label in readiness_mutations:
             if not _readiness_writer_contract_failures(candidate):
