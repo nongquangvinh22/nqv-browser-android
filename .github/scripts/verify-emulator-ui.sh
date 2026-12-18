@@ -5343,10 +5343,12 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         page_title = _find_kotlin_call_with_string_argument(
             source, "scheduleNavigationAcceptanceSnapshotCacheRefresh(", "page-title-received"
         )
-        expected_finished = source.index(
+        # The first page-finished spelling is deliberately inside a line comment.
+        # Use the final occurrence as the executable call expected after lexical filtering.
+        expected_finished = source.rindex(
             'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")'
         )
-        expected_title = source.index(
+        expected_title = source.rindex(
             'scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")'
         )
         if page_finished != expected_finished or page_title != expected_title:
