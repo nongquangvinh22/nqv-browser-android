@@ -49,7 +49,11 @@ jobs:
             .github/scripts/home_input_contract.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
-            .github/scripts/preflight_python.py
+            .github/scripts/preflight_python.py \
+            .github/scripts/emulator_readiness_probe.py
+
+      - name: Test emulator readiness probe contract fixtures
+        run: python3 .github/scripts/emulator_readiness_probe.py --self-test
 
       - name: Test browser input focus/IME contract fixtures
         run: python3 .github/scripts/home_input_contract.py

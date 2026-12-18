@@ -10,6 +10,16 @@ DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-andr
 python3 - <<'NQV_APP_SOURCE_PREFLIGHT'
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(".github/scripts").resolve()))
+from readiness_expiry_preflight import readiness_expiry_preflight_errors
+
+expiry_errors = readiness_expiry_preflight_errors(
+    Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
+)
+if expiry_errors:
+    raise SystemExit("FAIL_HARNESS_ASSERT: " + "; ".join(expiry_errors))
 
 harness_path = Path(".github/scripts/verify-emulator-ui.sh")
 harness_text = harness_path.read_text(encoding="utf-8")
@@ -161,6 +171,81 @@ adb_capture() {
   return 1
 }
 adb_recover
+ANIMATION_SETTINGS_CAPTURED=0
+ANIMATION_RESTORE_STATUS=0
+ANIMATION_WINDOW_ORIGINAL=""
+ANIMATION_TRANSITION_ORIGINAL=""
+ANIMATION_ANIMATOR_ORIGINAL=""
+restore_animation_scales() {
+  local prior_status=$? key value actual expected_label
+  [[ "$ANIMATION_SETTINGS_CAPTURED" -eq 1 ]] || return 0
+  for key in window_animation_scale transition_animation_scale animator_duration_scale; do
+    case "$key" in
+      window_animation_scale) value="$ANIMATION_WINDOW_ORIGINAL" ;;
+      transition_animation_scale) value="$ANIMATION_TRANSITION_ORIGINAL" ;;
+      animator_duration_scale) value="$ANIMATION_ANIMATOR_ORIGINAL" ;;
+    esac
+    if [[ -z "$value" || "$value" == "null" ]]; then
+      if adb shell settings delete global "$key" >/dev/null; then :; else ANIMATION_RESTORE_STATUS=1; fi
+    else
+      if adb shell settings put global "$key" "$value" >/dev/null; then :; else ANIMATION_RESTORE_STATUS=1; fi
+    fi
+    actual="$(adb shell settings get global "$key" 2>&1)" || ANIMATION_RESTORE_STATUS=1
+    expected_label="$value"
+    if [[ -z "$expected_label" || "$expected_label" == "null" ]]; then expected_label="<default>"; fi
+    printf '[animation-scale][restore] key=%s expected=%s actual=%s\n' \
+      "$key" "$expected_label" "$actual" | tee -a screenshots/animation-scale-evidence.txt
+    if [[ "$value" == "null" || -z "$value" ]]; then
+      [[ "$actual" == "null" ]] || ANIMATION_RESTORE_STATUS=1
+    else
+      [[ "$actual" == "$value" ]] || ANIMATION_RESTORE_STATUS=1
+    fi
+  done
+  if [[ "$ANIMATION_RESTORE_STATUS" -ne 0 ]]; then
+    echo "[animation-scale][restore] FAIL: original global settings could not be restored exactly" \
+      | tee -a screenshots/animation-scale-evidence.txt
+    if [[ "$prior_status" -eq 0 ]]; then exit 1; fi
+  else
+    echo "[animation-scale][restore] PASS: original global settings restored" \
+      | tee -a screenshots/animation-scale-evidence.txt
+  fi
+  ANIMATION_SETTINGS_CAPTURED=0
+}
+configure_acceptance_animation_scales() {
+  ANIMATION_WINDOW_ORIGINAL="$(adb shell settings get global window_animation_scale)"
+  ANIMATION_TRANSITION_ORIGINAL="$(adb shell settings get global transition_animation_scale)"
+  ANIMATION_ANIMATOR_ORIGINAL="$(adb shell settings get global animator_duration_scale)"
+  for value in "$ANIMATION_WINDOW_ORIGINAL" "$ANIMATION_TRANSITION_ORIGINAL" "$ANIMATION_ANIMATOR_ORIGINAL"; do
+    if [[ "$value" != "null" && ! "$value" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      echo "[animation-scale] invalid original value: $value" >&2
+      return 1
+    fi
+  done
+  ANIMATION_SETTINGS_CAPTURED=1
+  trap restore_animation_scales EXIT
+  {
+    echo "policy=window:0 transition:0 animator:1"
+    echo "original_window=$ANIMATION_WINDOW_ORIGINAL"
+    echo "original_transition=$ANIMATION_TRANSITION_ORIGINAL"
+    echo "original_animator=$ANIMATION_ANIMATOR_ORIGINAL"
+  } > screenshots/animation-scale-evidence.txt
+  adb shell settings put global window_animation_scale 0
+  adb shell settings put global transition_animation_scale 0
+  adb shell settings put global animator_duration_scale 1
+  local window_value transition_value animator_value
+  window_value="$(adb shell settings get global window_animation_scale)"
+  transition_value="$(adb shell settings get global transition_animation_scale)"
+  animator_value="$(adb shell settings get global animator_duration_scale)"
+  printf '[animation-scale][configured] window=%s transition=%s animator=%s\n' \
+    "$window_value" "$transition_value" "$animator_value" | tee -a screenshots/animation-scale-evidence.txt
+  [[ "$window_value" == "0" || "$window_value" == "0.0" ]]
+  [[ "$transition_value" == "0" || "$transition_value" == "0.0" ]]
+  [[ "$animator_value" == "1" || "$animator_value" == "1.0" ]]
+}
+
+mkdir -p screenshots
+python3 .github/scripts/emulator_readiness_probe.py --stage infra --serial "$ADB_DEVICE" --timeout 30 --output screenshots/emulator-readiness-infra.json
+configure_acceptance_animation_scales
 test -s app/src/debug/assets/nqv-browser-fixture.html
 grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
 timeout --signal=TERM --kill-after=5s 180s curl --connect-timeout 10 --max-time 25 --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
@@ -179,28 +264,9 @@ adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
 wait_for_browser_activity() {
-  local deadline=$((SECONDS + 45)) activity_dump="" resumed_line=""
-  while (( SECONDS < deadline )); do
-    if activity_dump="$(adb shell dumpsys activity activities 2>&1)"; then
-      resumed_line="$(awk -v component="vn.nongquangvinh.nqvbrowser/.MainActivity" '
-        /mResumedActivity|topResumedActivity/ && index($0, component) { print; exit }
-      ' <<< "$activity_dump")"
-      if [[ -n "$resumed_line" ]]; then
-        printf '[startup-readiness] resumed=%s\n' "$resumed_line"
-        return 0
-      fi
-    fi
-    sleep 0.25
-  done
-  {
-    echo "Timed out waiting for browser MainActivity to become top-resumed."
-    echo "deadlineSeconds=45"
-    echo "===== last activity dump ====="
-    printf '%s\n' "$activity_dump"
-    echo "===== last matching resumed line ====="
-    printf '%s\n' "$resumed_line"
-  } > screenshots/startup-readiness-failure.txt
-  return 1
+  python3 .github/scripts/emulator_readiness_probe.py \
+    --stage app --serial "$ADB_DEVICE" --timeout 45 \
+    --output screenshots/emulator-readiness-app.json
 }
 wait_for_browser_activity
 # Preserve the one-time startup migration event before later acceptance probes
@@ -576,20 +642,37 @@ def acceptance_excepthook(error_type, error, traceback):
         for p in evidence[:40]
     ]
     formatted = "".join(traceback_module.format_exception(error_type, error, traceback))
+    traceback_frames = traceback_module.extract_tb(traceback)
+    fixture_frame = any(
+        frame.name.startswith("_test_")
+        or frame.name in {
+            "_remove_named_argument_from_call", "_run_mutation_fixtures",
+            "replace_once_in_member", "_replace_once_in_member",
+        }
+        for frame in traceback_frames
+    )
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        failure_class = "TIMEOUT_APP" if active_section else "TIMEOUT_INFRA"
+    elif isinstance(error, AssertionError):
+        failure_class = "FAIL_HARNESS_ASSERT" if fixture_frame else "FAIL_ASSERT"
+    else:
+        failure_class = "FAIL_ASSERT"
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(
-            f"{stamp} FAIL phase={phase!r} checkpoint={last_checkpoint!r} error={error!r}" + chr(10)
+            f"{stamp} FAIL class={failure_class} phase={phase!r} "
+            f"checkpoint={last_checkpoint!r} error={error!r}" + chr(10)
         )
         marker.write("TRACEBACK:" + chr(10) + formatted + chr(10))
         marker.write("LATEST EVIDENCE (newest first):" + chr(10))
         marker.write(chr(10).join(recent) + chr(10))
     (out / "acceptance-failure-summary.txt").write_text(
-        f"time={stamp}\\nphase={phase}\\ncheckpoint={last_checkpoint}\\nerror={error!r}\\n\\n" +
+        f"time={stamp}\\nclass={failure_class}\\nphase={phase}\\ncheckpoint={last_checkpoint}\\nerror={error!r}\\n\\n" +
         formatted + "\\n\\nLATEST EVIDENCE\\n" + "\\n".join(recent),
         encoding="utf-8"
     )
     print(
-        f"[acceptance][failure-evidence] phase={phase} checkpoint={last_checkpoint} error={error!r}",
+        f"[acceptance][failure-classification] class={failure_class} "
+        f"phase={phase} checkpoint={last_checkpoint} error={error!r}",
         flush=True
     )
     for item in recent:
@@ -963,12 +1046,23 @@ if parse_native_adblock_counter(_page_only_counter_fixture, 2400) != (None, None
 )
 
 def require_text(needle, attempts=8):
-    for _ in range(attempts):
+    deadline = time.monotonic() + max(0.8, attempts * 0.8)
+    backoffs = (0.20, 0.35, 0.50, 0.75, 0.80)
+    attempt = 0
+    visible = ""
+    while time.monotonic() < deadline and attempt < attempts:
+        check_acceptance_deadline("require-text:" + needle)
         visible = ui_text()
         if needle.casefold() in visible.casefold():
             return visible
-        time.sleep(0.8)
-    raise AssertionError("Expected UI text not found: " + needle)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
+        attempt += 1
+    raise AssertionError(
+        "TIMEOUT_APP: expected UI text not found within original bounded poll budget: "
+        + needle + "; lastObserved=" + visible[-2200:]
+    )
 
 
 def normal_profile_accessibility_matches(expected, candidate, root):
@@ -6573,34 +6667,9 @@ private fun publishOtherCacheFile(snapshotFile: java.io.File) {
             elif not mutation_failures:
                 raise AssertionError("Invalid readiness expiry fixture was accepted: " + label)
 
-        # Removing each identity argument independently must be rejected, not just a
-        # mismatched value. This protects against a future refactor silently dropping a field.
-        missing_identity_arguments = (
-            "expectedProcessName = lockedOwnerState.processName",
-            "expectedProcessInstanceId = lockedOwnerState.processInstanceId",
-            "expectedPid = lockedOwnerState.processId",
-            "expectedActivityName = lockedOwnerState.activityName",
-            "expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
-            "expectedWriteSequence = readyWriteSequence",
-            "expectedCacheRevision = cacheRevision",
-            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
-            "expectedUiStateRevision = uiRevision",
-            "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
-            "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence"
-        )
-        for identity_argument in missing_identity_arguments:
-            candidate = replace_once_in_member(
-                valid_expiry, expiry_signature, identity_argument + ",", ""
-            )
-            missing_argument_name = identity_argument.split(" =", 1)[0]
-            expected_failure = "readiness-expiry-identity-argument-value-mismatch:" + missing_argument_name
-            missing_argument_failures = _readiness_expiry_contract_failures(candidate)
-            if expected_failure not in missing_argument_failures:
-                raise AssertionError(
-                    "Expiry fixture did not reject the exact missing identity argument: "
-                    + identity_argument + " actual=" + repr(missing_argument_failures)
-                )
-
+        # Missing-field removal is exercised by the shared readiness_expiry_preflight.py
+        # before SDK/build/emulator setup on both workflows. This runtime fixture keeps
+        # its independent marker-lock and AtomicFile mutation coverage.
         marker_read_outside_lock = replace_once_in_member(
             replace_once_in_member(
                 valid_expiry, expiry_signature, "val existing = if (markerFile.isFile)", ""
@@ -14038,16 +14107,112 @@ with open(out / "01-start-page-ui.txt", "w", encoding="utf-8") as f:
     f.write(visible)
 
 # (8) Verify the installed launcher entry and capture its actual Android icon.
+home_resolved = adb(
+    "shell", "cmd", "package", "resolve-activity", "--brief",
+    "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"
+)
+home_component_match = re.search(r"([A-Za-z0-9_.]+/[A-Za-z0-9_.$]+)", home_resolved)
+if not home_component_match:
+    raise AssertionError("FAIL_ASSERT: Android HOME launcher did not resolve: " + home_resolved)
+launcher_package = home_component_match.group(1).split("/", 1)[0]
+def _resumed_line_for_package(activity_dump, package_name):
+    for line in activity_dump.splitlines():
+        if ("mResumedActivity" in line or "topResumedActivity" in line) and package_name in line:
+            return line.strip()
+    return ""
+
+
+def wait_for_resumed_package(label, package_name, timeout=5.0, stable_samples=2):
+    deadline = time.monotonic() + timeout
+    backoffs = (0.20, 0.35, 0.50, 0.75)
+    stable = 0
+    attempt = 0
+    last_dump = ""
+    last_line = ""
+    while time.monotonic() < deadline:
+        check_acceptance_deadline("resumed-package:" + label)
+        try:
+            command_budget = min(2.0, max(0.05, deadline - time.monotonic()))
+            last_dump = adb(
+                "shell", "dumpsys", "activity", "activities", timeout=command_budget
+            )
+            last_line = _resumed_line_for_package(last_dump, package_name)
+            stable = stable + 1 if last_line else 0
+            print(
+                "[acceptance][readiness-poll] label=" + label
+                + " attempt=" + str(attempt + 1)
+                + " stable=" + str(stable) + "/" + str(stable_samples)
+                + " lastObserved=" + (last_line or "<not-resumed>"),
+                flush=True,
+            )
+            if stable >= stable_samples:
+                return last_line
+        except Exception as error:
+            last_line = "probe-error=" + repr(error)
+            stable = 0
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
+        attempt += 1
+    raise AssertionError(
+        "TIMEOUT_APP: " + label + " did not reach stable resumed state in "
+        + str(timeout) + "s; lastObserved=" + repr(last_line)
+        + "; lastActivityDump=" + last_dump[-2000:]
+    )
+
+
+def wait_for_ui_text(needle, timeout=3.0, stable_samples=1, label="launcher app drawer"):
+    deadline = time.monotonic() + timeout
+    backoffs = (0.20, 0.35, 0.50, 0.75)
+    stable = 0
+    attempt = 0
+    last_visible = ""
+    last_error = ""
+    while time.monotonic() < deadline:
+        check_acceptance_deadline("ui-text:" + label)
+        try:
+            command_budget = min(2.4, max(0.05, deadline - time.monotonic()))
+            root = uiautomator_snapshot(
+                "nqv-launcher-window", attempts=1,
+                command_timeout=command_budget,
+                total_timeout=command_budget,
+                retry_transient_only=True,
+            )
+            last_visible = ui_text(root)
+            stable = stable + 1 if needle.casefold() in last_visible.casefold() else 0
+            print(
+                "[acceptance][readiness-poll] label=" + label
+                + " attempt=" + str(attempt + 1)
+                + " stable=" + str(stable) + "/" + str(stable_samples)
+                + " needleObserved=" + str(needle.casefold() in last_visible.casefold()),
+                flush=True,
+            )
+            if stable >= stable_samples:
+                return root, last_visible
+        except Exception as error:
+            last_error = repr(error)
+            stable = 0
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
+        attempt += 1
+    raise AssertionError(
+        "TIMEOUT_APP: " + label + " did not expose " + repr(needle)
+        + " within " + str(timeout) + "s; lastObserved="
+        + repr(last_visible[-1800:]) + "; lastError=" + last_error
+    )
+
+
 adb("shell", "input", "keyevent", "3")
-time.sleep(6)
+wait_for_resumed_package(
+    "HOME launcher after HOME key", launcher_package, timeout=6.0
+)
 dismiss_system_anr(max_attempts=8)
 adb("shell", "input", "swipe", "540", "2200", "540", "650", "700")
-time.sleep(3)
+launcher_root, launcher_text = wait_for_ui_text(
+    "NQV Browser", timeout=3.0, stable_samples=1
+)
 dismiss_system_anr(max_attempts=8)
-launcher_root = ui_tree()
-launcher_text = ui_text(launcher_root)
-if "NQV Browser" not in launcher_text:
-    raise AssertionError("NQV Browser launcher entry is not visible in the app drawer")
 capture("00-launcher-icon.png")
 # The launcher truncates the visible app label to "NQV Brow..." on this
 # 1080x2400 emulator. Verify the package resolves, then launch its exported
@@ -14060,7 +14225,10 @@ if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resolved:
     raise AssertionError("Launcher package did not resolve to MainActivity: " + resolved)
 adb("shell", "am", "start", "-W", "-n",
     "vn.nongquangvinh.nqvbrowser/.MainActivity")
-time.sleep(5)
+wait_for_resumed_package(
+    "NQV Browser MainActivity after launcher return",
+    "vn.nongquangvinh.nqvbrowser", timeout=5.0
+)
 dismiss_system_anr(max_attempts=5)
 require_text("Menu")
 section_done("startup-and-home-launcher")

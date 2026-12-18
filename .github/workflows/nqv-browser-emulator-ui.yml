@@ -43,7 +43,11 @@ jobs:
             .github/scripts/ui_observation_recovery.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
-            .github/scripts/preflight_python.py
+            .github/scripts/preflight_python.py \
+            .github/scripts/emulator_readiness_probe.py
+
+      - name: Test emulator readiness probe contract fixtures
+        run: python3 .github/scripts/emulator_readiness_probe.py --self-test
 
       - name: Test browser input focus/IME contract fixtures
         run: python3 .github/scripts/home_input_contract.py
@@ -1051,23 +1055,60 @@ jobs:
           heap-size: 512M
           disk-size: 6G
           emulator-boot-timeout: 900
+          force-avd-creation: true
           disable-linux-hw-accel: false
-          disable-animations: true
+          # The harness controls scales at 0/0/1, verifies them, then restores originals.
+          disable-animations: false
           # Let the runner choose the best supported renderer (hardware when
           # available, software fallback otherwise). Force Vulkan off because
           # Chrome/WebView previously destabilized the QEMU process with Vulkan.
           # Record the selected EGL/OpenGL ES renderer in the acceptance artifact.
           emulator-options: -no-window -no-snapshot -gpu auto -feature -Vulkan -no-boot-anim -camera-back none -camera-front none
           pre-emulator-launch-script: |
-            set -euo pipefail
+            # This action runs the block through /usr/bin/sh -c; use POSIX sh.
+            set -eu
             test -c /dev/kvm
+            mkdir -p screenshots
             system_image_properties="$ANDROID_HOME/system-images/android-35/google_apis/x86_64/source.properties"
             test -s "$system_image_properties"
-            echo "===== Installed Android 35 Google APIs x86_64 system-image source.properties ====="
-            grep -E '^(Pkg.Path|Pkg.Revision|AndroidVersion.ApiLevel|SystemImage.Abi|SystemImage.TagId)=' "$system_image_properties"
-            echo "===== Emulator binary build ====="
-            "$ANDROID_HOME/emulator/emulator" -version
-            "$ANDROID_HOME/emulator/emulator" -accel-check
+            {
+              echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "runner_uname=$(uname -a)"
+              echo "avd_policy=force-avd-creation:true"
+              echo "snapshot_policy=-no-snapshot (no restore/save)"
+              echo "emulator_options=-gpu auto -feature -Vulkan -no-boot-anim"
+              echo "resource_configuration=cores:2 ram:2048M heap:512M disk:6G"
+              echo "app_data_reset_between_sections=false"
+              echo "cookie_reset_between_sections=false"
+              echo "===== host memory ====="
+              cat /proc/meminfo
+              echo "===== host load ====="
+              cat /proc/loadavg
+              echo "===== cgroup and pressure ====="
+              for file in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events /proc/pressure/cpu /proc/pressure/memory; do
+                if [ -r "$file" ]; then
+                  echo "--- $file"
+                  cat "$file"
+                fi
+              done
+              echo "===== KVM device ====="
+              ls -l /dev/kvm
+              echo "===== Android system image ====="
+              grep -E '^(Pkg.Path|Pkg.Revision|AndroidVersion.ApiLevel|SystemImage.Abi|SystemImage.TagId)=' "$system_image_properties"
+              echo "===== Available AVD profiles ====="
+              "$ANDROID_HOME/emulator/emulator" -list-avds
+              echo "===== Emulator binary ====="
+              "$ANDROID_HOME/emulator/emulator" -version
+            } > screenshots/emulator-host-manifest.txt
+            if accel_output="$(timeout --signal=TERM --kill-after=2s 20s "$ANDROID_HOME/emulator/emulator" -accel-check 2>&1)"; then
+              printf '%s\n' "$accel_output" | tee -a screenshots/emulator-host-manifest.txt
+              echo "kvm_accel_check_exit=0" | tee -a screenshots/emulator-host-manifest.txt
+            else
+              accel_status=$?
+              printf '%s\n' "$accel_output" | tee -a screenshots/emulator-host-manifest.txt
+              echo "kvm_accel_check_exit=$accel_status" | tee -a screenshots/emulator-host-manifest.txt
+              exit "$accel_status"
+            fi
           script: bash .github/scripts/verify-emulator-ui.sh
       - name: Export emulator acceptance failure state
         if: always()
