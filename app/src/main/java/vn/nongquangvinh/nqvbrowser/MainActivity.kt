@@ -223,9 +223,10 @@ open class MainActivity : android.app.Activity() {
                             expectedCapturedAtElapsedRealtimeMs = capturedAt,
                             expectedUiStateRevision = uiRevision
                         )) return@execute
+                        val markerToInvalidate = existing ?: return@execute
 
                         val failures = ArrayList<String>()
-                        val oldFailures = existing.optJSONArray("validationFailures") ?: JSONArray()
+                        val oldFailures = markerToInvalidate.optJSONArray("validationFailures") ?: JSONArray()
                         for (index in 0 until oldFailures.length()) failures += oldFailures.optString(index)
                         val reason = when (freshness) {
                             NavigationSnapshotFreshnessContract.Status.CACHE_EXPIRED -> {
@@ -251,7 +252,7 @@ open class MainActivity : android.app.Activity() {
                             NavigationSnapshotFreshnessContract.Status.FRESH -> return@execute
                         }
                         val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
-                        val invalidated = JSONObject(existing.toString())
+                        val invalidated = JSONObject(markerToInvalidate.toString())
                             .put("state", "not-ready")
                             .put("reason", reason)
                             .put("validationFailures", JSONArray(failures))
