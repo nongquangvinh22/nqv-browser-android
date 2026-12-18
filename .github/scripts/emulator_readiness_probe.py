@@ -1446,22 +1446,16 @@ def _home_checks(
     focused_app_consistent = bool(focused_app_records) and bool(focused_app)
     input_focus = _input_focus_region(str(input_dump["output"]), home_package)
     window_records = _focus_window_records(str(window["output"]))
-    if window_records:
-        # WindowManager's current window, focused app, and independent
-        # InputDispatcher owner must agree on the default display.
-        window_focus_ok = (
-            bool(focused) and focused_app_consistent and bool(input_focus)
-        )
-        focus_source = (
-            "window-manager+input-dispatcher"
-            if window_focus_ok else "window-manager-input-disagreement"
-        )
-    else:
-        # Do not infer a window owner from mFocusedApp alone.
-        window_focus_ok = bool(input_focus) and focused_app_consistent
-        focus_source = (
-            "input-dispatcher+focused-app" if window_focus_ok else "unobserved"
-        )
+    # All three sources must independently identify the same display-0 owner.
+    # Missing mCurrentFocus, mFocusedApp, or InputDispatcher focus is unknown,
+    # never a reason to fall back to a weaker pair of observations.
+    window_focus_ok = (
+        bool(focused) and focused_app_consistent and bool(input_focus)
+    )
+    focus_source = (
+        "window-manager+input-dispatcher"
+        if window_focus_ok else "window-manager-input-disagreement"
+    )
 
     observations["homeTopResumedLine"] = resumed
     observations["homeFocusedWindowLine"] = focused
@@ -2728,6 +2722,32 @@ def self_test() -> int:
     })
     checks.append(("mFocusedApp alone is not proof of a focused window", (
         not app_only_focus_checks["homeWindowFocus"]
+    )))
+    missing_current_window_checks, _, _, _, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": (
+                "Display: mDisplayId=0\r\n"
+                "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+            ),
+        },
+    })
+    checks.append(("mFocusedApp plus display-0 InputDispatcher cannot replace missing mCurrentFocus", (
+        not missing_current_window_checks["homeWindowFocus"]
+        and missing_current_window_checks["homeFocusedAppConsistent"]
+    )))
+    missing_focused_app_checks, _, _, _, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": (
+                "Display: mDisplayId=0\r\n"
+                "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+            ),
+        },
+    })
+    checks.append(("mCurrentFocus plus InputDispatcher cannot replace missing mFocusedApp", (
+        not missing_focused_app_checks["homeWindowFocus"]
+        and not missing_focused_app_checks["homeFocusedAppConsistent"]
     )))
     input_other_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
