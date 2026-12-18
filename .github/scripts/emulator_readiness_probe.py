@@ -2985,7 +2985,7 @@ def self_test() -> int:
         auto_clear_followup[1]["homeAnrDetected"] is True
         and auto_clear_followup[0]["homeWindowFocus"] is False
         and auto_clear_followup[5] is not None
-        and auto_clear_followup[5][0]["homeAnrDetected"] is False
+        and auto_clear_followup[5][1]["homeAnrDetected"] is False
         and auto_clear_followup[5][0]["homeWindowFocus"] is True
         and bool(auto_clear_followup[5][1]["homeFocusedWindowLine"])
         and bool(auto_clear_followup[5][1]["homeFocusedAppLine"])
