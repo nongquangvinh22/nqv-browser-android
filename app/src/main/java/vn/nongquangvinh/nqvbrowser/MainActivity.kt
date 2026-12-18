@@ -116,6 +116,18 @@ open class MainActivity : android.app.Activity() {
                 Thread(runnable, "NQV-Acceptance-Evidence-IO").apply { isDaemon = true }
             }
         }
+        private val navigationAcceptanceReadinessWriteQueue =
+            AcceptanceSnapshotReadinessWriteQueue<() -> Unit>()
+        private val navigationAcceptanceDiagnosticsExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                java.util.concurrent.ArrayBlockingQueue<Runnable>(128),
+                java.util.concurrent.ThreadFactory { runnable ->
+                    Thread(runnable, "NQV-Acceptance-Diagnostics").apply { isDaemon = true }
+                },
+                java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+            )
+        }
         private val navigationAcceptanceEvidenceSequence = java.util.concurrent.atomic.AtomicLong(0L)
         private val navigationAcceptanceFreshnessScheduler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -567,8 +579,7 @@ open class MainActivity : android.app.Activity() {
                     }
                 }
             }
-            val enqueued = runCatching {
-                navigationAcceptanceEvidenceExecutor.execute {
+            val readinessWriteTask: () -> Unit = {
                     val writeStartedAt = android.os.SystemClock.elapsedRealtime()
                     var writeSequence = 0L
                     var scheduleExpiryAfterWrite = false
@@ -733,6 +744,27 @@ open class MainActivity : android.app.Activity() {
                         scheduleAcceptanceSnapshotReadinessExpiry(
                             activity, snapshot, file, writeSequence
                         )
+                    }
+            }
+            val enqueued = runCatching {
+                val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)
+                if (scheduleDrain) {
+                    try {
+                        navigationAcceptanceEvidenceExecutor.execute {
+                            while (true) {
+                                val latestWrite = navigationAcceptanceReadinessWriteQueue.poll() ?: break
+                                runCatching { latestWrite.invoke() }.onFailure { failure ->
+                                    android.util.Log.e(
+                                        "NQV-NavigationState",
+                                        "SNAPSHOT_READINESS_DRAIN_TASK_FAILED",
+                                        failure
+                                    )
+                                }
+                            }
+                        }
+                    } catch (error: Throwable) {
+                        navigationAcceptanceReadinessWriteQueue.onDrainSchedulingFailed()
+                        throw error
                     }
                 }
                 true
@@ -1783,7 +1815,7 @@ open class MainActivity : android.app.Activity() {
                 .put("writeEnqueuedAtElapsedRealtimeMs", now)
             val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
             val enqueued = runCatching {
-                navigationAcceptanceEvidenceExecutor.execute {
+                navigationAcceptanceDiagnosticsExecutor.execute {
                     val writeStartedAt = android.os.SystemClock.elapsedRealtime()
                     val written = runCatching {
                         val existing = if (file.isFile) {
@@ -1896,6 +1928,7 @@ open class MainActivity : android.app.Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var navigationAcceptanceCacheRefreshRunnable: Runnable? = null
     private var navigationAcceptanceFocusRefreshRunnable: Runnable? = null
+    private var navigationAcceptanceFocusRefreshIdentity: NavigationSnapshotRefreshCoalescingContract.Identity? = null
     private var navigationAcceptanceFreshnessHeartbeatRunnable: Runnable? = null
     private var privateNavigationSnapshotFocusRecoveryRunnable: Runnable? = null
     private var privateNavigationSnapshotFocusRecoverySequence = 0L
@@ -2628,6 +2661,20 @@ open class MainActivity : android.app.Activity() {
      * receiver triggers this on demand after any logcat clear, tab switch,
      * modal dismissal, browser relaunch, or native-download panel transition.
      */
+    private fun homeDomFingerprint(snapshot: JSONObject): String {
+        val fields = listOf(
+            "ready", "reason", "documentUrl", "inputValue", "inputFocused",
+            "documentHasFocus", "visibilityState", "left", "top", "width", "height",
+            "viewportWidth", "viewportHeight", "visualViewportHeight", "dpr",
+            "scrollX", "scrollY", "visible", "labelOk", "placeholder", "ariaLabel", "role"
+        )
+        return fields.joinToString(separator = "\u001f") { key ->
+            val raw = snapshot.opt(key)
+            val value = if (raw == null || raw === JSONObject.NULL) "" else raw.toString()
+            key.length.toString() + ":" + key + ":" + value.length + ":" + value
+        }
+    }
+
     private fun emitNavigationAcceptanceSnapshot(requestId: String, cacheOnly: Boolean = false): Boolean {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
 
@@ -2858,6 +2905,7 @@ open class MainActivity : android.app.Activity() {
             .put("pageKind", pageKind)
             .put("tabUrl", tab.url)
             .put("webViewUrl", webUrl)
+            .put("webViewInstanceId", System.identityHashCode(web))
             .put("webViewTitle", tab.title)
             .put("webViewProgress", web.progress)
             .put("webViewVisible", web.isShown && web.visibility == View.VISIBLE)
@@ -2912,6 +2960,19 @@ open class MainActivity : android.app.Activity() {
             .put("modalCount", activeModalKinds.size)
         if (cacheOnly) {
             synchronized(navigationAcceptanceSnapshotCacheLock) {
+                val previousCache = runCatching {
+                    navigationAcceptanceSnapshotCache?.let { JSONObject(it) }
+                }.getOrNull()
+                val previousHomeDom = previousCache?.takeIf { previous ->
+                    pageKind == "home" &&
+                        previous.optString("pageKind") == "home" &&
+                        previous.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        previous.optInt("activityInstanceId", 0) == System.identityHashCode(this) &&
+                        previous.optString("tabId") == tab.id &&
+                        previous.optInt("webViewInstanceId", 0) == System.identityHashCode(web) &&
+                        previous.optString("webViewUrl") == webUrl
+                }?.optJSONObject("homeDom")
+                if (previousHomeDom != null) snapshot.put("homeDom", JSONObject(previousHomeDom.toString()))
                 if (navigationAcceptanceActivity?.get() === this &&
                     navigationAcceptanceUiStateRevision == uiStateRevision &&
                     navigationAcceptanceActivityResumed &&
@@ -2990,7 +3051,10 @@ open class MainActivity : android.app.Activity() {
                         .getOrElse {
                             JSONObject().put("ready", false).put("reason", "invalid-home-dom-json")
                         }
+                    val previousHomeDomFingerprint = snapshot.optJSONObject("homeDom")?.let(::homeDomFingerprint)
+                    val nextHomeDomFingerprint = homeDomFingerprint(homeDomSnapshot)
                     snapshot.put("homeDom", homeDomSnapshot)
+                    var cacheRefinementUnchanged = false
                     val cacheRefinementPublished = if (cacheOnly) {
                         synchronized(navigationAcceptanceSnapshotCacheLock) {
                             val liveOwnerMatches = navigationAcceptanceActivity?.get() === this &&
@@ -2999,6 +3063,16 @@ open class MainActivity : android.app.Activity() {
                             val liveTabMatches = activeTab === tab && tab in tabs
                             val liveWebViewMatches = tab.webView === web
                             val liveUrlMatches = web.url == webUrl
+                            val sameCaptureStillOwnsCache =
+                                snapshotCacheRevision > 0L &&
+                                    navigationAcceptanceSnapshotCacheRevision == snapshotCacheRevision &&
+                                    uiStateRevision > 0L &&
+                                    navigationAcceptanceUiStateRevision == uiStateRevision &&
+                                    liveOwnerMatches && liveTabMatches && liveWebViewMatches && liveUrlMatches &&
+                                    !activityInBackground && !isFinishing && !isDestroyed
+                            cacheRefinementUnchanged = sameCaptureStillOwnsCache &&
+                                previousHomeDomFingerprint != null &&
+                                previousHomeDomFingerprint == nextHomeDomFingerprint
                             val publishRefinement =
                                 NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement(
                                     cacheOnly = true,
@@ -3010,12 +3084,16 @@ open class MainActivity : android.app.Activity() {
                                     activeTabMatches = liveTabMatches,
                                     webViewMatches = liveWebViewMatches,
                                     pageUrlMatches = liveUrlMatches,
-                                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed
+                                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed,
+                                    previousHomeDomFingerprint = previousHomeDomFingerprint,
+                                    nextHomeDomFingerprint = nextHomeDomFingerprint
                                 )
                             if (publishRefinement) {
                                 val refinedRevision =
                                     NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(
-                                        navigationAcceptanceSnapshotCacheRevision
+                                        navigationAcceptanceSnapshotCacheRevision,
+                                        previousHomeDomFingerprint,
+                                        nextHomeDomFingerprint
                                     )
                                 snapshot.put("snapshotCacheRevision", refinedRevision)
                                 navigationAcceptanceSnapshotCacheRevision = refinedRevision
@@ -3041,6 +3119,14 @@ open class MainActivity : android.app.Activity() {
                                 "|uiStateRevision=" + uiStateRevision +
                                 "|tabId=" + tab.id +
                                 "|activityInstance=" + System.identityHashCode(this)
+                        )
+                    } else if (cacheOnly && cacheRefinementUnchanged) {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_UNCHANGED|revision=" + snapshotCacheRevision +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|tabId=" + tab.id +
+                                "|fingerprint=" + nextHomeDomFingerprint.hashCode()
                         )
                     } else if (cacheOnly) {
                         android.util.Log.w(
@@ -8107,7 +8193,7 @@ open class MainActivity : android.app.Activity() {
             "NORMAL_FOCUS_EVIDENCE_ENQUEUED|sequence=" + sequence + "|path=" + evidenceFile.name
         )
         runCatching {
-            navigationAcceptanceEvidenceExecutor.execute {
+            navigationAcceptanceDiagnosticsExecutor.execute {
                 val writeStarted = android.os.SystemClock.elapsedRealtime()
                 val queueDelayMs = (writeStarted - enqueuedAt).coerceAtLeast(0L)
                 runCatching {
@@ -8348,6 +8434,96 @@ open class MainActivity : android.app.Activity() {
             !::root.isInitialized || isFinishing || isDestroyed
         ) return
 
+        val identityTab = activeTab
+        val identityWeb = identityTab?.webView
+        val identityModals = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+        val identityModal = identityModals.lastOrNull()
+        val identityWindowFocus = window.decorView.hasWindowFocus()
+        val identityAddressFocus = ::addressInput.isInitialized && addressInput.hasFocus()
+        val identityIme = isAddressEditorImeVisible()
+        val identitySuggestion = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+        val identityDock = dockPageIsVisible()
+        val identityOwnerKind = when {
+            identityModal != null -> "modal"
+            identitySuggestion != null -> "suggestion"
+            identityIme -> "ime"
+            identityDock -> "dock-page"
+            identityAddressFocus -> "address"
+            else -> "webview"
+        }
+        fun identityOf(value: Any?): Long =
+            value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
+        val identityFocused = identitySuggestion?.contentView?.findFocus()
+            ?: window.decorView.findFocus()
+            ?: root.findFocus()
+        val identityOwnerId = when (identityOwnerKind) {
+            "modal" -> identityOf(identityModal?.key)
+            "suggestion" -> identityOf(identitySuggestion)
+            "ime" -> identityOf(identityFocused ?: if (::addressInput.isInitialized) addressInput else identityWeb)
+            "dock-page" -> if (::dockPageHost.isInitialized) identityOf(dockPageHost) else 0L
+            "address" -> if (::addressInput.isInitialized) identityOf(addressInput) else 0L
+            else -> identityOf(identityWeb)
+        }
+        val requestedRefreshIdentity = NavigationSnapshotRefreshCoalescingContract.Identity(
+            processInstanceId = NQVBApplication.processInstanceId,
+            processId = android.os.Process.myPid(),
+            activityInstanceId = System.identityHashCode(this),
+            resumeGeneration = resumeGeneration,
+            tabId = identityTab?.id.orEmpty(),
+            webViewInstanceId = identityWeb?.let { System.identityHashCode(it) } ?: 0,
+            pageUrl = identityWeb?.url?.takeIf { it.isNotBlank() } ?: identityTab?.url.orEmpty(),
+            pageTitle = identityTab?.title.orEmpty(),
+            webViewProgress = identityWeb?.progress ?: -1,
+            uiStateRevision = navigationAcceptanceUiStateRevision,
+            focusOwnerKind = identityOwnerKind,
+            focusOwnerInstanceId = identityOwnerId,
+            focusOwnerHasFocus = when (identityOwnerKind) {
+                "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
+                "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
+                "ime" -> identityAddressFocus && identityIme
+                "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasFocus()
+                "address" -> identityAddressFocus
+                else -> identityWeb?.hasFocus() == true
+            },
+            focusOwnerHasWindowFocus = when (identityOwnerKind) {
+                "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
+                "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
+                "ime" -> ::addressInput.isInitialized && addressInput.hasWindowFocus() && identityWindowFocus
+                "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasWindowFocus()
+                "address" -> ::addressInput.isInitialized && addressInput.hasWindowFocus()
+                else -> identityWeb?.hasWindowFocus() == true
+            },
+            activityWindowHasFocus = identityWindowFocus,
+            modalKinds = identityModals.map { it.value },
+            modalInstanceIds = identityModals.map { identityOf(it.key) },
+            addressInputHasFocus = identityAddressFocus,
+            imeVisible = identityIme,
+            suggestionPopupVisible = identitySuggestion != null,
+            dockPageVisible = identityDock,
+            rootWidth = root.width,
+            rootHeight = root.height,
+            webViewWidth = identityWeb?.width ?: 0,
+            webViewHeight = identityWeb?.height ?: 0,
+            toolbarVisible = ::toolbarRoot.isInitialized && toolbarRoot.visibility == View.VISIBLE &&
+                toolbarRoot.isShown && toolbarRoot.alpha >= 0.78f
+        )
+        if (NavigationSnapshotRefreshCoalescingContract.shouldCoalesce(
+                navigationAcceptanceFocusRefreshIdentity,
+                requestedRefreshIdentity,
+                navigationAcceptanceFocusRefreshRunnable != null
+            )
+        ) {
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_CACHE_REFRESH_COALESCED|activity=" + System.identityHashCode(this) +
+                    "|tabId=" + identityTab?.id.orEmpty() +
+                    "|webView=" + (identityWeb?.let { System.identityHashCode(it) } ?: 0) +
+                    "|focusOwner=" + identityOwnerKind
+            )
+            return
+        }
+
         if (advanceUiStateRevision) {
             navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
             navigationAcceptanceFreshnessHeartbeatRunnable = null
@@ -8357,6 +8533,8 @@ open class MainActivity : android.app.Activity() {
             persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
         }
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFocusRefreshRunnable = null
+        navigationAcceptanceFocusRefreshIdentity = null
         val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
         val refresh = object : Runnable {
             private var attempts = 0
@@ -8369,6 +8547,7 @@ open class MainActivity : android.app.Activity() {
                 ) {
                     if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                         this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                        this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
                     }
                     return
                 }
@@ -8593,6 +8772,7 @@ open class MainActivity : android.app.Activity() {
                     if (cacheReady && readinessPublished) {
                         if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                             this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                            this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
                         }
                         scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
                         return
@@ -8625,11 +8805,15 @@ open class MainActivity : android.app.Activity() {
                     )
                     if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
                         this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                        this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
                     }
                     scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
                 }
             }
         }
+        navigationAcceptanceFocusRefreshIdentity = requestedRefreshIdentity.copy(
+            uiStateRevision = navigationAcceptanceUiStateRevision
+        )
         navigationAcceptanceFocusRefreshRunnable = refresh
         // Attempt immediately, before the rest of the resumed Activity work.
         refresh.run()
@@ -8762,7 +8946,7 @@ open class MainActivity : android.app.Activity() {
         val evidenceFile = java.io.File(cacheDir, "nqv-acceptance-private-focus-recovery.jsonl")
         val evidenceLine = payload.toString()
         runCatching {
-            navigationAcceptanceEvidenceExecutor.execute {
+            navigationAcceptanceDiagnosticsExecutor.execute {
                 runCatching {
                     val priorLines = if (evidenceFile.isFile) {
                         evidenceFile.readLines(Charsets.UTF_8).takeLast(79)
@@ -12586,6 +12770,7 @@ open class MainActivity : android.app.Activity() {
         activityResumeGeneration += 1L
         navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
         navigationAcceptanceFocusRefreshRunnable = null
+        navigationAcceptanceFocusRefreshIdentity = null
         privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
         privateNavigationSnapshotFocusRecoveryRunnable = null
         navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)

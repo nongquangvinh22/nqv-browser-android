@@ -6,81 +6,57 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NavigationSnapshotHomeDomRefinementContractTest {
-    private fun mayPublish(
-        cacheOnly: Boolean = true,
-        expectedCacheRevision: Long = 17L,
-        currentCacheRevision: Long = 17L,
-        expectedUiStateRevision: Long = 42L,
-        currentUiStateRevision: Long = 42L,
-        ownerMatches: Boolean = true,
-        activeTabMatches: Boolean = true,
-        webViewMatches: Boolean = true,
-        pageUrlMatches: Boolean = true,
-        activityForeground: Boolean = true
+    private fun publish(
+        cacheOnly: Boolean = true, expected: Long = 17L, current: Long = 17L,
+        uiExpected: Long = 42L, uiCurrent: Long = 42L,
+        owner: Boolean = true, tab: Boolean = true, web: Boolean = true,
+        url: Boolean = true, foreground: Boolean = true,
+        previous: String? = null, next: String? = null
     ) = NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement(
-        cacheOnly = cacheOnly,
-        expectedCacheRevision = expectedCacheRevision,
-        currentCacheRevision = currentCacheRevision,
-        expectedUiStateRevision = expectedUiStateRevision,
-        currentUiStateRevision = currentUiStateRevision,
-        ownerMatches = ownerMatches,
-        activeTabMatches = activeTabMatches,
-        webViewMatches = webViewMatches,
-        pageUrlMatches = pageUrlMatches,
-        activityForeground = activityForeground
+        cacheOnly, expected, current, uiExpected, uiCurrent, owner, tab, web, url,
+        foreground, previous, next
     )
 
-    @Test
-    fun requestScopedSnapshotCannotRefineSharedReadinessCache() {
-        assertFalse(mayPublish(cacheOnly = false))
+    @Test fun requestScopedSnapshotCannotRefineSharedCache() {
+        assertFalse(publish(cacheOnly = false))
     }
 
-    @Test
-    fun exactLiveCacheOwnerAndUiRevisionCanPublishRefinement() {
-        assertTrue(mayPublish())
-        assertEquals(
-            18L,
-            NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(17L)
-        )
+    @Test fun exactLiveOwnerCanPublishFirstDomRefinement() {
+        assertTrue(publish())
+        assertEquals(18L, NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(17L))
     }
 
-    @Test
-    fun staleCacheRevisionCannotOverwriteNewerPublication() {
-        assertFalse(mayPublish(expectedCacheRevision = 17L, currentCacheRevision = 18L))
+    @Test fun identicalDomRepeatedlyDoesNotAdvanceRevisionOrRepublish() {
+        val fp = "ready=true|url=nqv://home|input=q|visible=true"
+        repeat(8) {
+            assertFalse(publish(previous = fp, next = fp))
+            assertEquals(17L, NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(17L, fp, fp))
+        }
     }
 
-    @Test
-    fun changedUiRevisionCannotRepublishReadyForOldCapture() {
-        assertFalse(mayPublish(expectedUiStateRevision = 42L, currentUiStateRevision = 43L))
+    @Test fun oneMeaningfulDomChangeAdvancesExactlyOnce() {
+        val before = "ready=true|url=nqv://home|input=q|visible=true"
+        val after = "ready=true|url=nqv://home|input=q|visible=false"
+        assertTrue(publish(previous = before, next = after))
+        assertEquals(18L, NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(17L, before, after))
+        assertFalse(publish(previous = after, next = after))
+        assertEquals(18L, NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(18L, after, after))
     }
 
-    @Test
-    fun replacementActivityCannotPublishIntoCurrentOwnerCache() {
-        assertFalse(mayPublish(ownerMatches = false))
+    @Test fun staleCacheAndUiRevisionsAreRejected() {
+        assertFalse(publish(expected = 17L, current = 18L))
+        assertFalse(publish(uiExpected = 42L, uiCurrent = 43L))
     }
 
-    @Test
-    fun tabSwitchCannotPublishPreviousHomeDom() {
-        assertFalse(mayPublish(activeTabMatches = false))
+    @Test fun staleActivityTabWebViewUrlAndForegroundAreRejected() {
+        assertFalse(publish(owner = false))
+        assertFalse(publish(tab = false))
+        assertFalse(publish(web = false))
+        assertFalse(publish(url = false))
+        assertFalse(publish(foreground = false))
     }
 
-    @Test
-    fun webViewReplacementCannotPublishPreviousHomeDom() {
-        assertFalse(mayPublish(webViewMatches = false))
-    }
-
-    @Test
-    fun urlNavigationCannotPublishOldHomeDom() {
-        assertFalse(mayPublish(pageUrlMatches = false))
-    }
-
-    @Test
-    fun backgroundActivityCannotPublishReadinessRefinement() {
-        assertFalse(mayPublish(activityForeground = false))
-    }
-
-    @Test
-    fun invalidCacheRevisionCannotBeAdvanced() {
+    @Test fun invalidCacheRevisionCannotBeAdvanced() {
         assertEquals(0L, NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(0L))
     }
 }

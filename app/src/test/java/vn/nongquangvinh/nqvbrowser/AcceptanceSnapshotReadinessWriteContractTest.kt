@@ -345,4 +345,21 @@ class AcceptanceSnapshotReadinessWriteContractTest {
             "candidate-activity-identity-stale"
         ))
     }
+
+    @Test
+    fun oldExpiryAndDelayedWriteCannotReplaceLatestMarker() {
+        val oldMarker = marker(writeSequence = 8L, cacheRevision = 41L, payloadRevision = 41L)
+        val latest = marker(writeSequence = 9L, cacheRevision = 42L, payloadRevision = 42L)
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.mayExpire(
+            latest, oldMarker.processName, oldMarker.processInstanceId, oldMarker.pid,
+            oldMarker.activityName, oldMarker.activityInstanceId, oldMarker.writeSequence,
+            oldMarker.cacheRevision, oldMarker.cacheCapturedAtElapsedRealtimeMs, oldMarker.uiStateRevision
+        ))
+        val delayed = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            oldMarker, latest, live(cacheRevision = 42L, cachePayloadRevision = 42L)
+        )
+        assertFalse(delayed.allowed)
+        assertEquals("existing-write-sequence-is-newer-or-equal", delayed.reason)
+    }
+
 }

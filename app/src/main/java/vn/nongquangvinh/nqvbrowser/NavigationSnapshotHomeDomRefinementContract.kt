@@ -1,13 +1,10 @@
 package vn.nongquangvinh.nqvbrowser
 
-/**
- * Guards asynchronous home-DOM enrichment of the shared readiness cache.
- *
- * Request-scoped snapshots have their own nonce AtomicFile and must never update
- * the live cache. A cache-only callback may refine only the exact captured cache
- * and UI revision while the same foreground Activity/tab/WebView/URL still owns it.
- */
+/** Guards async home-DOM enrichment of the shared readiness cache. */
 internal object NavigationSnapshotHomeDomRefinementContract {
+    fun homeDomFingerprintChanged(previous: String?, next: String): Boolean =
+        previous == null || previous != next
+
     fun mayPublishSharedCacheRefinement(
         cacheOnly: Boolean,
         expectedCacheRevision: Long,
@@ -18,19 +15,29 @@ internal object NavigationSnapshotHomeDomRefinementContract {
         activeTabMatches: Boolean,
         webViewMatches: Boolean,
         pageUrlMatches: Boolean,
-        activityForeground: Boolean
+        activityForeground: Boolean,
+        previousHomeDomFingerprint: String? = null,
+        nextHomeDomFingerprint: String? = null
     ): Boolean =
         cacheOnly &&
             expectedCacheRevision > 0L &&
             expectedCacheRevision == currentCacheRevision &&
             expectedUiStateRevision > 0L &&
             expectedUiStateRevision == currentUiStateRevision &&
-            ownerMatches &&
-            activeTabMatches &&
-            webViewMatches &&
-            pageUrlMatches &&
-            activityForeground
+            ownerMatches && activeTabMatches && webViewMatches && pageUrlMatches &&
+            activityForeground &&
+            (nextHomeDomFingerprint == null ||
+                homeDomFingerprintChanged(previousHomeDomFingerprint, nextHomeDomFingerprint))
 
-    fun nextCacheRevision(currentCacheRevision: Long): Long =
-        if (currentCacheRevision > 0L) currentCacheRevision + 1L else 0L
+    fun nextCacheRevision(
+        currentCacheRevision: Long,
+        previousHomeDomFingerprint: String? = null,
+        nextHomeDomFingerprint: String? = null
+    ): Long {
+        if (currentCacheRevision <= 0L) return 0L
+        if (nextHomeDomFingerprint != null &&
+            !homeDomFingerprintChanged(previousHomeDomFingerprint, nextHomeDomFingerprint)
+        ) return currentCacheRevision
+        return currentCacheRevision + 1L
+    }
 }
