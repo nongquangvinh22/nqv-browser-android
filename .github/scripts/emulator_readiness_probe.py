@@ -12,10 +12,10 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 PACKAGE = "vn.nongquangvinh.nqvbrowser"
 STABLE_SAMPLES = 3
-SAMPLE_INTERVAL_SECONDS = 1.0
 COMMAND_LIMIT_SECONDS = 2.5
 CLOCK_SKEW_LIMIT_SECONDS = 15.0
 NETWORK_TIMEOUT_SECONDS = 25.0
@@ -38,11 +38,24 @@ def _adb_executable() -> str:
 
 
 def _run(serial: str, args: list[str], deadline: float, command_limit: float | None = None) -> dict:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return {"rc": 124, "output": "probe-deadline-expired-before-command", "elapsedMs": 0}
-    timeout_seconds = min(command_limit or COMMAND_LIMIT_SECONDS, remaining)
     started = time.monotonic()
+    remaining = deadline - started
+    limit = COMMAND_LIMIT_SECONDS if command_limit is None else command_limit
+    metadata = {
+        "command": list(args),
+        "deadlineRemainingMs": round(max(0.0, remaining) * 1000),
+        "commandTimeoutMs": 0,
+    }
+    if remaining <= 0:
+        return {
+            **metadata,
+            "rc": 124,
+            "output": "probe-deadline-expired-before-command",
+            "elapsedMs": 0,
+            "termination": "deadline-expired-before-command",
+        }
+    timeout_seconds = min(limit, remaining)
+    metadata["commandTimeoutMs"] = round(timeout_seconds * 1000)
     try:
         result = subprocess.run(
             [_adb_executable(), "-s", serial, *args],
@@ -53,26 +66,42 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
             timeout=timeout_seconds,
         )
         return {
+            **metadata,
             "rc": result.returncode,
             "output": result.stdout.strip()[-7000:],
             "elapsedMs": round((time.monotonic() - started) * 1000),
+            "termination": "completed",
         }
     except subprocess.TimeoutExpired as error:
         output = error.stdout or ""
         if isinstance(output, bytes):
             output = output.decode("utf-8", "replace")
         return {
+            **metadata,
             "rc": 124,
             "output": str(output)[-1500:] + " command-timeout",
             "elapsedMs": round((time.monotonic() - started) * 1000),
+            "termination": "command-timeout",
         }
     except OSError as error:
-        return {"rc": 127, "output": repr(error),
-                "elapsedMs": round((time.monotonic() - started) * 1000)}
+        return {
+            **metadata,
+            "rc": 127,
+            "output": repr(error),
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+            "termination": "command-error",
+        }
 
 
-def _shell(serial: str, deadline: float, *args: str) -> dict:
-    return _run(serial, ["shell", *args], deadline)
+def _shell(
+    serial: str,
+    deadline: float,
+    *args: str,
+    command_limit: float | None = None,
+) -> dict:
+    return _run(serial, ["shell", *args], deadline, command_limit=command_limit)
+
+
 
 
 def _probe(serial: str, deadline: float, observations: dict, checks: dict,
@@ -144,42 +173,55 @@ def _size_to_bytes(value: str) -> int | None:
     return int(amount * (1024 ** power))
 
 
-def _data_available_bytes(df_output: str) -> int | None:
-    """Parse toybox df by header labels; tolerate -k/-kP and human-readable output."""
-    lines = [line.split() for line in df_output.splitlines() if line.strip()]
-    available_index = None
-    data_rows = []
-    for index, fields in enumerate(lines):
-        normalized = [field.casefold() for field in fields]
-        for label in ("available", "avail"):
-            if label in normalized and "filesystem" in normalized:
-                available_index = normalized.index(label)
-                data_rows = lines[index + 1:]
-                break
-        if available_index is not None:
-            break
-    for fields in data_rows:
-        if not fields or fields[-1] != "/data":
+DATA_MOUNTPOINTS = frozenset(("/data", "/data/user/0"))
+
+
+def _data_df_info(df_output: str) -> dict:
+    """Parse toybox df output for /data or Android's /data/user/0 backing mount."""
+    rows = [line.split() for line in df_output.splitlines() if line.strip()]
+    candidates = []
+    for header_index, header_fields in enumerate(rows):
+        normalized = [field.casefold() for field in header_fields]
+        if "filesystem" not in normalized:
             continue
-        if available_index is not None and available_index < len(fields):
-            value = _size_to_bytes(fields[available_index])
-            if value is not None:
-                # toybox df -k reports 1K blocks; -h output may carry suffixes.
-                header_fields = lines[0] if lines else []
-                header = " ".join(header_fields).casefold()
-                if not re.search(r"[kmgtpe]$", fields[available_index], re.IGNORECASE):
-                    if "512-blocks" in header:
-                        value *= 512
-                    elif "1024-blocks" in header or "1k-blocks" in header:
-                        value *= 1024
-                return value
-        # Fallback for API/toolbox variants with the standard six-column row:
-        # Filesystem, Size, Used, Available, Use%, Mounted on.
-        if len(fields) >= 6:
-            value = _size_to_bytes(fields[-3])
-            if value is not None:
-                return value
-    return None
+        available_index = next(
+            (normalized.index(label) for label in ("available", "avail") if label in normalized),
+            None,
+        )
+        if available_index is None:
+            continue
+        header = " ".join(header_fields).casefold()
+        for fields in rows[header_index + 1:]:
+            if len(fields) < 2 or fields[-1] not in DATA_MOUNTPOINTS:
+                continue
+            if available_index >= len(fields):
+                continue
+            raw_value = fields[available_index]
+            value = _size_to_bytes(raw_value)
+            if value is None:
+                continue
+            if not re.search(r"[kmgtpe]$", raw_value, re.IGNORECASE):
+                if "512-blocks" in header:
+                    value *= 512
+                elif "1024-blocks" in header or "1k-blocks" in header:
+                    value *= 1024
+            candidates.append({
+                "device": fields[0],
+                "mountPoint": fields[-1],
+                "availableBytes": value,
+                "availableRaw": raw_value,
+                "header": header,
+            })
+    if not candidates:
+        return {
+            "device": "", "mountPoint": "", "availableBytes": None,
+            "availableRaw": "", "header": "",
+        }
+    return max(candidates, key=lambda item: len(item["mountPoint"]))
+
+
+def _data_available_bytes(df_output: str) -> int | None:
+    return _data_df_info(df_output)["availableBytes"]
 
 
 def _statfs_available_bytes(output: str) -> int | None:
@@ -194,18 +236,58 @@ def _statfs_available_bytes(output: str) -> int | None:
 
 
 def _data_mount_info(mounts_output: str) -> dict:
+    candidates = []
     for line in mounts_output.splitlines():
         fields = line.split()
-        if len(fields) >= 4 and fields[1] == "/data":
-            options = set(fields[3].split(","))
-            return {
-                "present": True,
-                "device": fields[0],
-                "filesystem": fields[2],
-                "readWrite": "rw" in options and "ro" not in options,
-                "options": fields[3],
-            }
-    return {"present": False, "device": "", "filesystem": "", "readWrite": False, "options": ""}
+        if len(fields) < 4 or fields[1] not in DATA_MOUNTPOINTS:
+            continue
+        options = set(fields[3].split(","))
+        candidates.append({
+            "present": True,
+            "device": fields[0],
+            "filesystem": fields[2],
+            "readWrite": "rw" in options and "ro" not in options,
+            "options": fields[3],
+            "mountPoint": fields[1],
+        })
+    if not candidates:
+        return {
+            "present": False, "device": "", "filesystem": "",
+            "readWrite": False, "options": "", "mountPoint": "",
+        }
+    return max(candidates, key=lambda item: len(item["mountPoint"]))
+
+
+def _data_filesystem_ready(
+    mount_info: dict,
+    df_device: str,
+    df_available_bytes: int | None,
+    statfs_available_bytes: int | None,
+    write_probe: dict,
+    remove_probe: dict,
+) -> bool:
+    available_bytes = (
+        df_available_bytes
+        if df_available_bytes is not None
+        else statfs_available_bytes
+    )
+    device_matches = (
+        bool(df_device)
+        and bool(mount_info.get("device"))
+        and df_device == mount_info.get("device")
+    )
+    return bool(
+        mount_info.get("present")
+        and mount_info.get("readWrite")
+        and mount_info.get("mountPoint") in DATA_MOUNTPOINTS
+        and device_matches
+        and available_bytes is not None
+        and available_bytes > 0
+        and write_probe.get("rc") == 0
+        and remove_probe.get("rc") == 0
+    )
+
+
 
 
 def _default_route(output: str) -> bool:
@@ -307,7 +389,56 @@ def _host_resources() -> dict:
     return result
 
 
-def _base_checks(serial: str, deadline: float) -> tuple[dict, dict]:
+def _platform_diagnostics(serial: str, deadline: float) -> tuple[dict, dict]:
+    """Run slow WebView/renderer diagnostics in a separately budgeted stage."""
+    checks: dict = {}
+    observations: dict = {}
+    webview_dump = _probe(
+        serial, deadline, observations, checks, "webViewUpdate",
+        ["shell", "dumpsys", "webviewupdate"],
+        lambda value: bool(value.strip()),
+    )
+    package_list = _probe(
+        serial, deadline, observations, checks, "packageList",
+        ["shell", "cmd", "package", "list", "packages"],
+        lambda value: "package:" in value,
+    )
+    provider = _webview_provider(webview_dump, package_list)
+    observations["webViewProvider"] = {"package": provider}
+    checks["webViewProvider"] = bool(provider)
+
+    egl = _probe(
+        serial, deadline, observations, checks, "rendererEgl",
+        ["shell", "getprop", "ro.hardware.egl"],
+        lambda _value: True,
+    )
+    gles = _shell(serial, deadline, "getprop", "ro.opengles.version")
+    surface_flinger = _shell(serial, deadline, "dumpsys", "SurfaceFlinger")
+    renderer_lines = [
+        line.strip() for line in str(surface_flinger["output"]).splitlines()
+        if any(token in line.casefold() for token in ("gles", "egl", "gpu", "renderer", "opengl"))
+    ][:40]
+    checks["rendererIdentified"] = bool(egl.strip() or renderer_lines)
+    observations["renderer"] = {
+        "egl": egl,
+        "glesVersion": gles["output"],
+        "glesCommand": gles,
+        "surfaceFlingerEvidence": renderer_lines,
+        "surfaceFlingerCommandRc": surface_flinger["rc"],
+        "surfaceFlingerCommand": surface_flinger,
+    }
+    observations["platformDiagnosticDeadline"] = {
+        "deadlineSeconds": 15.0,
+        "remainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+    }
+    return checks, observations
+
+
+def _base_checks(
+    serial: str,
+    deadline: float,
+    include_platform_diagnostics: bool = True,
+) -> tuple[dict, dict]:
     checks: dict = {}
     observations: dict = {}
 
@@ -340,33 +471,17 @@ def _base_checks(serial: str, deadline: float) -> tuple[dict, dict]:
             lambda value: "found" in value.casefold(),
         )
 
-    webview_dump = _probe(
-        serial, deadline, observations, checks, "webViewUpdate",
-        ["shell", "dumpsys", "webviewupdate"],
-        lambda value: bool(value.strip()),
-    )
-    package_list = _probe(
-        serial, deadline, observations, checks, "packageList",
-        ["shell", "cmd", "package", "list", "packages"],
-        lambda value: "package:" in value,
-    )
-    provider = _webview_provider(webview_dump, package_list)
-    observations["webViewProvider"] = {"package": provider}
-    checks["webViewProvider"] = bool(provider)
-
-    # /data readiness uses API-35 toybox df + statfs + mount flags + a shell-user
-    # write/delete probe. df is parsed by its header, not a hard-coded suffix/index.
+    # Run /data probes before any expensive dumpsys; bind df and mount to one device.
     df_primary = _shell(serial, deadline, "df", "-kP", "/data")
     df_fallback = (
         df_primary if df_primary["rc"] == 0 and _data_available_bytes(df_primary["output"]) is not None
         else _shell(serial, deadline, "df", "-k", "/data")
     )
-    df_available = _data_available_bytes(str(df_fallback["output"]))
+    df_info = _data_df_info(str(df_fallback["output"]))
     statfs = _shell(serial, deadline, "stat", "-f", "-c", "%a:%S", "/data")
     statfs_available = _statfs_available_bytes(str(statfs["output"]))
     mounts = _shell(serial, deadline, "cat", "/proc/mounts")
     mount_info = _data_mount_info(str(mounts["output"]))
-    available_bytes = df_available if df_available is not None else statfs_available
     write_path = (
         "/data/local/tmp/.nqv-readiness-probe-"
         + str(os.getpid()) + "-" + str(time.time_ns())
@@ -375,24 +490,41 @@ def _base_checks(serial: str, deadline: float) -> tuple[dict, dict]:
     remove_probe = (
         _shell(serial, deadline, "rm", "-f", write_path)
         if write_probe["rc"] == 0
-        else {"rc": 0, "output": "not-created; no cleanup required", "elapsedMs": 0}
+        else {
+            "rc": 0,
+            "output": "not-created; no cleanup required",
+            "elapsedMs": 0,
+            "termination": "not-required",
+        }
     )
-    data_ready = bool(
-        mount_info["present"] and mount_info["readWrite"]
-        and available_bytes is not None and available_bytes > 0
-        and write_probe["rc"] == 0 and remove_probe["rc"] == 0
+    df_available = df_info["availableBytes"]
+    available_bytes = df_available if df_available is not None else statfs_available
+    checks["dataFilesystem"] = _data_filesystem_ready(
+        mount_info,
+        str(df_info["device"]),
+        df_available,
+        statfs_available,
+        write_probe,
+        remove_probe,
     )
-    checks["dataFilesystem"] = data_ready
     observations["dataFilesystem"] = {
         "dfCommand": ["df", "-kP", "/data"],
         "dfPrimary": df_primary,
         "dfFallback": df_fallback,
         "dfAvailableBytes": df_available,
+        "dfDevice": df_info["device"],
+        "dfMountPoint": df_info["mountPoint"],
+        "dfHeader": df_info["header"],
         "statfs": statfs,
         "statfsAvailableBytes": statfs_available,
         "availableBytesUsed": available_bytes,
         "mountsCommand": mounts,
         "mount": mount_info,
+        "dfMountDeviceMatches": (
+            bool(df_info["device"])
+            and bool(mount_info["device"])
+            and df_info["device"] == mount_info["device"]
+        ),
         "writeProbe": write_probe,
         "removeProbe": remove_probe,
         "writeProbePath": write_path,
@@ -422,29 +554,15 @@ def _base_checks(serial: str, deadline: float) -> tuple[dict, dict]:
             "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"
         )
     }
-    egl = _probe(
-        serial, deadline, observations, checks, "rendererEgl",
-        ["shell", "getprop", "ro.hardware.egl"],
-        lambda _value: True,
-    )
-    gles = _shell(serial, deadline, "getprop", "ro.opengles.version")
-    surface_flinger = _shell(serial, deadline, "dumpsys", "SurfaceFlinger")
-    renderer_lines = [
-        line.strip() for line in str(surface_flinger["output"]).splitlines()
-        if any(token in line.casefold() for token in ("gles", "egl", "gpu", "renderer", "opengl"))
-    ][:40]
-    checks["rendererIdentified"] = bool(egl.strip() or renderer_lines)
-    observations["renderer"] = {
-        "egl": egl,
-        "glesVersion": gles["output"],
-        "surfaceFlingerEvidence": renderer_lines,
-        "surfaceFlingerCommandRc": surface_flinger["rc"],
-    }
 
-    # Network diagnostics are recorded in infra evidence, but they are not
-    # prerequisites for local startup, app launch, or Light/Dark screenshots.
+    if include_platform_diagnostics:
+        diagnostic_checks, diagnostic_observations = _platform_diagnostics(serial, deadline)
+        checks.update(diagnostic_checks)
+        observations.update(diagnostic_observations)
     observations["hostResources"] = _host_resources()
     return checks, observations
+
+
 
 
 def _network_observations(serial: str, deadline: float) -> dict:
@@ -473,33 +591,73 @@ def _network_observations(serial: str, deadline: float) -> dict:
     }
 
 
-def _infra_sample(serial: str, deadline: float, home_started: bool):
-    checks, observations = _base_checks(serial, deadline)
-    home_resolve = _shell(
-        serial, deadline, "cmd", "package", "resolve-activity", "--brief",
+def _home_checks(serial: str, deadline: float, home_started: bool):
+    """Prioritize HOME resolution, observable start wait, resumed Activity and focus."""
+    probe_started = time.monotonic()
+    probe_order = []
+    observations = {}
+
+    def observe(
+        name: str,
+        *args: str,
+        command_limit: float | None = None,
+    ) -> dict:
+        probe_order.append(name)
+        result = _shell(
+            serial, deadline, *args, command_limit=command_limit
+        )
+        observations[name] = result
+        return result
+
+    home_resolve = observe(
+        "homeResolution",
+        "cmd", "package", "resolve-activity", "--brief",
         "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
     )
-    observations["homeResolve"] = home_resolve
     home_match = COMPONENT_RE.search(str(home_resolve["output"]))
     home_component = home_match.group(1) if home_match else ""
     home_package = home_component.split("/", 1)[0] if home_component else ""
-    checks["homeResolution"] = home_resolve["rc"] == 0 and bool(home_package)
+    checks = {
+        "homeResolution": home_resolve["rc"] == 0 and bool(home_package),
+    }
 
     if not home_started and home_package:
-        home_start = _shell(
-            serial, deadline, "am", "start", "-W",
+        home_start = observe(
+            "homeStart",
+            "am", "start", "-W",
             "-a", "android.intent.action.MAIN",
             "-c", "android.intent.category.HOME",
+            command_limit=8.0,
         )
-        observations["homeStart"] = home_start
-        home_started = home_start["rc"] == 0
+        home_start_text = str(home_start["output"])
+        home_started = (
+            home_start["rc"] == 0
+            and bool(re.search(r"(?m)^Status:\\s*ok\\s*$", home_start_text))
+        )
+        observations["homeStartWaitObservable"] = bool(
+            re.search(r"(?m)^Status:\\s*ok\\s*$", home_start_text)
+            or re.search(r"(?m)^WaitTime:\\s*\\d+", home_start_text)
+        )
+    elif home_started:
+        observations["homeStart"] = {
+            "rc": 0,
+            "output": "am-start-w-accepted-in-earlier-sample; not-reissued",
+            "elapsedMs": 0,
+            "termination": "previous-sample-accepted",
+        }
+        observations["homeStartWaitObservable"] = True
+    else:
+        observations["homeStart"] = {
+            "rc": 124,
+            "output": "not-observed-home-resolution-not-valid",
+            "elapsedMs": 0,
+            "termination": "not-run-prerequisite-failed",
+        }
+        observations["homeStartWaitObservable"] = False
 
-    activity = _shell(serial, deadline, "dumpsys", "activity", "activities")
-    window = _shell(serial, deadline, "dumpsys", "window")
-    window_policy = _shell(serial, deadline, "dumpsys", "window", "policy")
-    observations["homeActivity"] = activity
-    observations["homeWindow"] = window
-    observations["homeWindowPolicy"] = window_policy
+    activity = observe("homeActivity", "dumpsys", "activity", "activities")
+    window = observe("homeWindow", "dumpsys", "window")
+    window_policy = observe("homeWindowPolicy", "dumpsys", "window", "policy")
     resumed = _resumed_line(str(activity["output"]), home_package)
     focused = _window_focus_line(str(window["output"]), home_package)
     observations["homeTopResumedLine"] = resumed
@@ -509,11 +667,38 @@ def _infra_sample(serial: str, deadline: float, home_started: bool):
         line.strip()[:1200] for line in str(window_policy["output"]).splitlines()
         if any(token in line.casefold() for token in ("keyguard", "lockscreen", "showing", "occluded"))
     ][:60]
-    checks["homeTopResumed"] = bool(resumed)
-    checks["homeWindowFocus"] = bool(focused)
-    checks["homeLaunchAccepted"] = home_started
+    observations["homeResolvedComponent"] = home_component
     observations["homeResolvedPackage"] = home_package
+    observations["homeProbeOrder"] = probe_order
+    observations["homeProbeElapsedMs"] = round((time.monotonic() - probe_started) * 1000)
+    observations["homeProbeDeadlineRemainingMs"] = round(
+        max(0.0, deadline - time.monotonic()) * 1000
+    )
+    checks.update({
+        "homeLaunchAccepted": home_started,
+        "homeStartWaitObservable": bool(observations["homeStartWaitObservable"]),
+        "homeTopResumed": bool(resumed),
+        "homeWindowFocus": bool(focused),
+    })
     return checks, observations, home_started
+
+
+def _infra_sample(serial: str, deadline: float, home_started: bool):
+    home_checks, home_observations, home_started = _home_checks(
+        serial, deadline, home_started
+    )
+    base_checks, base_observations = _base_checks(
+        serial, deadline, include_platform_diagnostics=False
+    )
+    checks = {**home_checks, **base_checks}
+    observations = {**home_observations, **base_observations}
+    observations["probeOrder"] = ["home-priority", "filesystem-and-core-infrastructure"]
+    observations["sampleDeadlineRemainingMs"] = round(
+        max(0.0, deadline - time.monotonic()) * 1000
+    )
+    return checks, observations, home_started
+
+
 
 
 def _network_sample(serial: str, deadline: float, host_name: str) -> tuple[dict, dict]:
@@ -588,6 +773,7 @@ def _failure_output(checks: dict, observations: dict) -> None:
         "rendererIdentified": ("renderer", "rendererEgl"),
         "homeResolution": ("homeResolve",),
         "homeLaunchAccepted": ("homeStart",),
+        "homeStartWaitObservable": ("homeStart", "homeStartWaitObservable"),
         "homeTopResumed": (
             "homeResolve", "homeStart", "homeActivity", "homeTopResumedLine",
         ),
@@ -622,12 +808,15 @@ def _failure_output(checks: dict, observations: dict) -> None:
 def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: str) -> int:
     started = time.monotonic()
     deadline = started + timeout
+    started_utc = datetime.now(timezone.utc)
+    deadline_utc = datetime.fromtimestamp(time.time() + timeout, timezone.utc)
     next_heartbeat = started + 10.0
     streak = 0
     samples = []
     last_checks = {}
     last_observations = {}
     home_started = False
+    diagnostic_stage = None
     classification = {
         "infra": "TIMEOUT_INFRA",
         "app": "TIMEOUT_APP",
@@ -681,6 +870,38 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             flush=True,
         )
         if streak >= STABLE_SAMPLES:
+            if stage == "infra":
+                diagnostic_started = time.monotonic()
+                diagnostic_deadline = diagnostic_started + 15.0
+                diagnostic_started_utc = datetime.now(timezone.utc)
+                diagnostic_checks, diagnostic_observations = _platform_diagnostics(
+                    serial, diagnostic_deadline
+                )
+                diagnostic_elapsed_ms = round((time.monotonic() - diagnostic_started) * 1000)
+                diagnostic_stage = {
+                    "stage": "platform-diagnostics",
+                    "startedAtUtc": diagnostic_started_utc.isoformat(),
+                    "deadlineSeconds": 15.0,
+                    "elapsedMs": diagnostic_elapsed_ms,
+                    "remainingMs": round(max(0.0, diagnostic_deadline - time.monotonic()) * 1000),
+                    "checks": diagnostic_checks,
+                    "lastObserved": diagnostic_observations,
+                }
+                checks = {**checks, **diagnostic_checks}
+                observations = {
+                    **observations,
+                    **diagnostic_observations,
+                    "platformDiagnosticStage": diagnostic_stage,
+                }
+                last_checks = checks
+                last_observations = observations
+                samples.append(_sample(
+                    stage, time.monotonic() - started, checks, observations, STABLE_SAMPLES
+                ))
+                if not all(diagnostic_checks.values()):
+                    classification = "TIMEOUT_INFRA_DIAGNOSTICS"
+                    break
+
             evidence = {
                 "status": "PASS",
                 "classification": "PASS",
@@ -688,6 +909,16 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 "serial": serial,
                 "stableSamplesRequired": STABLE_SAMPLES,
                 "samples": samples,
+                "bootTimeline": {
+                    "stageStartedAtUtc": started_utc.isoformat(),
+                    "stageDeadlineAtUtc": deadline_utc.isoformat(),
+                    "elapsedSeconds": round(time.monotonic() - started, 3),
+                    "remainingSeconds": round(max(0.0, deadline - time.monotonic()), 3),
+                    "samplesRecorded": len(samples),
+                    "homeLaunchAccepted": home_started if stage == "infra" else None,
+                    "platformDiagnosticStage": diagnostic_stage,
+                    "lastSampleAtUtc": samples[-1]["atUtc"] if samples else None,
+                },
                 "avdPolicy": {
                     "forceAvdCreation": True,
                     "snapshotRestore": False,
@@ -723,9 +954,8 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 flush=True,
             )
             next_heartbeat = now + 10.0
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(SAMPLE_INTERVAL_SECONDS, remaining))
+        # No fixed sleep: each sample is an actual set of bounded ADB observations.
+        # The next HOME sample therefore measures a fresh OS state, not a timer guess.
 
     evidence = {
         "status": "FAIL",
@@ -733,7 +963,17 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         "stage": stage,
         "serial": serial,
         "deadlineSeconds": timeout,
-        "stableSamplesRequired": STABLE_SAMPLES,
+        "stageDeadline": {
+            "stageStartedAtUtc": started_utc.isoformat(),
+            "stageDeadlineAtUtc": deadline_utc.isoformat(),
+            "elapsedSeconds": round(time.monotonic() - started, 3),
+            "deadlineReached": time.monotonic() >= deadline,
+            "remainingSeconds": round(max(0.0, deadline - time.monotonic()), 3),
+            "samplesRecorded": len(samples),
+            "homeLaunchAccepted": home_started if stage == "infra" else None,
+            "platformDiagnosticStage": diagnostic_stage,
+            "lastSampleAtUtc": samples[-1]["atUtc"] if samples else None,
+        },
         "samples": samples,
         "lastChecks": last_checks,
         "lastObserved": last_observations,
@@ -753,6 +993,8 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         file=sys.stderr, flush=True,
     )
     return 2
+
+
 
 
 def self_test() -> int:
@@ -795,6 +1037,156 @@ def self_test() -> int:
     checks.append(("missing /data mount rejected", not _data_mount_info(
         "/dev/block/dm-42 /system ext4 ro 0 0\n"
     )["present"]))
+
+    # Emulator #975 raw output: API 35 exposes the app-data bind mount at /data/user/0.
+    df_user_data = (
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        "/dev/block/dm-46 6082144 1054576 4885356 18% /data/user/0\n"
+    )
+    df_user_info = _data_df_info(df_user_data)
+    checks.append(("API35 df /data/user/0 parses exact device and bytes", (
+        df_user_info["availableBytes"] == 4885356 * 1024
+        and df_user_info["device"] == "/dev/block/dm-46"
+        and df_user_info["mountPoint"] == "/data/user/0"
+    )))
+    mounts_user_data = (
+        "/dev/block/dm-46 /data/user/0 ext4 rw,seclabel,nosuid,nodev,noatime,resgid=1065,errors=panic 0 0\n"
+        "/dev/fuse /storage/emulated fuse rw,lazytime,nosuid,nodev,noexec,noatime 0 0\n"
+    )
+    user_mount_info = _data_mount_info(mounts_user_data)
+    statfs_user_data = _statfs_available_bytes("1221339:4096")
+    write_ok = {"rc": 0, "output": "", "elapsedMs": 13, "termination": "completed"}
+    remove_ok = {"rc": 0, "output": "", "elapsedMs": 14, "termination": "completed"}
+    checks.append(("API35 /data/user/0 mount is rw on dm-46", (
+        user_mount_info["present"] and user_mount_info["readWrite"]
+        and user_mount_info["device"] == "/dev/block/dm-46"
+        and user_mount_info["mountPoint"] == "/data/user/0"
+    )))
+    checks.append(("API35 filesystem combines df/statfs/write/remove", _data_filesystem_ready(
+        user_mount_info, df_user_info["device"], df_user_info["availableBytes"],
+        statfs_user_data, write_ok, remove_ok,
+    )))
+    checks.append(("wrong mount rejected", not _data_filesystem_ready(
+        _data_mount_info("/dev/block/dm-46 /storage/emulated fuse rw 0 0\n"),
+        "/dev/block/dm-46", df_user_info["availableBytes"], statfs_user_data,
+        write_ok, remove_ok,
+    )))
+    checks.append(("read-only app-data mount rejected", not _data_filesystem_ready(
+        _data_mount_info(mounts_user_data.replace("rw,seclabel", "ro,seclabel")),
+        df_user_info["device"], df_user_info["availableBytes"], statfs_user_data,
+        write_ok, remove_ok,
+    )))
+    checks.append(("missing app-data mount rejected", not _data_filesystem_ready(
+        _data_mount_info("/dev/block/dm-46 /system ext4 rw 0 0\n"),
+        df_user_info["device"], df_user_info["availableBytes"], statfs_user_data,
+        write_ok, remove_ok,
+    )))
+    checks.append(("insufficient space rejected", not _data_filesystem_ready(
+        user_mount_info, df_user_info["device"], 0, 0, write_ok, remove_ok,
+    )))
+    checks.append(("df/mount device mismatch rejected", not _data_filesystem_ready(
+        user_mount_info, "/dev/block/dm-other", df_user_info["availableBytes"],
+        statfs_user_data, write_ok, remove_ok,
+    )))
+    checks.append(("write probe failure rejected", not _data_filesystem_ready(
+        user_mount_info, df_user_info["device"], df_user_info["availableBytes"],
+        statfs_user_data, {"rc": 1}, remove_ok,
+    )))
+    checks.append(("remove probe failure rejected", not _data_filesystem_ready(
+        user_mount_info, df_user_info["device"], df_user_info["availableBytes"],
+        statfs_user_data, write_ok, {"rc": 1},
+    )))
+
+    # Command wrappers distinguish deadline-not-started from a real command timeout
+    # and retain argv, remaining budget, timeout and elapsed duration.
+    with patch(__name__ + ".time.monotonic", return_value=200.0), patch(
+        __name__ + ".subprocess.run"
+    ) as expired_run:
+        not_started = _run("emulator-5554", ["shell", "dumpsys", "window"], 199.0)
+    checks.append(("deadline expired before command is explicit", (
+        not_started["rc"] == 124
+        and not_started["elapsedMs"] == 0
+        and not_started["termination"] == "deadline-expired-before-command"
+        and not_started["command"] == ["shell", "dumpsys", "window"]
+        and not expired_run.called
+    )))
+    timeout_error = subprocess.TimeoutExpired(
+        ["adb", "shell", "slow-probe"], 1.0, output=b"partial"
+    )
+    with patch(__name__ + ".time.monotonic", side_effect=(300.0, 300.375)), patch(
+        __name__ + "._adb_executable", return_value="adb"
+    ), patch(__name__ + ".subprocess.run", side_effect=timeout_error):
+        timed_out = _run(
+            "emulator-5554", ["shell", "slow-probe"], 302.0, command_limit=1.0
+        )
+    checks.append(("command timeout has elapsed/timeout/partial output", (
+        timed_out["rc"] == 124
+        and timed_out["elapsedMs"] == 375
+        and timed_out["commandTimeoutMs"] == 1000
+        and timed_out["termination"] == "command-timeout"
+        and "partial" in timed_out["output"]
+    )))
+
+    # HOME must resolve/start/wait before slow diagnostics; all checks are live ADB evidence.
+    home_command_order = []
+    def fake_home_shell(_serial, _deadline, *args, command_limit=None):
+        home_command_order.append(tuple(args))
+        if args[:3] == ("cmd", "package", "resolve-activity"):
+            result_output = "com.google.android.apps.nexuslauncher/.NexusLauncherActivity\n"
+        elif args[:2] == ("am", "start"):
+            result_output = (
+                "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }\n"
+                "Status: ok\nLaunchState: COLD\nActivity: com.google.android.apps.nexuslauncher/.NexusLauncherActivity\n"
+                "WaitTime: 183\nComplete\n"
+            )
+        elif args[:3] == ("dumpsys", "activity", "activities"):
+            result_output = home_api35
+        elif args[:2] == ("dumpsys", "window"):
+            result_output = focus_api35
+        elif args[:3] == ("dumpsys", "window", "policy"):
+            result_output = "KeyguardController: showing=false occluded=false\n"
+        else:
+            result_output = ""
+        return {
+            "rc": 0, "output": result_output, "elapsedMs": 7,
+            "command": ["shell", *args], "deadlineRemainingMs": 5000,
+            "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
+            "termination": "completed",
+        }
+    with patch(__name__ + "._shell", side_effect=fake_home_shell):
+        home_fixture_checks, home_fixture_observations, home_fixture_started = _home_checks(
+            "emulator-5554", time.monotonic() + 20.0, False
+        )
+    checks.append(("HOME resolves, am start -W completes, Activity resumes and window focuses", (
+        home_fixture_started
+        and all(home_fixture_checks.get(key) for key in (
+            "homeResolution", "homeLaunchAccepted", "homeStartWaitObservable",
+            "homeTopResumed", "homeWindowFocus"
+        ))
+        and home_fixture_observations["homeStart"]["commandTimeoutMs"] == 8000
+    )))
+    checks.append(("HOME probe command order is priority-first", (
+        len(home_command_order) == 5
+        and home_command_order[0][:3] == ("cmd", "package", "resolve-activity")
+        and home_command_order[1][:2] == ("am", "start")
+        and home_command_order[2][:3] == ("dumpsys", "activity", "activities")
+        and home_command_order[3][:2] == ("dumpsys", "window")
+        and home_command_order[4][:3] == ("dumpsys", "window", "policy")
+    )))
+    infra_order = []
+    def fake_priority_home(_serial, _deadline, _home_started):
+        infra_order.append("home-priority")
+        return {"homeResolution": True}, {"homeStart": {"rc": 0}}, True
+    def fake_core_checks(_serial, _deadline, include_platform_diagnostics=True):
+        infra_order.append("core-filesystem-checks")
+        return {"dataFilesystem": True}, {"dataFilesystem": {"rc": 0}}
+    with patch(__name__ + "._home_checks", side_effect=fake_priority_home), patch(
+        __name__ + "._base_checks", side_effect=fake_core_checks
+    ):
+        _infra_sample("emulator-5554", time.monotonic() + 20.0, False)
+    checks.append(("infra HOME probes precede filesystem/core and slow diagnostics", infra_order == [
+        "home-priority", "core-filesystem-checks"
+    ]))
 
     # Android 15 ActivityTaskManager output uses ResumedActivity:, not only legacy aliases.
     home_api35 = (
@@ -891,7 +1283,7 @@ def self_test() -> int:
     print(
         "[readiness][self-test] PASS "
         + str(len(checks))
-        + " API35 output fixtures (bootanim, df/statfs/mount, home/focus, NAT route, DNS/captive/VALIDATED, stable sampling)",
+        + " API35 readiness fixtures (bootanim, /data/user/0 df/statfs/write/remove, HOME priority/wait/focus, command deadlines, NAT route, DNS/captive/VALIDATED, stable sampling)",
         flush=True,
     )
     return 0
