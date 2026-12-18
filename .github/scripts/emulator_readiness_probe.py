@@ -1628,6 +1628,24 @@ def self_test() -> int:
         user_mount_info, df_user_info["device"], df_user_info["availableBytes"],
         statfs_user_data, write_ok, remove_ok,
     )))
+    checks.append(("unrun statfs is unknown rather than zero", (
+        _statfs_record_bytes({
+            "rc": 124,
+            "output": "probe-deadline-expired-before-command",
+            "termination": "deadline-expired-before-command",
+        }) is None
+    )))
+    checks.append(("completed statfs zero remains a real zero-space observation", (
+        _statfs_record_bytes({
+            "rc": 0, "output": "0:4096", "termination": "completed",
+        }) == 0
+    )))
+    checks.append(("filesystem refuses df bytes without a completed statfs reading", (
+        not _data_filesystem_ready(
+            user_mount_info, df_user_info["device"],
+            df_user_info["availableBytes"], None, write_ok, remove_ok,
+        )
+    )))
     checks.append(("wrong mount rejected", not _data_filesystem_ready(
         _data_mount_info("/dev/block/dm-46 /storage/emulated fuse rw 0 0\n"),
         "/dev/block/dm-46", df_user_info["availableBytes"], statfs_user_data,
@@ -1691,6 +1709,14 @@ def self_test() -> int:
         and timed_out["commandTimeoutMs"] == 1000
         and timed_out["termination"] == "command-timeout"
         and "partial" in timed_out["output"]
+    )))
+    oversized_dump = "HOME_TOP_RESUMED_MARKER" + ("x" * 18000) + "INPUT_FOCUS_TAIL_MARKER"
+    bounded_dump = _bounded_output(oversized_dump)
+    checks.append(("bounded dumpsys output retains head and tail markers", (
+        len(bounded_dump) <= OUTPUT_LIMIT_CHARS
+        and "HOME_TOP_RESUMED_MARKER" in bounded_dump
+        and "INPUT_FOCUS_TAIL_MARKER" in bounded_dump
+        and "readiness output truncated" in bounded_dump
     )))
 
     # HOME fixtures use Android 15-style multiline dumps, CRLF, and harmless noise.
@@ -2088,6 +2114,166 @@ def self_test() -> int:
         _next_stable_streak(2, {"gate": True}, False) == 0
         and _next_stable_streak(2, {"gate": False}, True) == 0
         and _next_stable_streak(2, {"gate": True}, True) == 3
+    )))
+
+    # Android emulator NAT / network stack fixtures use realistic route and host output.
+    android_emulator_route = "default via 10.0.2.2 dev eth0 proto static metric 100\n"
+    android_emulator_proc_route = (
+        "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+        "eth0 00000000 0202000A 0003 0 0 100 00000000 0 0 0\n"
+    )
+    android_connectivity_without_validated = (
+        "ConnectivityService:\n"
+        "  NetworkAgentInfo{network{101} handle{...} created 100ms ago}\n"
+        "  NetworkCapabilities: [ Transports: WIFI Capabilities: "
+        "INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&NOT_CAPTIVE_PORTAL ]\n"
+    )
+    network_fixture_defaults = {
+        "ipDefault": {"rc": 0, "output": android_emulator_route},
+        "ipMain": {"rc": 0, "output": android_emulator_route},
+        "procRoute": {"rc": 0, "output": android_emulator_proc_route},
+        "dns1": {"rc": 0, "output": "10.0.2.3\n"},
+        "dns2": {"rc": 0, "output": "10.0.2.4\n"},
+        "host": {"rc": 0, "output": ""},
+        "connectivity": {"rc": 0, "output": android_connectivity_without_validated},
+    }
+
+    def run_network_fixture(host_name, overrides=None):
+        fixture = {
+            key: dict(value) for key, value in network_fixture_defaults.items()
+        }
+        if overrides:
+            for key, value in overrides.items():
+                fixture[key] = dict(value)
+        command_order = []
+
+        def record(key, args, command_limit=None):
+            command_order.append(key)
+            response = fixture[key]
+            return {
+                "rc": response["rc"],
+                "output": response["output"],
+                "elapsedMs": response.get("elapsedMs", 9),
+                "command": ["shell", *args],
+                "deadlineRemainingMs": 9000,
+                "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
+                "termination": response.get("termination", "completed"),
+            }
+
+        def fake_network_shell(_serial, _deadline, *args, command_limit=None):
+            if args == ("ip", "-4", "route", "show", "default"):
+                return record("ipDefault", args, command_limit)
+            if args == ("ip", "-4", "route", "show", "table", "main"):
+                return record("ipMain", args, command_limit)
+            if args == ("cat", "/proc/net/route"):
+                return record("procRoute", args, command_limit)
+            if args == ("getprop", "net.dns1"):
+                return record("dns1", args, command_limit)
+            if args == ("getprop", "net.dns2"):
+                return record("dns2", args, command_limit)
+            if args == ("dumpsys", "connectivity"):
+                return record("connectivity", args, command_limit)
+            raise AssertionError("Unexpected network fixture command: " + repr(args))
+
+        def fake_network_run(_serial, args, _deadline, command_limit=None):
+            if args[:5] != ["shell", "toybox", "host", "-t", "A"]:
+                raise AssertionError("Unexpected network host command: " + repr(args))
+            if args[-1] != host_name:
+                raise AssertionError("Network gate queried the wrong target host: " + repr(args))
+            return record("host", args, command_limit)
+
+        with patch(__name__ + "._shell", side_effect=fake_network_shell), patch(
+            __name__ + "._run", side_effect=fake_network_run
+        ):
+            result_checks, result_observations = _network_sample(
+                "emulator-5554", time.monotonic() + 15.0, host_name
+            )
+        return result_checks, result_observations, command_order
+
+    youtube_network_checks, youtube_network_observations, youtube_network_order = run_network_fixture(
+        "www.youtube.com",
+        {"host": {
+            "rc": 0,
+            "output": "www.youtube.com has address 142.250.72.14\n",
+        }},
+    )
+    checks.append(("YouTube target host passes with NAT route and INTERNET but no VALIDATED", (
+        all(youtube_network_checks.values())
+        and youtube_network_observations["networkGatePolicy"]["targetHost"] == "www.youtube.com"
+        and not youtube_network_observations["networkGatePolicy"]["validatedConnectivityObserved"]
+        and youtube_network_observations["networkGatePolicy"]["validatedConnectivityRequired"] is False
+    )))
+    checks.append(("network commands are ordered cheap-route/resolver then host then connectivity", (
+        youtube_network_order == [
+            "ipDefault", "ipMain", "procRoute", "dns1", "dns2", "host", "connectivity"
+        ]
+    )))
+    suggest_network_checks, suggest_network_observations, _ = run_network_fixture(
+        "suggestqueries.google.com",
+        {"host": {
+            "rc": 0,
+            "output": "suggestqueries.google.com has address 142.250.72.1\n",
+        }},
+    )
+    checks.append(("Suggest target host is independently resolved", (
+        all(suggest_network_checks.values())
+        and suggest_network_observations["networkGatePolicy"]["targetHost"] == "suggestqueries.google.com"
+    )))
+    no_route_checks, _, _ = run_network_fixture(
+        "www.youtube.com",
+        {
+            "ipDefault": {"rc": 0, "output": "10.0.2.0/24 dev eth0 proto kernel\n"},
+            "ipMain": {"rc": 0, "output": "10.0.2.0/24 dev eth0 proto kernel\n"},
+            "procRoute": {
+                "rc": 0,
+                "output": (
+                    "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+                    "eth0 00000000 0202000A 0002 0 0 100 00000000 0 0 0\n"
+                ),
+            },
+            "host": {"rc": 0, "output": "www.youtube.com has address 142.250.72.14\n"},
+        },
+    )
+    checks.append(("network gate rejects absent default route despite DNS response", (
+        not no_route_checks["guestDefaultRoute"]
+    )))
+    failed_dns_checks, _, _ = run_network_fixture(
+        "www.youtube.com",
+        {"host": {"rc": 0, "output": "Host www.youtube.com not found: 3(NXDOMAIN)\n"}},
+    )
+    checks.append(("network gate rejects DNS NXDOMAIN even when route exists", (
+        failed_dns_checks["guestDefaultRoute"]
+        and not failed_dns_checks["guestDnsResolution"]
+    )))
+    captive_network_checks, _, _ = run_network_fixture(
+        "www.youtube.com",
+        {
+            "host": {"rc": 0, "output": "www.youtube.com has address 142.250.72.14\n"},
+            "connectivity": {
+                "rc": 0,
+                "output": "NetworkAgentInfo{wifi} NetworkCapabilities: [ Capabilities: INTERNET&CAPTIVE_PORTAL ]",
+            },
+        },
+    )
+    checks.append(("network gate rejects captive portal while retaining host DNS evidence", (
+        not captive_network_checks["noCaptivePortal"]
+        and captive_network_checks["guestDnsResolution"]
+    )))
+    incomplete_network_checks, incomplete_network_observations, _ = run_network_fixture(
+        "www.youtube.com",
+        {"connectivity": {
+            "rc": 124, "output": "probe-deadline-expired-before-command",
+            "termination": "deadline-expired-before-command", "elapsedMs": 0,
+        }},
+    )
+    checks.append(("unrun ConnectivityService command makes network sample incomplete", (
+        not incomplete_network_checks["networkCommandsComplete"]
+        and not incomplete_network_checks["connectivityStateObservable"]
+        and incomplete_network_observations["connectivity"]["elapsedMs"] == 0
+    )))
+    checks.append(("Android emulator NAT gateway and proc route identify the default route", (
+        _default_route(android_emulator_route)
+        and _proc_net_route_default(android_emulator_proc_route)
     )))
 
     # Stable sampling must reset on any failed sample and require three consecutive passes.
