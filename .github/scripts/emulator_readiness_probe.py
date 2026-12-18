@@ -46,6 +46,11 @@ NETWORK_ROUTE_COMMAND_LIMIT_SECONDS = 1.2
 NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
 NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
 NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
+HOME_RESOLVE_COMMAND_LIMIT_SECONDS = 0.8
+HOME_START_COMMAND_LIMIT_SECONDS = 4.0
+HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.8
+HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
+HOME_STATE_COMMAND_LIMIT_SECONDS = 1.0
 
 
 def _infra_phase_deadlines(
@@ -66,15 +71,27 @@ def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
     text = str(output or "").strip()
     if len(text) <= limit:
         return text
-    head = min(OUTPUT_HEAD_CHARS, limit - 512)
-    tail = limit - head
-    omitted = len(text) - head - tail
-    return (
-        text[:head]
-        + "\n...[readiness output truncated; omitted "
+
+    # The omission marker is part of the limit, not extra text appended after it.
+    omitted = max(0, len(text) - limit)
+    marker = ""
+    payload_limit = limit
+    for _ in range(3):
+        marker = (
+            "\n...[readiness output truncated; omitted "
+            + str(omitted) + " characters]...\n"
+        )
+        payload_limit = max(0, limit - len(marker))
+        omitted = max(0, len(text) - payload_limit)
+    marker = (
+        "\n...[readiness output truncated; omitted "
         + str(omitted) + " characters]...\n"
-        + text[-tail:]
     )
+    payload_limit = max(0, limit - len(marker))
+    head = min(OUTPUT_HEAD_CHARS, max(0, payload_limit - 1))
+    tail = payload_limit - head
+    bounded = text[:head] + marker + (text[-tail:] if tail else "")
+    return bounded[:limit]
 
 
 def _run(serial: str, args: list[str], deadline: float, command_limit: float | None = None) -> dict:
@@ -971,7 +988,7 @@ def _home_checks(
             "homeResolution",
             "cmd", "package", "resolve-activity", "--brief",
             "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
-            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            command_limit=HOME_RESOLVE_COMMAND_LIMIT_SECONDS,
         )
         home_component = (
             _resolved_home_component(str(home_resolve["output"]))
@@ -1002,7 +1019,7 @@ def _home_checks(
                 "am", "start", "-W",
                 "-a", "android.intent.action.MAIN",
                 "-c", "android.intent.category.HOME",
-                command_limit=8.0,
+                command_limit=HOME_START_COMMAND_LIMIT_SECONDS,
             )
             home_start_text = str(home_start["output"])
             start_status_accepted = (
@@ -1059,7 +1076,7 @@ def _home_checks(
     # emulator reports it locked/unknown, and at most once for this HOME launch.
     policy = observe(
         "homeWindowPolicy", "dumpsys", "window", "policy",
-        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
     )
     initial_keyguard = (
         _keyguard_showing(str(policy["output"])) if policy["rc"] == 0 else None
@@ -1081,15 +1098,15 @@ def _home_checks(
         home_state["keyguardDismissAttempted"] = True
         dismissal["wake"] = observe(
             "homeWake", "input", "keyevent", "KEYCODE_WAKEUP",
-            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            command_limit=HOME_KEYEVENT_COMMAND_LIMIT_SECONDS,
         )
         dismissal["windowManagerDismiss"] = observe(
             "homeKeyguardDismiss", "wm", "dismiss-keyguard",
-            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            command_limit=HOME_KEYEVENT_COMMAND_LIMIT_SECONDS,
         )
         after_wm = observe(
             "homeWindowPolicyAfterWmDismiss", "dumpsys", "window", "policy",
-            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
         )
         after_wm_state = (
             _keyguard_showing(str(after_wm["output"])) if after_wm["rc"] == 0 else None
@@ -1097,11 +1114,11 @@ def _home_checks(
         if after_wm_state is not False:
             dismissal["menuFallback"] = observe(
                 "homeKeyguardMenuFallback", "input", "keyevent", "82",
-                command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+                command_limit=HOME_KEYEVENT_COMMAND_LIMIT_SECONDS,
             )
             policy = observe(
                 "homeWindowPolicyAfterFallback", "dumpsys", "window", "policy",
-                command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+                command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
             )
         else:
             policy = after_wm
@@ -1121,15 +1138,15 @@ def _home_checks(
 
     activity = observe(
         "homeActivity", "dumpsys", "activity", "activities",
-        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
     )
     window = observe(
         "homeWindow", "dumpsys", "window", "windows",
-        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
     )
     input_dump = observe(
         "homeInput", "dumpsys", "input",
-        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
     )
     resumed = _resumed_line(str(activity["output"]), home_package)
     focused = _window_focus_line(str(window["output"]), home_package)
@@ -1351,7 +1368,8 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             "phase": name,
             "startedAtUtc": phase_started_utc.isoformat(),
             "deadlineAtUtc": datetime.fromtimestamp(
-                time.time() + max(0.0, phase_deadline - now), timezone.utc
+                phase_started_utc.timestamp() + (phase_deadline - phase_started),
+                timezone.utc,
             ).isoformat(),
             "budgetSeconds": round(phase_deadline - phase_started, 3),
             "elapsedSeconds": round(now - phase_started, 3),
@@ -1837,11 +1855,16 @@ def self_test() -> int:
     )))
     oversized_dump = "HOME_TOP_RESUMED_MARKER" + ("x" * 18000) + "INPUT_FOCUS_TAIL_MARKER"
     bounded_dump = _bounded_output(oversized_dump)
-    checks.append(("bounded dumpsys output retains head and tail markers", (
-        len(bounded_dump) <= OUTPUT_LIMIT_CHARS
+    checks.append(("bounded dumpsys output retains head and tail markers within hard limit", (
+        len(bounded_dump) == OUTPUT_LIMIT_CHARS
         and "HOME_TOP_RESUMED_MARKER" in bounded_dump
         and "INPUT_FOCUS_TAIL_MARKER" in bounded_dump
         and "readiness output truncated" in bounded_dump
+    )))
+    short_bounded_dump = _bounded_output("short", limit=10)
+    checks.append(("bounded output preserves short values and enforces caller-supplied limits", (
+        short_bounded_dump == "short"
+        and len(_bounded_output("z" * 100, limit=20)) <= 20
     )))
 
     # HOME fixtures use Android 15-style multiline dumps, CRLF, and harmless noise.
