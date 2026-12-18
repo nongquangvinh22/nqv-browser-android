@@ -1128,6 +1128,18 @@ def self_test() -> int:
     )))
 
     # HOME must resolve/start/wait before slow diagnostics; all checks are live ADB evidence.
+    home_api35_fixture = (
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\\n"
+        "  ResumedActivity: ActivityRecord{9f2 u0 "
+        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\\n"
+    )
+    focus_api35_fixture = (
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)\\n"
+        "  mCurrentFocus=Window{aa12 u0 "
+        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\\n"
+        "  mFocusedApp=ActivityRecord{9f2 u0 "
+        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t1}\\n"
+    )
     home_command_order = []
     def fake_home_shell(_serial, _deadline, *args, command_limit=None):
         home_command_order.append(tuple(args))
@@ -1140,9 +1152,9 @@ def self_test() -> int:
                 "WaitTime: 183\nComplete\n"
             )
         elif args[:3] == ("dumpsys", "activity", "activities"):
-            result_output = home_api35
+            result_output = home_api35_fixture
         elif args[:2] == ("dumpsys", "window"):
-            result_output = focus_api35
+            result_output = focus_api35_fixture
         elif args[:3] == ("dumpsys", "window", "policy"):
             result_output = "KeyguardController: showing=false occluded=false\n"
         else:
