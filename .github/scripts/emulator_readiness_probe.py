@@ -915,6 +915,273 @@ def _network_sample(serial: str, deadline: float, host_name: str) -> tuple[dict,
     return checks, observations
 
 
+
+def _home_checks(
+    serial: str,
+    deadline: float,
+    home_started: bool,
+    home_state: dict | None = None,
+):
+    """Resolve/launch HOME once, then observe fresh Activity, focus and keyguard state."""
+    probe_started = time.monotonic()
+    probe_order = []
+    observations = {}
+    if home_state is None:
+        home_state = {}
+
+    def observe(name: str, *args: str, command_limit: float | None = None) -> dict:
+        probe_order.append(name)
+        result = _shell(serial, deadline, *args, command_limit=command_limit)
+        observations[name] = result
+        return result
+
+    # Retry resolution/start only until a real successful am start -W is seen.
+    # Once accepted, retain that exact launch receipt across fresh OS-state samples.
+    if not home_state.get("homeStarted"):
+        previous_dismiss_attempted = bool(home_state.get("keyguardDismissAttempted"))
+        home_resolve = observe(
+            "homeResolution",
+            "cmd", "package", "resolve-activity", "--brief",
+            "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME",
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        home_component = (
+            _resolved_home_component(str(home_resolve["output"]))
+            if home_resolve["rc"] == 0 else ""
+        )
+        home_package = home_component.split("/", 1)[0] if home_component else ""
+        home_started = False
+        home_start = {
+            "rc": 124,
+            "output": "not-run-home-resolution-not-valid",
+            "elapsedMs": 0,
+            "command": [
+                "shell", "am", "start", "-W",
+                "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.HOME",
+            ],
+            "deadlineRemainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+            "commandTimeoutMs": 0,
+            "termination": "not-run-prerequisite-failed",
+        }
+        start_status_accepted = False
+        wait_time_ms = None
+        start_wait_observable = False
+        started_component = ""
+        if home_component:
+            home_start = observe(
+                "homeStart",
+                "am", "start", "-W",
+                "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.HOME",
+                command_limit=8.0,
+            )
+            home_start_text = str(home_start["output"])
+            start_status_accepted = (
+                home_start["rc"] == 0
+                and bool(re.search(r"(?im)^\s*Status:\s*ok\s*$", home_start_text))
+            )
+            wait_time_match = re.search(
+                r"(?im)^\s*WaitTime:\s*(\d+)\s*$", home_start_text
+            )
+            started_component = _started_component(home_start_text)
+            wait_time_ms = int(wait_time_match.group(1)) if wait_time_match else None
+            start_wait_observable = start_status_accepted and wait_time_match is not None
+            home_started = (
+                start_status_accepted
+                and bool(started_component)
+                and _normalize_component(started_component) == _normalize_component(home_component)
+            )
+        home_state.update({
+            "homeResolve": home_resolve,
+            "homeComponent": home_component,
+            "homePackage": home_package,
+            "homeStart": home_start,
+            "homeStarted": home_started,
+            "homeStartStatusAccepted": start_status_accepted,
+            "homeStartReportedActivity": started_component,
+            "homeStartWaitTimeMs": wait_time_ms,
+            "homeStartWaitObservable": start_wait_observable,
+            "keyguardDismissAttempted": previous_dismiss_attempted,
+        })
+    else:
+        home_resolve = home_state["homeResolve"]
+        home_component = str(home_state.get("homeComponent", ""))
+        home_package = str(home_state.get("homePackage", ""))
+        home_start = home_state["homeStart"]
+        home_started = bool(home_state.get("homeStarted"))
+        start_status_accepted = bool(home_state.get("homeStartStatusAccepted"))
+        started_component = str(home_state.get("homeStartReportedActivity", ""))
+        wait_time_ms = home_state.get("homeStartWaitTimeMs")
+        start_wait_observable = bool(home_state.get("homeStartWaitObservable"))
+
+    observations["homeResolution"] = home_resolve
+    observations["homeStart"] = home_start
+    observations["homeStartStatusAccepted"] = start_status_accepted
+    observations["homeStartReportedActivity"] = started_component
+    observations["homeStartWaitTimeMs"] = wait_time_ms
+    observations["homeStartWaitObservable"] = start_wait_observable
+    checks = {
+        "homeResolution": home_resolve["rc"] == 0 and bool(home_component),
+        "homeLaunchAccepted": home_started,
+        "homeStartWaitObservable": start_wait_observable,
+    }
+
+    # Query keyguard before sending input. Dismissal is attempted only when the
+    # emulator reports it locked/unknown, and at most once for this HOME launch.
+    policy = observe(
+        "homeWindowPolicy", "dumpsys", "window", "policy",
+        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+    )
+    initial_keyguard = (
+        _keyguard_showing(str(policy["output"])) if policy["rc"] == 0 else None
+    )
+    dismissal = {
+        "attempted": False,
+        "alreadyAttempted": bool(home_state.get("keyguardDismissAttempted")),
+        "initialState": (
+            "showing" if initial_keyguard is True
+            else "not-showing" if initial_keyguard is False else "unknown"
+        ),
+    }
+    if (
+        policy["rc"] == 0
+        and initial_keyguard is not False
+        and not home_state.get("keyguardDismissAttempted")
+    ):
+        dismissal["attempted"] = True
+        home_state["keyguardDismissAttempted"] = True
+        dismissal["wake"] = observe(
+            "homeWake", "input", "keyevent", "KEYCODE_WAKEUP",
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        dismissal["windowManagerDismiss"] = observe(
+            "homeKeyguardDismiss", "wm", "dismiss-keyguard",
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        after_wm = observe(
+            "homeWindowPolicyAfterWmDismiss", "dumpsys", "window", "policy",
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        after_wm_state = (
+            _keyguard_showing(str(after_wm["output"])) if after_wm["rc"] == 0 else None
+        )
+        if after_wm_state is not False:
+            dismissal["menuFallback"] = observe(
+                "homeKeyguardMenuFallback", "input", "keyevent", "82",
+                command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            )
+            policy = observe(
+                "homeWindowPolicyAfterFallback", "dumpsys", "window", "policy",
+                command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+            )
+        else:
+            policy = after_wm
+
+    final_keyguard = (
+        _keyguard_showing(str(policy["output"])) if policy["rc"] == 0 else None
+    )
+    dismissal["finalState"] = (
+        "showing" if final_keyguard is True
+        else "not-showing" if final_keyguard is False else "unknown"
+    )
+    observations["homeKeyguardDismissal"] = dismissal
+    observations["homeKeyguardPolicyInitial"] = (
+        "showing" if initial_keyguard is True
+        else "not-showing" if initial_keyguard is False else "unknown"
+    )
+
+    activity = observe(
+        "homeActivity", "dumpsys", "activity", "activities",
+        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+    )
+    window = observe(
+        "homeWindow", "dumpsys", "window", "windows",
+        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+    )
+    input_dump = observe(
+        "homeInput", "dumpsys", "input",
+        command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+    )
+    resumed = _resumed_line(str(activity["output"]), home_package)
+    focused = _window_focus_line(str(window["output"]), home_package)
+    focused_app = _focused_app_line(str(window["output"]), home_package)
+    focused_app_records = _focused_app_records(str(window["output"]))
+    focused_app_consistent = not focused_app_records or bool(focused_app)
+    input_focus = _input_focus_region(str(input_dump["output"]), home_package)
+    window_records = _focus_window_records(str(window["output"]))
+    if window_records:
+        # Explicit null/other-app WindowManager focus cannot be overridden by input focus.
+        window_focus_ok = bool(focused) and focused_app_consistent
+        focus_source = "window-manager"
+    else:
+        # Android 15+ may omit mCurrentFocus from dumpsys window windows.
+        window_focus_ok = bool(input_focus) and focused_app_consistent
+        focus_source = "input-dispatcher" if input_focus else "unobserved"
+
+    observations["homeTopResumedLine"] = resumed
+    observations["homeFocusedWindowLine"] = focused
+    observations["homeFocusedAppLine"] = focused_app
+    observations["homeFocusedAppConsistent"] = focused_app_consistent
+    observations["homeInputFocusRegion"] = input_focus
+    observations["homeFocusEvidenceSource"] = focus_source
+    observations["homeWindowFocusCandidates"] = _focus_diagnostic_lines(str(window["output"]))
+    observations["homeInputFocusCandidates"] = [
+        line.strip()[:1200] for line in str(input_dump["output"]).splitlines()
+        if "focus" in line.casefold()
+    ][:60]
+    observations["homeKeyguardCandidates"] = [
+        line.strip()[:1200] for line in str(policy["output"]).splitlines()
+        if any(token in line.casefold() for token in (
+            "keyguard", "lockscreen", "showing", "occluded", "isshowing"
+        ))
+    ][:60]
+    observations["homeKeyguardShowing"] = final_keyguard
+    observations["homeKeyguardState"] = dismissal["finalState"]
+    observations["homeResolvedComponent"] = home_component
+    observations["homeResolvedPackage"] = home_package
+    observations["homeProbeOrder"] = probe_order
+    observations["homeProbeElapsedMs"] = round((time.monotonic() - probe_started) * 1000)
+    observations["homeProbeDeadlineRemainingMs"] = round(
+        max(0.0, deadline - time.monotonic()) * 1000
+    )
+    required_commands = [home_resolve, home_start, policy, activity, window, input_dump]
+    if dismissal["attempted"]:
+        required_commands.extend([
+            dismissal.get("wake", {}),
+            dismissal.get("windowManagerDismiss", {}),
+        ])
+        if dismissal.get("menuFallback"):
+            required_commands.append(dismissal["menuFallback"])
+    commands_complete = all(
+        command.get("rc") == 0 and command.get("termination") == "completed"
+        for command in required_commands
+    )
+    checks.update({
+        "homeTopResumed": activity["rc"] == 0 and bool(resumed),
+        "homeFocusedAppConsistent": window["rc"] == 0 and focused_app_consistent,
+        "homeWindowFocus": window["rc"] == 0 and input_dump["rc"] == 0 and window_focus_ok,
+        "homeKeyguardClear": policy["rc"] == 0 and final_keyguard is False,
+        "homeObservationCommandsComplete": commands_complete,
+    })
+    return checks, observations, home_started
+
+
+def _infra_sample(serial: str, deadline: float, home_started: bool, home_state=None):
+    home_checks, home_observations, home_started = _home_checks(
+        serial, deadline, home_started, home_state
+    )
+    base_checks, base_observations = _base_checks(
+        serial, deadline, include_platform_diagnostics=False
+    )
+    checks = {**home_checks, **base_checks}
+    observations = {**home_observations, **base_observations}
+    observations["probeOrder"] = ["home-priority", "filesystem-and-core-infrastructure"]
+    observations["sampleDeadlineRemainingMs"] = round(
+        max(0.0, deadline - time.monotonic()) * 1000
+    )
+    return checks, observations, home_started
+
 def _write_evidence(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
