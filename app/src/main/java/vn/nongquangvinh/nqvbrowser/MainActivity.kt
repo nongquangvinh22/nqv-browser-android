@@ -246,8 +246,6 @@ open class MainActivity : android.app.Activity() {
                 focusOwnerInstanceId = marker.optLong("focusOwnerInstanceId", 0L),
                 focusOwnerHasFocus = marker.optBoolean("focusOwnerHasFocus", false),
                 focusOwnerHasWindowFocus = marker.optBoolean("focusOwnerHasWindowFocus", false),
-                lifecycleGeneration = marker.optLong("activityLifecycleGeneration", 0L),
-                ownerStateSequence = marker.optLong("activityOwnerStateSequence", 0L)
             )
         }
 
@@ -1602,7 +1600,7 @@ open class MainActivity : android.app.Activity() {
                         "owner-changed-during-publish|revisionBefore=" +
                             (result.revisionBefore?.toString() ?: "unknown") +
                             "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
-                            "|ownerConfirmation=see-SNAPSHOT_OWNER_CONFIRM_REJECTED
+                            "|ownerConfirmation=see-SNAPSHOT_OWNER_CONFIRM_REJECTED"
                     else ->
                         result.reason + "|revisionBefore=" +
                             (result.revisionBefore?.toString() ?: "unknown") +
