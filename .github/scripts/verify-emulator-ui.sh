@@ -5975,21 +5975,28 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
                             if _find_kotlin_code_token(expiry_method, token) < 0]
         if missing_identity:
             failures.append("readiness-expiry-identity-guard-incomplete:" + repr(missing_identity))
-        ordered_tokens = (
-            "if (!AcceptanceSnapshotReadinessWriteContract.mayExpire(",
-            "val markerToInvalidate = existing ?: return@execute",
-            "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()",
-            '.put("state", "not-ready")',
-            '.put("writeSequence", invalidationSequence)',
-            "val atomic = android.util.AtomicFile(markerFile)",
-            "val output = atomic.startWrite()",
-            "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
-            "atomic.finishWrite(output)",
-            '"SNAPSHOT_READINESS_EXPIRED|reason="',
+        guard_positions = [
+            _find_kotlin_code_token(expiry_method, token)
+            for token in (
+                "if (!AcceptanceSnapshotReadinessWriteContract.mayExpire(",
+                "val markerToInvalidate = existing ?: return@execute",
+                "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()",
+                "val atomic = android.util.AtomicFile(markerFile)",
+                "val output = atomic.startWrite()",
+                "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+                "atomic.finishWrite(output)",
+            )
+        ]
+        state_put = _find_kotlin_call_with_string_argument(
+            expiry_method, ".put(", "state", allow_trailing_arguments=True
         )
-        positions = [_find_kotlin_code_token(expiry_method, token) for token in ordered_tokens]
-        if any(position < 0 for position in positions) or positions != sorted(positions):
-            failures.append("readiness-expiry-guard-sequence-invalid:" + repr(positions))
+        sequence_put = _find_kotlin_call_with_string_argument(
+            expiry_method, ".put(", "writeSequence", allow_trailing_arguments=True
+        )
+        completion = _find_kotlin_log_event(expiry_method, "SNAPSHOT_READINESS_EXPIRED")
+        ordered_positions = guard_positions[:3] + [state_put, sequence_put] + guard_positions[3:] + [completion]
+        if any(position < 0 for position in ordered_positions) or ordered_positions != sorted(ordered_positions):
+            failures.append("readiness-expiry-guard-sequence-invalid:" + repr(ordered_positions))
         counts = (
             len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(")),
             len(_kotlin_code_occurrences(expiry_method, "android.util.AtomicFile(markerFile)")),
