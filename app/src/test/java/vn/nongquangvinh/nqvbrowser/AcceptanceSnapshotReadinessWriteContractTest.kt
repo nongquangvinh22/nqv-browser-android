@@ -297,4 +297,52 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         )
     }
 
+
+    @Test
+    fun skippedOlderUiWriteIsRebasedToANewCurrentSnapshot() {
+        val oldCandidate = marker(uiStateRevision = 98L, writeSequence = 0L)
+        val liveAtSkip = live(uiStateRevision = 99L, cacheUiStateRevision = 99L)
+        val skipped = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            oldCandidate,
+            liveAtSkip
+        )
+        assertFalse(skipped.allowed)
+        assertEquals("candidate-ui-state-revision-stale", skipped.reason)
+        assertTrue(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(skipped.reason))
+
+        // The replacement is newly captured for the current state, not a relabelled
+        // copy of the rejected candidate.
+        val freshLive = live(
+            uiStateRevision = 99L,
+            cacheRevision = 43L,
+            cachePayloadRevision = 43L,
+            cacheUiStateRevision = 99L
+        )
+        val freshCandidate = marker(
+            uiStateRevision = 99L,
+            cacheRevision = 43L,
+            payloadRevision = 43L,
+            writeSequence = 9L
+        )
+        val republished = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            freshCandidate,
+            null,
+            freshLive
+        )
+        assertTrue(republished.allowed)
+        assertEquals("current-owner-and-generation", republished.reason)
+    }
+
+    @Test
+    fun staleProcessAndActivityIdentitySkipsAreNeverRebased() {
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+            "candidate-process-identity-stale"
+        ))
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+            "candidate-pid-stale"
+        ))
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+            "candidate-activity-identity-stale"
+        ))
+    }
 }

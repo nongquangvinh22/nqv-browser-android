@@ -54,6 +54,19 @@ internal object AcceptanceSnapshotReadinessWriteContract {
 
     data class Decision(val allowed: Boolean, val reason: String)
 
+    /**
+     * A queued marker rejected only because its tab/UI/cache generation moved must
+     * cause a fresh capture for the current owner. Silently dropping that last write
+     * can leave the sidecar permanently pending even though no stale data was written.
+     * Identity/process/Activity failures remain terminal and must never be rebased.
+     */
+    fun shouldRefreshAfterSkippedLiveState(reason: String): Boolean = reason in setOf(
+        "candidate-ui-state-revision-stale",
+        "candidate-expected-tab-stale",
+        "live-cache-identity-or-revision-changed",
+        "candidate-cache-revision-invalid"
+    )
+
     fun evaluateLiveOwner(candidate: Marker, liveOwner: LiveOwner): Decision {
         fun reject(reason: String) = Decision(false, reason)
 

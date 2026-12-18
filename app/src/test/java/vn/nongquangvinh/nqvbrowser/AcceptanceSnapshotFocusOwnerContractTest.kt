@@ -88,4 +88,100 @@ class AcceptanceSnapshotFocusOwnerContractTest {
         assertTrue(validate(ownerWindow = false).contains("focus-owner-window-not-focused"))
         assertTrue(validate(effectiveWindow = false).contains("window-not-focused"))
     }
+
+    @Test
+    fun dialogShownSnapshotUsesExactModalWindowAfterActivityWindowLosesFocus() {
+        val failures = validate(
+            ownerKind = "modal",
+            ownerId = 9042L,
+            modalKinds = listOf("tabs"),
+            modalIds = listOf(9042L),
+            ownerModalKind = "tabs",
+            effectiveWindow = true,
+            activityWindow = false,
+            modalWindow = true,
+            ownerFocus = true,
+            ownerWindow = true,
+            webFocus = true,
+            webWindow = false
+        )
+        assertTrue("the dialog Window, not the covered Activity/WebView, owns focus", failures.isEmpty())
+    }
+
+    @Test
+    fun dialogDismissedSnapshotRequiresRestoredActivityAndWebViewWindowFocus() {
+        assertTrue(validate(
+            ownerKind = "webview",
+            ownerId = 26738895L,
+            modalKinds = emptyList(),
+            modalIds = emptyList(),
+            ownerModalKind = "",
+            effectiveWindow = true,
+            activityWindow = true,
+            modalWindow = false,
+            ownerFocus = true,
+            ownerWindow = true,
+            webFocus = true,
+            webWindow = true
+        ).isEmpty())
+        assertTrue(validate(
+            ownerKind = "webview",
+            ownerId = 26738895L,
+            modalKinds = emptyList(),
+            modalIds = emptyList(),
+            ownerModalKind = "",
+            effectiveWindow = false,
+            activityWindow = false,
+            modalWindow = false,
+            ownerFocus = true,
+            ownerWindow = false,
+            webFocus = true,
+            webWindow = false
+        ).contains("window-not-focused"))
+    }
+
+    @Test
+    fun windowFocusLossAndGainCannotReuseThePreviousModalOwner() {
+        val modalReady = validate(
+            ownerKind = "modal",
+            ownerId = 9042L,
+            modalKinds = listOf("tabs"),
+            modalIds = listOf(9042L),
+            ownerModalKind = "tabs",
+            effectiveWindow = true,
+            activityWindow = false,
+            modalWindow = true,
+            webFocus = true,
+            webWindow = false
+        )
+        assertTrue(modalReady.isEmpty())
+
+        val restoredWebView = validate(
+            ownerKind = "webview",
+            ownerId = 26738895L,
+            modalKinds = emptyList(),
+            modalIds = emptyList(),
+            ownerModalKind = "",
+            effectiveWindow = true,
+            activityWindow = true,
+            modalWindow = false,
+            webFocus = true,
+            webWindow = true
+        )
+        assertTrue(restoredWebView.isEmpty())
+
+        val staleModalAfterDismiss = validate(
+            ownerKind = "modal",
+            ownerId = 9042L,
+            modalKinds = emptyList(),
+            modalIds = emptyList(),
+            ownerModalKind = "tabs",
+            effectiveWindow = true,
+            activityWindow = true,
+            modalWindow = false,
+            webFocus = true,
+            webWindow = true
+        )
+        assertTrue(staleModalAfterDismiss.contains("stale-modal-focus-owner"))
+    }
 }
