@@ -423,7 +423,8 @@ jobs:
               raise SystemExit("Asynchronous readiness writer boundary is missing")
           readiness_writer = source[readiness_start:readiness_end]
           sidecar_start = readiness_writer.find("val readinessWriteTask: () -> Unit = {")
-          sidecar_end = readiness_writer.find("val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", sidecar_start)
+          # Include all branches through the final AtomicFile write/commit barrier.
+          sidecar_end = readiness_writer.find("val enqueued = runCatching {", sidecar_start)
           if sidecar_start < 0 or sidecar_end <= sidecar_start:
               raise SystemExit("Readiness sidecar IO boundary is missing")
           sidecar_source = readiness_writer[sidecar_start:sidecar_end]
@@ -442,6 +443,10 @@ jobs:
               raise SystemExit("Readiness AtomicFile commit must revalidate the exact owner snapshot before finishWrite")
           if "atomic.failWrite(output)" not in sidecar_source:
               raise SystemExit("Stale readiness payload must failWrite and never publish")
+          if sidecar_source.find("AcceptanceActivityOwnerStateContract.commitFailures(") < 0:
+              raise SystemExit("Readiness owner commit barrier must be inside the complete sidecar worker")
+          if sidecar_source.find("AcceptanceActivityOwnerStateContract.commitFailures(") > sidecar_source.find("atomic.finishWrite(output)"):
+              raise SystemExit("Readiness owner commit barrier must execute before AtomicFile finishWrite")
           focus_owner_contract = (
               "internal object AcceptanceSnapshotFocusOwnerContract",
               'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
