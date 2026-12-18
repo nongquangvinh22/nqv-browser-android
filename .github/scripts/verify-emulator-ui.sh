@@ -3,7 +3,6 @@ set -euo pipefail
 mkdir -p screenshots
 FIXTURE_URL="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture&input_probe=a/b:c=d"
 COOKIE_URL="https://nqv-fixture.test/browser-fixture.html?write_cookie=1"
-DOWNLOAD_URL="https://raw.githubusercontent.com/nongquangvinh22/nqv-browser-android/d113ef27993a0a8828c2da968495279c6d665c54/test-fixtures/download-test.txt"
 
 # Fail fast before touching ADB or waiting for device operations. Every app source
 # read by a static acceptance contract must use a valid package path and exist.
@@ -248,8 +247,6 @@ python3 .github/scripts/emulator_readiness_probe.py --stage infra --serial "$ADB
 configure_acceptance_animation_scales
 test -s app/src/debug/assets/nqv-browser-fixture.html
 grep -q "COOKIE_NEW" app/src/debug/assets/nqv-browser-fixture.html
-timeout --signal=TERM --kill-after=5s 180s curl --connect-timeout 10 --max-time 25 --retry 8 --retry-all-errors --retry-delay 2 -fsSL "$DOWNLOAD_URL" -o /tmp/nqv-download-fixture-preflight.txt
-grep -q "NQV Browser 1.3.1 DownloadManager acceptance fixture" /tmp/nqv-download-fixture-preflight.txt
 printf '%s' "$FIXTURE_URL" > /tmp/nqv-browser-fixture-url.txt
 printf '%s' "$COOKIE_URL" > /tmp/nqv-browser-cookie-url.txt
 
@@ -651,7 +648,9 @@ def acceptance_excepthook(error_type, error, traceback):
         }
         for frame in traceback_frames
     )
-    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+    if "TIMEOUT_NETWORK:" in str(error):
+        failure_class = "TIMEOUT_NETWORK"
+    elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         failure_class = "TIMEOUT_APP" if active_section else "TIMEOUT_INFRA"
     elif isinstance(error, AssertionError):
         failure_class = "FAIL_HARNESS_ASSERT" if fixture_frame else "FAIL_ASSERT"
@@ -14237,193 +14236,391 @@ section_done("startup-and-home-launcher")
 # the full late-suite public-site test below. Run this smoke in the isolated
 # private Activity so its navigation cannot rename, reorder, or add history to
 # the normal-profile tab that tabs-and-thumbnails expects to remain untouched.
-section("early-public-site-navigation-smoke", timeout=180.0)
-early_public_url = "https://example.com"
-early_public_main_before = request_app_navigation_snapshot(timeout=3.0)
-early_public_main_tab = str(early_public_main_before.get("tabId") or "")
-if (
-    early_public_main_before.get("activity") != "MainActivity"
-    or early_public_main_before.get("privateMode") is not False
-    or early_public_main_before.get("pageKind") != "home"
-    or int(early_public_main_before.get("tabCount", 0)) != 1
-    or not early_public_main_tab
-    or early_public_main_before.get("modalKinds")
-    or video_guide_seen
-):
-    capture("00-early-public-site-main-baseline-failed.png")
-    raise AssertionError(
-        "Private smoke isolation requires one untouched normal-profile home tab and no modal: " +
-        repr(early_public_main_before)
+def assert_fixed_dock_page(expected_title, evidence_name):
+    """Prove the seven native dock controls remain visible and correctly measured."""
+    snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if not snapshot.get("dockPageVisible", False):
+        raise AssertionError("In-app page host is not visible: " + repr(snapshot))
+    if snapshot.get("dockPageTitle") != expected_title:
+        raise AssertionError(
+            "Unexpected in-app page title: expected=" + repr(expected_title) +
+            " actual=" + repr(snapshot.get("dockPageTitle")) + " snapshot=" + repr(snapshot)
+        )
+    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
+        raise AssertionError("The fixed dock is covered/hidden on " + expected_title + ": " + repr(snapshot))
+    # The dynamic DockPageHost must remain a passive child of the Activity root.
+    # If marked clickable before its children exist, NqvLiquidTouchStyler treats
+    # it as an atomic control and wraps it in a glass surface that intercepts
+    # all later ScrollView gestures and child clicks.
+    host_contract = {
+        "parentIsRoot": snapshot.get("dockPageHostParentIsRoot"),
+        "clickable": snapshot.get("dockPageHostClickable"),
+        "focusable": snapshot.get("dockPageHostFocusable"),
+        "parentClass": snapshot.get("dockPageHostParentClass"),
+    }
+    if (
+        host_contract["parentIsRoot"] is not True
+        or host_contract["clickable"] is not False
+        or host_contract["focusable"] is not False
+    ):
+        raise AssertionError(
+            "Dock page host is intercepting its dynamic children on " + expected_title +
+            "; expected a passive Activity-root child: " + repr(host_contract) +
+            "; snapshot=" + repr(snapshot)
+        )
+
+    density_output = adb("shell", "wm", "density", check=False)
+    density_match = re.search(r"(?im)^\s*(?:Override|Physical)\s+density:\s*(\d+)\s*$", density_output)
+    if not density_match:
+        raise AssertionError("Could not read display density to measure dock targets: " + density_output)
+    density = int(density_match.group(1)) / 160.0
+    geometry = {
+        "toolbarHeightDp": (62.0, 66.0),
+        "toolbarLeftMarginDp": (14.0, 18.0),
+        "toolbarRightMarginDp": (14.0, 18.0),
+        "toolbarBottomMarginDp": (14.0, 18.0),
+    }
+    measured_geometry = {}
+    for key, (minimum, maximum) in geometry.items():
+        actual = float(snapshot.get(key, -1))
+        measured_geometry[key] = actual
+        if not minimum <= actual <= maximum:
+            raise AssertionError(
+                "Fixed dock geometry outside target on " + expected_title +
+                ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
+            )
+
+    controls = (
+        ("Quay lại", "dockBackButtonBounds", 48.0),
+        ("Tiến tới", "dockForwardButtonBounds", 48.0),
+        ("Khiên bảo vệ NQV", "dockShieldBounds", 48.0),
+        ("Thanh địa chỉ", "dockAddressBounds", 44.0),
+        ("Tải lại trang", "dockReloadBounds", 48.0),
+        ("Mở trình quản lý tab", "dockTabsBounds", 48.0),
+        ("Menu NQV Browser", "dockMenuBounds", 48.0),
     )
+    measured_controls = {}
+    for label, key, minimum_width in controls:
+        rect = snapshot.get(key) or {}
+        if not rect.get("visible", False):
+            raise AssertionError("Dock control not visible on " + expected_title + ": " + label + " " + repr(rect))
+        width_dp = float(rect.get("width", 0)) / density
+        height_dp = float(rect.get("height", 0)) / density
+        measured_controls[label] = {
+            "width_dp": round(width_dp, 2),
+            "height_dp": round(height_dp, 2),
+        }
+        minimum_height_dp = 38.0 if label == "Thanh địa chỉ" else 47.0
+        if width_dp < minimum_width - 0.5 or height_dp < minimum_height_dp:
+            raise AssertionError(
+                "Dock touch target is undersized on " + expected_title + ": " +
+                label + " measured=" + repr(measured_controls[label]) +
+                " minimum_height_dp=" + str(minimum_height_dp)
+            )
 
-NORMAL_PREFS_PACKAGE = "vn.nongquangvinh.nqvbrowser"
-NORMAL_PREFS_RELATIVE_PATH = "shared_prefs/nqv_browser.xml"
-# Use direct adb shell argv vectors, not a nested "sh -c" script. adb shell already
-# invokes the Android shell; this avoids another quoting/parse layer in mksh.
-NORMAL_PREFS_LS_COMMAND = (
-    "shell", "run-as", NORMAL_PREFS_PACKAGE, "ls", "-l", NORMAL_PREFS_RELATIVE_PATH,
-)
-NORMAL_PREFS_CAT_COMMAND = (
-    "shell", "run-as", NORMAL_PREFS_PACKAGE, "cat", NORMAL_PREFS_RELATIVE_PATH,
-)
+    page_bounds = snapshot.get("dockPageBounds") or {}
+    if not page_bounds.get("visible", False):
+        raise AssertionError("Dock page does not have visible measured bounds: " + repr(page_bounds))
+    evidence = {
+        "page": expected_title,
+        "density_dpi": int(density_match.group(1)),
+        "dock_geometry_dp": measured_geometry,
+        "seven_controls": measured_controls,
+        "page_bounds_px": page_bounds,
+        "dock_page_host_input_contract": host_contract,
+        "activity_snapshot": snapshot,
+    }
+    (out / ("dock-measure-" + evidence_name + ".json")).write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+    print(
+        "[acceptance][fixed-dock] page=" + repr(expected_title) +
+        " controls=7/7 height_dp=" + str(measured_geometry["toolbarHeightDp"]) +
+        " left/right/bottom=" + repr((
+            measured_geometry["toolbarLeftMarginDp"],
+            measured_geometry["toolbarRightMarginDp"],
+            measured_geometry["toolbarBottomMarginDp"]
+        )),
+        flush=True
+    )
+    return snapshot
 
 
-def classify_normal_profile_prefs_listing(output):
-    if NORMAL_PREFS_RELATIVE_PATH in output and "No such file or directory" in output:
-        return "missing"
-    if not output.strip():
-        raise AssertionError(
-            "run-as ls returned no output; refusing to treat an unknown command failure as a missing file."
-        )
-    if NORMAL_PREFS_RELATIVE_PATH not in output:
-        raise AssertionError(
-            "Could not verify SharedPreferences with direct run-as ls; possible run-as/permission/package error: " +
-            output[-2500:]
-        )
-    if "Permission denied" in output:
-        raise AssertionError("Permission denied checking SharedPreferences: " + output[-2500:])
-    return "present"
 
 
-def parse_normal_profile_history_xml(raw_prefs):
-    if not raw_prefs.strip():
-        return ("empty", None)
+network_section_failures = []
+
+
+def network_preflight_for_section(section_name, host):
+    """Gate only an Internet-dependent section; leave local UI/gallery runnable."""
+    safe_name = re.sub(r"[^a-z0-9-]+", "-", section_name.casefold()).strip("-")
+    evidence_path = out / ("network-readiness-" + safe_name + ".json")
+    command = [
+        sys.executable,
+        ".github/scripts/emulator_readiness_probe.py",
+        "--stage", "network",
+        "--serial", ADB_DEVICE,
+        "--host", host,
+        "--timeout", "15",
+        "--output", str(evidence_path),
+    ]
+    print(
+        "[acceptance][network-gate] section=" + section_name
+        + " host=" + host + " evidence=" + str(evidence_path),
+        flush=True,
+    )
     try:
-        prefs_root = ET.fromstring(raw_prefs)
-    except Exception as error:
-        raise AssertionError(
-            "SharedPreferences file exists but is not valid XML; this is a real read/content failure: " +
-            repr(error) + "; content=" + raw_prefs[-2500:]
+        result = subprocess.run(
+            command, check=False, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=20.0,
         )
-    history_node = prefs_root.find("./string[@name='history']")
-    return ("present", None if history_node is None else (history_node.text or "[]"))
+        output = result.stdout or ""
+        print("[acceptance][network-gate][output] " + output[-7000:], flush=True)
+        if result.returncode == 0:
+            print(
+                "[acceptance][network-gate][pass] section=" + section_name
+                + " stable route + DNS + non-captive state",
+                flush=True,
+            )
+            return True
+        if result.returncode == 3:
+            raise AssertionError(
+                "FAIL_HARNESS_ASSERT: network probe reported a harness failure for "
+                + section_name + "; " + output[-4000:]
+            )
+        reason = (
+            "TIMEOUT_NETWORK: " + section_name + " needs external network for "
+            + host + "; rc=" + str(result.returncode)
+            + "; evidence=" + str(evidence_path)
+            + "; output=" + output[-3000:]
+        )
+    except subprocess.TimeoutExpired as error:
+        reason = (
+            "TIMEOUT_NETWORK: " + section_name
+            + " network preflight subprocess exceeded bounded 20s; " + repr(error.cmd)
+        )
+    network_section_failures.append(reason)
+    with (out / "network-section-skips.txt").open("a", encoding="utf-8") as marker:
+        marker.write(reason + "\n")
+    print("[acceptance][network-gate][skip-not-pass] " + reason, flush=True)
+    return False
 
 
-def read_normal_profile_history_state():
-    listing = adb(*NORMAL_PREFS_LS_COMMAND, check=False)
-    state = classify_normal_profile_prefs_listing(listing)
-    if state == "missing":
-        print("[acceptance][prefs] normal-profile SharedPreferences file is explicitly absent", flush=True)
-        return ("missing", None)
-    # Exact file existence is proven. A real cat/run-as/permission failure must raise.
-    raw_prefs = adb(*NORMAL_PREFS_CAT_COMMAND, check=True)
-    result = parse_normal_profile_history_xml(raw_prefs)
-    if result[0] == "empty":
-        print("[acceptance][prefs] SharedPreferences exists but is zero bytes", flush=True)
-    return result
+def record_network_section_skipped(section_name):
+    line = (
+        "SKIPPED_NOT_PASSED section=" + section_name
+        + " reason=TIMEOUT_NETWORK external network precondition did not pass"
+    )
+    with (out / "network-section-skips.txt").open("a", encoding="utf-8") as marker:
+        marker.write(line + "\n")
+    print("[acceptance][network-gate][skip-not-pass] " + line, flush=True)
 
 
-def validate_normal_profile_prefs_reader():
-    expected_ls = (
+if network_preflight_for_section("early-public-site-navigation-smoke", "example.com"):
+    section("early-public-site-navigation-smoke", timeout=180.0)
+    early_public_url = "https://example.com"
+    early_public_main_before = request_app_navigation_snapshot(timeout=3.0)
+    early_public_main_tab = str(early_public_main_before.get("tabId") or "")
+    if (
+        early_public_main_before.get("activity") != "MainActivity"
+        or early_public_main_before.get("privateMode") is not False
+        or early_public_main_before.get("pageKind") != "home"
+        or int(early_public_main_before.get("tabCount", 0)) != 1
+        or not early_public_main_tab
+        or early_public_main_before.get("modalKinds")
+        or video_guide_seen
+    ):
+        capture("00-early-public-site-main-baseline-failed.png")
+        raise AssertionError(
+            "Private smoke isolation requires one untouched normal-profile home tab and no modal: " +
+            repr(early_public_main_before)
+        )
+    
+    NORMAL_PREFS_PACKAGE = "vn.nongquangvinh.nqvbrowser"
+    NORMAL_PREFS_RELATIVE_PATH = "shared_prefs/nqv_browser.xml"
+    # Use direct adb shell argv vectors, not a nested "sh -c" script. adb shell already
+    # invokes the Android shell; this avoids another quoting/parse layer in mksh.
+    NORMAL_PREFS_LS_COMMAND = (
         "shell", "run-as", NORMAL_PREFS_PACKAGE, "ls", "-l", NORMAL_PREFS_RELATIVE_PATH,
     )
-    expected_cat = (
+    NORMAL_PREFS_CAT_COMMAND = (
         "shell", "run-as", NORMAL_PREFS_PACKAGE, "cat", NORMAL_PREFS_RELATIVE_PATH,
     )
-    if NORMAL_PREFS_LS_COMMAND != expected_ls or NORMAL_PREFS_CAT_COMMAND != expected_cat:
-        raise AssertionError("SharedPreferences direct argv contract changed.")
-    for command in (NORMAL_PREFS_LS_COMMAND, NORMAL_PREFS_CAT_COMMAND):
-        if any(token in command for token in ("sh", "-c", "if", "then", "fi", ";")):
-            raise AssertionError("Nested shell syntax is forbidden in the adb argv: " + repr(command))
-    if classify_normal_profile_prefs_listing(
-        "ls: shared_prefs/nqv_browser.xml: No such file or directory"
-    ) != "missing":
-        raise AssertionError("Missing file was not distinguished.")
-    if classify_normal_profile_prefs_listing(
-        "-rw------- 1 u0_a123 u0_a123 128 2026-12-15 15:00 shared_prefs/nqv_browser.xml"
-    ) != "present":
-        raise AssertionError("Existing file was not recognized.")
-    for error_output in (
-        "", "run-as: package not debuggable",
-        "ls: shared_prefs/nqv_browser.xml: Permission denied",
-    ):
+    
+    
+    def classify_normal_profile_prefs_listing(output):
+        if NORMAL_PREFS_RELATIVE_PATH in output and "No such file or directory" in output:
+            return "missing"
+        if not output.strip():
+            raise AssertionError(
+                "run-as ls returned no output; refusing to treat an unknown command failure as a missing file."
+            )
+        if NORMAL_PREFS_RELATIVE_PATH not in output:
+            raise AssertionError(
+                "Could not verify SharedPreferences with direct run-as ls; possible run-as/permission/package error: " +
+                output[-2500:]
+            )
+        if "Permission denied" in output:
+            raise AssertionError("Permission denied checking SharedPreferences: " + output[-2500:])
+        return "present"
+    
+    
+    def parse_normal_profile_history_xml(raw_prefs):
+        if not raw_prefs.strip():
+            return ("empty", None)
         try:
-            classify_normal_profile_prefs_listing(error_output)
+            prefs_root = ET.fromstring(raw_prefs)
+        except Exception as error:
+            raise AssertionError(
+                "SharedPreferences file exists but is not valid XML; this is a real read/content failure: " +
+                repr(error) + "; content=" + raw_prefs[-2500:]
+            )
+        history_node = prefs_root.find("./string[@name='history']")
+        return ("present", None if history_node is None else (history_node.text or "[]"))
+    
+    
+    def read_normal_profile_history_state():
+        listing = adb(*NORMAL_PREFS_LS_COMMAND, check=False)
+        state = classify_normal_profile_prefs_listing(listing)
+        if state == "missing":
+            print("[acceptance][prefs] normal-profile SharedPreferences file is explicitly absent", flush=True)
+            return ("missing", None)
+        # Exact file existence is proven. A real cat/run-as/permission failure must raise.
+        raw_prefs = adb(*NORMAL_PREFS_CAT_COMMAND, check=True)
+        result = parse_normal_profile_history_xml(raw_prefs)
+        if result[0] == "empty":
+            print("[acceptance][prefs] SharedPreferences exists but is zero bytes", flush=True)
+        return result
+    
+    
+    def validate_normal_profile_prefs_reader():
+        expected_ls = (
+            "shell", "run-as", NORMAL_PREFS_PACKAGE, "ls", "-l", NORMAL_PREFS_RELATIVE_PATH,
+        )
+        expected_cat = (
+            "shell", "run-as", NORMAL_PREFS_PACKAGE, "cat", NORMAL_PREFS_RELATIVE_PATH,
+        )
+        if NORMAL_PREFS_LS_COMMAND != expected_ls or NORMAL_PREFS_CAT_COMMAND != expected_cat:
+            raise AssertionError("SharedPreferences direct argv contract changed.")
+        for command in (NORMAL_PREFS_LS_COMMAND, NORMAL_PREFS_CAT_COMMAND):
+            if any(token in command for token in ("sh", "-c", "if", "then", "fi", ";")):
+                raise AssertionError("Nested shell syntax is forbidden in the adb argv: " + repr(command))
+        if classify_normal_profile_prefs_listing(
+            "ls: shared_prefs/nqv_browser.xml: No such file or directory"
+        ) != "missing":
+            raise AssertionError("Missing file was not distinguished.")
+        if classify_normal_profile_prefs_listing(
+            "-rw------- 1 u0_a123 u0_a123 128 2026-12-15 15:00 shared_prefs/nqv_browser.xml"
+        ) != "present":
+            raise AssertionError("Existing file was not recognized.")
+        for error_output in (
+            "", "run-as: package not debuggable",
+            "ls: shared_prefs/nqv_browser.xml: Permission denied",
+        ):
+            try:
+                classify_normal_profile_prefs_listing(error_output)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("Unknown or permission error was swallowed: " + repr(error_output))
+        if parse_normal_profile_history_xml("") != ("empty", None):
+            raise AssertionError("Zero-byte file handling changed.")
+        if parse_normal_profile_history_xml("<map><string name='history'>[]</string></map>") != ("present", "[]"):
+            raise AssertionError("Valid XML history parsing failed.")
+        try:
+            parse_normal_profile_history_xml("/system/bin/sh: syntax error: unexpected 'then'")
         except AssertionError:
             pass
         else:
-            raise AssertionError("Unknown or permission error was swallowed: " + repr(error_output))
-    if parse_normal_profile_history_xml("") != ("empty", None):
-        raise AssertionError("Zero-byte file handling changed.")
-    if parse_normal_profile_history_xml("<map><string name='history'>[]</string></map>") != ("present", "[]"):
-        raise AssertionError("Valid XML history parsing failed.")
-    try:
-        parse_normal_profile_history_xml("/system/bin/sh: syntax error: unexpected 'then'")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Shell diagnostics were incorrectly accepted as XML.")
-
-
-validate_normal_profile_prefs_reader()
-(out / "00-normal-profile-prefs-reader-tests.txt").write_text(
-    "PASS: direct argv, no nested shell syntax; missing/present/empty/valid/malformed/permission cases checked.\\n" +
-    "ls_command=" + repr(NORMAL_PREFS_LS_COMMAND) + "\\n" +
-    "cat_command=" + repr(NORMAL_PREFS_CAT_COMMAND) + "\\n",
-    encoding="utf-8"
-)
-early_smoke_normal_history_before = read_normal_profile_history_state()
-
-# PrivateActivity has its own :private process and WebView data-directory
-# suffix. enter_url() chooses the process-local navigation receiver from the
-# actual top-resumed Activity, so the same real input/submit/navigation checks
-# run without touching the normal profile's tab or cookie jar.
-tap("Menu")
-tap("Mở cửa sổ ẩn danh")
-require_text("Ẩn danh", attempts=12)
-early_public_private_before = request_app_navigation_snapshot(timeout=5.0)
-early_public_private_tab = str(early_public_private_before.get("tabId") or "")
-if (
-    early_public_private_before.get("activity") != "PrivateActivity"
-    or early_public_private_before.get("privateMode") is not True
-    or early_public_private_before.get("activityForeground") is not True
-    or early_public_private_before.get("pageKind") != "home"
-    or int(early_public_private_before.get("tabCount", 0)) != 1
-    or not early_public_private_tab
-    or early_public_private_before.get("modalKinds")
-):
-    capture("00-early-public-site-private-baseline-failed.png")
-    raise AssertionError(
-        "The smoke did not receive a fresh, modal-free private home tab: " +
-        repr(early_public_private_before)
-    )
-
-enter_url(early_public_url)
-early_public_after = request_app_navigation_snapshot(timeout=5.0)
-early_public_after_url = str(early_public_after.get("webViewUrl") or "")
-if (
-    early_public_after.get("activity") != "PrivateActivity"
-    or early_public_after.get("privateMode") is not True
-    or early_public_after.get("tabId") != early_public_private_tab
-    or early_public_after.get("pageKind") != "website"
-    or early_public_after.get("modalKinds")
-    or not _is_direct_navigation_destination(
-        early_public_url, quote(early_public_after_url, safe="-_.!~*'()")
-    )
-    or int(early_public_after.get("webViewProgress", 0)) < 95
-):
-    capture("00-early-public-site-navigation-failed.png")
-    (out / "00-early-public-site-navigation-failed.txt").write_text(
-        "Expected a fully loaded direct example.com navigation in the same private Activity/tab.\n" +
-        "PrivateBefore=" + repr(early_public_private_before) +
-        "\nPrivateAfter=" + repr(early_public_after),
+            raise AssertionError("Shell diagnostics were incorrectly accepted as XML.")
+    
+    
+    validate_normal_profile_prefs_reader()
+    (out / "00-normal-profile-prefs-reader-tests.txt").write_text(
+        "PASS: direct argv, no nested shell syntax; missing/present/empty/valid/malformed/permission cases checked.\\n" +
+        "ls_command=" + repr(NORMAL_PREFS_LS_COMMAND) + "\\n" +
+        "cat_command=" + repr(NORMAL_PREFS_CAT_COMMAND) + "\\n",
         encoding="utf-8"
     )
-    raise AssertionError(
-        "Early direct public-site navigation did not complete in the same private tab: " +
-        repr(early_public_after)
-    )
-
-# Prove the private WebView directory/cookie reset really belongs to the
-# isolated :private process; do not infer cookie isolation from the tab label.
-private_profile_log = ""
-private_profile_cookie_cleared = None
-private_profile_activity_gate = None
-private_profile_deadline = time.monotonic() + 8.0
-while time.monotonic() < private_profile_deadline:
-    private_profile_log = adb(
-        "logcat", "-d", "-s", "NQV-PrivateProfile:I", check=False
-    )
+    early_smoke_normal_history_before = read_normal_profile_history_state()
+    
+    # PrivateActivity has its own :private process and WebView data-directory
+    # suffix. enter_url() chooses the process-local navigation receiver from the
+    # actual top-resumed Activity, so the same real input/submit/navigation checks
+    # run without touching the normal profile's tab or cookie jar.
+    tap("Menu")
+    tap("Mở cửa sổ ẩn danh")
+    require_text("Ẩn danh", attempts=12)
+    early_public_private_before = request_app_navigation_snapshot(timeout=5.0)
+    early_public_private_tab = str(early_public_private_before.get("tabId") or "")
+    if (
+        early_public_private_before.get("activity") != "PrivateActivity"
+        or early_public_private_before.get("privateMode") is not True
+        or early_public_private_before.get("activityForeground") is not True
+        or early_public_private_before.get("pageKind") != "home"
+        or int(early_public_private_before.get("tabCount", 0)) != 1
+        or not early_public_private_tab
+        or early_public_private_before.get("modalKinds")
+    ):
+        capture("00-early-public-site-private-baseline-failed.png")
+        raise AssertionError(
+            "The smoke did not receive a fresh, modal-free private home tab: " +
+            repr(early_public_private_before)
+        )
+    
+    enter_url(early_public_url)
+    early_public_after = request_app_navigation_snapshot(timeout=5.0)
+    early_public_after_url = str(early_public_after.get("webViewUrl") or "")
+    if (
+        early_public_after.get("activity") != "PrivateActivity"
+        or early_public_after.get("privateMode") is not True
+        or early_public_after.get("tabId") != early_public_private_tab
+        or early_public_after.get("pageKind") != "website"
+        or early_public_after.get("modalKinds")
+        or not _is_direct_navigation_destination(
+            early_public_url, quote(early_public_after_url, safe="-_.!~*'()")
+        )
+        or int(early_public_after.get("webViewProgress", 0)) < 95
+    ):
+        capture("00-early-public-site-navigation-failed.png")
+        (out / "00-early-public-site-navigation-failed.txt").write_text(
+            "Expected a fully loaded direct example.com navigation in the same private Activity/tab.\n" +
+            "PrivateBefore=" + repr(early_public_private_before) +
+            "\nPrivateAfter=" + repr(early_public_after),
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "Early direct public-site navigation did not complete in the same private tab: " +
+            repr(early_public_after)
+        )
+    
+    # Prove the private WebView directory/cookie reset really belongs to the
+    # isolated :private process; do not infer cookie isolation from the tab label.
+    private_profile_log = ""
+    private_profile_cookie_cleared = None
+    private_profile_activity_gate = None
+    private_profile_deadline = time.monotonic() + 8.0
+    while time.monotonic() < private_profile_deadline:
+        private_profile_log = adb(
+            "logcat", "-d", "-s", "NQV-PrivateProfile:I", check=False
+        )
+        private_profile_cookie_cleared = re.search(
+            r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\|thread=",
+            private_profile_log,
+        )
+        private_profile_activity_gate = re.search(
+            r"PRIVATE_ACTIVITY_GATE\|state=ready\|cookieReset=callback-complete\|.*\|process=.*:private",
+            private_profile_log,
+        )
+        if (
+            re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
+            and private_profile_cookie_cleared
+            and private_profile_activity_gate
+            and private_profile_cookie_cleared.start() < private_profile_activity_gate.start()
+        ):
+            break
+        time.sleep(0.25)
     private_profile_cookie_cleared = re.search(
         r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\|thread=",
         private_profile_log,
@@ -14432,108 +14629,96 @@ while time.monotonic() < private_profile_deadline:
         r"PRIVATE_ACTIVITY_GATE\|state=ready\|cookieReset=callback-complete\|.*\|process=.*:private",
         private_profile_log,
     )
-    if (
+    if not (
         re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
         and private_profile_cookie_cleared
         and private_profile_activity_gate
         and private_profile_cookie_cleared.start() < private_profile_activity_gate.start()
     ):
-        break
-    time.sleep(0.25)
-private_profile_cookie_cleared = re.search(
-    r"STARTUP_COOKIES_CLEARED=(?:true|false) process=[^|]*:private\|thread=",
-    private_profile_log,
-)
-private_profile_activity_gate = re.search(
-    r"PRIVATE_ACTIVITY_GATE\|state=ready\|cookieReset=callback-complete\|.*\|process=.*:private",
-    private_profile_log,
-)
-if not (
-    re.search(r"INIT process=.*:private suffix=nqv_private .*directoryRemoved=true", private_profile_log)
-    and private_profile_cookie_cleared
-    and private_profile_activity_gate
-    and private_profile_cookie_cleared.start() < private_profile_activity_gate.start()
-):
-    capture("00-early-public-site-private-profile-failed.png")
-    (out / "00-early-public-site-private-profile-failed.txt").write_text(
-        "Expected suffix + directory cleanup + CookieManager callback + PrivateActivity gate completion in that order.\n" +
-        private_profile_log[-8000:],
-        encoding="utf-8"
+        capture("00-early-public-site-private-profile-failed.png")
+        (out / "00-early-public-site-private-profile-failed.txt").write_text(
+            "Expected suffix + directory cleanup + CookieManager callback + PrivateActivity gate completion in that order.\n" +
+            private_profile_log[-8000:],
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "Private smoke did not prove its isolated WebView directory and cookie reset: " +
+            private_profile_log[-2500:]
+        )
+    
+    capture("00-early-public-site-navigation.png")
+    # Close the temporary private session instead of navigating the normal tab back
+    # to home. This discards the temporary tab and returns to the exact original tab.
+    tap("Menu")
+    tap("Đóng phiên ẩn danh")
+    # Do not require the non-existent standalone word "Thường" from the normal home UI.
+    # Wait for the live Activity snapshot and prove the exact original normal tab is back.
+    (
+        early_public_main_restored,
+        early_public_main_restored_root,
+        early_public_main_restored_ui,
+    ) = wait_for_normal_profile_restore(
+        early_public_main_before,
+        timeout=12.0,
+        context="00-early-public-site",
     )
-    raise AssertionError(
-        "Private smoke did not prove its isolated WebView directory and cookie reset: " +
-        private_profile_log[-2500:]
+    early_smoke_normal_history_after = read_normal_profile_history_state()
+    early_public_main_restored_valid = (
+        early_public_main_restored.get("tabId") == early_public_main_tab
+        and int(early_public_main_restored.get("tabCount", 0)) ==
+            int(early_public_main_before.get("tabCount", 0))
+        and early_public_main_restored.get("pageKind") == "home"
+        and early_public_main_restored.get("webViewUrl") == early_public_main_before.get("webViewUrl")
+        and early_public_main_restored.get("webViewTitle") == early_public_main_before.get("webViewTitle")
+        and not early_public_main_restored.get("modalKinds")
+        and start_page_is_active(early_public_main_restored_root)
+        and not video_toolbar_guide_dialog_present(early_public_main_restored_root)
+        and not video_guide_seen
+        and early_smoke_normal_history_after == early_smoke_normal_history_before
     )
-
-capture("00-early-public-site-navigation.png")
-# Close the temporary private session instead of navigating the normal tab back
-# to home. This discards the temporary tab and returns to the exact original tab.
-tap("Menu")
-tap("Đóng phiên ẩn danh")
-# Do not require the non-existent standalone word "Thường" from the normal home UI.
-# Wait for the live Activity snapshot and prove the exact original normal tab is back.
-(
-    early_public_main_restored,
-    early_public_main_restored_root,
-    early_public_main_restored_ui,
-) = wait_for_normal_profile_restore(
-    early_public_main_before,
-    timeout=12.0,
-    context="00-early-public-site",
-)
-early_smoke_normal_history_after = read_normal_profile_history_state()
-early_public_main_restored_valid = (
-    early_public_main_restored.get("tabId") == early_public_main_tab
-    and int(early_public_main_restored.get("tabCount", 0)) ==
-        int(early_public_main_before.get("tabCount", 0))
-    and early_public_main_restored.get("pageKind") == "home"
-    and early_public_main_restored.get("webViewUrl") == early_public_main_before.get("webViewUrl")
-    and early_public_main_restored.get("webViewTitle") == early_public_main_before.get("webViewTitle")
-    and not early_public_main_restored.get("modalKinds")
-    and start_page_is_active(early_public_main_restored_root)
-    and not video_toolbar_guide_dialog_present(early_public_main_restored_root)
-    and not video_guide_seen
-    and early_smoke_normal_history_after == early_smoke_normal_history_before
-)
-if not early_public_main_restored_valid:
-    capture("00-early-public-site-main-restore-failed.png")
-    (out / "00-early-public-site-main-restore-failed.txt").write_text(
-        "Normal-profile tab/history/title/modal state changed across the temporary private smoke.\n" +
+    if not early_public_main_restored_valid:
+        capture("00-early-public-site-main-restore-failed.png")
+        (out / "00-early-public-site-main-restore-failed.txt").write_text(
+            "Normal-profile tab/history/title/modal state changed across the temporary private smoke.\n" +
+            "MainBefore=" + repr(early_public_main_before) +
+            "\nPrivateBefore=" + repr(early_public_private_before) +
+            "\nPrivateAfter=" + repr(early_public_after) +
+            "\nMainRestored=" + repr(early_public_main_restored) +
+            "\nNormalHistoryBefore=" + repr(early_smoke_normal_history_before) +
+            "\nNormalHistoryAfter=" + repr(early_smoke_normal_history_after) +
+            "\nRestoredUI=" + early_public_main_restored_ui[-5000:] +
+            "\nPrivateProfileLog=" + private_profile_log[-5000:],
+            encoding="utf-8"
+        )
+        raise AssertionError(
+            "Private smoke did not restore the original normal tab/title/count/history/modal state. " +
+            "MainBefore=" + repr(early_public_main_before) +
+            "; MainRestored=" + repr(early_public_main_restored) +
+            "; historyBefore=" + repr(early_smoke_normal_history_before) +
+            "; historyAfter=" + repr(early_smoke_normal_history_after)
+        )
+    
+    capture("00-main-start-page-restored-after-smoke.png")
+    (out / "00-early-public-site-navigation.txt").write_text(
+        "PASS: public-site smoke performed a real direct example.com navigation in a temporary " +
+        "PrivateActivity tab, proved the dedicated nqv_private WebView directory/cookie reset, " +
+        "then closed the private session. The original MainActivity tab ID, single-tab count, " +
+        "home URL/title, persisted normal-profile history and modal/video-guide state were unchanged.\n" +
         "MainBefore=" + repr(early_public_main_before) +
         "\nPrivateBefore=" + repr(early_public_private_before) +
         "\nPrivateAfter=" + repr(early_public_after) +
         "\nMainRestored=" + repr(early_public_main_restored) +
         "\nNormalHistoryBefore=" + repr(early_smoke_normal_history_before) +
         "\nNormalHistoryAfter=" + repr(early_smoke_normal_history_after) +
-        "\nRestoredUI=" + early_public_main_restored_ui[-5000:] +
-        "\nPrivateProfileLog=" + private_profile_log[-5000:],
+        "\nPrivateProfileLog=" + private_profile_log,
         encoding="utf-8"
     )
-    raise AssertionError(
-        "Private smoke did not restore the original normal tab/title/count/history/modal state. " +
-        "MainBefore=" + repr(early_public_main_before) +
-        "; MainRestored=" + repr(early_public_main_restored) +
-        "; historyBefore=" + repr(early_smoke_normal_history_before) +
-        "; historyAfter=" + repr(early_smoke_normal_history_after)
-    )
-
-capture("00-main-start-page-restored-after-smoke.png")
-(out / "00-early-public-site-navigation.txt").write_text(
-    "PASS: public-site smoke performed a real direct example.com navigation in a temporary " +
-    "PrivateActivity tab, proved the dedicated nqv_private WebView directory/cookie reset, " +
-    "then closed the private session. The original MainActivity tab ID, single-tab count, " +
-    "home URL/title, persisted normal-profile history and modal/video-guide state were unchanged.\n" +
-    "MainBefore=" + repr(early_public_main_before) +
-    "\nPrivateBefore=" + repr(early_public_private_before) +
-    "\nPrivateAfter=" + repr(early_public_after) +
-    "\nMainRestored=" + repr(early_public_main_restored) +
-    "\nNormalHistoryBefore=" + repr(early_smoke_normal_history_before) +
-    "\nNormalHistoryAfter=" + repr(early_smoke_normal_history_after) +
-    "\nPrivateProfileLog=" + private_profile_log,
-    encoding="utf-8"
-)
-checkpoint("early-public-site-navigation-smoke-passed-and-main-tab-restored")
-section_done("early-public-site-navigation-smoke")
+    checkpoint("early-public-site-navigation-smoke-passed-and-main-tab-restored")
+    section_done("early-public-site-navigation-smoke")
+    
+    
+else:
+    record_network_section_skipped("early-public-site-navigation-smoke")
 
 section("tabs-and-thumbnails", timeout=420.0)
 
@@ -17564,1254 +17749,1147 @@ if "VIDEO_FULLSCREEN_UI_RESTORED" not in video_close_log:
 require_text("Menu")
 checkpoint("html5-miniplayer-fullscreen-passed")
 section_done("html5-miniplayer-fullscreen")
-section("youtube-embed-and-helper", timeout=420.0)
-
-# (16b) Verify the real YouTube iframe in a third-party HTTPS document.
-# The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
-# delivered through WebChromeClient under NQV-WebConsole; native callbacks use
-# NQV-MiniPlayer. Capture both streams and give every wait a monotonic deadline.
-tap("Trang chủ")
-adb("logcat", "-c")
-enter_url("https://nqv-fixture.test/youtube-embed-test.html")
-
-youtube_embed_log = ""
-youtube_embed_log_error = ""
-youtube_embed_deadline = time.monotonic() + 40.0
-while time.monotonic() < youtube_embed_deadline:
-    try:
-        youtube_embed_log = youtube_player_log_snapshot(timeout=3.0)
-    except Exception as error:
-        youtube_embed_log_error = repr(error)
-        break
-    if any(marker in youtube_embed_log for marker in (
-        "NQV_YT_EMBED_READY",
-        "NQV_YT_EMBED_ERROR",
-        "NQV_YT_API_LOAD_ERROR",
-        "NQV_YT_API_ERROR",
-    )):
-        break
-    time.sleep(min(0.75, max(0.0, youtube_embed_deadline - time.monotonic())))
-
-(out / "23-youtube-embed-context-log.txt").write_text(
-    "Captured NQV-WebConsole + NQV-MiniPlayer + fixture/network diagnostics.\n" +
-    youtube_embed_log +
-    ("\nBOUNDED_LOGCAT_ERROR=" + youtube_embed_log_error if youtube_embed_log_error else ""),
-    encoding="utf-8"
-)
-embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
-youtube_embed_code = embed_error.group(1) if embed_error else None
-youtube_embed_ready = "NQV_YT_EMBED_READY" in youtube_embed_log
-youtube_embed_api_failed = (
-    "NQV_YT_API_LOAD_ERROR" in youtube_embed_log or
-    "NQV_YT_API_ERROR" in youtube_embed_log
-)
-
-bot_gate_markers = (
-    "sign in to confirm you're not a bot",
-    "confirm you're not a bot",
-    "not a bot",
-)
-google_bot_gate_markers = (
-    "google.com/sorry/index",
-    "our systems have detected unusual traffic",
-    "unusual traffic from your computer network",
-    "recaptcha",
-)
-youtube_embed_ui = ""
-try:
-    youtube_embed_ui, youtube_embed_xml = youtube_ui_snapshot(timeout=5.0)
-    (out / "23-youtube-embed-ui.txt").write_text(
-        youtube_embed_ui + "\n\n" + youtube_embed_xml, encoding="utf-8"
-    )
-except Exception as error:
-    (out / "23-youtube-embed-ui.txt").write_text(
-        "Bounded UI snapshot unavailable: " + repr(error), encoding="utf-8"
-    )
-embed_bot_gate = any(
-    marker in youtube_embed_ui.casefold()
-    for marker in bot_gate_markers + google_bot_gate_markers
-)
-embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
-
-# Prove the fix is exercised by a cold third-party iframe navigation. The
-# embed document and IFrame API bootstrap must pass the app's trusted-core gate
-# before any READY/provider result can be considered.
-youtube_core_allow_lines = [
-    line for line in youtube_embed_log.splitlines()
-    if "NQV-YouTube-WebView" in line and "CORE_ALLOW" in line
-]
-youtube_core_filtered_lines = [
-    line for line in youtube_embed_log.splitlines()
-    if "NQV-YouTube-WebView" in line and "CORE_FILTERED" in line
-]
-youtube_embed_request_allowed = any("/embed/" in line for line in youtube_core_allow_lines)
-youtube_iframe_api_allowed = any("/iframe_api" in line for line in youtube_core_allow_lines)
-youtube_core_resource_evidence = (
-    "YouTube iframe core-resource allowlist evidence\n" +
-    f"embed_request_allowed={youtube_embed_request_allowed}\n" +
-    f"iframe_api_allowed={youtube_iframe_api_allowed}\n\n" +
-    "CORE_ALLOW:\n" + "\n".join(youtube_core_allow_lines) +
-    "\n\nCORE_FILTERED:\n" + "\n".join(youtube_core_filtered_lines) +
-    "\n\nFull captured logs:\n" + youtube_embed_log
-)
-(out / "23-youtube-embed-core-resource-allowlist.txt").write_text(
-    youtube_core_resource_evidence, encoding="utf-8"
-)
-if not youtube_embed_request_allowed or not youtube_iframe_api_allowed:
-    write_youtube_failure_artifacts(
-        "23-youtube-embed-core-resource-not-allowed",
-        "The app did not log CORE_ALLOW for both the iframe /embed/ document and /iframe_api bootstrap. " +
-        "The embedded player's core resources may still be reaching adblock-rust.",
-        youtube_core_resource_evidence + "\n\nUI=" + youtube_embed_ui
-    )
-    raise AssertionError(
-        "YouTube iframe resource allowlist regression: " +
-        f"embed_allowed={youtube_embed_request_allowed}, api_allowed={youtube_iframe_api_allowed}. " +
-        youtube_core_resource_evidence[-5000:]
-    )
-
-if youtube_embed_api_failed:
-    write_youtube_failure_artifacts(
-        "23-youtube-embed-api-load-failed",
-        "YouTube IFrame API script failed to load or initialize. This is an app/network test failure, not a provider embed-policy result.",
-        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
-    )
-    raise AssertionError(
-        "YouTube IFrame API failed before player initialization. Inspect CORE_ALLOW/CORE_FILTERED, " +
-        "RESOURCE_ERROR and Chromium log evidence. " + youtube_embed_log[-5000:]
-    )
-
-if youtube_embed_code and youtube_embed_code not in ("101", "150"):
-    write_youtube_failure_artifacts(
-        "23-youtube-embed-unexpected-error",
-        "YouTube IFrame API returned an unclassified player error code=" + youtube_embed_code,
-        youtube_embed_log + "\n\nUI=" + youtube_embed_ui
-    )
-    raise AssertionError(
-        "YouTube embed returned unexpected IFrame API error code=" + youtube_embed_code +
-        "; only known embed restriction codes 101/150 are classed as provider limitations."
-    )
-
-if not youtube_embed_ready and not embed_provider_blocked:
-    write_youtube_failure_artifacts(
-        "23-youtube-embed-not-ready",
-        "No READY, known provider ERROR or recognized provider challenge arrived before the 40s monotonic deadline. " +
-        "Every logcat read is independently capped at 3s.",
-        youtube_embed_log + "\n\nUI=" + youtube_embed_ui +
-        ("\nLogcat error=" + youtube_embed_log_error if youtube_embed_log_error else "")
-    )
-    raise AssertionError(
-        "YouTube IFrame API produced no READY or recognized provider restriction within 40s. " +
-        "See 23-youtube-embed-not-ready-diagnostics.txt. " + youtube_embed_log[-5000:]
-    )
-
-if embed_provider_blocked:
-    (out / "23-youtube-embed-provider-blocked.txt").write_text(
-        "YouTube reported a known embed-policy error or provider challenge.\n" +
-        f"iframe_error_code={youtube_embed_code or 'none'}\n" +
-        f"bot_gate_visible={embed_bot_gate}\n" +
-        "This external provider restriction does not skip the separate HTML5 WebChromeClient mini-player or local helper acceptance.\n\n" +
-        youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
+if network_preflight_for_section("youtube-embed-and-helper", "www.youtube.com"):
+    section("youtube-embed-and-helper", timeout=420.0)
+    
+    # (16b) Verify the real YouTube iframe in a third-party HTTPS document.
+    # The iframe bootstrap is allowed narrowly by MainActivity. JavaScript markers are
+    # delivered through WebChromeClient under NQV-WebConsole; native callbacks use
+    # NQV-MiniPlayer. Capture both streams and give every wait a monotonic deadline.
+    tap("Trang chủ")
+    adb("logcat", "-c")
+    enter_url("https://nqv-fixture.test/youtube-embed-test.html")
+    
+    youtube_embed_log = ""
+    youtube_embed_log_error = ""
+    youtube_embed_deadline = time.monotonic() + 40.0
+    while time.monotonic() < youtube_embed_deadline:
+        try:
+            youtube_embed_log = youtube_player_log_snapshot(timeout=3.0)
+        except Exception as error:
+            youtube_embed_log_error = repr(error)
+            break
+        if any(marker in youtube_embed_log for marker in (
+            "NQV_YT_EMBED_READY",
+            "NQV_YT_EMBED_ERROR",
+            "NQV_YT_API_LOAD_ERROR",
+            "NQV_YT_API_ERROR",
+        )):
+            break
+        time.sleep(min(0.75, max(0.0, youtube_embed_deadline - time.monotonic())))
+    
+    (out / "23-youtube-embed-context-log.txt").write_text(
+        "Captured NQV-WebConsole + NQV-MiniPlayer + fixture/network diagnostics.\n" +
+        youtube_embed_log +
+        ("\nBOUNDED_LOGCAT_ERROR=" + youtube_embed_log_error if youtube_embed_log_error else ""),
         encoding="utf-8"
-    )
-else:
-    capture("23-youtube-embed-before-play.png")
-    youtube_embed_log, _ = wait_for_youtube_log(
-        ["NQV_YT_VIDEO_PLAYING", "NQV_YT_EMBED_ERROR"], 20.0
-    )
-    (out / "23-youtube-embed-playback-log.txt").write_text(
-        youtube_embed_log, encoding="utf-8"
     )
     embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
     youtube_embed_code = embed_error.group(1) if embed_error else None
-    if "NQV_YT_VIDEO_PLAYING" not in youtube_embed_log:
-        try:
-            youtube_embed_ui, _ = youtube_ui_snapshot(timeout=5.0)
-        except Exception as error:
-            youtube_embed_ui = "Bounded UI snapshot unavailable: " + repr(error)
-        embed_bot_gate = any(
-            marker in youtube_embed_ui.casefold()
-            for marker in bot_gate_markers + google_bot_gate_markers
-        )
-        # A provider-side 403 is a recognized external restriction only when the
-        # exact YouTube IFrame API endpoint returned it AFTER passing CORE_ALLOW,
-        # and the same path was never marked CORE_FILTERED by NQV Browser. This
-        # does not claim playback succeeded; the real helper and local player
-        # fallback acceptance below must still complete.
-        youtube_embed_http_403_lines = []
-        youtube_embed_provider_http_403_paths = []
-        youtube_embed_http_403_pattern = re.compile(
-            r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?][^ ]*)?(?:\s|$)"
-        )
-        # Regression guard: the real next endpoint includes a query string before
-        # WebView appends mainFrame/status fields; the parser must retain the path.
-        youtube_embed_http_403_probe = (
-            "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
-            "mainFrame=false status=403"
-        )
-        if not youtube_embed_http_403_pattern.search(youtube_embed_http_403_probe):
-            raise AssertionError("YouTube HTTP 403 parser rejected a query-bearing IFrame API URL.")
-        for error_line in youtube_embed_log.splitlines():
-            if (
-                "NQV-YouTube-WebView" not in error_line or
-                "RESOURCE_HTTP_ERROR" not in error_line or
-                "status=403" not in error_line
-            ):
-                continue
-            match = youtube_embed_http_403_pattern.search(error_line)
-            if not match:
-                continue
-            request_path = match.group(1)
-            youtube_embed_http_403_lines.append(error_line)
-            was_core_allowed = any(
-                "NQV-YouTube-WebView" in line and
-                "CORE_ALLOW" in line and
-                "/" + request_path in line and
-                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
-                for line in youtube_embed_log.splitlines()
-            )
-            was_core_filtered = any(
-                "NQV-YouTube-WebView" in line and
-                "CORE_FILTERED" in line and
-                "/" + request_path in line and
-                "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
-                for line in youtube_embed_log.splitlines()
-            )
-            if was_core_allowed and not was_core_filtered:
-                youtube_embed_provider_http_403_paths.append(request_path)
-        youtube_embed_provider_http_403 = bool(youtube_embed_provider_http_403_paths)
-
-        if youtube_embed_http_403_lines and not youtube_embed_provider_http_403:
-            write_youtube_failure_artifacts(
-                "23-youtube-embed-403-not-attested",
-                "YouTube returned HTTP 403 for an IFrame API request, but the exact request was not proven " +
-                "to have passed the native core-resource policy. Do not classify an unverified 403 as an " +
-                "external provider restriction.",
-                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
-            )
-            raise AssertionError(
-                "YouTube IFrame API returned HTTP 403 without an exact CORE_ALLOW/coreAllowed=true " +
-                "attestation for the same request path and fixture page, or the path was CORE_FILTERED. " +
-                "Inspect request referer and coreAllowed evidence. " +
-                "\\n".join(youtube_embed_http_403_lines[-5:])
-            )
-
-        if youtube_embed_code in ("101", "150") or embed_bot_gate:
-            embed_provider_blocked = True
-            (out / "23-youtube-embed-provider-blocked.txt").write_text(
-                "The IFrame API initialized, but the provider refused playback in this emulator session.\\n" +
-                f"iframe_error_code={youtube_embed_code or 'none'}\\n" +
-                f"bot_gate_visible={embed_bot_gate}\\n" +
-                youtube_embed_log + "\\n\\nUI=\\n" + youtube_embed_ui,
-                encoding="utf-8"
-            )
-        elif youtube_embed_provider_http_403:
-            embed_provider_blocked = True
-            provider_403_evidence = (
-                "Provider restriction confirmed: YouTube itself returned HTTP 403 for " +
-                ", ".join(sorted(set(youtube_embed_provider_http_403_paths))) +
-                ". Each exact request had a matching CORE_ALLOW log and no CORE_FILTERED log; " +
-                "the browser did not synthesize the error or replace the YouTube player. " +
-                "This records provider-unavailable status and does NOT claim that the video played.\\n\\n" +
-                "HTTP 403 lines:\\n" + "\\n".join(youtube_embed_http_403_lines) +
-                "\\n\\nMatching allow/filter decisions:\\n" +
-                "\\n".join(
-                    line for line in youtube_embed_log.splitlines()
-                    if "NQV-YouTube-WebView" in line and
-                    ("CORE_ALLOW" in line or "CORE_FILTERED" in line) and
-                    any("/" + path in line for path in set(youtube_embed_provider_http_403_paths))
-                )
-            )
-            (out / "23-youtube-embed-provider-http-403.txt").write_text(
-                provider_403_evidence + "\\n\\nFull WebView logs:\\n" + youtube_embed_log +
-                "\\n\\nUI=\\n" + youtube_embed_ui,
-                encoding="utf-8"
-            )
-        else:
-            write_youtube_failure_artifacts(
-                "23-youtube-embed-not-playing",
-                "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
-                youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
-            )
-            raise AssertionError(
-                "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
-                youtube_embed_log[-5000:] + "\\nUI=" + youtube_embed_ui[-2200:]
-            )
-    else:
-        capture("23-youtube-video-playing.png")
-
-def pause_active_media_before_youtube_ui_transition():
-    """Pause already-verified fixture playback before the costly third-party YouTube UI phase.
-
-    The real background-playback and MediaSession recovery assertions have already
-    completed earlier in the suite. Keeping that looping fixture alive while YouTube
-    builds a large WebView accessibility tree needlessly competes for emulator CPU.
-    This sends Android's genuine MEDIA_PAUSE transport key and requires a new
-    app-owned STATE_PAUSED publication; it never changes app preferences or skips
-    any later playback/recovery assertion.
-    """
-    tag_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
-    state_pattern = re.compile(
-        r"MEDIA_SESSION_STATE_PUBLISHED state=(\d+) playing=(true|false) active=(true|false)"
+    youtube_embed_ready = "NQV_YT_EMBED_READY" in youtube_embed_log
+    youtube_embed_api_failed = (
+        "NQV_YT_API_LOAD_ERROR" in youtube_embed_log or
+        "NQV_YT_API_ERROR" in youtube_embed_log
     )
-    parser_fixture = "I/NQV-MediaPlayback: MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true title=fixture"
-    if state_pattern.findall(parser_fixture) != [("3", "true", "true")]:
-        raise AssertionError("MediaSession diagnostic parser failed its exact positive fixture.")
-    observed_states = state_pattern.findall(tag_log)
-    has_media_session_publication = "MEDIA_SESSION_STATE_PUBLISHED" in tag_log
-    if has_media_session_publication and not observed_states:
-        raise AssertionError(
-            "MediaSession diagnostics were present but the state parser returned no state rows. " +
-            tag_log[-5000:]
+    
+    bot_gate_markers = (
+        "sign in to confirm you're not a bot",
+        "confirm you're not a bot",
+        "not a bot",
+    )
+    google_bot_gate_markers = (
+        "google.com/sorry/index",
+        "our systems have detected unusual traffic",
+        "unusual traffic from your computer network",
+        "recaptcha",
+    )
+    youtube_embed_ui = ""
+    try:
+        youtube_embed_ui, youtube_embed_xml = youtube_ui_snapshot(timeout=5.0)
+        (out / "23-youtube-embed-ui.txt").write_text(
+            youtube_embed_ui + "\n\n" + youtube_embed_xml, encoding="utf-8"
         )
-    if not observed_states or observed_states[-1] != ("3", "true", "true"):
-        (out / "23-youtube-preflight-media-quiesce.txt").write_text(
-            "No active app-owned STATE_PLAYING MediaSession immediately before the YouTube UI phase; "
-            "no pause command was needed.\\n" + tag_log[-5000:],
+    except Exception as error:
+        (out / "23-youtube-embed-ui.txt").write_text(
+            "Bounded UI snapshot unavailable: " + repr(error), encoding="utf-8"
+        )
+    embed_bot_gate = any(
+        marker in youtube_embed_ui.casefold()
+        for marker in bot_gate_markers + google_bot_gate_markers
+    )
+    embed_provider_blocked = youtube_embed_code in ("101", "150") or embed_bot_gate
+    
+    # Prove the fix is exercised by a cold third-party iframe navigation. The
+    # embed document and IFrame API bootstrap must pass the app's trusted-core gate
+    # before any READY/provider result can be considered.
+    youtube_core_allow_lines = [
+        line for line in youtube_embed_log.splitlines()
+        if "NQV-YouTube-WebView" in line and "CORE_ALLOW" in line
+    ]
+    youtube_core_filtered_lines = [
+        line for line in youtube_embed_log.splitlines()
+        if "NQV-YouTube-WebView" in line and "CORE_FILTERED" in line
+    ]
+    youtube_embed_request_allowed = any("/embed/" in line for line in youtube_core_allow_lines)
+    youtube_iframe_api_allowed = any("/iframe_api" in line for line in youtube_core_allow_lines)
+    youtube_core_resource_evidence = (
+        "YouTube iframe core-resource allowlist evidence\n" +
+        f"embed_request_allowed={youtube_embed_request_allowed}\n" +
+        f"iframe_api_allowed={youtube_iframe_api_allowed}\n\n" +
+        "CORE_ALLOW:\n" + "\n".join(youtube_core_allow_lines) +
+        "\n\nCORE_FILTERED:\n" + "\n".join(youtube_core_filtered_lines) +
+        "\n\nFull captured logs:\n" + youtube_embed_log
+    )
+    (out / "23-youtube-embed-core-resource-allowlist.txt").write_text(
+        youtube_core_resource_evidence, encoding="utf-8"
+    )
+    if not youtube_embed_request_allowed or not youtube_iframe_api_allowed:
+        write_youtube_failure_artifacts(
+            "23-youtube-embed-core-resource-not-allowed",
+            "The app did not log CORE_ALLOW for both the iframe /embed/ document and /iframe_api bootstrap. " +
+            "The embedded player's core resources may still be reaching adblock-rust.",
+            youtube_core_resource_evidence + "\n\nUI=" + youtube_embed_ui
+        )
+        raise AssertionError(
+            "YouTube iframe resource allowlist regression: " +
+            f"embed_allowed={youtube_embed_request_allowed}, api_allowed={youtube_iframe_api_allowed}. " +
+            youtube_core_resource_evidence[-5000:]
+        )
+    
+    if youtube_embed_api_failed:
+        write_youtube_failure_artifacts(
+            "23-youtube-embed-api-load-failed",
+            "YouTube IFrame API script failed to load or initialize. This is an app/network test failure, not a provider embed-policy result.",
+            youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+        )
+        raise AssertionError(
+            "YouTube IFrame API failed before player initialization. Inspect CORE_ALLOW/CORE_FILTERED, " +
+            "RESOURCE_ERROR and Chromium log evidence. " + youtube_embed_log[-5000:]
+        )
+    
+    if youtube_embed_code and youtube_embed_code not in ("101", "150"):
+        write_youtube_failure_artifacts(
+            "23-youtube-embed-unexpected-error",
+            "YouTube IFrame API returned an unclassified player error code=" + youtube_embed_code,
+            youtube_embed_log + "\n\nUI=" + youtube_embed_ui
+        )
+        raise AssertionError(
+            "YouTube embed returned unexpected IFrame API error code=" + youtube_embed_code +
+            "; only known embed restriction codes 101/150 are classed as provider limitations."
+        )
+    
+    if not youtube_embed_ready and not embed_provider_blocked:
+        write_youtube_failure_artifacts(
+            "23-youtube-embed-not-ready",
+            "No READY, known provider ERROR or recognized provider challenge arrived before the 40s monotonic deadline. " +
+            "Every logcat read is independently capped at 3s.",
+            youtube_embed_log + "\n\nUI=" + youtube_embed_ui +
+            ("\nLogcat error=" + youtube_embed_log_error if youtube_embed_log_error else "")
+        )
+        raise AssertionError(
+            "YouTube IFrame API produced no READY or recognized provider restriction within 40s. " +
+            "See 23-youtube-embed-not-ready-diagnostics.txt. " + youtube_embed_log[-5000:]
+        )
+    
+    if embed_provider_blocked:
+        (out / "23-youtube-embed-provider-blocked.txt").write_text(
+            "YouTube reported a known embed-policy error or provider challenge.\n" +
+            f"iframe_error_code={youtube_embed_code or 'none'}\n" +
+            f"bot_gate_visible={embed_bot_gate}\n" +
+            "This external provider restriction does not skip the separate HTML5 WebChromeClient mini-player or local helper acceptance.\n\n" +
+            youtube_embed_log + "\n\nUI=\n" + youtube_embed_ui,
             encoding="utf-8"
         )
-        return
-
-    paused_publications_before = tag_log.count(
-        "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
-    )
-    receiver_action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_PAUSE"
-    pause_action = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
-    receiver_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver"
-    receiver_output = adb(
-        "shell", "am", "broadcast", "-n", receiver_component, "-a", receiver_action
-    )
-    receiver_queued_before = tag_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true")
-    service_pause_before = tag_log.count("onStartCommand action=" + pause_action)
-    deadline = time.monotonic() + 12.0
-    latest_log = tag_log
-    receiver_action_seen = False
-    service_pause_seen = False
-    paused_publication_seen = False
-    while time.monotonic() < deadline:
-        latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
-        receiver_action_seen = (
-            latest_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true") >
-            receiver_queued_before
+    else:
+        capture("23-youtube-embed-before-play.png")
+        youtube_embed_log, _ = wait_for_youtube_log(
+            ["NQV_YT_VIDEO_PLAYING", "NQV_YT_EMBED_ERROR"], 20.0
         )
-        service_pause_seen = (
-            latest_log.count("onStartCommand action=" + pause_action) >
-            service_pause_before
+        (out / "23-youtube-embed-playback-log.txt").write_text(
+            youtube_embed_log, encoding="utf-8"
         )
-        states = state_pattern.findall(latest_log)
-        paused_publications_after = latest_log.count(
+        embed_error = re.search(r"NQV_YT_EMBED_ERROR\s+code=(\d+)", youtube_embed_log)
+        youtube_embed_code = embed_error.group(1) if embed_error else None
+        if "NQV_YT_VIDEO_PLAYING" not in youtube_embed_log:
+            try:
+                youtube_embed_ui, _ = youtube_ui_snapshot(timeout=5.0)
+            except Exception as error:
+                youtube_embed_ui = "Bounded UI snapshot unavailable: " + repr(error)
+            embed_bot_gate = any(
+                marker in youtube_embed_ui.casefold()
+                for marker in bot_gate_markers + google_bot_gate_markers
+            )
+            # A provider-side 403 is a recognized external restriction only when the
+            # exact YouTube IFrame API endpoint returned it AFTER passing CORE_ALLOW,
+            # and the same path was never marked CORE_FILTERED by NQV Browser. This
+            # does not claim playback succeeded; the real helper and local player
+            # fallback acceptance below must still complete.
+            youtube_embed_http_403_lines = []
+            youtube_embed_provider_http_403_paths = []
+            youtube_embed_http_403_pattern = re.compile(
+                r"url=https://www[.]youtube[.]com/(youtubei/v1/(?:player|next))(?:[?][^ ]*)?(?:\s|$)"
+            )
+            # Regression guard: the real next endpoint includes a query string before
+            # WebView appends mainFrame/status fields; the parser must retain the path.
+            youtube_embed_http_403_probe = (
+                "RESOURCE_HTTP_ERROR url=https://www.youtube.com/youtubei/v1/next?prettyPrint=false "
+                "mainFrame=false status=403"
+            )
+            if not youtube_embed_http_403_pattern.search(youtube_embed_http_403_probe):
+                raise AssertionError("YouTube HTTP 403 parser rejected a query-bearing IFrame API URL.")
+            for error_line in youtube_embed_log.splitlines():
+                if (
+                    "NQV-YouTube-WebView" not in error_line or
+                    "RESOURCE_HTTP_ERROR" not in error_line or
+                    "status=403" not in error_line
+                ):
+                    continue
+                match = youtube_embed_http_403_pattern.search(error_line)
+                if not match:
+                    continue
+                request_path = match.group(1)
+                youtube_embed_http_403_lines.append(error_line)
+                was_core_allowed = any(
+                    "NQV-YouTube-WebView" in line and
+                    "CORE_ALLOW" in line and
+                    "/" + request_path in line and
+                    "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                    for line in youtube_embed_log.splitlines()
+                )
+                was_core_filtered = any(
+                    "NQV-YouTube-WebView" in line and
+                    "CORE_FILTERED" in line and
+                    "/" + request_path in line and
+                    "page=https%3A%2F%2Fnqv-fixture.test%2Fyoutube-embed-test.html" in line
+                    for line in youtube_embed_log.splitlines()
+                )
+                if was_core_allowed and not was_core_filtered:
+                    youtube_embed_provider_http_403_paths.append(request_path)
+            youtube_embed_provider_http_403 = bool(youtube_embed_provider_http_403_paths)
+    
+            if youtube_embed_http_403_lines and not youtube_embed_provider_http_403:
+                write_youtube_failure_artifacts(
+                    "23-youtube-embed-403-not-attested",
+                    "YouTube returned HTTP 403 for an IFrame API request, but the exact request was not proven " +
+                    "to have passed the native core-resource policy. Do not classify an unverified 403 as an " +
+                    "external provider restriction.",
+                    youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
+                )
+                raise AssertionError(
+                    "YouTube IFrame API returned HTTP 403 without an exact CORE_ALLOW/coreAllowed=true " +
+                    "attestation for the same request path and fixture page, or the path was CORE_FILTERED. " +
+                    "Inspect request referer and coreAllowed evidence. " +
+                    "\\n".join(youtube_embed_http_403_lines[-5:])
+                )
+    
+            if youtube_embed_code in ("101", "150") or embed_bot_gate:
+                embed_provider_blocked = True
+                (out / "23-youtube-embed-provider-blocked.txt").write_text(
+                    "The IFrame API initialized, but the provider refused playback in this emulator session.\\n" +
+                    f"iframe_error_code={youtube_embed_code or 'none'}\\n" +
+                    f"bot_gate_visible={embed_bot_gate}\\n" +
+                    youtube_embed_log + "\\n\\nUI=\\n" + youtube_embed_ui,
+                    encoding="utf-8"
+                )
+            elif youtube_embed_provider_http_403:
+                embed_provider_blocked = True
+                provider_403_evidence = (
+                    "Provider restriction confirmed: YouTube itself returned HTTP 403 for " +
+                    ", ".join(sorted(set(youtube_embed_provider_http_403_paths))) +
+                    ". Each exact request had a matching CORE_ALLOW log and no CORE_FILTERED log; " +
+                    "the browser did not synthesize the error or replace the YouTube player. " +
+                    "This records provider-unavailable status and does NOT claim that the video played.\\n\\n" +
+                    "HTTP 403 lines:\\n" + "\\n".join(youtube_embed_http_403_lines) +
+                    "\\n\\nMatching allow/filter decisions:\\n" +
+                    "\\n".join(
+                        line for line in youtube_embed_log.splitlines()
+                        if "NQV-YouTube-WebView" in line and
+                        ("CORE_ALLOW" in line or "CORE_FILTERED" in line) and
+                        any("/" + path in line for path in set(youtube_embed_provider_http_403_paths))
+                    )
+                )
+                (out / "23-youtube-embed-provider-http-403.txt").write_text(
+                    provider_403_evidence + "\\n\\nFull WebView logs:\\n" + youtube_embed_log +
+                    "\\n\\nUI=\\n" + youtube_embed_ui,
+                    encoding="utf-8"
+                )
+            else:
+                write_youtube_failure_artifacts(
+                    "23-youtube-embed-not-playing",
+                    "Embed was READY but did not enter PLAYING and no recognized provider restriction was observed within 20s.",
+                    youtube_embed_log + "\\n\\nUI=" + youtube_embed_ui
+                )
+                raise AssertionError(
+                    "YouTube embed initialized but neither played nor reported a recognized provider restriction. " +
+                    youtube_embed_log[-5000:] + "\\nUI=" + youtube_embed_ui[-2200:]
+                )
+        else:
+            capture("23-youtube-video-playing.png")
+    
+    def pause_active_media_before_youtube_ui_transition():
+        """Pause already-verified fixture playback before the costly third-party YouTube UI phase.
+    
+        The real background-playback and MediaSession recovery assertions have already
+        completed earlier in the suite. Keeping that looping fixture alive while YouTube
+        builds a large WebView accessibility tree needlessly competes for emulator CPU.
+        This sends Android's genuine MEDIA_PAUSE transport key and requires a new
+        app-owned STATE_PAUSED publication; it never changes app preferences or skips
+        any later playback/recovery assertion.
+        """
+        tag_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+        state_pattern = re.compile(
+            r"MEDIA_SESSION_STATE_PUBLISHED state=(\d+) playing=(true|false) active=(true|false)"
+        )
+        parser_fixture = "I/NQV-MediaPlayback: MEDIA_SESSION_STATE_PUBLISHED state=3 playing=true active=true title=fixture"
+        if state_pattern.findall(parser_fixture) != [("3", "true", "true")]:
+            raise AssertionError("MediaSession diagnostic parser failed its exact positive fixture.")
+        observed_states = state_pattern.findall(tag_log)
+        has_media_session_publication = "MEDIA_SESSION_STATE_PUBLISHED" in tag_log
+        if has_media_session_publication and not observed_states:
+            raise AssertionError(
+                "MediaSession diagnostics were present but the state parser returned no state rows. " +
+                tag_log[-5000:]
+            )
+        if not observed_states or observed_states[-1] != ("3", "true", "true"):
+            (out / "23-youtube-preflight-media-quiesce.txt").write_text(
+                "No active app-owned STATE_PLAYING MediaSession immediately before the YouTube UI phase; "
+                "no pause command was needed.\\n" + tag_log[-5000:],
+                encoding="utf-8"
+            )
+            return
+    
+        paused_publications_before = tag_log.count(
             "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
         )
-        if (
-            receiver_action_seen and service_pause_seen and states and
-            states[-1] == ("2", "false", "true") and
-            paused_publications_after > paused_publications_before
-        ):
-            paused_publication_seen = True
-            break
-        time.sleep(0.4)
-
-    # Require the paused state to remain the final state beyond the fixture's
-    # short looping-media interval. A pause immediately overwritten by another
-    # HTMLMediaElement "playing" event is not accepted as a successful quiesce.
-    stable_pause_deadline = time.monotonic() + 2.5
-    while paused_publication_seen and time.monotonic() < stable_pause_deadline:
-        latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
-        states = state_pattern.findall(latest_log)
-        if not states or states[-1] != ("2", "false", "true"):
-            paused_publication_seen = False
-            break
-        time.sleep(0.35)
-
-    if receiver_action_seen and service_pause_seen and paused_publication_seen:
-        (out / "23-youtube-preflight-media-quiesce.txt").write_text(
-            "PASS: the Debug-only receiver dispatched the exact ACTION_PAUSE intent used by " +
-            "the Android media notification; MediaPlaybackService accepted it and a new " +
-            "STATE_PAUSED publication remained final through the stability window.\n" +
-            "Receiver output=" + receiver_output + "\n" +
-            "States before=" + repr(observed_states[-3:]) +
-            "\nStates after=" + repr(state_pattern.findall(latest_log)[-3:]) +
-            "\n" + latest_log[-5000:],
-            encoding="utf-8"
+        receiver_action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_MEDIA_RECOVERY_TEST_PAUSE"
+        pause_action = "vn.nongquangvinh.nqvbrowser.action.MEDIA_PAUSE"
+        receiver_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackRecoveryTestReceiver"
+        receiver_output = adb(
+            "shell", "am", "broadcast", "-n", receiver_component, "-a", receiver_action
         )
-        # Let the WebView compositor settle after the media surface stops.
-        time.sleep(1.0)
-        return
-
-    (out / "23-youtube-preflight-media-quiesce-failed.txt").write_text(
-        "Notification-equivalent ACTION_PAUSE did not leave a stable STATE_PAUSED state.\n" +
-        "receiver_action_seen=" + str(receiver_action_seen) +
-        " service_pause_seen=" + str(service_pause_seen) +
-        " paused_publication_seen=" + str(paused_publication_seen) + "\n" +
-        "Receiver output:\n" + receiver_output + "\n" +
-        "Before states=" + repr(observed_states[-5:]) +
-        "\nAfter states=" + repr(state_pattern.findall(latest_log)[-8:]) +
-        "\n" + latest_log[-8000:],
-        encoding="utf-8"
-    )
-    raise AssertionError(
-        "The notification-equivalent ACTION_PAUSE did not produce a stable paused MediaSession. " +
-        "receiver_action_seen=" + str(receiver_action_seen) +
-        " service_pause_seen=" + str(service_pause_seen) +
-        " paused_publication_seen=" + str(paused_publication_seen) +
-        "; log=" + latest_log[-4000:]
-    )
-
-    raise AssertionError(
-        "The previously accepted fixture MediaSession remained PLAYING after Android MEDIA_PAUSE; "
-        "refusing to start the heavy YouTube accessibility phase. " + latest_log[-2500:]
-    )
-
-
-# Navigate to the real youtube.com origin. MainActivity installs the helper on
-# top-level youtube.com pages. Hosted runners can be redirected to Google's
-# reCAPTCHA interstitial before the YouTube document/JS context is delivered.
-pause_active_media_before_youtube_ui_transition()
-tap("Trang chủ")
-adb("logcat", "-c")
-enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop")
-youtube_page_log = ""
-youtube_native_log = ""
-youtube_page_ui = ""
-youtube_helper_injected = False
-google_bot_gate = False
-youtube_page_deadline = time.monotonic() + 40.0
-next_youtube_ui_probe = 0.0
-while time.monotonic() < youtube_page_deadline:
-    youtube_page_log = youtube_player_log_snapshot(timeout=3.0)
-    youtube_native_log = "\n".join(
-        line for line in youtube_page_log.splitlines()
-        if "NQV-YOUTUBE-AD-TEST" in line
-    )
-    if time.monotonic() >= next_youtube_ui_probe:
-        try:
-            youtube_page_ui, _ = youtube_ui_snapshot(timeout=5.0)
-        except Exception as error:
-            youtube_page_ui = "Bounded UI snapshot unavailable: " + repr(error)
-        next_youtube_ui_probe = time.monotonic() + 5.0
-    youtube_helper_injected = (
-        "ASSISTANT_ENTERED host=" in youtube_native_log and
-        "youtube.com" in youtube_native_log and
-        "NQV_YT_MINI_INSTALLED" in youtube_page_log
-    )
-    google_bot_gate = any(marker in youtube_page_ui.casefold() for marker in google_bot_gate_markers)
-    if youtube_helper_injected or google_bot_gate:
-        break
-    time.sleep(min(0.75, max(0.0, youtube_page_deadline - time.monotonic())))
-(out / "23-youtube-helper-install-log.txt").write_text(
-    "Native injection record:\\n" + youtube_native_log +
-    "\\n\\nWebView helper console:\\n" + youtube_page_log,
-    encoding="utf-8"
-)
-# Capture the real top-level YouTube desktop request separately from the synthetic fixture.
-youtube_desktop_ui = ui_text()
-youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
-youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
-capture("33-youtube-desktop-page.png")
-capture("33-youtube-floating-dock.png")
-youtube_dock_tree = ui_tree()
-youtube_dock_text = ui_text(youtube_dock_tree)
-youtube_dock_required = (
-    "Quay lại", "Tiến tới", "Khiên bảo vệ NQV",
-    "Thanh địa chỉ và tìm kiếm", "Tải lại trang",
-    "Mở trình quản lý tab", "Menu NQV Browser"
-)
-youtube_dock_missing = [
-    label for label in youtube_dock_required
-    if label.casefold() not in youtube_dock_text.casefold()
-]
-if youtube_dock_missing:
-    raise AssertionError("YouTube page is missing floating dock controls: " + repr(youtube_dock_missing) + "; UI=" + youtube_dock_text[-2200:])
-def youtube_desktop_ua_watch_entries(log_text):
-    """Return desktop-UA applications that actually targeted a YouTube watch URL."""
-    entries = []
-    for index, line in enumerate(log_text.splitlines()):
-        match = re.search(
-            r"DESKTOP_UA_APPLIED enabled=true .*?host=([^ ]+) url=(https?://\S+)",
-            line
-        )
-        if not match:
-            continue
-        logged_host = match.group(1).casefold()
-        logged_url = match.group(2)
-        parsed = urlsplit(logged_url)
-        parsed_host = (parsed.hostname or "").casefold()
-        is_youtube_host = parsed_host == "youtube.com" or parsed_host.endswith(".youtube.com")
-        if (
-            logged_host == parsed_host and is_youtube_host and
-            parsed.path.casefold() == "/watch" and
-            parse_qs(parsed.query).get("app", []) == ["desktop"]
-        ):
-            entries.append((index, line, logged_url))
-    return entries
-
-
-def youtube_desktop_sorry_redirect_evidence(final_url, log_text):
-    """Attest only Google /sorry/index redirecting a desktop YouTube watch request."""
-    try:
-        final = urlsplit(final_url)
-        final_host = (final.hostname or "").casefold()
-        if final_host not in ("google.com", "www.google.com") or final.path.casefold() != "/sorry/index":
-            return None
-        continue_values = parse_qs(final.query).get("continue", [])
-        if len(continue_values) != 1:
-            return None
-        continue_url = continue_values[0]
-        target = urlsplit(continue_url)
-        target_host = (target.hostname or "").casefold()
-        if (
-            not (target_host == "youtube.com" or target_host.endswith(".youtube.com")) or
-            target.path.casefold() != "/watch" or
-            parse_qs(target.query).get("app", []) != ["desktop"]
-        ):
-            return None
-
-        lines = log_text.splitlines()
-        for enabled_index, enabled_line, enabled_url in youtube_desktop_ua_watch_entries(log_text):
-            enabled_target = urlsplit(enabled_url)
+        receiver_queued_before = tag_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true")
+        service_pause_before = tag_log.count("onStartCommand action=" + pause_action)
+        deadline = time.monotonic() + 12.0
+        latest_log = tag_log
+        receiver_action_seen = False
+        service_pause_seen = False
+        paused_publication_seen = False
+        while time.monotonic() < deadline:
+            latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+            receiver_action_seen = (
+                latest_log.count("RECOVERY_TEST_PAUSE_ACTION_QUEUED accepted=true") >
+                receiver_queued_before
+            )
+            service_pause_seen = (
+                latest_log.count("onStartCommand action=" + pause_action) >
+                service_pause_before
+            )
+            states = state_pattern.findall(latest_log)
+            paused_publications_after = latest_log.count(
+                "MEDIA_SESSION_STATE_PUBLISHED state=2 playing=false"
+            )
             if (
-                (enabled_target.hostname or "").casefold() != target_host or
-                enabled_target.path != target.path or
-                parse_qs(enabled_target.query).get("app", []) != ["desktop"]
+                receiver_action_seen and service_pause_seen and states and
+                states[-1] == ("2", "false", "true") and
+                paused_publications_after > paused_publications_before
             ):
-                continue
-            for reset_line in lines[enabled_index + 1:]:
-                reset = re.search(
-                    r"DESKTOP_UA_APPLIED enabled=false .*?host=([^ ]+) url=(https?://\S+)",
-                    reset_line
-                )
-                if not reset:
-                    continue
-                reset_url = urlsplit(reset.group(2))
-                reset_host = (reset_url.hostname or "").casefold()
-                if (
-                    reset.group(1).casefold() == reset_host == final_host and
-                    reset_url.path.casefold() == "/sorry/index" and
-                    parse_qs(reset_url.query).get("continue", []) == [continue_url]
-                ):
-                    return {
-                        "final_url": final_url,
-                        "continue_url": continue_url,
-                        "desktop_ua_enabled_line": enabled_line,
-                        "google_sorry_ua_reset_line": reset_line,
-                    }
-        return None
-    except Exception:
-        return None
-
-
-# Positive and negative parser probes keep the provider exception narrow.
-_youtube_sorry_probe_target = "https://www.youtube.com/watch?v=nqv-probe&app=desktop"
-_youtube_sorry_probe_url = (
-    "https://www.google.com/sorry/index?continue=" +
-    quote(_youtube_sorry_probe_target, safe="") + "&q=provider-probe"
-)
-_youtube_sorry_probe_log = (
-    "DESKTOP_UA_APPLIED enabled=true chrome=124.0 host=www.youtube.com url=" +
-    _youtube_sorry_probe_target + "\n" +
-    "DESKTOP_UA_APPLIED enabled=false chrome=124.0 host=www.google.com url=" +
-    _youtube_sorry_probe_url
-)
-if youtube_desktop_sorry_redirect_evidence(_youtube_sorry_probe_url, _youtube_sorry_probe_log) is None:
-    raise AssertionError("Google sorry provider-redirect classifier rejected its exact positive fixture.")
-if youtube_desktop_sorry_redirect_evidence(
-    _youtube_sorry_probe_url, "\n".join(reversed(_youtube_sorry_probe_log.splitlines()))
-) is not None:
-    raise AssertionError("Google sorry provider-redirect classifier accepted a reversed UA/redirect trace.")
-if youtube_desktop_sorry_redirect_evidence(
-    "https://www.google.com/search?q=youtube.com/watch", _youtube_sorry_probe_log
-) is not None:
-    raise AssertionError("Google sorry provider-redirect classifier accepted an unrelated Google search page.")
-
-youtube_dock_snapshot = request_app_navigation_snapshot(timeout=4.0)
-youtube_dock_url = str(youtube_dock_snapshot.get("webViewUrl", ""))
-youtube_dock_parts = urlsplit(youtube_dock_url)
-youtube_dock_host = (youtube_dock_parts.hostname or "").casefold()
-youtube_dock_query = parse_qs(youtube_dock_parts.query)
-youtube_desktop_watch_loaded = (
-    (youtube_dock_host == "youtube.com" or youtube_dock_host.endswith(".youtube.com")) and
-    youtube_dock_parts.path.casefold() == "/watch" and
-    youtube_dock_query.get("app", []) == ["desktop"]
-)
-youtube_desktop_ua_entries = youtube_desktop_ua_watch_entries(youtube_desktop_viewport_log)
-if not youtube_desktop_ua_entries:
-    raise AssertionError(
-        "YouTube ?app=desktop did not apply the desktop User-Agent to the actual watch URL before navigation: " +
-        youtube_desktop_viewport_log[-3000:]
-    )
-youtube_desktop_provider_evidence = youtube_desktop_sorry_redirect_evidence(
-    youtube_dock_url, youtube_desktop_viewport_log
-)
-youtube_desktop_provider_blocked = youtube_desktop_provider_evidence is not None
-if not youtube_desktop_watch_loaded and not (youtube_desktop_provider_blocked or google_bot_gate):
-    raise AssertionError(
-        "The requested YouTube desktop watch page neither loaded nor produced the narrowly attested " +
-        "Google /sorry/index redirect. Current URL=" + repr(youtube_dock_url) +
-        "; snapshot=" + json.dumps(youtube_dock_snapshot, ensure_ascii=False) +
-        "; UA log=" + youtube_desktop_viewport_log[-3000:]
-    )
-if youtube_desktop_provider_blocked:
-    (out / "33-youtube-desktop-provider-blocked.txt").write_text(
-        "CLASSIFICATION: PROVIDER_UNAVAILABLE (not an app desktop-viewport failure).\n" +
-        "Google served /sorry/index instead of the requested YouTube watch document.\n" +
-        "The continue target is exactly a youtube.com/watch request with app=desktop, and the " +
-        "native log proves DESKTOP_UA_APPLIED enabled=true for that YouTube URL before Google " +
-        "received the navigation and the app reset UA for the Google host.\n" +
-        "The 980px assertion is not applicable because the YouTube document was not delivered; " +
-        "it remains mandatory whenever the top-level document is the requested YouTube watch URL.\n\n" +
-        "Final URL: " + youtube_desktop_provider_evidence["final_url"] + "\n" +
-        "Continue target: " + youtube_desktop_provider_evidence["continue_url"] + "\n" +
-        "Desktop UA enable: " + youtube_desktop_provider_evidence["desktop_ua_enabled_line"] + "\n" +
-        "Google sorry UA reset: " + youtube_desktop_provider_evidence["google_sorry_ua_reset_line"] + "\n",
-        encoding="utf-8"
-    )
-if youtube_dock_snapshot.get("webViewportBottomMarginDp") != 0 or float(youtube_dock_snapshot.get("webViewportPercent", 0)) < 98.0:
-    raise AssertionError("YouTube/Google provider page is not full-bleed behind floating dock: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
-(out / "33-youtube-floating-dock-ui.xml").write_text(ET.tostring(youtube_dock_tree, encoding="unicode"), encoding="utf-8")
-(out / "33-youtube-floating-dock-viewport.json").write_text(json.dumps(youtube_dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-(out / "33-youtube-desktop-layout.txt").write_text(
-    "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\n" +
-    "Final top-level URL: " + youtube_dock_url + "\n" +
-    "Classification: " + ("PROVIDER_UNAVAILABLE: Google /sorry/index" if youtube_desktop_provider_blocked else ("Google provider challenge" if google_bot_gate else "YouTube desktop watch document loaded")) + "\n" +
-    "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
-    "\nViewport compatibility log:\n" + youtube_desktop_viewport_log +
-    "\nCore resource decisions:\n" + youtube_desktop_core_log +
-    "\nAccessibility/UI:\n" + youtube_desktop_ui,
-    encoding="utf-8"
-)
-# The desktop viewport assertion remains mandatory when the actual top-level
-# document is YouTube /watch?app=desktop. Only a strictly attested Google /sorry
-# redirect or the already-recognized bot gate explains a missing YouTube document.
-if youtube_desktop_watch_loaded:
-    if "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
-        raise AssertionError("YouTube desktop watch document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
-    if "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
-        raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
-    if (
-            "rootMinWidth" not in youtube_desktop_viewport_log or
-            "980px" not in youtube_desktop_viewport_log or
-            "rootMaxWidth" not in youtube_desktop_viewport_log or
-            "rootOverflowX" not in youtube_desktop_viewport_log or
-            "auto" not in youtube_desktop_viewport_log
-    ):
-        raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
-youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
-youtube_provider_blocked = (
-    embed_provider_blocked or google_bot_gate or youtube_page_bot_gate or
-    youtube_desktop_provider_blocked
-)
-youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
-youtube_bound = "NQV_YT_MINI_BOUND" in youtube_page_log
-
-# A helper-install event before a Google redirect is not proof that the final
-# top-level page is still YouTube. Only drive its real player while /watch is current.
-if youtube_desktop_provider_blocked:
-    (out / "23-youtube-provider-gate.txt").write_text(
-        "PROVIDER_UNAVAILABLE: Google redirected the top-level YouTube desktop watch request " +
-        "to the attested /sorry/index interstitial before the YouTube watch document could be used.\n" +
-        "The app applied its desktop UA to the YouTube watch URL first; the subsequent mobile-UA " +
-        "reset is for the Google host and does not indicate a YouTube desktop-mode regression.\n" +
-        "The independent local HTML5 helper/native mini-player acceptance continues below.\n\n" +
-        (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
-        encoding="utf-8"
-    )
-    capture("23-youtube-provider-gate.png")
-elif youtube_helper_injected:
-    capture("23-youtube-helper-installed.png")
-    if youtube_playing and youtube_bound:
-        # When YouTube actually serves a playable page, verify its real player.
-        capture("23-youtube-player-playing.png")
-        adb("shell", "input", "swipe", "540", "800", "540", "980", "650")
-        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_ACTIVE"], 12.0)
-        (out / "23-youtube-mini-player-log.txt").write_text(youtube_page_log, encoding="utf-8")
-        if "NQV_YT_MINI_ACTIVE" not in youtube_page_log:
-            capture("23-youtube-mini-player-failed.png")
-            raise AssertionError(
-                "YouTube video was playing and helper was bound, but a downward swipe did not activate "
-                "the in-page mini-player. Log=" + youtube_page_log[-4000:]
+                paused_publication_seen = True
+                break
+            time.sleep(0.4)
+    
+        # Require the paused state to remain the final state beyond the fixture's
+        # short looping-media interval. A pause immediately overwritten by another
+        # HTMLMediaElement "playing" event is not accepted as a successful quiesce.
+        stable_pause_deadline = time.monotonic() + 2.5
+        while paused_publication_seen and time.monotonic() < stable_pause_deadline:
+            latest_log = bounded_logcat_snapshot(["NQV-MediaPlayback:I"], timeout=4.0)
+            states = state_pattern.findall(latest_log)
+            if not states or states[-1] != ("2", "false", "true"):
+                paused_publication_seen = False
+                break
+            time.sleep(0.35)
+    
+        if receiver_action_seen and service_pause_seen and paused_publication_seen:
+            (out / "23-youtube-preflight-media-quiesce.txt").write_text(
+                "PASS: the Debug-only receiver dispatched the exact ACTION_PAUSE intent used by " +
+                "the Android media notification; MediaPlaybackService accepted it and a new " +
+                "STATE_PAUSED publication remained final through the stability window.\n" +
+                "Receiver output=" + receiver_output + "\n" +
+                "States before=" + repr(observed_states[-3:]) +
+                "\nStates after=" + repr(state_pattern.findall(latest_log)[-3:]) +
+                "\n" + latest_log[-5000:],
+                encoding="utf-8"
             )
-        capture("23-youtube-mini-player.png")
-        adb("shell", "input", "swipe", "800", "980", "800", "800", "600")
-        youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_RESTORED"], 10.0)
-        if "NQV_YT_MINI_RESTORED" not in youtube_page_log:
-            capture("23-youtube-mini-player-restore-failed.png")
-            raise AssertionError(
-                "Upward swipe did not restore the active YouTube player. Log=" + youtube_page_log[-4000:]
-            )
-        capture("23-youtube-mini-player-restored.png")
-        (out / "23-youtube-playback-status.txt").write_text(
-            "PASS: real youtube.com player reached PLAYING, helper bound to the player, "
-            "down-swipe activated mini-player and up-swipe restored it.\n",
+            # Let the WebView compositor settle after the media surface stops.
+            time.sleep(1.0)
+            return
+    
+        (out / "23-youtube-preflight-media-quiesce-failed.txt").write_text(
+            "Notification-equivalent ACTION_PAUSE did not leave a stable STATE_PAUSED state.\n" +
+            "receiver_action_seen=" + str(receiver_action_seen) +
+            " service_pause_seen=" + str(service_pause_seen) +
+            " paused_publication_seen=" + str(paused_publication_seen) + "\n" +
+            "Receiver output:\n" + receiver_output + "\n" +
+            "Before states=" + repr(observed_states[-5:]) +
+            "\nAfter states=" + repr(state_pattern.findall(latest_log)[-8:]) +
+            "\n" + latest_log[-8000:],
             encoding="utf-8"
         )
-    elif not youtube_provider_blocked:
-        capture("23-youtube-not-playing-unclassified.png")
         raise AssertionError(
-            "YouTube helper installed, but the player did not play/bind and no provider block was visible. "
-            "UI=" + youtube_page_ui[-2200:] + "; log=" + youtube_page_log[-4000:]
+            "The notification-equivalent ACTION_PAUSE did not produce a stable paused MediaSession. " +
+            "receiver_action_seen=" + str(receiver_action_seen) +
+            " service_pause_seen=" + str(service_pause_seen) +
+            " paused_publication_seen=" + str(paused_publication_seen) +
+            "; log=" + latest_log[-4000:]
         )
-else:
-    if not google_bot_gate and not youtube_desktop_provider_blocked:
-        capture("23-youtube-helper-not-injected.png")
+    
         raise AssertionError(
-            "MainActivity did not install its YouTube helper and there was no recognized Google anti-bot page. "
-            "Native log=" + youtube_native_log[-4000:] + "; UI=" + youtube_page_ui[-2200:]
+            "The previously accepted fixture MediaSession remained PLAYING after Android MEDIA_PAUSE; "
+            "refusing to start the heavy YouTube accessibility phase. " + latest_log[-2500:]
         )
-    (out / "23-youtube-provider-gate.txt").write_text(
-        "Google redirected the top-level YouTube request to a recognized provider challenge " +
-        "before YouTube JavaScript could run.\n" +
-        "The browser cannot inject a helper into a YouTube document that the provider did not deliver.\n" +
-        (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
-        encoding="utf-8"
-    )
-    capture("23-youtube-provider-gate.png")
-
-# If YouTube was blocked by a provider challenge/restriction, validate the exact
-# app helper against a debug-only local HTML5 player with the same
-# .html5-video-player DOM contract. This proves helper install/bind/minimize/
-# restore, but does NOT claim that a real YouTube stream played.
-if not (youtube_desktop_watch_loaded and youtube_helper_injected and youtube_playing and youtube_bound):
-    if not youtube_provider_blocked:
-        raise AssertionError("YouTube helper fixture fallback is allowed only after a recognized provider block")
+    
+    
+    # Navigate to the real youtube.com origin. MainActivity installs the helper on
+    # top-level youtube.com pages. Hosted runners can be redirected to Google's
+    # reCAPTCHA interstitial before the YouTube document/JS context is delivered.
+    pause_active_media_before_youtube_ui_transition()
     tap("Trang chủ")
     adb("logcat", "-c")
-    helper_fixture_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_youtube_helper_test=1"
-    enter_url(helper_fixture_url)
-    helper_native_log = ""
-    helper_console_log = ""
-    fixture_route_log = ""
-    helper_install_deadline = time.monotonic() + 15.0
-    while time.monotonic() < helper_install_deadline:
-        helper_console_log = youtube_player_log_snapshot(timeout=3.0)
-        helper_native_log = "\n".join(
-            line for line in helper_console_log.splitlines()
+    enter_url("https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop")
+    youtube_page_log = ""
+    youtube_native_log = ""
+    youtube_page_ui = ""
+    youtube_helper_injected = False
+    google_bot_gate = False
+    youtube_page_deadline = time.monotonic() + 40.0
+    next_youtube_ui_probe = 0.0
+    while time.monotonic() < youtube_page_deadline:
+        youtube_page_log = youtube_player_log_snapshot(timeout=3.0)
+        youtube_native_log = "\n".join(
+            line for line in youtube_page_log.splitlines()
             if "NQV-YOUTUBE-AD-TEST" in line
         )
-        fixture_route_log = "\n".join(
-            line for line in helper_console_log.splitlines()
-            if "NQV-AcceptanceFixture" in line
+        if time.monotonic() >= next_youtube_ui_probe:
+            try:
+                youtube_page_ui, _ = youtube_ui_snapshot(timeout=5.0)
+            except Exception as error:
+                youtube_page_ui = "Bounded UI snapshot unavailable: " + repr(error)
+            next_youtube_ui_probe = time.monotonic() + 5.0
+        youtube_helper_injected = (
+            "ASSISTANT_ENTERED host=" in youtube_native_log and
+            "youtube.com" in youtube_native_log and
+            "NQV_YT_MINI_INSTALLED" in youtube_page_log
         )
-        if (
-            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" in fixture_route_log and
-            "ASSISTANT_ENTERED host=www.youtube.com" in helper_native_log and
-            "NQV_YT_MINI_INSTALLED" in helper_console_log and
-            "NQV_YT_MINI_BOUND" in helper_console_log
-        ):
+        google_bot_gate = any(marker in youtube_page_ui.casefold() for marker in google_bot_gate_markers)
+        if youtube_helper_injected or google_bot_gate:
             break
-        time.sleep(min(0.5, max(0.0, helper_install_deadline - time.monotonic())))
-    (out / "23-youtube-helper-fixture-install-log.txt").write_text(
-        "Fixture route:\n" + fixture_route_log +
-        "\n\nNative helper log:\n" + helper_native_log +
-        "\n\nWebView helper console:\n" + helper_console_log,
+        time.sleep(min(0.75, max(0.0, youtube_page_deadline - time.monotonic())))
+    (out / "23-youtube-helper-install-log.txt").write_text(
+        "Native injection record:\\n" + youtube_native_log +
+        "\\n\\nWebView helper console:\\n" + youtube_page_log,
         encoding="utf-8"
     )
-    if (
-        "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" not in fixture_route_log or
-        "ASSISTANT_ENTERED host=www.youtube.com" not in helper_native_log or
-        "NQV_YT_MINI_INSTALLED" not in helper_console_log or
-        "NQV_YT_MINI_BOUND" not in helper_console_log
-    ):
-        capture("23-youtube-helper-fixture-install-failed.png")
+    # Capture the real top-level YouTube desktop request separately from the synthetic fixture.
+    youtube_desktop_ui = ui_text()
+    youtube_desktop_viewport_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:I", check=False)
+    youtube_desktop_core_log = adb("logcat", "-d", "-s", "NQV-YouTube-WebView:D", check=False)
+    capture("33-youtube-desktop-page.png")
+    capture("33-youtube-floating-dock.png")
+    youtube_dock_tree = ui_tree()
+    youtube_dock_text = ui_text(youtube_dock_tree)
+    youtube_dock_required = (
+        "Quay lại", "Tiến tới", "Khiên bảo vệ NQV",
+        "Thanh địa chỉ và tìm kiếm", "Tải lại trang",
+        "Mở trình quản lý tab", "Menu NQV Browser"
+    )
+    youtube_dock_missing = [
+        label for label in youtube_dock_required
+        if label.casefold() not in youtube_dock_text.casefold()
+    ]
+    if youtube_dock_missing:
+        raise AssertionError("YouTube page is missing floating dock controls: " + repr(youtube_dock_missing) + "; UI=" + youtube_dock_text[-2200:])
+    def youtube_desktop_ua_watch_entries(log_text):
+        """Return desktop-UA applications that actually targeted a YouTube watch URL."""
+        entries = []
+        for index, line in enumerate(log_text.splitlines()):
+            match = re.search(
+                r"DESKTOP_UA_APPLIED enabled=true .*?host=([^ ]+) url=(https?://\S+)",
+                line
+            )
+            if not match:
+                continue
+            logged_host = match.group(1).casefold()
+            logged_url = match.group(2)
+            parsed = urlsplit(logged_url)
+            parsed_host = (parsed.hostname or "").casefold()
+            is_youtube_host = parsed_host == "youtube.com" or parsed_host.endswith(".youtube.com")
+            if (
+                logged_host == parsed_host and is_youtube_host and
+                parsed.path.casefold() == "/watch" and
+                parse_qs(parsed.query).get("app", []) == ["desktop"]
+            ):
+                entries.append((index, line, logged_url))
+        return entries
+    
+    
+    def youtube_desktop_sorry_redirect_evidence(final_url, log_text):
+        """Attest only Google /sorry/index redirecting a desktop YouTube watch request."""
+        try:
+            final = urlsplit(final_url)
+            final_host = (final.hostname or "").casefold()
+            if final_host not in ("google.com", "www.google.com") or final.path.casefold() != "/sorry/index":
+                return None
+            continue_values = parse_qs(final.query).get("continue", [])
+            if len(continue_values) != 1:
+                return None
+            continue_url = continue_values[0]
+            target = urlsplit(continue_url)
+            target_host = (target.hostname or "").casefold()
+            if (
+                not (target_host == "youtube.com" or target_host.endswith(".youtube.com")) or
+                target.path.casefold() != "/watch" or
+                parse_qs(target.query).get("app", []) != ["desktop"]
+            ):
+                return None
+    
+            lines = log_text.splitlines()
+            for enabled_index, enabled_line, enabled_url in youtube_desktop_ua_watch_entries(log_text):
+                enabled_target = urlsplit(enabled_url)
+                if (
+                    (enabled_target.hostname or "").casefold() != target_host or
+                    enabled_target.path != target.path or
+                    parse_qs(enabled_target.query).get("app", []) != ["desktop"]
+                ):
+                    continue
+                for reset_line in lines[enabled_index + 1:]:
+                    reset = re.search(
+                        r"DESKTOP_UA_APPLIED enabled=false .*?host=([^ ]+) url=(https?://\S+)",
+                        reset_line
+                    )
+                    if not reset:
+                        continue
+                    reset_url = urlsplit(reset.group(2))
+                    reset_host = (reset_url.hostname or "").casefold()
+                    if (
+                        reset.group(1).casefold() == reset_host == final_host and
+                        reset_url.path.casefold() == "/sorry/index" and
+                        parse_qs(reset_url.query).get("continue", []) == [continue_url]
+                    ):
+                        return {
+                            "final_url": final_url,
+                            "continue_url": continue_url,
+                            "desktop_ua_enabled_line": enabled_line,
+                            "google_sorry_ua_reset_line": reset_line,
+                        }
+            return None
+        except Exception:
+            return None
+    
+    
+    # Positive and negative parser probes keep the provider exception narrow.
+    _youtube_sorry_probe_target = "https://www.youtube.com/watch?v=nqv-probe&app=desktop"
+    _youtube_sorry_probe_url = (
+        "https://www.google.com/sorry/index?continue=" +
+        quote(_youtube_sorry_probe_target, safe="") + "&q=provider-probe"
+    )
+    _youtube_sorry_probe_log = (
+        "DESKTOP_UA_APPLIED enabled=true chrome=124.0 host=www.youtube.com url=" +
+        _youtube_sorry_probe_target + "\n" +
+        "DESKTOP_UA_APPLIED enabled=false chrome=124.0 host=www.google.com url=" +
+        _youtube_sorry_probe_url
+    )
+    if youtube_desktop_sorry_redirect_evidence(_youtube_sorry_probe_url, _youtube_sorry_probe_log) is None:
+        raise AssertionError("Google sorry provider-redirect classifier rejected its exact positive fixture.")
+    if youtube_desktop_sorry_redirect_evidence(
+        _youtube_sorry_probe_url, "\n".join(reversed(_youtube_sorry_probe_log.splitlines()))
+    ) is not None:
+        raise AssertionError("Google sorry provider-redirect classifier accepted a reversed UA/redirect trace.")
+    if youtube_desktop_sorry_redirect_evidence(
+        "https://www.google.com/search?q=youtube.com/watch", _youtube_sorry_probe_log
+    ) is not None:
+        raise AssertionError("Google sorry provider-redirect classifier accepted an unrelated Google search page.")
+    
+    youtube_dock_snapshot = request_app_navigation_snapshot(timeout=4.0)
+    youtube_dock_url = str(youtube_dock_snapshot.get("webViewUrl", ""))
+    youtube_dock_parts = urlsplit(youtube_dock_url)
+    youtube_dock_host = (youtube_dock_parts.hostname or "").casefold()
+    youtube_dock_query = parse_qs(youtube_dock_parts.query)
+    youtube_desktop_watch_loaded = (
+        (youtube_dock_host == "youtube.com" or youtube_dock_host.endswith(".youtube.com")) and
+        youtube_dock_parts.path.casefold() == "/watch" and
+        youtube_dock_query.get("app", []) == ["desktop"]
+    )
+    youtube_desktop_ua_entries = youtube_desktop_ua_watch_entries(youtube_desktop_viewport_log)
+    if not youtube_desktop_ua_entries:
         raise AssertionError(
-            "Debug-only local player did not receive the actual app YouTube helper script. "
-            "Native=" + helper_native_log[-3000:] + "; console=" + helper_console_log[-3000:]
+            "YouTube ?app=desktop did not apply the desktop User-Agent to the actual watch URL before navigation: " +
+            youtube_desktop_viewport_log[-3000:]
         )
-    capture("23-youtube-helper-fixture-installed.png")
-    # This route is isolated from the long acceptance document.
-    helper_layout_text = ui_text()
-    if "Mục kiểm tra cuộn" in helper_layout_text or "Cookie profile" in helper_layout_text:
-        capture("23-youtube-helper-fixture-layout-failed.png")
-        raise AssertionError("Dedicated helper route still exposes long-page content: " + helper_layout_text[-1800:])
-    (out / "23-youtube-helper-fixture-layout.txt").write_text(
-        "PASS: isolated single-player route; long-page fixture is hidden.\n" + helper_layout_text,
+    youtube_desktop_provider_evidence = youtube_desktop_sorry_redirect_evidence(
+        youtube_dock_url, youtube_desktop_viewport_log
+    )
+    youtube_desktop_provider_blocked = youtube_desktop_provider_evidence is not None
+    if not youtube_desktop_watch_loaded and not (youtube_desktop_provider_blocked or google_bot_gate):
+        raise AssertionError(
+            "The requested YouTube desktop watch page neither loaded nor produced the narrowly attested " +
+            "Google /sorry/index redirect. Current URL=" + repr(youtube_dock_url) +
+            "; snapshot=" + json.dumps(youtube_dock_snapshot, ensure_ascii=False) +
+            "; UA log=" + youtube_desktop_viewport_log[-3000:]
+        )
+    if youtube_desktop_provider_blocked:
+        (out / "33-youtube-desktop-provider-blocked.txt").write_text(
+            "CLASSIFICATION: PROVIDER_UNAVAILABLE (not an app desktop-viewport failure).\n" +
+            "Google served /sorry/index instead of the requested YouTube watch document.\n" +
+            "The continue target is exactly a youtube.com/watch request with app=desktop, and the " +
+            "native log proves DESKTOP_UA_APPLIED enabled=true for that YouTube URL before Google " +
+            "received the navigation and the app reset UA for the Google host.\n" +
+            "The 980px assertion is not applicable because the YouTube document was not delivered; " +
+            "it remains mandatory whenever the top-level document is the requested YouTube watch URL.\n\n" +
+            "Final URL: " + youtube_desktop_provider_evidence["final_url"] + "\n" +
+            "Continue target: " + youtube_desktop_provider_evidence["continue_url"] + "\n" +
+            "Desktop UA enable: " + youtube_desktop_provider_evidence["desktop_ua_enabled_line"] + "\n" +
+            "Google sorry UA reset: " + youtube_desktop_provider_evidence["google_sorry_ua_reset_line"] + "\n",
+            encoding="utf-8"
+        )
+    if youtube_dock_snapshot.get("webViewportBottomMarginDp") != 0 or float(youtube_dock_snapshot.get("webViewportPercent", 0)) < 98.0:
+        raise AssertionError("YouTube/Google provider page is not full-bleed behind floating dock: " + json.dumps(youtube_dock_snapshot, ensure_ascii=False))
+    (out / "33-youtube-floating-dock-ui.xml").write_text(ET.tostring(youtube_dock_tree, encoding="unicode"), encoding="utf-8")
+    (out / "33-youtube-floating-dock-viewport.json").write_text(json.dumps(youtube_dock_snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+    (out / "33-youtube-desktop-layout.txt").write_text(
+        "Requested URL: https://www.youtube.com/watch?v=M7lc1UVf-VE&app=desktop\n" +
+        "Final top-level URL: " + youtube_dock_url + "\n" +
+        "Classification: " + ("PROVIDER_UNAVAILABLE: Google /sorry/index" if youtube_desktop_provider_blocked else ("Google provider challenge" if google_bot_gate else "YouTube desktop watch document loaded")) + "\n" +
+        "Provider gate visible: " + str(any(marker in youtube_desktop_ui.casefold() for marker in bot_gate_markers + google_bot_gate_markers)) +
+        "\nViewport compatibility log:\n" + youtube_desktop_viewport_log +
+        "\nCore resource decisions:\n" + youtube_desktop_core_log +
+        "\nAccessibility/UI:\n" + youtube_desktop_ui,
         encoding="utf-8"
     )
-
-    helper_play_point = None
-    helper_ui = ""
-    helper_xml = ""
-    for _ in range(12):
-        helper_play_point, helper_ui, helper_xml = locate_visible("Phát video cho kiểm tra helper")
-        if helper_play_point is not None:
-            break
-        time.sleep(0.35)
-    if helper_play_point is None:
-        (out / "23-youtube-helper-play-button-not-visible.txt").write_text(helper_ui + "\n" + helper_xml, encoding="utf-8")
-        capture("23-youtube-helper-play-button-not-visible.png")
-        raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
-    adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
-    helper_console_log, _ = wait_for_youtube_log(["NQV_YT_VIDEO_PLAYING"], 15.0)
-    if "NQV_YT_VIDEO_PLAYING" not in helper_console_log:
-        capture("23-youtube-helper-fixture-not-playing.png")
-        raise AssertionError("Helper fixture video did not reach PLAYING: " + helper_console_log[-3000:])
-    capture("23-youtube-helper-fixture-playing.png")
-
-    # Swipe on the actual visible .html5-video-player. The HTMLVideoElement may
-    # be composed on a native surface, invalidating an HTML overlay button's bounds.
-    helper_player_point = None
-    helper_player_ui = ""
-    helper_player_xml = ""
-    for _ in range(12):
-        helper_player_point, helper_player_ui, helper_player_xml = locate_visible("YouTube helper player fixture")
-        if helper_player_point is not None:
-            break
-        time.sleep(0.35)
-    if helper_player_point is None:
-        (out / "23-youtube-helper-player-not-visible.txt").write_text(helper_player_ui + "\n" + helper_player_xml, encoding="utf-8")
-        capture("23-youtube-helper-player-not-visible.png")
-        raise AssertionError("Visible player container is not in the viewport: " + helper_player_ui[-1500:])
-
-    helper_root = ET.fromstring(helper_player_xml)
-    helper_node = next((node for node in helper_root.iter("node")
-        if "youtube helper player fixture" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
-    helper_bounds = [int(v) for v in re.findall(r"-?\d+", helper_node.attrib.get("bounds", ""))] if helper_node is not None else []
-    if len(helper_bounds) != 4 or helper_bounds[2] <= helper_bounds[0] or helper_bounds[3] <= helper_bounds[1]:
-        capture("23-youtube-helper-player-invalid-bounds.png")
-        raise AssertionError("Player container has invalid visible bounds: " + (helper_node.attrib.get("bounds", "missing") if helper_node else "node missing"))
-    helper_player_point = ((helper_bounds[0] + helper_bounds[2]) // 2, (helper_bounds[1] + helper_bounds[3]) // 2)
-    (out / "23-youtube-helper-fixture-gesture-surface.txt").write_text(
-        "Gesture surface: visible YouTube helper player container\nBounds: " + repr(helper_bounds) +
-        "\nSwipe origin (screen px): " + repr(helper_player_point) + "\n" + helper_player_ui,
-        encoding="utf-8"
-    )
-
-    # The swipe must attempt native fullscreen. If Chromium denies transient
-    # activation for the synthetic swipe, the helper must show a visible,
-    # accessible retry button. Tapping it is a trusted click and must deliver
-    # the real WebChromeClient callback. CSS-only shrinking is never accepted.
-    helper_down_y = min(helper_player_point[1] + 180, 2200)
-    adb("shell", "logcat", "-c")
-    adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
-    retry_button_used = False
-    helper_console_log, _ = wait_for_youtube_log(
-        ["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED", "NQV_YT_MINI_NATIVE_RETRY_OFFERED"], 18.0
-    )
-    if "NQV_YT_NATIVE_FULLSCREEN_REQUEST" not in helper_console_log:
-        capture("23-youtube-helper-fixture-mini-failed.png")
-        raise AssertionError("YouTube helper did not request native fullscreen on downward swipe: " + helper_console_log[-3500:])
-
-    if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log:
+    # The desktop viewport assertion remains mandatory when the actual top-level
+    # document is YouTube /watch?app=desktop. Only a strictly attested Google /sorry
+    # redirect or the already-recognized bot gate explains a missing YouTube document.
+    if youtube_desktop_watch_loaded:
+        if "DESKTOP_VIEWPORT_DIAGNOSTIC" not in youtube_desktop_viewport_log:
+            raise AssertionError("YouTube desktop watch document loaded without a real viewport/layout diagnostic: " + youtube_desktop_viewport_log[-3000:])
+        if "Thử tìm kiếm để bắt đầu" in youtube_desktop_ui:
+            raise AssertionError("YouTube desktop document loaded into the blank start/search state: " + youtube_desktop_ui[-3000:])
         if (
-            "NQV_YT_NATIVE_FULLSCREEN_REJECTED" not in helper_console_log or
-            "NQV_YT_MINI_NATIVE_RETRY_OFFERED" not in helper_console_log
+                "rootMinWidth" not in youtube_desktop_viewport_log or
+                "980px" not in youtube_desktop_viewport_log or
+                "rootMaxWidth" not in youtube_desktop_viewport_log or
+                "rootOverflowX" not in youtube_desktop_viewport_log or
+                "auto" not in youtube_desktop_viewport_log
         ):
-            capture("23-youtube-helper-native-retry-missing.png")
+            raise AssertionError("YouTube desktop layout did not report Chrome-style 980px wide viewport and horizontal overflow: " + youtube_desktop_viewport_log[-3000:])
+    youtube_page_bot_gate = any(marker in youtube_page_ui.casefold() for marker in bot_gate_markers)
+    youtube_provider_blocked = (
+        embed_provider_blocked or google_bot_gate or youtube_page_bot_gate or
+        youtube_desktop_provider_blocked
+    )
+    youtube_playing = "NQV_YT_VIDEO_PLAYING" in youtube_page_log
+    youtube_bound = "NQV_YT_MINI_BOUND" in youtube_page_log
+    
+    # A helper-install event before a Google redirect is not proof that the final
+    # top-level page is still YouTube. Only drive its real player while /watch is current.
+    if youtube_desktop_provider_blocked:
+        (out / "23-youtube-provider-gate.txt").write_text(
+            "PROVIDER_UNAVAILABLE: Google redirected the top-level YouTube desktop watch request " +
+            "to the attested /sorry/index interstitial before the YouTube watch document could be used.\n" +
+            "The app applied its desktop UA to the YouTube watch URL first; the subsequent mobile-UA " +
+            "reset is for the Google host and does not indicate a YouTube desktop-mode regression.\n" +
+            "The independent local HTML5 helper/native mini-player acceptance continues below.\n\n" +
+            (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
+            encoding="utf-8"
+        )
+        capture("23-youtube-provider-gate.png")
+    elif youtube_helper_injected:
+        capture("23-youtube-helper-installed.png")
+        if youtube_playing and youtube_bound:
+            # When YouTube actually serves a playable page, verify its real player.
+            capture("23-youtube-player-playing.png")
+            adb("shell", "input", "swipe", "540", "800", "540", "980", "650")
+            youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_ACTIVE"], 12.0)
+            (out / "23-youtube-mini-player-log.txt").write_text(youtube_page_log, encoding="utf-8")
+            if "NQV_YT_MINI_ACTIVE" not in youtube_page_log:
+                capture("23-youtube-mini-player-failed.png")
+                raise AssertionError(
+                    "YouTube video was playing and helper was bound, but a downward swipe did not activate "
+                    "the in-page mini-player. Log=" + youtube_page_log[-4000:]
+                )
+            capture("23-youtube-mini-player.png")
+            adb("shell", "input", "swipe", "800", "980", "800", "800", "600")
+            youtube_page_log, _ = wait_for_youtube_log(["NQV_YT_MINI_RESTORED"], 10.0)
+            if "NQV_YT_MINI_RESTORED" not in youtube_page_log:
+                capture("23-youtube-mini-player-restore-failed.png")
+                raise AssertionError(
+                    "Upward swipe did not restore the active YouTube player. Log=" + youtube_page_log[-4000:]
+                )
+            capture("23-youtube-mini-player-restored.png")
+            (out / "23-youtube-playback-status.txt").write_text(
+                "PASS: real youtube.com player reached PLAYING, helper bound to the player, "
+                "down-swipe activated mini-player and up-swipe restored it.\n",
+                encoding="utf-8"
+            )
+        elif not youtube_provider_blocked:
+            capture("23-youtube-not-playing-unclassified.png")
             raise AssertionError(
-                "Swipe rejection did not expose the trusted-click native retry action: " +
+                "YouTube helper installed, but the player did not play/bind and no provider block was visible. "
+                "UI=" + youtube_page_ui[-2200:] + "; log=" + youtube_page_log[-4000:]
+            )
+    else:
+        if not google_bot_gate and not youtube_desktop_provider_blocked:
+            capture("23-youtube-helper-not-injected.png")
+            raise AssertionError(
+                "MainActivity did not install its YouTube helper and there was no recognized Google anti-bot page. "
+                "Native log=" + youtube_native_log[-4000:] + "; UI=" + youtube_page_ui[-2200:]
+            )
+        (out / "23-youtube-provider-gate.txt").write_text(
+            "Google redirected the top-level YouTube request to a recognized provider challenge " +
+            "before YouTube JavaScript could run.\n" +
+            "The browser cannot inject a helper into a YouTube document that the provider did not deliver.\n" +
+            (youtube_page_ui or youtube_desktop_ui) + "\n\nNative log=\n" + youtube_native_log,
+            encoding="utf-8"
+        )
+        capture("23-youtube-provider-gate.png")
+    
+    # If YouTube was blocked by a provider challenge/restriction, validate the exact
+    # app helper against a debug-only local HTML5 player with the same
+    # .html5-video-player DOM contract. This proves helper install/bind/minimize/
+    # restore, but does NOT claim that a real YouTube stream played.
+    if not (youtube_desktop_watch_loaded and youtube_helper_injected and youtube_playing and youtube_bound):
+        if not youtube_provider_blocked:
+            raise AssertionError("YouTube helper fixture fallback is allowed only after a recognized provider block")
+        tap("Trang chủ")
+        adb("logcat", "-c")
+        helper_fixture_url = FIXTURE_URL + ("&" if "?" in FIXTURE_URL else "?") + "nqv_youtube_helper_test=1"
+        enter_url(helper_fixture_url)
+        helper_native_log = ""
+        helper_console_log = ""
+        fixture_route_log = ""
+        helper_install_deadline = time.monotonic() + 15.0
+        while time.monotonic() < helper_install_deadline:
+            helper_console_log = youtube_player_log_snapshot(timeout=3.0)
+            helper_native_log = "\n".join(
+                line for line in helper_console_log.splitlines()
+                if "NQV-YOUTUBE-AD-TEST" in line
+            )
+            fixture_route_log = "\n".join(
+                line for line in helper_console_log.splitlines()
+                if "NQV-AcceptanceFixture" in line
+            )
+            if (
+                "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" in fixture_route_log and
+                "ASSISTANT_ENTERED host=www.youtube.com" in helper_native_log and
+                "NQV_YT_MINI_INSTALLED" in helper_console_log and
+                "NQV_YT_MINI_BOUND" in helper_console_log
+            ):
+                break
+            time.sleep(min(0.5, max(0.0, helper_install_deadline - time.monotonic())))
+        (out / "23-youtube-helper-fixture-install-log.txt").write_text(
+            "Fixture route:\n" + fixture_route_log +
+            "\n\nNative helper log:\n" + helper_native_log +
+            "\n\nWebView helper console:\n" + helper_console_log,
+            encoding="utf-8"
+        )
+        if (
+            "YOUTUBE_HELPER_FIXTURE_ROUTE enabled=true" not in fixture_route_log or
+            "ASSISTANT_ENTERED host=www.youtube.com" not in helper_native_log or
+            "NQV_YT_MINI_INSTALLED" not in helper_console_log or
+            "NQV_YT_MINI_BOUND" not in helper_console_log
+        ):
+            capture("23-youtube-helper-fixture-install-failed.png")
+            raise AssertionError(
+                "Debug-only local player did not receive the actual app YouTube helper script. "
+                "Native=" + helper_native_log[-3000:] + "; console=" + helper_console_log[-3000:]
+            )
+        capture("23-youtube-helper-fixture-installed.png")
+        # This route is isolated from the long acceptance document.
+        helper_layout_text = ui_text()
+        if "Mục kiểm tra cuộn" in helper_layout_text or "Cookie profile" in helper_layout_text:
+            capture("23-youtube-helper-fixture-layout-failed.png")
+            raise AssertionError("Dedicated helper route still exposes long-page content: " + helper_layout_text[-1800:])
+        (out / "23-youtube-helper-fixture-layout.txt").write_text(
+            "PASS: isolated single-player route; long-page fixture is hidden.\n" + helper_layout_text,
+            encoding="utf-8"
+        )
+    
+        helper_play_point = None
+        helper_ui = ""
+        helper_xml = ""
+        for _ in range(12):
+            helper_play_point, helper_ui, helper_xml = locate_visible("Phát video cho kiểm tra helper")
+            if helper_play_point is not None:
+                break
+            time.sleep(0.35)
+        if helper_play_point is None:
+            (out / "23-youtube-helper-play-button-not-visible.txt").write_text(helper_ui + "\n" + helper_xml, encoding="utf-8")
+            capture("23-youtube-helper-play-button-not-visible.png")
+            raise AssertionError("Local YouTube helper play button is not visible: " + helper_ui[-1500:])
+        adb("shell", "input", "tap", str(helper_play_point[0]), str(helper_play_point[1]))
+        helper_console_log, _ = wait_for_youtube_log(["NQV_YT_VIDEO_PLAYING"], 15.0)
+        if "NQV_YT_VIDEO_PLAYING" not in helper_console_log:
+            capture("23-youtube-helper-fixture-not-playing.png")
+            raise AssertionError("Helper fixture video did not reach PLAYING: " + helper_console_log[-3000:])
+        capture("23-youtube-helper-fixture-playing.png")
+    
+        # Swipe on the actual visible .html5-video-player. The HTMLVideoElement may
+        # be composed on a native surface, invalidating an HTML overlay button's bounds.
+        helper_player_point = None
+        helper_player_ui = ""
+        helper_player_xml = ""
+        for _ in range(12):
+            helper_player_point, helper_player_ui, helper_player_xml = locate_visible("YouTube helper player fixture")
+            if helper_player_point is not None:
+                break
+            time.sleep(0.35)
+        if helper_player_point is None:
+            (out / "23-youtube-helper-player-not-visible.txt").write_text(helper_player_ui + "\n" + helper_player_xml, encoding="utf-8")
+            capture("23-youtube-helper-player-not-visible.png")
+            raise AssertionError("Visible player container is not in the viewport: " + helper_player_ui[-1500:])
+    
+        helper_root = ET.fromstring(helper_player_xml)
+        helper_node = next((node for node in helper_root.iter("node")
+            if "youtube helper player fixture" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()), None)
+        helper_bounds = [int(v) for v in re.findall(r"-?\d+", helper_node.attrib.get("bounds", ""))] if helper_node is not None else []
+        if len(helper_bounds) != 4 or helper_bounds[2] <= helper_bounds[0] or helper_bounds[3] <= helper_bounds[1]:
+            capture("23-youtube-helper-player-invalid-bounds.png")
+            raise AssertionError("Player container has invalid visible bounds: " + (helper_node.attrib.get("bounds", "missing") if helper_node else "node missing"))
+        helper_player_point = ((helper_bounds[0] + helper_bounds[2]) // 2, (helper_bounds[1] + helper_bounds[3]) // 2)
+        (out / "23-youtube-helper-fixture-gesture-surface.txt").write_text(
+            "Gesture surface: visible YouTube helper player container\nBounds: " + repr(helper_bounds) +
+            "\nSwipe origin (screen px): " + repr(helper_player_point) + "\n" + helper_player_ui,
+            encoding="utf-8"
+        )
+    
+        # The swipe must attempt native fullscreen. If Chromium denies transient
+        # activation for the synthetic swipe, the helper must show a visible,
+        # accessible retry button. Tapping it is a trusted click and must deliver
+        # the real WebChromeClient callback. CSS-only shrinking is never accepted.
+        helper_down_y = min(helper_player_point[1] + 180, 2200)
+        adb("shell", "logcat", "-c")
+        adb("shell", "input", "swipe", str(helper_player_point[0]), str(helper_player_point[1]), str(helper_player_point[0]), str(helper_down_y), "650")
+        retry_button_used = False
+        helper_console_log, _ = wait_for_youtube_log(
+            ["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED", "NQV_YT_MINI_NATIVE_RETRY_OFFERED"], 18.0
+        )
+        if "NQV_YT_NATIVE_FULLSCREEN_REQUEST" not in helper_console_log:
+            capture("23-youtube-helper-fixture-mini-failed.png")
+            raise AssertionError("YouTube helper did not request native fullscreen on downward swipe: " + helper_console_log[-3500:])
+    
+        if "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log:
+            if (
+                "NQV_YT_NATIVE_FULLSCREEN_REJECTED" not in helper_console_log or
+                "NQV_YT_MINI_NATIVE_RETRY_OFFERED" not in helper_console_log
+            ):
+                capture("23-youtube-helper-native-retry-missing.png")
+                raise AssertionError(
+                    "Swipe rejection did not expose the trusted-click native retry action: " +
+                    helper_console_log[-4000:]
+                )
+            retry_point, retry_ui, retry_xml = locate_visible("Thu nhỏ video")
+            if retry_point is None:
+                (out / "23-youtube-helper-native-retry-not-visible.txt").write_text(
+                    retry_ui + "\n" + retry_xml, encoding="utf-8"
+                )
+                capture("23-youtube-helper-native-retry-not-visible.png")
+                raise AssertionError("Native mini-player retry button is not visible/accessibile: " + retry_ui[-2000:])
+            capture("23-youtube-helper-native-retry-button.png")
+            adb("shell", "input", "tap", str(retry_point[0]), str(retry_point[1]))
+            retry_button_used = True
+            helper_console_log, _ = wait_for_youtube_log(["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"], 18.0)
+    
+        if (
+            "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log or
+            "MINI_PLAYER_SHOWN" not in helper_console_log
+        ):
+            capture("23-youtube-helper-fixture-mini-failed.png")
+            raise AssertionError(
+                "Native WebChromeClient mini surface was not shown after swipe/retry. " +
+                "retryButtonUsed=" + str(retry_button_used) + "; log=" + helper_console_log[-5000:]
+            )
+        if retry_button_used and "NQV_YT_NATIVE_FULLSCREEN_RETRY_FROM_TAP" not in helper_console_log:
+            raise AssertionError("Retry action did not invoke requestFullscreen from its trusted click")
+        if "NQV_YT_MINI_ACTIVE" in helper_console_log:
+            raise AssertionError("DOM-only CSS fallback is not accepted as a native mini-player result")
+    
+        capture("23-youtube-helper-fixture-mini.png")
+        mini_overlay_ui = ui_text()
+        mini_overlay_xml_root = ui_tree()
+        mini_overlay_xml = ET.tostring(mini_overlay_xml_root, encoding="unicode")
+        (out / "23-youtube-helper-fixture-mini-accessibility.xml").write_text(mini_overlay_xml, encoding="utf-8")
+        mini_root_node = next((
+            node for node in mini_overlay_xml_root.iter("node")
+            if "NQV Browser native video mini player".casefold() in (
+                node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+            ).casefold()
+        ), None)
+        mini_surface_node = next((
+            node for node in mini_overlay_xml_root.iter("node")
+            if "NQV Browser native mini player video surface".casefold() in (
+                node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+            ).casefold()
+        ), None)
+        def node_bounds(node):
+            return [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))] if node is not None else []
+        mini_root_bounds = node_bounds(mini_root_node)
+        mini_surface_bounds = node_bounds(mini_surface_node)
+        wm_size_text = adb("shell", "wm", "size")
+        wm_size = parse_wm_size(wm_size_text)
+        native_geometry = re.search(
+            r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
+            helper_console_log
+        )
+        if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or wm_size is None or not native_geometry:
+            capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
+            raise AssertionError(
+                "Native YouTube mini-player evidence is incomplete: " +
+                f"root={mini_root_bounds} surface={mini_surface_bounds} wm={wm_size_text} " +
+                f"log={helper_console_log[-3000:]} ui={mini_overlay_ui[-1200:]}"
+            )
+        root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
+        surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
+        screen_width, screen_height = wm_size
+        logged_width, logged_height, logged_video_height, logged_screen_width = map(int, native_geometry.groups())
+        surface_width = surface_x2 - surface_x1
+        surface_height = surface_y2 - surface_y1
+        surface_aspect = surface_width / max(1, surface_height)
+        root_width = root_x2 - root_x1
+        if (
+            logged_screen_width != screen_width or
+            root_x1 < 0 or root_y1 < 72 or root_x2 > screen_width or root_y2 > screen_height - 110 or
+            root_width <= 0 or root_width > screen_width * 0.35 or
+            logged_width > screen_width * 0.35 or surface_width <= 0 or surface_height <= 0 or
+            not 1.55 <= surface_aspect <= 2.0
+        ):
+            capture("23-youtube-helper-fixture-mini-geometry-failed.png")
+            raise AssertionError(
+                "Native YouTube mini-player is not compact/visible 16:9: " +
+                f"root={mini_root_bounds} surface={mini_surface_bounds} " +
+                f"logged={(logged_width,logged_height,logged_video_height,logged_screen_width)} " +
+                f"screen={(screen_width,screen_height)} aspect={surface_aspect:.2f}"
+            )
+        mini_point = ((surface_x1 + surface_x2)//2, (surface_y1 + surface_y2)//2)
+        density_text = adb("shell", "wm", "density")
+        density_match = re.search(r"Physical density:\s*(\d+)", density_text)
+        native_density = int(density_match.group(1))/160.0 if density_match else 2.75
+        up_distance = max(120, int(surface_height * 0.65), int(40 * native_density))
+        up_y = max(80, mini_point[1] - up_distance)
+        if mini_point[1] - up_y <= 32 * native_density:
+            raise AssertionError("Upward swipe on the native YouTube mini-player is shorter than 32dp")
+        (out / "23-youtube-helper-fixture-mini-gesture.txt").write_text(
+            "Native mini video surface gesture\n" +
+            "Origin=" + repr(mini_point) + " destination=" + repr((mini_point[0],up_y)) +
+            f" distance={mini_point[1]-up_y}px density={native_density:.2f}\n" +
+            f"root={mini_root_bounds}; surface={mini_surface_bounds}; retryButtonUsed={retry_button_used}",
+            encoding="utf-8"
+        )
+        adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]),
+            str(mini_point[0]), str(up_y), "500")
+        helper_console_log, _ = wait_for_youtube_log(["MINI_PLAYER_EXPANDED"], 18.0)
+        if "MINI_PLAYER_EXPANDED" not in helper_console_log:
+            capture("23-youtube-helper-fixture-restore-failed.png")
+            raise AssertionError(
+                "Upward swipe on native YouTube mini-player did not expand the same video surface: " +
                 helper_console_log[-4000:]
             )
-        retry_point, retry_ui, retry_xml = locate_visible("Thu nhỏ video")
-        if retry_point is None:
-            (out / "23-youtube-helper-native-retry-not-visible.txt").write_text(
-                retry_ui + "\n" + retry_xml, encoding="utf-8"
+        helper_console_log = assert_expanded_video_host("23-youtube-helper-fixture")
+        capture("23-youtube-helper-fixture-restored.png")
+        mini_digest = hashlib.sha256((out / "23-youtube-helper-fixture-mini.png").read_bytes()).hexdigest()
+        restored_digest = hashlib.sha256((out / "23-youtube-helper-fixture-restored.png").read_bytes()).hexdigest()
+        # A video frame can legitimately be identical in both captures (the fixture
+        # loops a short clip, and Android may composite its Surface independently of
+        # the surrounding window). Do not use frame-pixel inequality as a proxy for
+        # fullscreen restoration. assert_expanded_video_host() above already requires
+        # a completed full-display host layout, full-size accessibility bounds, and
+        # disappearance of the compact mini-player node. Re-assert the measured
+        # transition here and retain both screenshots plus their digests as evidence.
+        mini_bounds_width = mini_root_bounds[2] - mini_root_bounds[0]
+        mini_bounds_height = mini_root_bounds[3] - mini_root_bounds[1]
+        expanded_layout_match = re.search(
+            r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+) " +
+            r"host=(\d+),(\d+)",
+            helper_console_log
+        )
+        if not expanded_layout_match:
+            raise AssertionError("Restored fullscreen evidence is missing its native expanded-layout measurement")
+        _, _, _, _, expanded_host_width, expanded_host_height = map(
+            int, expanded_layout_match.groups()
+        )
+        if (
+            mini_bounds_width <= 0 or mini_bounds_height <= 0 or
+            mini_bounds_width > screen_width * 0.35 or
+            expanded_host_width < screen_width * 0.90 or
+            expanded_host_height < screen_height * 0.80
+        ):
+            raise AssertionError(
+                "Native mini-to-fullscreen geometry transition failed: " +
+                f"mini={(mini_bounds_width,mini_bounds_height)} " +
+                f"expanded={(expanded_host_width,expanded_host_height)} " +
+                f"display={(screen_width,screen_height)}"
             )
-            capture("23-youtube-helper-native-retry-not-visible.png")
-            raise AssertionError("Native mini-player retry button is not visible/accessibile: " + retry_ui[-2000:])
-        capture("23-youtube-helper-native-retry-button.png")
-        adb("shell", "input", "tap", str(retry_point[0]), str(retry_point[1]))
-        retry_button_used = True
-        helper_console_log, _ = wait_for_youtube_log(["YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED"], 18.0)
-
-    if (
-        "YOUTUBE_MINI_FULLSCREEN_AUTO_MINIMIZED" not in helper_console_log or
-        "MINI_PLAYER_SHOWN" not in helper_console_log
-    ):
-        capture("23-youtube-helper-fixture-mini-failed.png")
-        raise AssertionError(
-            "Native WebChromeClient mini surface was not shown after swipe/retry. " +
-            "retryButtonUsed=" + str(retry_button_used) + "; log=" + helper_console_log[-5000:]
+        restore_mode = "native WebChromeClient custom-view surface; trusted-click retry=" + str(retry_button_used)
+        pixel_frames_identical = mini_digest == restored_digest
+        (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
+            "YouTube helper native mini-player path: PASS\n" +
+            "Path: " + restore_mode + "\n" +
+            "Native WebChromeClient HTML5 path: separately mandatory in section 22.\n" +
+            f"Mini geometry: {mini_bounds_width}x{mini_bounds_height}; expanded host: {expanded_host_width}x{expanded_host_height}.\n" +
+            f"Mini screenshot SHA-256={mini_digest}\nRestored screenshot SHA-256={restored_digest}\n" +
+            f"Pixel frames identical={pixel_frames_identical} (not used as a layout proxy).\n" +
+            helper_console_log, encoding="utf-8"
         )
-    if retry_button_used and "NQV_YT_NATIVE_FULLSCREEN_RETRY_FROM_TAP" not in helper_console_log:
-        raise AssertionError("Retry action did not invoke requestFullscreen from its trusted click")
-    if "NQV_YT_MINI_ACTIVE" in helper_console_log:
-        raise AssertionError("DOM-only CSS fallback is not accepted as a native mini-player result")
-
-    capture("23-youtube-helper-fixture-mini.png")
-    mini_overlay_ui = ui_text()
-    mini_overlay_xml_root = ui_tree()
-    mini_overlay_xml = ET.tostring(mini_overlay_xml_root, encoding="unicode")
-    (out / "23-youtube-helper-fixture-mini-accessibility.xml").write_text(mini_overlay_xml, encoding="utf-8")
-    mini_root_node = next((
-        node for node in mini_overlay_xml_root.iter("node")
-        if "NQV Browser native video mini player".casefold() in (
-            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-        ).casefold()
-    ), None)
-    mini_surface_node = next((
-        node for node in mini_overlay_xml_root.iter("node")
-        if "NQV Browser native mini player video surface".casefold() in (
-            node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-        ).casefold()
-    ), None)
-    def node_bounds(node):
-        return [int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))] if node is not None else []
-    mini_root_bounds = node_bounds(mini_root_node)
-    mini_surface_bounds = node_bounds(mini_surface_node)
-    wm_size_text = adb("shell", "wm", "size")
-    wm_size = parse_wm_size(wm_size_text)
-    native_geometry = re.search(
-        r"MINI_PLAYER_SHOWN width=(\d+) height=(\d+) videoHeight=(\d+) screenWidth=(\d+)",
-        helper_console_log
-    )
-    if len(mini_root_bounds) != 4 or len(mini_surface_bounds) != 4 or wm_size is None or not native_geometry:
-        capture("23-youtube-helper-fixture-mini-accessibility-failed.png")
-        raise AssertionError(
-            "Native YouTube mini-player evidence is incomplete: " +
-            f"root={mini_root_bounds} surface={mini_surface_bounds} wm={wm_size_text} " +
-            f"log={helper_console_log[-3000:]} ui={mini_overlay_ui[-1200:]}"
+        (out / "23-youtube-playback-status.txt").write_text(
+            "REAL YOUTUBE PLAYBACK: SKIPPED (provider restriction: Google/YouTube anti-bot or embed policy).\n" +
+            "APP HELPER: PASS on the debug-only local HTML5 player fixture. A downward swipe requests native fullscreen; " +
+            "if Chromium rejects activation, an accessible 'Thu nhỏ video' button retries requestFullscreen inside a " +
+            "trusted click. Only a real WebChromeClient custom-view callback counts as success. The native mini surface " +
+            "must meet measured geometry and restore on an upward swipe.\n",
+            encoding="utf-8"
         )
-    root_x1, root_y1, root_x2, root_y2 = mini_root_bounds
-    surface_x1, surface_y1, surface_x2, surface_y2 = mini_surface_bounds
-    screen_width, screen_height = wm_size
-    logged_width, logged_height, logged_video_height, logged_screen_width = map(int, native_geometry.groups())
-    surface_width = surface_x2 - surface_x1
-    surface_height = surface_y2 - surface_y1
-    surface_aspect = surface_width / max(1, surface_height)
-    root_width = root_x2 - root_x1
-    if (
-        logged_screen_width != screen_width or
-        root_x1 < 0 or root_y1 < 72 or root_x2 > screen_width or root_y2 > screen_height - 110 or
-        root_width <= 0 or root_width > screen_width * 0.35 or
-        logged_width > screen_width * 0.35 or surface_width <= 0 or surface_height <= 0 or
-        not 1.55 <= surface_aspect <= 2.0
-    ):
-        capture("23-youtube-helper-fixture-mini-geometry-failed.png")
-        raise AssertionError(
-            "Native YouTube mini-player is not compact/visible 16:9: " +
-            f"root={mini_root_bounds} surface={mini_surface_bounds} " +
-            f"logged={(logged_width,logged_height,logged_video_height,logged_screen_width)} " +
-            f"screen={(screen_width,screen_height)} aspect={surface_aspect:.2f}"
-        )
-    mini_point = ((surface_x1 + surface_x2)//2, (surface_y1 + surface_y2)//2)
-    density_text = adb("shell", "wm", "density")
-    density_match = re.search(r"Physical density:\s*(\d+)", density_text)
-    native_density = int(density_match.group(1))/160.0 if density_match else 2.75
-    up_distance = max(120, int(surface_height * 0.65), int(40 * native_density))
-    up_y = max(80, mini_point[1] - up_distance)
-    if mini_point[1] - up_y <= 32 * native_density:
-        raise AssertionError("Upward swipe on the native YouTube mini-player is shorter than 32dp")
-    (out / "23-youtube-helper-fixture-mini-gesture.txt").write_text(
-        "Native mini video surface gesture\n" +
-        "Origin=" + repr(mini_point) + " destination=" + repr((mini_point[0],up_y)) +
-        f" distance={mini_point[1]-up_y}px density={native_density:.2f}\n" +
-        f"root={mini_root_bounds}; surface={mini_surface_bounds}; retryButtonUsed={retry_button_used}",
+    
+    (out / "23-youtube-final-diagnostics.txt").write_text(
+        "Embed/player initialization log:\n" + youtube_embed_log +
+        "\n\nTop-level YouTube native log:\n" + youtube_native_log +
+        "\n\nTop-level YouTube helper log:\n" + youtube_page_log +
+        "\n\nTop-level YouTube UI:\n" + youtube_page_ui,
         encoding="utf-8"
     )
-    adb("shell", "input", "swipe", str(mini_point[0]), str(mini_point[1]),
-        str(mini_point[0]), str(up_y), "500")
-    helper_console_log, _ = wait_for_youtube_log(["MINI_PLAYER_EXPANDED"], 18.0)
-    if "MINI_PLAYER_EXPANDED" not in helper_console_log:
-        capture("23-youtube-helper-fixture-restore-failed.png")
-        raise AssertionError(
-            "Upward swipe on native YouTube mini-player did not expand the same video surface: " +
-            helper_console_log[-4000:]
-        )
-    helper_console_log = assert_expanded_video_host("23-youtube-helper-fixture")
-    capture("23-youtube-helper-fixture-restored.png")
-    mini_digest = hashlib.sha256((out / "23-youtube-helper-fixture-mini.png").read_bytes()).hexdigest()
-    restored_digest = hashlib.sha256((out / "23-youtube-helper-fixture-restored.png").read_bytes()).hexdigest()
-    # A video frame can legitimately be identical in both captures (the fixture
-    # loops a short clip, and Android may composite its Surface independently of
-    # the surrounding window). Do not use frame-pixel inequality as a proxy for
-    # fullscreen restoration. assert_expanded_video_host() above already requires
-    # a completed full-display host layout, full-size accessibility bounds, and
-    # disappearance of the compact mini-player node. Re-assert the measured
-    # transition here and retain both screenshots plus their digests as evidence.
-    mini_bounds_width = mini_root_bounds[2] - mini_root_bounds[0]
-    mini_bounds_height = mini_root_bounds[3] - mini_root_bounds[1]
-    expanded_layout_match = re.search(
-        r"MINI_PLAYER_EXPANDED_LAYOUT bounds=(-?\d+),(-?\d+),(-?\d+),(-?\d+) " +
-        r"host=(\d+),(\d+)",
-        helper_console_log
-    )
-    if not expanded_layout_match:
-        raise AssertionError("Restored fullscreen evidence is missing its native expanded-layout measurement")
-    _, _, _, _, expanded_host_width, expanded_host_height = map(
-        int, expanded_layout_match.groups()
-    )
-    if (
-        mini_bounds_width <= 0 or mini_bounds_height <= 0 or
-        mini_bounds_width > screen_width * 0.35 or
-        expanded_host_width < screen_width * 0.90 or
-        expanded_host_height < screen_height * 0.80
-    ):
-        raise AssertionError(
-            "Native mini-to-fullscreen geometry transition failed: " +
-            f"mini={(mini_bounds_width,mini_bounds_height)} " +
-            f"expanded={(expanded_host_width,expanded_host_height)} " +
-            f"display={(screen_width,screen_height)}"
-        )
-    restore_mode = "native WebChromeClient custom-view surface; trusted-click retry=" + str(retry_button_used)
-    pixel_frames_identical = mini_digest == restored_digest
-    (out / "23-youtube-helper-fixture-mini-restore-log.txt").write_text(
-        "YouTube helper native mini-player path: PASS\n" +
-        "Path: " + restore_mode + "\n" +
-        "Native WebChromeClient HTML5 path: separately mandatory in section 22.\n" +
-        f"Mini geometry: {mini_bounds_width}x{mini_bounds_height}; expanded host: {expanded_host_width}x{expanded_host_height}.\n" +
-        f"Mini screenshot SHA-256={mini_digest}\nRestored screenshot SHA-256={restored_digest}\n" +
-        f"Pixel frames identical={pixel_frames_identical} (not used as a layout proxy).\n" +
-        helper_console_log, encoding="utf-8"
-    )
-    (out / "23-youtube-playback-status.txt").write_text(
-        "REAL YOUTUBE PLAYBACK: SKIPPED (provider restriction: Google/YouTube anti-bot or embed policy).\n" +
-        "APP HELPER: PASS on the debug-only local HTML5 player fixture. A downward swipe requests native fullscreen; " +
-        "if Chromium rejects activation, an accessible 'Thu nhỏ video' button retries requestFullscreen inside a " +
-        "trusted click. Only a real WebChromeClient custom-view callback counts as success. The native mini surface " +
-        "must meet measured geometry and restore on an upward swipe.\n",
-        encoding="utf-8"
-    )
-
-(out / "23-youtube-final-diagnostics.txt").write_text(
-    "Embed/player initialization log:\n" + youtube_embed_log +
-    "\n\nTop-level YouTube native log:\n" + youtube_native_log +
-    "\n\nTop-level YouTube helper log:\n" + youtube_page_log +
-    "\n\nTop-level YouTube UI:\n" + youtube_page_ui,
-    encoding="utf-8"
-)
-adb("shell", "input", "keyevent", "4")
-time.sleep(0.6)
-
-# Chromium may deliver onHideCustomView as soon as its native fullscreen
-# surface is restored. If that happens before this BACK, the key is a
-# page-level BACK. MainActivity intentionally moves to the background when
-# background playback owns a live foreground service. Verify that exact
-# handoff instead of treating the launcher as an app crash or ignoring it.
-youtube_exit_snapshot = None
-youtube_background_handoff = False
-youtube_back_steps = 1
-try:
-    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
-except RuntimeError as error:
-    if "foreground-owner-unavailable" not in str(error):
-        raise
-    background_activity_dump = adb("shell", "dumpsys", "activity", "activities")
-    background_service_dump = adb("shell", "dumpsys", "activity", "services")
-    resumed_line = next(
-        (line for line in background_activity_dump.splitlines()
-         if "topResumedActivity" in line),
-        ""
-    )
-    if not resumed_line:
+    adb("shell", "input", "keyevent", "4")
+    time.sleep(0.6)
+    
+    # Chromium may deliver onHideCustomView as soon as its native fullscreen
+    # surface is restored. If that happens before this BACK, the key is a
+    # page-level BACK. MainActivity intentionally moves to the background when
+    # background playback owns a live foreground service. Verify that exact
+    # handoff instead of treating the launcher as an app crash or ignoring it.
+    youtube_exit_snapshot = None
+    youtube_background_handoff = False
+    youtube_back_steps = 1
+    try:
+        youtube_exit_snapshot = request_app_navigation_snapshot(timeout=4.0)
+    except RuntimeError as error:
+        if "foreground-owner-unavailable" not in str(error):
+            raise
+        background_activity_dump = adb("shell", "dumpsys", "activity", "activities")
+        background_service_dump = adb("shell", "dumpsys", "activity", "services")
         resumed_line = next(
             (line for line in background_activity_dump.splitlines()
-             if "mResumedActivity" in line),
+             if "topResumedActivity" in line),
             ""
         )
-    app_task_present = (
-        "vn.nongquangvinh.nqvbrowser" in background_activity_dump
-        and re.search(
-            r"Task\{[^\n]*type=standard A=\d+:vn\.nongquangvinh\.nqvbrowser",
-            background_activity_dump
-        ) is not None
-    )
-    service_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService"
-    service_index = background_service_dump.find(service_component)
-    service_record = (
-        background_service_dump[service_index:service_index + 3500]
-        if service_index >= 0 else ""
-    )
-    service_is_foreground = service_index >= 0 and "isForeground=true" in service_record
-    launcher_is_resumed = "com.google.android.apps.nexuslauncher" in resumed_line
-    if not (launcher_is_resumed and app_task_present and service_is_foreground):
-        raise RuntimeError(
-            "NQV Browser lost its resumed Activity without a verified background-media handoff. "
-            f"resumed={resumed_line!r} appTaskPresent={app_task_present} "
-            f"mediaServiceForeground={service_is_foreground} "
-            f"activityDump={background_activity_dump[-5000:]} "
-            f"serviceDump={service_record[-3500:]}"
-        ) from error
-
-    (out / "23-youtube-background-handoff.txt").write_text(
-        "PASS: BACK returned to the launcher while the NQV task remained in Recents "
-        "and MediaPlaybackService remained foreground. This is the app's explicit "
-        "background-playback behavior, not a process crash.\n"
-        + "Resumed launcher: " + resumed_line + "\n"
-        + "NQV task retained: " + str(app_task_present) + "\n"
-        + "Foreground service record:\n" + service_record,
-        encoding="utf-8"
-    )
-    adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
-    time.sleep(0.55)
-    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
-    youtube_background_handoff = True
-    if youtube_exit_snapshot.get("activityForeground") is not True:
+        if not resumed_line:
+            resumed_line = next(
+                (line for line in background_activity_dump.splitlines()
+                 if "mResumedActivity" in line),
+                ""
+            )
+        app_task_present = (
+            "vn.nongquangvinh.nqvbrowser" in background_activity_dump
+            and re.search(
+                r"Task\{[^\n]*type=standard A=\d+:vn\.nongquangvinh\.nqvbrowser",
+                background_activity_dump
+            ) is not None
+        )
+        service_component = "vn.nongquangvinh.nqvbrowser/.MediaPlaybackService"
+        service_index = background_service_dump.find(service_component)
+        service_record = (
+            background_service_dump[service_index:service_index + 3500]
+            if service_index >= 0 else ""
+        )
+        service_is_foreground = service_index >= 0 and "isForeground=true" in service_record
+        launcher_is_resumed = "com.google.android.apps.nexuslauncher" in resumed_line
+        if not (launcher_is_resumed and app_task_present and service_is_foreground):
+            raise RuntimeError(
+                "NQV Browser lost its resumed Activity without a verified background-media handoff. "
+                f"resumed={resumed_line!r} appTaskPresent={app_task_present} "
+                f"mediaServiceForeground={service_is_foreground} "
+                f"activityDump={background_activity_dump[-5000:]} "
+                f"serviceDump={service_record[-3500:]}"
+            ) from error
+    
+        (out / "23-youtube-background-handoff.txt").write_text(
+            "PASS: BACK returned to the launcher while the NQV task remained in Recents "
+            "and MediaPlaybackService remained foreground. This is the app's explicit "
+            "background-playback behavior, not a process crash.\n"
+            + "Resumed launcher: " + resumed_line + "\n"
+            + "NQV task retained: " + str(app_task_present) + "\n"
+            + "Foreground service record:\n" + service_record,
+            encoding="utf-8"
+        )
+        adb("shell", "am", "start", "-W", "-n", "vn.nongquangvinh.nqvbrowser/.MainActivity")
+        time.sleep(0.55)
+        youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
+        youtube_background_handoff = True
+        if youtube_exit_snapshot.get("activityForeground") is not True:
+            raise AssertionError(
+                "NQV Browser did not resume after a verified media background handoff: "
+                + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+            )
+    
+    youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+    if youtube_exit_snapshot.get("chromeVisible") is not True:
         raise AssertionError(
-            "NQV Browser did not resume after a verified media background handoff: "
+            "Native fullscreen dismissal did not restore browser chrome before leaving YouTube: "
             + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
         )
-
-youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
-if youtube_exit_snapshot.get("chromeVisible") is not True:
-    raise AssertionError(
-        "Native fullscreen dismissal did not restore browser chrome before leaving YouTube: "
-        + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
-    )
-
-# Leave the temporary YouTube media document via the native Menu -> Trang chủ
-# action. This avoids using a page-level BACK that intentionally backgrounds
-# the browser while its media foreground service is active.
-if (
-    "youtube.com" in youtube_exit_url.casefold()
-    or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
-):
-    tap("Trang chủ")
-    youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
-    youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
-    if youtube_exit_snapshot.get("pageKind") != "home":
+    
+    # Leave the temporary YouTube media document via the native Menu -> Trang chủ
+    # action. This avoids using a page-level BACK that intentionally backgrounds
+    # the browser while its media foreground service is active.
+    if (
+        "youtube.com" in youtube_exit_url.casefold()
+        or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
+    ):
+        tap("Trang chủ")
+        youtube_exit_snapshot = request_app_navigation_snapshot(timeout=8.0)
+        youtube_exit_url = str(youtube_exit_snapshot.get("webViewUrl", ""))
+        if youtube_exit_snapshot.get("pageKind") != "home":
+            capture("23-youtube-media-document-exit-failed.png")
+            raise AssertionError(
+                "Menu -> Trang chủ did not leave the temporary YouTube media document: "
+                + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
+            )
+    
+    if (
+        "youtube.com" in youtube_exit_url.casefold()
+        or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
+    ):
         capture("23-youtube-media-document-exit-failed.png")
         raise AssertionError(
-            "Menu -> Trang chủ did not leave the temporary YouTube media document: "
+            "Completed YouTube/player acceptance did not leave the temporary active media document. "
+            f"steps={youtube_back_steps} backgroundHandoff={youtube_background_handoff} "
+            f"snapshot={json.dumps(youtube_exit_snapshot, ensure_ascii=False)}"
+        )
+    if youtube_exit_snapshot.get("activityForeground") is not True:
+        raise AssertionError(
+            "Returning from the YouTube player moved NQV Browser out of the foreground: "
             + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
         )
-
-if (
-    "youtube.com" in youtube_exit_url.casefold()
-    or "nqv_youtube_helper_test=1" in youtube_exit_url.casefold()
-):
-    capture("23-youtube-media-document-exit-failed.png")
-    raise AssertionError(
-        "Completed YouTube/player acceptance did not leave the temporary active media document. "
-        f"steps={youtube_back_steps} backgroundHandoff={youtube_background_handoff} "
-        f"snapshot={json.dumps(youtube_exit_snapshot, ensure_ascii=False)}"
-    )
-if youtube_exit_snapshot.get("activityForeground") is not True:
-    raise AssertionError(
-        "Returning from the YouTube player moved NQV Browser out of the foreground: "
-        + json.dumps(youtube_exit_snapshot, ensure_ascii=False)
-    )
-youtube_exit_tree = ui_tree()
-youtube_exit_ui = ui_text(youtube_exit_tree)
-if "NQV Browser expanded video fullscreen".casefold() in youtube_exit_ui.casefold():
-    capture("23-youtube-media-document-exit-failed.png")
-    raise AssertionError(
-        "The native expanded-video surface remained exposed after leaving the temporary media document: "
-        + youtube_exit_ui[-2500:]
-    )
-(out / "23-youtube-media-document-exit.txt").write_text(
-    "PASS: completed YouTube/helper player assertions, then exited the temporary media document "
-    "before the independent menu/settings section.\n"
-    + f"Bounded BACK actions after fullscreen-dismissal={youtube_back_steps}\n"
-    + "Final Activity snapshot="
-    + json.dumps(youtube_exit_snapshot, ensure_ascii=False, indent=2)
-    + "\nAccessibility snapshot bytes="
-    + str(len(ET.tostring(youtube_exit_tree, encoding="utf-8")))
-    + "\n" + youtube_exit_ui,
-    encoding="utf-8"
-)
-capture("23-youtube-media-document-exited.png")
-
-checkpoint("youtube-embed-provider-and-helper-passed")
-section_done("youtube-embed-and-helper")
-def assert_fixed_dock_page(expected_title, evidence_name):
-    """Prove the seven native dock controls remain visible and correctly measured."""
-    snapshot = request_app_navigation_snapshot(timeout=3.0)
-    if not snapshot.get("dockPageVisible", False):
-        raise AssertionError("In-app page host is not visible: " + repr(snapshot))
-    if snapshot.get("dockPageTitle") != expected_title:
+    youtube_exit_tree = ui_tree()
+    youtube_exit_ui = ui_text(youtube_exit_tree)
+    if "NQV Browser expanded video fullscreen".casefold() in youtube_exit_ui.casefold():
+        capture("23-youtube-media-document-exit-failed.png")
         raise AssertionError(
-            "Unexpected in-app page title: expected=" + repr(expected_title) +
-            " actual=" + repr(snapshot.get("dockPageTitle")) + " snapshot=" + repr(snapshot)
+            "The native expanded-video surface remained exposed after leaving the temporary media document: "
+            + youtube_exit_ui[-2500:]
         )
-    if not snapshot.get("chromeVisible", False) or not snapshot.get("addressVisible", False):
-        raise AssertionError("The fixed dock is covered/hidden on " + expected_title + ": " + repr(snapshot))
-    # The dynamic DockPageHost must remain a passive child of the Activity root.
-    # If marked clickable before its children exist, NqvLiquidTouchStyler treats
-    # it as an atomic control and wraps it in a glass surface that intercepts
-    # all later ScrollView gestures and child clicks.
-    host_contract = {
-        "parentIsRoot": snapshot.get("dockPageHostParentIsRoot"),
-        "clickable": snapshot.get("dockPageHostClickable"),
-        "focusable": snapshot.get("dockPageHostFocusable"),
-        "parentClass": snapshot.get("dockPageHostParentClass"),
-    }
-    if (
-        host_contract["parentIsRoot"] is not True
-        or host_contract["clickable"] is not False
-        or host_contract["focusable"] is not False
-    ):
-        raise AssertionError(
-            "Dock page host is intercepting its dynamic children on " + expected_title +
-            "; expected a passive Activity-root child: " + repr(host_contract) +
-            "; snapshot=" + repr(snapshot)
-        )
-
-    density_output = adb("shell", "wm", "density", check=False)
-    density_match = re.search(r"(?im)^\s*(?:Override|Physical)\s+density:\s*(\d+)\s*$", density_output)
-    if not density_match:
-        raise AssertionError("Could not read display density to measure dock targets: " + density_output)
-    density = int(density_match.group(1)) / 160.0
-    geometry = {
-        "toolbarHeightDp": (62.0, 66.0),
-        "toolbarLeftMarginDp": (14.0, 18.0),
-        "toolbarRightMarginDp": (14.0, 18.0),
-        "toolbarBottomMarginDp": (14.0, 18.0),
-    }
-    measured_geometry = {}
-    for key, (minimum, maximum) in geometry.items():
-        actual = float(snapshot.get(key, -1))
-        measured_geometry[key] = actual
-        if not minimum <= actual <= maximum:
-            raise AssertionError(
-                "Fixed dock geometry outside target on " + expected_title +
-                ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
-            )
-
-    controls = (
-        ("Quay lại", "dockBackButtonBounds", 48.0),
-        ("Tiến tới", "dockForwardButtonBounds", 48.0),
-        ("Khiên bảo vệ NQV", "dockShieldBounds", 48.0),
-        ("Thanh địa chỉ", "dockAddressBounds", 44.0),
-        ("Tải lại trang", "dockReloadBounds", 48.0),
-        ("Mở trình quản lý tab", "dockTabsBounds", 48.0),
-        ("Menu NQV Browser", "dockMenuBounds", 48.0),
-    )
-    measured_controls = {}
-    for label, key, minimum_width in controls:
-        rect = snapshot.get(key) or {}
-        if not rect.get("visible", False):
-            raise AssertionError("Dock control not visible on " + expected_title + ": " + label + " " + repr(rect))
-        width_dp = float(rect.get("width", 0)) / density
-        height_dp = float(rect.get("height", 0)) / density
-        measured_controls[label] = {
-            "width_dp": round(width_dp, 2),
-            "height_dp": round(height_dp, 2),
-        }
-        minimum_height_dp = 38.0 if label == "Thanh địa chỉ" else 47.0
-        if width_dp < minimum_width - 0.5 or height_dp < minimum_height_dp:
-            raise AssertionError(
-                "Dock touch target is undersized on " + expected_title + ": " +
-                label + " measured=" + repr(measured_controls[label]) +
-                " minimum_height_dp=" + str(minimum_height_dp)
-            )
-
-    page_bounds = snapshot.get("dockPageBounds") or {}
-    if not page_bounds.get("visible", False):
-        raise AssertionError("Dock page does not have visible measured bounds: " + repr(page_bounds))
-    evidence = {
-        "page": expected_title,
-        "density_dpi": int(density_match.group(1)),
-        "dock_geometry_dp": measured_geometry,
-        "seven_controls": measured_controls,
-        "page_bounds_px": page_bounds,
-        "dock_page_host_input_contract": host_contract,
-        "activity_snapshot": snapshot,
-    }
-    (out / ("dock-measure-" + evidence_name + ".json")).write_text(
-        json.dumps(evidence, ensure_ascii=False, indent=2),
+    (out / "23-youtube-media-document-exit.txt").write_text(
+        "PASS: completed YouTube/helper player assertions, then exited the temporary media document "
+        "before the independent menu/settings section.\n"
+        + f"Bounded BACK actions after fullscreen-dismissal={youtube_back_steps}\n"
+        + "Final Activity snapshot="
+        + json.dumps(youtube_exit_snapshot, ensure_ascii=False, indent=2)
+        + "\nAccessibility snapshot bytes="
+        + str(len(ET.tostring(youtube_exit_tree, encoding="utf-8")))
+        + "\n" + youtube_exit_ui,
         encoding="utf-8"
     )
-    print(
-        "[acceptance][fixed-dock] page=" + repr(expected_title) +
-        " controls=7/7 height_dp=" + str(measured_geometry["toolbarHeightDp"]) +
-        " left/right/bottom=" + repr((
-            measured_geometry["toolbarLeftMarginDp"],
-            measured_geometry["toolbarRightMarginDp"],
-            measured_geometry["toolbarBottomMarginDp"]
-        )),
-        flush=True
-    )
-    return snapshot
-
+    capture("23-youtube-media-document-exited.png")
+    
+    checkpoint("youtube-embed-provider-and-helper-passed")
+    section_done("youtube-embed-and-helper")
+else:
+    record_network_section_skipped("youtube-embed-and-helper")
 
 section("menu-settings-branding-and-scroll", timeout=420.0)
 
@@ -19335,358 +19413,363 @@ capture("67-translation-original-restored.png")
 
 checkpoint("translation-and-restore-passed")
 section_done("translation-and-restore")
-section("google-suggestions-home-and-omnibox", timeout=240.0)
-
-# 2.0.3: test Google Suggest from both the home-page search field and bottom-dock omnibox.
-# Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
-tap("Trang chủ")
-time.sleep(1.5)
-# Match the stable semantic label exposed by the actual home-page input.
-# Its Vietnamese placeholder is independently verified by the start-page DOM probe.
-home_search_accessibility = ui_text()
-if "NQV Browser home search field" not in home_search_accessibility:
-    capture("71-google-suggestions-home-input-missing.png")
-    raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
-home_suggest_snapshot = request_app_navigation_snapshot(timeout=3.0)
-home_suggest_expected_tab_id = str(home_suggest_snapshot.get("tabId") or "")
-if (home_suggest_snapshot.get("pageKind") != "home" or
-        home_suggest_snapshot.get("privateMode") is not False or
-        home_suggest_snapshot.get("activity") != "MainActivity" or
-        home_suggest_snapshot.get("activityForeground") is not True or not home_suggest_expected_tab_id):
-    raise AssertionError("Google Suggest home input owner is not a verified normal MainActivity home tab: " + repr(home_suggest_snapshot))
-tap("NQV Browser home search field")
-# Set the focused home field once through the debug-only exact input bridge.
-# Shell keyboard synthesis emits intermediate queries (2/5/6 chars) whose
-# asynchronous results correctly become stale before the final value settles.
-# Exact DOM read-back plus one input event makes this acceptance query stable.
-adb("shell", "logcat", "-c")
-home_suggest_input_match, home_suggest_input_evidence = set_focused_browser_input_exact(
-    "youtube", "home", "home-google-suggest-exact-input",
-    expected_tab_id=home_suggest_expected_tab_id
-)
-(out / "71-google-suggestions-home-input.txt").write_text(
-    home_suggest_input_evidence + "\nmatching_readback=" + str(home_suggest_input_match),
-    encoding="utf-8"
-)
-home_suggest_deadline = time.monotonic() + 20.0
-home_suggest_tree = None
-home_suggest_node = None
-home_suggest_log = ""
-home_suggest_xml = ""
-home_suggest_fetched = False
-home_suggest_rendered = False
-home_suggest_screenshot_captured = False
-home_suggest_runtime_before = {}
-home_suggest_runtime_after_first_app_snapshot = {}
-home_suggest_runtime_after_uiautomator = {}
-home_suggest_runtime_after_final_app_snapshot = {}
-home_suggest_ime_focus = {}
-home_suggest_popup_showing_before = False
-home_suggest_popup_showing_after_first_app_snapshot = False
-home_suggest_popup_showing_after_uiautomator = False
-home_suggest_popup_showing_after_final_app_snapshot = False
-home_suggest_uiautomator_xml = ""
-home_suggest_uiautomator_node = None
-home_suggest_uiautomator_error = ""
-home_suggest_app_snapshot_error = ""
-home_suggest_node_candidates = []
-while time.monotonic() < home_suggest_deadline:
-    home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-    home_suggest_fetched = re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) is not None
-    home_suggest_rendered = re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log) is not None
-    if home_suggest_fetched and home_suggest_rendered:
-        # Capture pixels before requesting either accessibility hierarchy. The
-        # screenshot is independent evidence of what was actually on screen.
-        if not home_suggest_screenshot_captured:
-            capture("71-google-suggestions-home.png")
-            home_suggest_screenshot_captured = True
-
-        # The app-owned navigation snapshot reports the live PopupWindow.isShowing
-        # flag as well as Activity/WebView focus and IME state. Render log markers
-        # alone are deliberately not treated as proof of a visible popup.
-        home_suggest_runtime_before = request_app_navigation_snapshot(timeout=3.0)
-        home_suggest_popup_showing_before = (
-            home_suggest_runtime_before.get("homeSuggestionsPopupShowing") is True
-        )
-        home_suggest_ime_focus = {
-            key: home_suggest_runtime_before.get(key)
-            for key in (
-                "homeSuggestionsPopupFocusable", "imeVisible", "imeAcceptingText",
-                "windowHasFocus", "webViewHasFocus", "webViewHasWindowFocus",
-                "windowCurrentFocusClass"
+if network_preflight_for_section("google-suggestions-home-and-omnibox", "suggestqueries.google.com"):
+    section("google-suggestions-home-and-omnibox", timeout=240.0)
+    
+    # 2.0.3: test Google Suggest from both the home-page search field and bottom-dock omnibox.
+    # Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
+    tap("Trang chủ")
+    time.sleep(1.5)
+    # Match the stable semantic label exposed by the actual home-page input.
+    # Its Vietnamese placeholder is independently verified by the start-page DOM probe.
+    home_search_accessibility = ui_text()
+    if "NQV Browser home search field" not in home_search_accessibility:
+        capture("71-google-suggestions-home-input-missing.png")
+        raise AssertionError("Home search input is missing its accessible label: " + home_search_accessibility[-2500:])
+    home_suggest_snapshot = request_app_navigation_snapshot(timeout=3.0)
+    home_suggest_expected_tab_id = str(home_suggest_snapshot.get("tabId") or "")
+    if (home_suggest_snapshot.get("pageKind") != "home" or
+            home_suggest_snapshot.get("privateMode") is not False or
+            home_suggest_snapshot.get("activity") != "MainActivity" or
+            home_suggest_snapshot.get("activityForeground") is not True or not home_suggest_expected_tab_id):
+        raise AssertionError("Google Suggest home input owner is not a verified normal MainActivity home tab: " + repr(home_suggest_snapshot))
+    tap("NQV Browser home search field")
+    # Set the focused home field once through the debug-only exact input bridge.
+    # Shell keyboard synthesis emits intermediate queries (2/5/6 chars) whose
+    # asynchronous results correctly become stale before the final value settles.
+    # Exact DOM read-back plus one input event makes this acceptance query stable.
+    adb("shell", "logcat", "-c")
+    home_suggest_input_match, home_suggest_input_evidence = set_focused_browser_input_exact(
+        "youtube", "home", "home-google-suggest-exact-input",
+        expected_tab_id=home_suggest_expected_tab_id
+    )
+    (out / "71-google-suggestions-home-input.txt").write_text(
+        home_suggest_input_evidence + "\nmatching_readback=" + str(home_suggest_input_match),
+        encoding="utf-8"
+    )
+    home_suggest_deadline = time.monotonic() + 20.0
+    home_suggest_tree = None
+    home_suggest_node = None
+    home_suggest_log = ""
+    home_suggest_xml = ""
+    home_suggest_fetched = False
+    home_suggest_rendered = False
+    home_suggest_screenshot_captured = False
+    home_suggest_runtime_before = {}
+    home_suggest_runtime_after_first_app_snapshot = {}
+    home_suggest_runtime_after_uiautomator = {}
+    home_suggest_runtime_after_final_app_snapshot = {}
+    home_suggest_ime_focus = {}
+    home_suggest_popup_showing_before = False
+    home_suggest_popup_showing_after_first_app_snapshot = False
+    home_suggest_popup_showing_after_uiautomator = False
+    home_suggest_popup_showing_after_final_app_snapshot = False
+    home_suggest_uiautomator_xml = ""
+    home_suggest_uiautomator_node = None
+    home_suggest_uiautomator_error = ""
+    home_suggest_app_snapshot_error = ""
+    home_suggest_node_candidates = []
+    while time.monotonic() < home_suggest_deadline:
+        home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+        home_suggest_fetched = re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) is not None
+        home_suggest_rendered = re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log) is not None
+        if home_suggest_fetched and home_suggest_rendered:
+            # Capture pixels before requesting either accessibility hierarchy. The
+            # screenshot is independent evidence of what was actually on screen.
+            if not home_suggest_screenshot_captured:
+                capture("71-google-suggestions-home.png")
+                home_suggest_screenshot_captured = True
+    
+            # The app-owned navigation snapshot reports the live PopupWindow.isShowing
+            # flag as well as Activity/WebView focus and IME state. Render log markers
+            # alone are deliberately not treated as proof of a visible popup.
+            home_suggest_runtime_before = request_app_navigation_snapshot(timeout=3.0)
+            home_suggest_popup_showing_before = (
+                home_suggest_runtime_before.get("homeSuggestionsPopupShowing") is True
             )
-        }
-
-        # The Debug snapshot explicitly traverses the tracked PopupWindow.contentView
-        # when isShowing. Its TextViews carry their real class/accessibility flags
-        # and bounds converted to screen coordinates by the native View collector.
-        try:
-            home_suggest_tree = application_ui_tree_snapshot(
-                reason="home-google-suggestions-popup-before-uiautomator",
-                timeout=14.0
+            home_suggest_ime_focus = {
+                key: home_suggest_runtime_before.get(key)
+                for key in (
+                    "homeSuggestionsPopupFocusable", "imeVisible", "imeAcceptingText",
+                    "windowHasFocus", "webViewHasFocus", "webViewHasWindowFocus",
+                    "windowCurrentFocusClass"
+                )
+            }
+    
+            # The Debug snapshot explicitly traverses the tracked PopupWindow.contentView
+            # when isShowing. Its TextViews carry their real class/accessibility flags
+            # and bounds converted to screen coordinates by the native View collector.
+            try:
+                home_suggest_tree = application_ui_tree_snapshot(
+                    reason="home-google-suggestions-popup-before-uiautomator",
+                    timeout=14.0
+                )
+                home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
+            except Exception as error:
+                home_suggest_app_snapshot_error = repr(error)
+            home_suggest_runtime_after_first_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
+            home_suggest_popup_showing_after_first_app_snapshot = (
+                home_suggest_runtime_after_first_app_snapshot.get("homeSuggestionsPopupShowing") is True
             )
-            home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
-        except Exception as error:
-            home_suggest_app_snapshot_error = repr(error)
-        home_suggest_runtime_after_first_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
-        home_suggest_popup_showing_after_first_app_snapshot = (
-            home_suggest_runtime_after_first_app_snapshot.get("homeSuggestionsPopupShowing") is True
-        )
-
-        # Compare with one independent UIAutomator hierarchy. This is diagnostic:
-        # a valid but incomplete active-window tree must not replace the app-owned
-        # PopupWindow tree, and a failed dump must not weaken the native-row checks.
-        try:
-            home_suggest_uiautomator_tree = uiautomator_snapshot(
-                "nqv-home-google-suggestions", attempts=1,
-                command_timeout=8.0, total_timeout=10.0
-            )
-            home_suggest_uiautomator_xml = ET.tostring(
-                home_suggest_uiautomator_tree, encoding="unicode"
-            )
-            home_suggest_uiautomator_node = next((node for node in home_suggest_uiautomator_tree.iter("node")
-                if node.attrib.get("clickable", "").casefold() == "true"
-                and node.attrib.get("enabled", "false").casefold() == "true"
-                and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
-                and node.attrib.get("content-desc", "").casefold().startswith("gợi ý tìm kiếm:")
-                and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
-        except Exception as error:
-            home_suggest_uiautomator_error = repr(error)
-        home_suggest_runtime_after_uiautomator = request_app_navigation_snapshot(timeout=3.0)
-        home_suggest_popup_showing_after_uiautomator = (
-            home_suggest_runtime_after_uiautomator.get("homeSuggestionsPopupShowing") is True
-        )
-
-        # Take a fresh app-owned tree after UIAutomator and use its current row
-        # bounds for the physical tap below. All native row requirements remain
-        # mandatory: TextView, enabled, clickable, focusable, accessibility YES,
-        # matching label and a non-empty measured on-screen rectangle.
-        try:
-            home_suggest_tree = application_ui_tree_snapshot(
-                reason="home-google-suggestions-popup-final-live-row",
-                timeout=14.0
-            )
-            home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
-            home_suggest_node_candidates = []
-            for node in home_suggest_tree.iter("node"):
-                text_and_description = (
-                    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-                ).casefold()
-                if "youtube" in text_and_description and node.attrib.get(
-                    "content-desc", ""
-                ).casefold().startswith("gợi ý tìm kiếm:"):
-                    home_suggest_node_candidates.append({
-                        "source": node.attrib.get("source", ""),
-                        "class": node.attrib.get("class", ""),
-                        "text": node.attrib.get("text", ""),
-                        "contentDescription": node.attrib.get("content-desc", ""),
-                        "clickable": node.attrib.get("clickable", ""),
-                        "enabled": node.attrib.get("enabled", ""),
-                        "focusable": node.attrib.get("focusable", ""),
-                        "importantForAccessibility": node.attrib.get("important-for-accessibility", ""),
-                        "bounds": node.attrib.get("bounds", "")
-                    })
-            for node in home_suggest_tree.iter("node"):
-                bounds_values = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
-                text_and_description = (
-                    node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
-                ).casefold()
-                if (
-                    node.attrib.get("source") == "native"
-                    and node.attrib.get("class") == "android.widget.TextView"
-                    and node.attrib.get("clickable", "").casefold() == "true"
+    
+            # Compare with one independent UIAutomator hierarchy. This is diagnostic:
+            # a valid but incomplete active-window tree must not replace the app-owned
+            # PopupWindow tree, and a failed dump must not weaken the native-row checks.
+            try:
+                home_suggest_uiautomator_tree = uiautomator_snapshot(
+                    "nqv-home-google-suggestions", attempts=1,
+                    command_timeout=8.0, total_timeout=10.0
+                )
+                home_suggest_uiautomator_xml = ET.tostring(
+                    home_suggest_uiautomator_tree, encoding="unicode"
+                )
+                home_suggest_uiautomator_node = next((node for node in home_suggest_uiautomator_tree.iter("node")
+                    if node.attrib.get("clickable", "").casefold() == "true"
                     and node.attrib.get("enabled", "false").casefold() == "true"
-                    and node.attrib.get("focusable", "false").casefold() == "true"
-                    and node.attrib.get("important-for-accessibility") == "1"
-                    and "youtube" in text_and_description
+                    and "youtube" in (node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")).casefold()
                     and node.attrib.get("content-desc", "").casefold().startswith("gợi ý tìm kiếm:")
-                    and len(bounds_values) == 4
-                    and bounds_values[2] > bounds_values[0]
-                    and bounds_values[3] > bounds_values[1]
-                ):
-                    home_suggest_node = node
-                    break
-            home_suggest_runtime_after_final_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
-            home_suggest_popup_showing_after_final_app_snapshot = (
-                home_suggest_runtime_after_final_app_snapshot.get("homeSuggestionsPopupShowing") is True
+                    and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+            except Exception as error:
+                home_suggest_uiautomator_error = repr(error)
+            home_suggest_runtime_after_uiautomator = request_app_navigation_snapshot(timeout=3.0)
+            home_suggest_popup_showing_after_uiautomator = (
+                home_suggest_runtime_after_uiautomator.get("homeSuggestionsPopupShowing") is True
             )
-        except Exception as error:
-            home_suggest_app_snapshot_error = (
-                home_suggest_app_snapshot_error + "; final snapshot: " + repr(error)
-            ).strip("; ")
-
-        if (
-            home_suggest_node is not None
-            and home_suggest_popup_showing_before
-            and home_suggest_popup_showing_after_first_app_snapshot
-            and home_suggest_popup_showing_after_uiautomator
-            and home_suggest_popup_showing_after_final_app_snapshot
-        ):
-            break
-    time.sleep(0.35)
-home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
-home_suggest_label = home_suggest_node.attrib.get("content-desc", "") if home_suggest_node is not None else ""
-home_suggest_label_match = re.fullmatch(r"Gợi ý tìm kiếm:\s*(.+)", home_suggest_label)
-home_suggest_expected_query = home_suggest_label_match.group(1).strip() if home_suggest_label_match else ""
-if (
-    len(home_suggest_bounds) != 4 or not home_suggest_input_match
-    or not home_suggest_fetched or not home_suggest_rendered
-    or not home_suggest_expected_query
-    or not home_suggest_popup_showing_before
-    or not home_suggest_popup_showing_after_first_app_snapshot
-    or not home_suggest_popup_showing_after_uiautomator
-    or not home_suggest_popup_showing_after_final_app_snapshot
-):
-    failure_ui = ui_text(home_suggest_tree) if home_suggest_tree is not None else ui_text()
-    (out / "71-google-suggestions-home-failed.txt").write_text(
-        "Expected exact input read-back, a fetched+rendered response for queryLength=7, " +
-        "a still-showing native PopupWindow, and one enabled/clickable/focusable native TextView row.\n" +
-        "Input exact-readback:\n" + home_suggest_input_evidence +
-        "\nfetch_seen=" + str(home_suggest_fetched) + " render_seen=" + str(home_suggest_rendered) +
-        "\nPopup runtime before snapshots:\n" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, indent=2) +
-        "\nPopup runtime after first app snapshot:\n" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, indent=2) +
-        "\nPopup runtime after UIAutomator:\n" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, indent=2) +
-        "\nPopup runtime after final app snapshot:\n" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, indent=2) +
-        "\nIME/focus state before snapshots:\n" + json.dumps(home_suggest_ime_focus, ensure_ascii=False, indent=2) +
-        "\nApp-owned snapshot error=" + home_suggest_app_snapshot_error +
+    
+            # Take a fresh app-owned tree after UIAutomator and use its current row
+            # bounds for the physical tap below. All native row requirements remain
+            # mandatory: TextView, enabled, clickable, focusable, accessibility YES,
+            # matching label and a non-empty measured on-screen rectangle.
+            try:
+                home_suggest_tree = application_ui_tree_snapshot(
+                    reason="home-google-suggestions-popup-final-live-row",
+                    timeout=14.0
+                )
+                home_suggest_xml = ET.tostring(home_suggest_tree, encoding="unicode")
+                home_suggest_node_candidates = []
+                for node in home_suggest_tree.iter("node"):
+                    text_and_description = (
+                        node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+                    ).casefold()
+                    if "youtube" in text_and_description and node.attrib.get(
+                        "content-desc", ""
+                    ).casefold().startswith("gợi ý tìm kiếm:"):
+                        home_suggest_node_candidates.append({
+                            "source": node.attrib.get("source", ""),
+                            "class": node.attrib.get("class", ""),
+                            "text": node.attrib.get("text", ""),
+                            "contentDescription": node.attrib.get("content-desc", ""),
+                            "clickable": node.attrib.get("clickable", ""),
+                            "enabled": node.attrib.get("enabled", ""),
+                            "focusable": node.attrib.get("focusable", ""),
+                            "importantForAccessibility": node.attrib.get("important-for-accessibility", ""),
+                            "bounds": node.attrib.get("bounds", "")
+                        })
+                for node in home_suggest_tree.iter("node"):
+                    bounds_values = [int(v) for v in re.findall(r"-?\d+", node.attrib.get("bounds", ""))]
+                    text_and_description = (
+                        node.attrib.get("text", "") + " " + node.attrib.get("content-desc", "")
+                    ).casefold()
+                    if (
+                        node.attrib.get("source") == "native"
+                        and node.attrib.get("class") == "android.widget.TextView"
+                        and node.attrib.get("clickable", "").casefold() == "true"
+                        and node.attrib.get("enabled", "false").casefold() == "true"
+                        and node.attrib.get("focusable", "false").casefold() == "true"
+                        and node.attrib.get("important-for-accessibility") == "1"
+                        and "youtube" in text_and_description
+                        and node.attrib.get("content-desc", "").casefold().startswith("gợi ý tìm kiếm:")
+                        and len(bounds_values) == 4
+                        and bounds_values[2] > bounds_values[0]
+                        and bounds_values[3] > bounds_values[1]
+                    ):
+                        home_suggest_node = node
+                        break
+                home_suggest_runtime_after_final_app_snapshot = request_app_navigation_snapshot(timeout=3.0)
+                home_suggest_popup_showing_after_final_app_snapshot = (
+                    home_suggest_runtime_after_final_app_snapshot.get("homeSuggestionsPopupShowing") is True
+                )
+            except Exception as error:
+                home_suggest_app_snapshot_error = (
+                    home_suggest_app_snapshot_error + "; final snapshot: " + repr(error)
+                ).strip("; ")
+    
+            if (
+                home_suggest_node is not None
+                and home_suggest_popup_showing_before
+                and home_suggest_popup_showing_after_first_app_snapshot
+                and home_suggest_popup_showing_after_uiautomator
+                and home_suggest_popup_showing_after_final_app_snapshot
+            ):
+                break
+        time.sleep(0.35)
+    home_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", home_suggest_node.attrib.get("bounds", ""))] if home_suggest_node is not None else []
+    home_suggest_label = home_suggest_node.attrib.get("content-desc", "") if home_suggest_node is not None else ""
+    home_suggest_label_match = re.fullmatch(r"Gợi ý tìm kiếm:\s*(.+)", home_suggest_label)
+    home_suggest_expected_query = home_suggest_label_match.group(1).strip() if home_suggest_label_match else ""
+    if (
+        len(home_suggest_bounds) != 4 or not home_suggest_input_match
+        or not home_suggest_fetched or not home_suggest_rendered
+        or not home_suggest_expected_query
+        or not home_suggest_popup_showing_before
+        or not home_suggest_popup_showing_after_first_app_snapshot
+        or not home_suggest_popup_showing_after_uiautomator
+        or not home_suggest_popup_showing_after_final_app_snapshot
+    ):
+        failure_ui = ui_text(home_suggest_tree) if home_suggest_tree is not None else ui_text()
+        (out / "71-google-suggestions-home-failed.txt").write_text(
+            "Expected exact input read-back, a fetched+rendered response for queryLength=7, " +
+            "a still-showing native PopupWindow, and one enabled/clickable/focusable native TextView row.\n" +
+            "Input exact-readback:\n" + home_suggest_input_evidence +
+            "\nfetch_seen=" + str(home_suggest_fetched) + " render_seen=" + str(home_suggest_rendered) +
+            "\nPopup runtime before snapshots:\n" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, indent=2) +
+            "\nPopup runtime after first app snapshot:\n" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, indent=2) +
+            "\nPopup runtime after UIAutomator:\n" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, indent=2) +
+            "\nPopup runtime after final app snapshot:\n" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, indent=2) +
+            "\nIME/focus state before snapshots:\n" + json.dumps(home_suggest_ime_focus, ensure_ascii=False, indent=2) +
+            "\nApp-owned snapshot error=" + home_suggest_app_snapshot_error +
+            "\nUIAutomator row found=" + str(home_suggest_uiautomator_node is not None) +
+            "\nUIAutomator snapshot error=" + home_suggest_uiautomator_error +
+            "\nUIAutomator XML:\n" + home_suggest_uiautomator_xml +
+            "\nNative matching-node diagnostics:\n" + json.dumps(home_suggest_node_candidates, ensure_ascii=False, indent=2) +
+            "\nVisible app-owned UI:\n" + failure_ui +
+            "\nApp-owned accessibility XML:\n" + home_suggest_xml,
+            encoding="utf-8"
+        )
+        capture("71-google-suggestions-home-click-failed.png")
+        raise AssertionError(
+            "Google home suggestion must remain visible as a real native PopupWindow row and " +
+            "be fetched/rendered for the exact one-shot query 'youtube'. input=" +
+            str(bool(home_suggest_input_match)) +
+            " fetch=" + str(home_suggest_fetched) + " render=" + str(home_suggest_rendered) +
+            " popupBefore=" + str(home_suggest_popup_showing_before) +
+            " popupAfterFirstAppSnapshot=" + str(home_suggest_popup_showing_after_first_app_snapshot) +
+            " popupAfterUiAutomator=" + str(home_suggest_popup_showing_after_uiautomator) +
+            " popupAfterFinalAppSnapshot=" + str(home_suggest_popup_showing_after_final_app_snapshot) +
+            " appRow=" + repr(home_suggest_node_candidates) +
+            " uiAutomatorRow=" + str(home_suggest_uiautomator_node is not None) +
+            " uiAutomatorError=" + home_suggest_uiautomator_error[-900:] +
+            " appSnapshotError=" + home_suggest_app_snapshot_error[-900:] +
+            " label=" + repr(home_suggest_label) + " log=" + home_suggest_log[-1800:] +
+            "; UI=" + failure_ui[-1800:]
+        )
+    (out / "71-google-suggestions-home.txt").write_text(
+        "PASS: exact focused input; provider fetch+render; PopupWindow.isShowing=true before and after both snapshot sources; " +
+        "native TextView enabled/clickable/focusable/accessibility-important with measured screen bounds; " +
+        "selected row=" + home_suggest_label + "\n" +
+        "Popup runtime before=" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, sort_keys=True) +
+        "\nPopup runtime after first app snapshot=" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, sort_keys=True) +
+        "\nPopup runtime after UIAutomator=" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, sort_keys=True) +
+        "\nPopup runtime after final app snapshot=" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, sort_keys=True) +
         "\nUIAutomator row found=" + str(home_suggest_uiautomator_node is not None) +
-        "\nUIAutomator snapshot error=" + home_suggest_uiautomator_error +
-        "\nUIAutomator XML:\n" + home_suggest_uiautomator_xml +
-        "\nNative matching-node diagnostics:\n" + json.dumps(home_suggest_node_candidates, ensure_ascii=False, indent=2) +
-        "\nVisible app-owned UI:\n" + failure_ui +
-        "\nApp-owned accessibility XML:\n" + home_suggest_xml,
+        "\nUIAutomator error=" + home_suggest_uiautomator_error +
+        "\n" + home_suggest_log,
         encoding="utf-8"
     )
-    capture("71-google-suggestions-home-click-failed.png")
-    raise AssertionError(
-        "Google home suggestion must remain visible as a real native PopupWindow row and " +
-        "be fetched/rendered for the exact one-shot query 'youtube'. input=" +
-        str(bool(home_suggest_input_match)) +
-        " fetch=" + str(home_suggest_fetched) + " render=" + str(home_suggest_rendered) +
-        " popupBefore=" + str(home_suggest_popup_showing_before) +
-        " popupAfterFirstAppSnapshot=" + str(home_suggest_popup_showing_after_first_app_snapshot) +
-        " popupAfterUiAutomator=" + str(home_suggest_popup_showing_after_uiautomator) +
-        " popupAfterFinalAppSnapshot=" + str(home_suggest_popup_showing_after_final_app_snapshot) +
-        " appRow=" + repr(home_suggest_node_candidates) +
-        " uiAutomatorRow=" + str(home_suggest_uiautomator_node is not None) +
-        " uiAutomatorError=" + home_suggest_uiautomator_error[-900:] +
-        " appSnapshotError=" + home_suggest_app_snapshot_error[-900:] +
-        " label=" + repr(home_suggest_label) + " log=" + home_suggest_log[-1800:] +
-        "; UI=" + failure_ui[-1800:]
+    adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
+        str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
+    time.sleep(1.8)
+    home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+    home_suggest_selected_url = home_suggest_selected.get("webViewUrl", "")
+    home_suggest_selected_query = parse_qs(urlsplit(home_suggest_selected_url).query).get("q", [])
+    if (
+        "google.com/search" not in home_suggest_selected_url
+        or home_suggest_selected_query != [home_suggest_expected_query]
+    ):
+        raise AssertionError(
+            "Tapping the visible Google suggestion did not navigate to its exact selected query. " +
+            "expected=" + repr(home_suggest_expected_query) +
+            " actual=" + repr(home_suggest_selected_query) +
+            " snapshot=" + repr(home_suggest_selected)
+        )
+    home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+    if not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) or \
+       not re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log):
+        (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
+        raise AssertionError("Home search did not fetch and render live suggestions for the exact query: " + home_suggest_log[-3000:])
+    (out / "71-google-suggestions-result.txt").write_text(
+        "HOME SUGGESTIONS LOG\nselected=" + home_suggest_expected_query + "\n" + home_suggest_log,
+        encoding="utf-8"
     )
-(out / "71-google-suggestions-home.txt").write_text(
-    "PASS: exact focused input; provider fetch+render; PopupWindow.isShowing=true before and after both snapshot sources; " +
-    "native TextView enabled/clickable/focusable/accessibility-important with measured screen bounds; " +
-    "selected row=" + home_suggest_label + "\n" +
-    "Popup runtime before=" + json.dumps(home_suggest_runtime_before, ensure_ascii=False, sort_keys=True) +
-    "\nPopup runtime after first app snapshot=" + json.dumps(home_suggest_runtime_after_first_app_snapshot, ensure_ascii=False, sort_keys=True) +
-    "\nPopup runtime after UIAutomator=" + json.dumps(home_suggest_runtime_after_uiautomator, ensure_ascii=False, sort_keys=True) +
-    "\nPopup runtime after final app snapshot=" + json.dumps(home_suggest_runtime_after_final_app_snapshot, ensure_ascii=False, sort_keys=True) +
-    "\nUIAutomator row found=" + str(home_suggest_uiautomator_node is not None) +
-    "\nUIAutomator error=" + home_suggest_uiautomator_error +
-    "\n" + home_suggest_log,
-    encoding="utf-8"
-)
-adb("shell", "input", "tap", str((home_suggest_bounds[0] + home_suggest_bounds[2]) // 2),
-    str((home_suggest_bounds[1] + home_suggest_bounds[3]) // 2))
-time.sleep(1.8)
-home_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
-home_suggest_selected_url = home_suggest_selected.get("webViewUrl", "")
-home_suggest_selected_query = parse_qs(urlsplit(home_suggest_selected_url).query).get("q", [])
-if (
-    "google.com/search" not in home_suggest_selected_url
-    or home_suggest_selected_query != [home_suggest_expected_query]
-):
-    raise AssertionError(
-        "Tapping the visible Google suggestion did not navigate to its exact selected query. " +
-        "expected=" + repr(home_suggest_expected_query) +
-        " actual=" + repr(home_suggest_selected_query) +
-        " snapshot=" + repr(home_suggest_selected)
+    # Return to the home page before testing the native address field on a website.
+    # Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
+    tap("Trang chủ")
+    time.sleep(1.2)
+    enter_url(FIXTURE_URL)
+    # Capture active tab identity before focusing the native EditText.
+    omnibox_preinput_snapshot = request_app_navigation_snapshot(timeout=3.0)
+    omnibox_expected_tab_id = str(omnibox_preinput_snapshot.get("tabId") or "")
+    if (omnibox_preinput_snapshot.get("pageKind") != "website" or
+            omnibox_preinput_snapshot.get("privateMode") is not False or
+            omnibox_preinput_snapshot.get("activity") != "MainActivity" or
+            omnibox_preinput_snapshot.get("activityForeground") is not True or not omnibox_expected_tab_id):
+        raise AssertionError("Google Suggest omnibox owner is not a verified normal MainActivity website tab: " + repr(omnibox_preinput_snapshot))
+    tap("Thanh địa chỉ và tìm kiếm")
+    # Use the same query whose live provider response was verified from the home search.
+    # The debug bridge replaces the focused EditText value exactly; no duplicate
+    # keyboard append/retry is allowed to mutate the query under test.
+    omnibox_input_match, omnibox_input_evidence = set_focused_browser_input_exact(
+        "youtube", "omnibox", "native-omnibox-live-EditText",
+        expected_tab_id=omnibox_expected_tab_id
     )
-home_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-if not re.search(r"HOME_SUGGESTIONS_FETCHED queryLength=7 count=[1-9]", home_suggest_log) or \
-   not re.search(r'HOME_SUGGESTIONS_RENDER_DISPATCHED result=.*render-dispatched', home_suggest_log):
-    (out / "71-google-suggestions-result.txt").write_text(home_suggest_log, encoding="utf-8")
-    raise AssertionError("Home search did not fetch and render live suggestions for the exact query: " + home_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text(
-    "HOME SUGGESTIONS LOG\nselected=" + home_suggest_expected_query + "\n" + home_suggest_log,
-    encoding="utf-8"
-)
-# Return to the home page before testing the native address field on a website.
-# Use the real home action exposed by the seven-control bottom dock menu; the legacy top logo is intentionally hidden.
-tap("Trang chủ")
-time.sleep(1.2)
-enter_url(FIXTURE_URL)
-# Capture active tab identity before focusing the native EditText.
-omnibox_preinput_snapshot = request_app_navigation_snapshot(timeout=3.0)
-omnibox_expected_tab_id = str(omnibox_preinput_snapshot.get("tabId") or "")
-if (omnibox_preinput_snapshot.get("pageKind") != "website" or
-        omnibox_preinput_snapshot.get("privateMode") is not False or
-        omnibox_preinput_snapshot.get("activity") != "MainActivity" or
-        omnibox_preinput_snapshot.get("activityForeground") is not True or not omnibox_expected_tab_id):
-    raise AssertionError("Google Suggest omnibox owner is not a verified normal MainActivity website tab: " + repr(omnibox_preinput_snapshot))
-tap("Thanh địa chỉ và tìm kiếm")
-# Use the same query whose live provider response was verified from the home search.
-# The debug bridge replaces the focused EditText value exactly; no duplicate
-# keyboard append/retry is allowed to mutate the query under test.
-omnibox_input_match, omnibox_input_evidence = set_focused_browser_input_exact(
-    "youtube", "omnibox", "native-omnibox-live-EditText",
-    expected_tab_id=omnibox_expected_tab_id
-)
-(out / "71-google-suggestions-omnibox-input.txt").write_text(
-    omnibox_input_evidence + "\nmatching_readback=" + str(omnibox_input_match),
-    encoding="utf-8"
-)
-omnibox_suggest_deadline = time.monotonic() + 15.0
-omnibox_tree = None
-omnibox_suggest_node = None
-omnibox_suggest_log = ""
-omnibox_suggest_xml = ""
-while time.monotonic() < omnibox_suggest_deadline:
+    (out / "71-google-suggestions-omnibox-input.txt").write_text(
+        omnibox_input_evidence + "\nmatching_readback=" + str(omnibox_input_match),
+        encoding="utf-8"
+    )
+    omnibox_suggest_deadline = time.monotonic() + 15.0
+    omnibox_tree = None
+    omnibox_suggest_node = None
+    omnibox_suggest_log = ""
+    omnibox_suggest_xml = ""
+    while time.monotonic() < omnibox_suggest_deadline:
+        omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
+        omnibox_tree = ui_tree()
+        omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
+            if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()
+            and node.attrib.get("clickable", "").casefold() == "true"
+            and node.attrib.get("enabled", "true").casefold() == "true"
+            and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
+        if omnibox_suggest_node is not None and "GOOGLE_SUGGESTIONS_SHOWN" in omnibox_suggest_log:
+            break
+        time.sleep(0.35)
+    if omnibox_tree is not None:
+        omnibox_suggest_xml = ET.tostring(omnibox_tree, encoding="unicode")
+    omnibox_suggest_ui = ui_text(omnibox_tree) if omnibox_tree is not None else ui_text()
+    capture("71-google-suggestions-omnibox.png")
+    omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
+    if len(omnibox_suggest_bounds) != 4 or "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+        (out / "71-google-suggestions-omnibox-failed.txt").write_text(
+            "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\n" +
+            "Input exact-readback:\n" + omnibox_input_evidence +
+            "\nNative suggestion log:\n" + omnibox_suggest_log +
+            "\nUI:\n" + omnibox_suggest_ui +
+            "\nAccessibility XML:\n" + omnibox_suggest_xml,
+            encoding="utf-8"
+        )
+        capture("71-google-suggestions-omnibox-click-failed.png")
+        raise AssertionError(
+            "Native omnibox did not expose a real, tappable Google suggestion for the verified query youtube. " +
+            "Expected GOOGLE_SUGGESTIONS_SHOWN and a clickable ⌕ youtube row. " +
+            "log=" + omnibox_suggest_log[-3000:] + "; UI=" + omnibox_suggest_ui[-2500:]
+        )
+    adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
+        str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
+    time.sleep(1.8)
+    omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
+    if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "youtube" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
+        raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
     omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-    omnibox_tree = ui_tree()
-    omnibox_suggest_node = next((node for node in omnibox_tree.iter("node")
-        if "⌕" in node.attrib.get("text", "") and "youtube" in node.attrib.get("text", "").casefold()
-        and node.attrib.get("clickable", "").casefold() == "true"
-        and node.attrib.get("enabled", "true").casefold() == "true"
-        and len(re.findall(r"-?\d+", node.attrib.get("bounds", ""))) == 4), None)
-    if omnibox_suggest_node is not None and "GOOGLE_SUGGESTIONS_SHOWN" in omnibox_suggest_log:
-        break
-    time.sleep(0.35)
-if omnibox_tree is not None:
-    omnibox_suggest_xml = ET.tostring(omnibox_tree, encoding="unicode")
-omnibox_suggest_ui = ui_text(omnibox_tree) if omnibox_tree is not None else ui_text()
-capture("71-google-suggestions-omnibox.png")
-omnibox_suggest_bounds = [int(v) for v in re.findall(r"-?\d+", omnibox_suggest_node.attrib.get("bounds", ""))] if omnibox_suggest_node is not None else []
-if len(omnibox_suggest_bounds) != 4 or "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
-    (out / "71-google-suggestions-omnibox-failed.txt").write_text(
-        "Expected an actual native Google Suggest popup row with clickable=true and fresh bounds.\n" +
-        "Input exact-readback:\n" + omnibox_input_evidence +
-        "\nNative suggestion log:\n" + omnibox_suggest_log +
-        "\nUI:\n" + omnibox_suggest_ui +
-        "\nAccessibility XML:\n" + omnibox_suggest_xml,
-        encoding="utf-8"
-    )
-    capture("71-google-suggestions-omnibox-click-failed.png")
-    raise AssertionError(
-        "Native omnibox did not expose a real, tappable Google suggestion for the verified query youtube. " +
-        "Expected GOOGLE_SUGGESTIONS_SHOWN and a clickable ⌕ youtube row. " +
-        "log=" + omnibox_suggest_log[-3000:] + "; UI=" + omnibox_suggest_ui[-2500:]
-    )
-adb("shell", "input", "tap", str((omnibox_suggest_bounds[0] + omnibox_suggest_bounds[2]) // 2),
-    str((omnibox_suggest_bounds[1] + omnibox_suggest_bounds[3]) // 2))
-time.sleep(1.8)
-omnibox_suggest_selected = request_app_navigation_snapshot(timeout=3.0)
-if "google.com/search" not in omnibox_suggest_selected.get("webViewUrl", "") or "youtube" not in omnibox_suggest_selected.get("webViewUrl", "").casefold():
-    raise AssertionError("Tapping a native omnibox suggestion did not navigate to the selected query: " + repr(omnibox_suggest_selected))
-omnibox_suggest_log = adb("shell", "logcat", "-d", "-s", "NQV-SearchSuggest:I", check=False)
-if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+    if "GOOGLE_SUGGESTIONS_SHOWN" not in omnibox_suggest_log:
+        (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+        raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
     (out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
-    raise AssertionError("Native omnibox did not log a rendered Google suggestion popup: " + omnibox_suggest_log[-3000:])
-(out / "71-google-suggestions-result.txt").write_text(home_suggest_log + "\\n\\nOMNIBOX LOG\\n" + omnibox_suggest_log, encoding="utf-8")
+    
+    checkpoint("google-suggestions-home-and-omnibox-passed")
+    section_done("google-suggestions-home-and-omnibox")
+    
+else:
+    record_network_section_skipped("google-suggestions-home-and-omnibox")
 
-checkpoint("google-suggestions-home-and-omnibox-passed")
-section_done("google-suggestions-home-and-omnibox")
 section("url-display-and-home-theme", timeout=240.0)
 
 # Verify readable URL display while retaining the exact encoded navigation target.
@@ -19838,82 +19921,87 @@ tap("Xong")
 time.sleep(0.65)
 checkpoint("theme-toggle-and-tab-grid-passed")
 section_done("theme-toggle-and-tab-grid")
-section("public-site-and-background-diagnostics", timeout=300.0)
-
-# Open a public website independently of the in-repo acceptance fixture.
-public_url = "https://example.com"
-enter_url(public_url)
-public_deadline = time.monotonic() + 22.0
-public_snapshot = {}
-while time.monotonic() < public_deadline:
-    public_snapshot = request_app_navigation_snapshot(timeout=3.0)
-    if ("example.com" in public_snapshot.get("webViewUrl", "").casefold()
-            and public_snapshot.get("pageKind") == "website"
-            and int(public_snapshot.get("webViewProgress", 0)) >= 95):
-        break
+if network_preflight_for_section("public-site-and-background-diagnostics", "example.com"):
+    section("public-site-and-background-diagnostics", timeout=300.0)
+    
+    # Open a public website independently of the in-repo acceptance fixture.
+    public_url = "https://example.com"
+    enter_url(public_url)
+    public_deadline = time.monotonic() + 22.0
+    public_snapshot = {}
+    while time.monotonic() < public_deadline:
+        public_snapshot = request_app_navigation_snapshot(timeout=3.0)
+        if ("example.com" in public_snapshot.get("webViewUrl", "").casefold()
+                and public_snapshot.get("pageKind") == "website"
+                and int(public_snapshot.get("webViewProgress", 0)) >= 95):
+            break
+        time.sleep(0.35)
+    if "example.com" not in public_snapshot.get("webViewUrl", "").casefold() or public_snapshot.get("pageKind") != "website":
+        raise AssertionError("Public website did not load in the browser: " + repr(public_snapshot))
+    public_site_ui = ui_text()
+    capture("77-public-website.png")
+    (out / "77-public-website.txt").write_text(
+        "PublicUrl=" + public_url + "\nActivitySnapshot=" +
+        json.dumps(public_snapshot, ensure_ascii=False, sort_keys=True) +
+        "\nVisibleUI:\n" + public_site_ui,
+        encoding="utf-8"
+    )
+    
+    # Open the in-app background diagnostics and record what the app can observe.
+    tap("Menu")
+    scroll_until_visible("Cài đặt", exact_only=True)
+    tap("Cài đặt")
+    scroll_until_visible("Chẩn đoán phát nền")
+    tap("Chẩn đoán phát nền")
+    diagnostics_text = ui_text()
+    capture("73-background-diagnostics.png")
+    assert_fixed_dock_page("Chẩn đoán phát nền", "background-diagnostics")
+    capture("82-background-diagnostics-fixed-dock.png")
+    for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
+        if required.casefold() not in diagnostics_text.casefold():
+            raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
+    (out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
+    tap("Xong")
     time.sleep(0.35)
-if "example.com" not in public_snapshot.get("webViewUrl", "").casefold() or public_snapshot.get("pageKind") != "website":
-    raise AssertionError("Public website did not load in the browser: " + repr(public_snapshot))
-public_site_ui = ui_text()
-capture("77-public-website.png")
-(out / "77-public-website.txt").write_text(
-    "PublicUrl=" + public_url + "\nActivitySnapshot=" +
-    json.dumps(public_snapshot, ensure_ascii=False, sort_keys=True) +
-    "\nVisibleUI:\n" + public_site_ui,
-    encoding="utf-8"
-)
+    settings_after_diagnostics_snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if (not settings_after_diagnostics_snapshot.get("dockPageVisible", False) or
+        settings_after_diagnostics_snapshot.get("dockPageTitle") != "Cài đặt NQV Browser"):
+        raise AssertionError("Closing diagnostics did not restore the parent Settings page: " + repr(settings_after_diagnostics_snapshot))
+    settings_after_diagnostics_tree = ui_tree()
+    settings_after_diagnostics_text = ui_text(settings_after_diagnostics_tree)
+    if "Cài đặt NQV Browser" not in settings_after_diagnostics_text:
+        capture("73-background-diagnostics-dismiss-failed.png")
+        raise AssertionError(
+            "Closing background diagnostics did not return to the still-open Settings dialog: " +
+            settings_after_diagnostics_text[-2500:]
+        )
+    capture("73-background-diagnostics-dismissed.png")
+    # The diagnostics screen is a child dialog opened from Settings. Close the
+    # parent Settings dialog as well before targeting the main browser toolbar.
+    tap("Xong")
+    time.sleep(0.35)
+    browser_toolbar_after_settings_tree = ui_tree()
+    browser_toolbar_after_settings_text = ui_text(browser_toolbar_after_settings_tree)
+    if "Cài đặt NQV Browser" in browser_toolbar_after_settings_text or not any(
+        node.attrib.get("content-desc", "") == "Menu NQV Browser"
+        for node in browser_toolbar_after_settings_tree.iter("node")
+    ):
+        capture("73-background-diagnostics-settings-close-failed.png")
+        raise AssertionError(
+            "Settings did not fully dismiss or the main Menu toolbar target did not return: " +
+            browser_toolbar_after_settings_text[-2500:]
+        )
+    settings_closed_snapshot = request_app_navigation_snapshot(timeout=3.0)
+    if settings_closed_snapshot.get("dockPageVisible", False) or not settings_closed_snapshot.get("chromeVisible", False):
+        raise AssertionError("Closing Settings did not restore the browser with its fixed dock: " + repr(settings_closed_snapshot))
+    capture("82-settings-closed-fixed-dock.png")
+    capture("73-background-diagnostics-settings-closed.png")
+    checkpoint("public-site-and-background-diagnostics-passed")
+    section_done("public-site-and-background-diagnostics")
+    
+else:
+    record_network_section_skipped("public-site-and-background-diagnostics")
 
-# Open the in-app background diagnostics and record what the app can observe.
-tap("Menu")
-scroll_until_visible("Cài đặt", exact_only=True)
-tap("Cài đặt")
-scroll_until_visible("Chẩn đoán phát nền")
-tap("Chẩn đoán phát nền")
-diagnostics_text = ui_text()
-capture("73-background-diagnostics.png")
-assert_fixed_dock_page("Chẩn đoán phát nền", "background-diagnostics")
-capture("82-background-diagnostics-fixed-dock.png")
-for required in ("Service foreground", "MediaSession", "Wake lock", "Audio focus", "Lý do dừng gần nhất"):
-    if required.casefold() not in diagnostics_text.casefold():
-        raise AssertionError("Background diagnostics screen is missing " + required + ": " + diagnostics_text[-2400:])
-(out / "73-background-service-recovery.txt").write_text(diagnostics_text, encoding="utf-8")
-tap("Xong")
-time.sleep(0.35)
-settings_after_diagnostics_snapshot = request_app_navigation_snapshot(timeout=3.0)
-if (not settings_after_diagnostics_snapshot.get("dockPageVisible", False) or
-    settings_after_diagnostics_snapshot.get("dockPageTitle") != "Cài đặt NQV Browser"):
-    raise AssertionError("Closing diagnostics did not restore the parent Settings page: " + repr(settings_after_diagnostics_snapshot))
-settings_after_diagnostics_tree = ui_tree()
-settings_after_diagnostics_text = ui_text(settings_after_diagnostics_tree)
-if "Cài đặt NQV Browser" not in settings_after_diagnostics_text:
-    capture("73-background-diagnostics-dismiss-failed.png")
-    raise AssertionError(
-        "Closing background diagnostics did not return to the still-open Settings dialog: " +
-        settings_after_diagnostics_text[-2500:]
-    )
-capture("73-background-diagnostics-dismissed.png")
-# The diagnostics screen is a child dialog opened from Settings. Close the
-# parent Settings dialog as well before targeting the main browser toolbar.
-tap("Xong")
-time.sleep(0.35)
-browser_toolbar_after_settings_tree = ui_tree()
-browser_toolbar_after_settings_text = ui_text(browser_toolbar_after_settings_tree)
-if "Cài đặt NQV Browser" in browser_toolbar_after_settings_text or not any(
-    node.attrib.get("content-desc", "") == "Menu NQV Browser"
-    for node in browser_toolbar_after_settings_tree.iter("node")
-):
-    capture("73-background-diagnostics-settings-close-failed.png")
-    raise AssertionError(
-        "Settings did not fully dismiss or the main Menu toolbar target did not return: " +
-        browser_toolbar_after_settings_text[-2500:]
-    )
-settings_closed_snapshot = request_app_navigation_snapshot(timeout=3.0)
-if settings_closed_snapshot.get("dockPageVisible", False) or not settings_closed_snapshot.get("chromeVisible", False):
-    raise AssertionError("Closing Settings did not restore the browser with its fixed dock: " + repr(settings_closed_snapshot))
-capture("82-settings-closed-fixed-dock.png")
-capture("73-background-diagnostics-settings-closed.png")
-checkpoint("public-site-and-background-diagnostics-passed")
-section_done("public-site-and-background-diagnostics")
 section("about-and-third-party-licenses", timeout=300.0)
 
 # About/version and copyright are checked last, after the browser feature tests.
@@ -20408,6 +20496,17 @@ for label, mode, filename in visual_matrix_rows:
 )
 checkpoint("gemini-light-dark-visual-matrix-passed")
 section_done("gemini-light-dark-visual-evidence")
+if network_section_failures:
+    failure_report = (
+        "External Internet-dependent suites were not run because their explicit route/DNS/network "
+        "preconditions failed. These are NOT PASSED, not silently accepted. The local Light/Dark "
+        "visual gallery was allowed to complete first.\n\n"
+        + "\n".join(network_section_failures)
+    )
+    (out / "network-acceptance-failure.txt").write_text(
+        failure_report + "\n", encoding="utf-8"
+    )
+    raise TimeoutError("TIMEOUT_NETWORK: " + failure_report)
 PY
 
 adb shell wm size
