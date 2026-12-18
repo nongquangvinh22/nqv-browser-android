@@ -174,6 +174,7 @@ def _size_to_bytes(value: str) -> int | None:
 
 
 DATA_MOUNTPOINTS = frozenset(("/data", "/data/user/0"))
+DATA_FREE_SPACE_MIN_BYTES = 512 * 1024 * 1024
 
 
 def _data_df_info(df_output: str) -> dict:
@@ -282,7 +283,7 @@ def _data_filesystem_ready(
         and mount_info.get("mountPoint") in DATA_MOUNTPOINTS
         and device_matches
         and available_bytes is not None
-        and available_bytes > 0
+        and available_bytes >= DATA_FREE_SPACE_MIN_BYTES
         and write_probe.get("rc") == 0
         and remove_probe.get("rc") == 0
     )
@@ -518,6 +519,7 @@ def _base_checks(
         "statfs": statfs,
         "statfsAvailableBytes": statfs_available,
         "availableBytesUsed": available_bytes,
+        "minimumRequiredAvailableBytes": DATA_FREE_SPACE_MIN_BYTES,
         "mountsCommand": mounts,
         "mount": mount_info,
         "dfMountDeviceMatches": (
@@ -634,9 +636,16 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             home_start["rc"] == 0
             and bool(re.search(r"(?m)^Status:\\s*ok\\s*$", home_start_text))
         )
-        observations["homeStartWaitObservable"] = bool(
-            re.search(r"(?m)^Status:\\s*ok\\s*$", home_start_text)
-            or re.search(r"(?m)^WaitTime:\\s*\\d+", home_start_text)
+        wait_time_match = re.search(r"(?m)^WaitTime:\s*(\d+)", home_start_text)
+        observations["homeStartWaitTimeMs"] = (
+            int(wait_time_match.group(1)) if wait_time_match else None
+        )
+        observations["homeStartWaitObservable"] = (
+            home_start["rc"] == 0
+            and bool(
+                re.search(r"(?m)^Status:\s*ok\s*$", home_start_text)
+                or wait_time_match
+            )
         )
     elif home_started:
         observations["homeStart"] = {
@@ -646,6 +655,7 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             "termination": "previous-sample-accepted",
         }
         observations["homeStartWaitObservable"] = True
+        observations["homeStartWaitTimeMs"] = None
     else:
         observations["homeStart"] = {
             "rc": 124,
@@ -654,6 +664,7 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
             "termination": "not-run-prerequisite-failed",
         }
         observations["homeStartWaitObservable"] = False
+        observations["homeStartWaitTimeMs"] = None
 
     activity = observe("homeActivity", "dumpsys", "activity", "activities")
     window = observe("homeWindow", "dumpsys", "window")
@@ -677,8 +688,8 @@ def _home_checks(serial: str, deadline: float, home_started: bool):
     checks.update({
         "homeLaunchAccepted": home_started,
         "homeStartWaitObservable": bool(observations["homeStartWaitObservable"]),
-        "homeTopResumed": bool(resumed),
-        "homeWindowFocus": bool(focused),
+        "homeTopResumed": activity["rc"] == 0 and bool(resumed),
+        "homeWindowFocus": window["rc"] == 0 and bool(focused),
     })
     return checks, observations, home_started
 
@@ -773,7 +784,7 @@ def _failure_output(checks: dict, observations: dict) -> None:
         "rendererIdentified": ("renderer", "rendererEgl"),
         "homeResolution": ("homeResolve",),
         "homeLaunchAccepted": ("homeStart",),
-        "homeStartWaitObservable": ("homeStart", "homeStartWaitObservable"),
+        "homeStartWaitObservable": ("homeStart", "homeStartWaitObservable", "homeStartWaitTimeMs"),
         "homeTopResumed": (
             "homeResolve", "homeStart", "homeActivity", "homeTopResumedLine",
         ),
@@ -1081,8 +1092,12 @@ def self_test() -> int:
         df_user_info["device"], df_user_info["availableBytes"], statfs_user_data,
         write_ok, remove_ok,
     )))
-    checks.append(("insufficient space rejected", not _data_filesystem_ready(
+    checks.append(("zero space rejected", not _data_filesystem_ready(
         user_mount_info, df_user_info["device"], 0, 0, write_ok, remove_ok,
+    )))
+    checks.append(("low free space below 512 MiB rejected", not _data_filesystem_ready(
+        user_mount_info, df_user_info["device"], 256 * 1024 * 1024,
+        256 * 1024 * 1024, write_ok, remove_ok,
     )))
     checks.append(("df/mount device mismatch rejected", not _data_filesystem_ready(
         user_mount_info, "/dev/block/dm-other", df_user_info["availableBytes"],
