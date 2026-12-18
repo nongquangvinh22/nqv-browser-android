@@ -690,6 +690,22 @@ def _home_sample_backoff_seconds(sample_index: int) -> float:
     return HOME_SAMPLE_BACKOFF_SECONDS[min(sample_index - 1, len(HOME_SAMPLE_BACKOFF_SECONDS) - 1)]
 
 
+def _home_anr_recovery_failure_classification(status: str) -> str:
+    if status in (
+        "exhausted-restart-limit-already-used",
+        "exhausted-anr-persists-after-restart",
+    ):
+        return "FAIL_HOME_ANR_RECOVERY_EXHAUSTED"
+    if status == "unexpected-anr-owner-during-recovery":
+        return "FAIL_HOME_UNEXPECTED_ANR"
+    if status in (
+        "self-cleared-or-focus-transitioned",
+        "restarted-anr-overlay-cleared",
+    ):
+        return ""
+    return "FAIL_HOME_ANR_RECOVERY_UNVERIFIED"
+
+
 def _keyguard_showing(dump: str) -> bool | None:
     """Parse explicit keyguard booleans across API 35 policy-dump layouts."""
     lines = dump.splitlines()
@@ -1660,9 +1676,9 @@ def _home_checks(
         and anr_record is not None
         and anr_record.get("package") == NEXUS_LAUNCHER_PACKAGE
     )
-    other_package_anr = bool(
-        anr_record is not None and anr_record.get("package") != home_package
-    )
+    # Any current-focus ANR that is not the explicitly eligible Nexus HOME
+    # overlay is unexpected (including a different resolved HOME package).
+    other_package_anr = bool(anr_record is not None and not home_anr_detected)
     home_sample_index = int(home_state.get("homeSampleIndex", 0)) + 1
     home_state["homeSampleIndex"] = home_sample_index
     if home_anr_detected and not home_state.get("homeAnrFirstDetectedAtUtc"):
@@ -1980,9 +1996,24 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
 
             if observations.get("homeAnrOtherPackageDetected") is True:
                 classification = "FAIL_HOME_UNEXPECTED_ANR"
+                print(
+                    "[readiness][home-anr] detected=unexpected-current-focus-owner"
+                    + " package=" + str(observations.get("homeAnrPackage", ""))
+                    + " sample=" + str(observations.get("homeSampleIndex"))
+                    + " raw=" + str(observations.get("homeAnrWindow", "")),
+                    file=sys.stderr, flush=True,
+                )
                 break
 
             if observations.get("homeAnrDetected") is True:
+                print(
+                    "[readiness][home-anr] detected=true package=" + NEXUS_LAUNCHER_PACKAGE
+                    + " firstAtUtc=" + str(observations.get("homeAnrFirstDetectedAtUtc"))
+                    + " firstSample=" + str(observations.get("homeAnrFirstDetectedSample"))
+                    + " firstElapsedMs=" + str(observations.get("homeAnrFirstDetectedElapsedMs"))
+                    + " raw=" + str(observations.get("homeAnrWindow", "")),
+                    file=sys.stderr, flush=True,
+                )
                 if not home_state.get("homeAnrDiagnostics"):
                     home_state["homeAnrDiagnostics"] = _capture_home_anr_diagnostics(
                         serial, home_deadline, NEXUS_LAUNCHER_PACKAGE
@@ -2000,17 +2031,26 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 observations["homeAnrRecovery"] = recovery
                 observations["homeAnrRecoveryHistory"] = home_state["homeAnrRecoveryHistory"]
                 last_home_observations = observations
-                if recovery["status"] in (
-                    "exhausted-restart-limit-already-used",
-                    "exhausted-anr-persists-after-restart",
-                ):
-                    classification = "FAIL_HOME_ANR_RECOVERY_EXHAUSTED"
-                    break
-                if recovery["status"] not in (
-                    "self-cleared-or-focus-transitioned",
-                    "restarted-anr-overlay-cleared",
-                ):
-                    classification = "FAIL_HOME_ANR_RECOVERY_UNVERIFIED"
+                diagnostic_summary = {
+                    key: {
+                        "rc": value.get("rc"),
+                        "elapsedMs": value.get("elapsedMs"),
+                        "termination": value.get("termination"),
+                    }
+                    for key, value in home_state["homeAnrDiagnostics"]["commands"].items()
+                }
+                print(
+                    "[readiness][home-anr-recovery] status=" + recovery["status"]
+                    + " elapsedMs=" + str(recovery.get("elapsedMs"))
+                    + " attempts=" + json.dumps(
+                        [item.get("kind") for item in recovery.get("attempts", [])]
+                    )
+                    + " diagnostics=" + json.dumps(diagnostic_summary, sort_keys=True),
+                    file=sys.stderr, flush=True,
+                )
+                recovery_failure = _home_anr_recovery_failure_classification(recovery["status"])
+                if recovery_failure:
+                    classification = recovery_failure
                     break
 
             if home_streak >= STABLE_SAMPLES:
@@ -2912,6 +2952,7 @@ def self_test() -> int:
         and foreign_anr_observations["homeAnrDetected"] is False
         and foreign_anr_observations["homeAnrOtherPackageDetected"] is True
         and foreign_anr_observations["homeAnrPackage"] == "com.android.systemui"
+        and _home_anr_recovery_failure_classification("unexpected-anr-owner-during-recovery") == "FAIL_HOME_UNEXPECTED_ANR"
     )))
     self_clear_state = {"homeComponent": home_component}
     self_clear_calls = []
@@ -2941,7 +2982,7 @@ def self_test() -> int:
         ],
     }, repeat=True)
     checks.append(("after ANR auto-clear a fresh sample still requires all three display-0 owners", (
-        auto_clear_followup[0]["homeAnrDetected"] is True
+        auto_clear_followup[1]["homeAnrDetected"] is True
         and auto_clear_followup[0]["homeWindowFocus"] is False
         and auto_clear_followup[5] is not None
         and auto_clear_followup[5][0]["homeAnrDetected"] is False
@@ -2975,6 +3016,8 @@ def self_test() -> int:
     checks.append(("persistent Launcher ANR fails after exactly one targeted force-stop/restart", (
         persistent_result["status"] == "exhausted-anr-persists-after-restart"
         and exhausted_again["status"] == "exhausted-restart-limit-already-used"
+        and _home_anr_recovery_failure_classification(persistent_result["status"]) == "FAIL_HOME_ANR_RECOVERY_EXHAUSTED"
+        and _home_anr_recovery_failure_classification(exhausted_again["status"]) == "FAIL_HOME_ANR_RECOVERY_EXHAUSTED"
         and persistent_calls.count(("am", "force-stop", NEXUS_LAUNCHER_PACKAGE)) == 1
         and sum(1 for args in persistent_calls if args[:2] == ("am", "start")) == 1
         and persistent_state["homeAnrRestartAttempts"] == 1
