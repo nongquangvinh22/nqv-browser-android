@@ -5586,6 +5586,46 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         return None
 
 
+    def _kotlin_named_argument_values(source, expected_names):
+        """Read whole executable Kotlin named-argument RHS values, not substring prefixes."""
+        code_mask = _kotlin_code_mask(source)
+        values = {}
+        duplicates = set()
+        offset = 0
+        for raw_line in source.splitlines(keepends=True):
+            line = raw_line.rstrip(chr(13) + chr(10))
+            before, separator, after = line.partition("=")
+            if separator:
+                name = before.strip()
+                if name in expected_names:
+                    value = after.strip()
+                    if value.endswith(","):
+                        value = value[:-1].rstrip()
+                    equals_at = offset + line.index("=")
+                    value_start = equals_at + 1
+                    while value_start < offset + len(line) and source[value_start].isspace():
+                        value_start += 1
+                    value_end = offset + len(line)
+                    while value_end > value_start and source[value_end - 1].isspace():
+                        value_end -= 1
+                    if value_end > value_start and source[value_end - 1] == ",":
+                        value_end -= 1
+                        while value_end > value_start and source[value_end - 1].isspace():
+                            value_end -= 1
+                    name_start = offset + len(before) - len(before.lstrip())
+                    name_end = name_start + len(name)
+                    if (
+                        all(code_mask[name_start:name_end])
+                        and value_start < value_end
+                        and all(code_mask[value_start:value_end])
+                    ):
+                        if name in values:
+                            duplicates.add(name)
+                        values[name] = value
+            offset += len(raw_line)
+        return values, duplicates
+
+
     def _kotlin_string_literals(source):
         # Return actual Kotlin string contents; comments and character literals are ignored.
         values = []
@@ -6076,25 +6116,30 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         may_expire_source = may_expire_call[1] if may_expire_call is not None else ""
         if may_expire_call is None:
             failures.append("readiness-expiry-mayExpire-call-missing")
-        expected_owner_arguments = (
-            "expectedProcessName = lockedOwnerState.processName",
-            "expectedProcessInstanceId = lockedOwnerState.processInstanceId",
-            "expectedPid = lockedOwnerState.processId",
-            "expectedActivityName = lockedOwnerState.activityName",
-            "expectedActivityInstanceId = lockedOwnerState.activityInstanceId",
-            "expectedWriteSequence = readyWriteSequence",
-            "expectedCacheRevision = cacheRevision",
-            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
-            "expectedUiStateRevision = uiRevision",
-            "expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration",
-            "expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence",
+        expected_owner_argument_values = {
+            "expectedProcessName": "lockedOwnerState.processName",
+            "expectedProcessInstanceId": "lockedOwnerState.processInstanceId",
+            "expectedPid": "lockedOwnerState.processId",
+            "expectedActivityName": "lockedOwnerState.activityName",
+            "expectedActivityInstanceId": "lockedOwnerState.activityInstanceId",
+            "expectedWriteSequence": "readyWriteSequence",
+            "expectedCacheRevision": "cacheRevision",
+            "expectedCapturedAtElapsedRealtimeMs": "capturedAt",
+            "expectedUiStateRevision": "uiRevision",
+            "expectedLifecycleGeneration": "lockedOwnerState.lifecycleGeneration",
+            "expectedOwnerStateSequence": "lockedOwnerState.ownerStateSequence",
+        }
+        actual_owner_arguments, duplicate_owner_arguments = _kotlin_named_argument_values(
+            may_expire_source, set(expected_owner_argument_values)
         )
-        missing_identity = [
-            token for token in expected_owner_arguments
-            if _find_kotlin_code_token(may_expire_source, token) < 0
-        ]
-        if missing_identity:
-            failures.append("readiness-expiry-identity-guard-incomplete:" + repr(missing_identity))
+        for argument_name, expected_value in expected_owner_argument_values.items():
+            if (
+                actual_owner_arguments.get(argument_name) != expected_value
+                or argument_name in duplicate_owner_arguments
+            ):
+                failures.append(
+                    "readiness-expiry-identity-argument-value-mismatch:" + argument_name
+                )
 
         commit_gate = _find_kotlin_code_token(lock_block, "AcceptanceActivityOwnerStateContract.commitFailures(")
         cache_gate = _find_kotlin_code_token(lock_block, "val cacheAtCommit = synchronized(")
@@ -6131,14 +6176,7 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
             "finishWrite": 1,
         }:
             failures.append("readiness-expiry-must-have-one-locked-marker-commit:" + repr(counts))
-        for token in (
-            "expectedWriteSequence = readyWriteSequence",
-            "expectedCacheRevision = cacheRevision",
-            "expectedCapturedAtElapsedRealtimeMs = capturedAt",
-            "expectedUiStateRevision = uiRevision",
-        ):
-            if _find_kotlin_code_token(may_expire_source, token) < 0:
-                failures.append("readiness-expiry-stale-generation-guard-missing:" + token)
+        # All 11 mayExpire arguments above are checked as complete RHS values.
         log_position = _find_kotlin_log_event(lock_block, "SNAPSHOT_READINESS_EXPIRED")
         finish_position = _find_kotlin_code_token(lock_block, "atomic.finishWrite(output)")
         if log_position < 0 or log_position <= finish_position:
@@ -6439,10 +6477,41 @@ private fun publishOtherCacheFile(snapshotFile: java.io.File) {
             raise AssertionError("Independent cache AtomicFile contaminated expiry scope")
 
         def mutate_expiry(old, new, label):
-            return (
-                replace_once_in_member(valid_expiry, expiry_signature, old, new),
-                label
-            )
+            candidate = replace_once_in_member(valid_expiry, expiry_signature, old, new)
+            target_argument = old.split(" =", 1)[0] if old.startswith("expected") else None
+            expected_failure = None
+            if target_argument is not None:
+                before_call = _extract_kotlin_call(valid_expiry, "AcceptanceSnapshotReadinessWriteContract.mayExpire(")
+                after_call = _extract_kotlin_call(candidate, "AcceptanceSnapshotReadinessWriteContract.mayExpire(")
+                if before_call is None or after_call is None:
+                    raise AssertionError("Expiry mutation could not re-extract the intended mayExpire call: " + target_argument)
+                expected_values = {
+                    "expectedProcessName": "lockedOwnerState.processName",
+                    "expectedProcessInstanceId": "lockedOwnerState.processInstanceId",
+                    "expectedPid": "lockedOwnerState.processId",
+                    "expectedActivityName": "lockedOwnerState.activityName",
+                    "expectedActivityInstanceId": "lockedOwnerState.activityInstanceId",
+                    "expectedWriteSequence": "readyWriteSequence",
+                    "expectedCacheRevision": "cacheRevision",
+                    "expectedCapturedAtElapsedRealtimeMs": "capturedAt",
+                    "expectedUiStateRevision": "uiRevision",
+                    "expectedLifecycleGeneration": "lockedOwnerState.lifecycleGeneration",
+                    "expectedOwnerStateSequence": "lockedOwnerState.ownerStateSequence",
+                }
+                before_values, before_duplicates = _kotlin_named_argument_values(before_call[1], set(expected_values))
+                after_values, after_duplicates = _kotlin_named_argument_values(after_call[1], set(expected_values))
+                changed_arguments = {
+                    name for name in expected_values
+                    if before_values.get(name) != after_values.get(name)
+                    or (name in before_duplicates) != (name in after_duplicates)
+                }
+                if before_values.get(target_argument) != expected_values[target_argument] or changed_arguments != {target_argument}:
+                    raise AssertionError(
+                        "Expiry mutation did not change exactly its named argument: "
+                        + target_argument + " changed=" + repr(sorted(changed_arguments))
+                    )
+                expected_failure = "readiness-expiry-identity-argument-value-mismatch:" + target_argument
+            return candidate, label, expected_failure
 
         expiry_mutations = (
             mutate_expiry("expectedProcessName = lockedOwnerState.processName",
@@ -6493,8 +6562,15 @@ private fun publishOtherCacheFile(snapshotFile: java.io.File) {
             mutate_expiry("val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
                           "val cacheAtCommit = lockedCacheState", "missing cache commit barrier"),
         )
-        for candidate, label in expiry_mutations:
-            if not _readiness_expiry_contract_failures(candidate):
+        for candidate, label, expected_failure in expiry_mutations:
+            mutation_failures = _readiness_expiry_contract_failures(candidate)
+            if expected_failure is not None:
+                if expected_failure not in mutation_failures:
+                    raise AssertionError(
+                        "Invalid readiness expiry fixture did not reject the intended field/reason: "
+                        + label + " expected=" + expected_failure + " actual=" + repr(mutation_failures)
+                    )
+            elif not mutation_failures:
                 raise AssertionError("Invalid readiness expiry fixture was accepted: " + label)
 
         # Removing each identity argument independently must be rejected, not just a
@@ -6516,8 +6592,14 @@ private fun publishOtherCacheFile(snapshotFile: java.io.File) {
             candidate = replace_once_in_member(
                 valid_expiry, expiry_signature, identity_argument + ",", ""
             )
-            if not _readiness_expiry_contract_failures(candidate):
-                raise AssertionError("Expiry fixture accepted a missing identity argument: " + identity_argument)
+            missing_argument_name = identity_argument.split(" =", 1)[0]
+            expected_failure = "readiness-expiry-identity-argument-value-mismatch:" + missing_argument_name
+            missing_argument_failures = _readiness_expiry_contract_failures(candidate)
+            if expected_failure not in missing_argument_failures:
+                raise AssertionError(
+                    "Expiry fixture did not reject the exact missing identity argument: "
+                    + identity_argument + " actual=" + repr(missing_argument_failures)
+                )
 
         marker_read_outside_lock = replace_once_in_member(
             replace_once_in_member(

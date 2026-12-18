@@ -297,6 +297,15 @@ def main():
     # second line of defence for manual/local execution of the shell harness.
     if any(Path(raw_path) == EMULATOR_HARNESS_SOURCE_PATH for raw_path in args.paths):
         errors.extend(emulator_app_source_path_errors(EMULATOR_HARNESS_SOURCE_PATH))
+        contract_path = Path(".github/scripts/readiness_expiry_preflight.py")
+        if not contract_path.is_file():
+            errors.append(f"{contract_path}: readiness-expiry static preflight module is missing")
+        else:
+            errors.extend(lint(Snippet(str(contract_path), 1, "source", contract_path.read_text(encoding="utf-8"))))
+            from readiness_expiry_preflight import readiness_expiry_preflight_errors
+            errors.extend(readiness_expiry_preflight_errors(
+                Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
+            ))
 
     if not snippets:
         errors.append("No embedded Python heredoc or inline payloads were discovered")

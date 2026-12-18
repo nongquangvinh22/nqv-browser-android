@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Fail-closed static contract and mutation fixtures for readiness-marker expiry."""
+from __future__ import annotations
+
+from pathlib import Path
+
+
+METHOD_SIGNATURE = "private fun scheduleAcceptanceSnapshotReadinessExpiry("
+MAY_EXPIRE_CALL = "AcceptanceSnapshotReadinessWriteContract.mayExpire("
+EXPECTED_ARGUMENTS = {
+    "expectedProcessName": "lockedOwnerState.processName",
+    "expectedProcessInstanceId": "lockedOwnerState.processInstanceId",
+    "expectedPid": "lockedOwnerState.processId",
+    "expectedActivityName": "lockedOwnerState.activityName",
+    "expectedActivityInstanceId": "lockedOwnerState.activityInstanceId",
+    "expectedWriteSequence": "readyWriteSequence",
+    "expectedCacheRevision": "cacheRevision",
+    "expectedCapturedAtElapsedRealtimeMs": "capturedAt",
+    "expectedUiStateRevision": "uiRevision",
+    "expectedLifecycleGeneration": "lockedOwnerState.lifecycleGeneration",
+    "expectedOwnerStateSequence": "lockedOwnerState.ownerStateSequence",
+}
+
+OWNER_CACHE_ARGUMENTS = (
+    ("processName", "optString"),
+    ("processInstanceId", "optString"),
+    ("processId", "optInt"),
+    ("activity", "optString"),
+    ("activityInstanceId", "optInt"),
+    ("activityLifecycleGeneration", "optLong"),
+    ("activityOwnerStateSequence", "optLong"),
+    ("uiStateRevision", "optLong"),
+    ("tabId", "optString"),
+    ("pageKind", "optString"),
+    ("activityResumed", "optBoolean"),
+    ("activityForeground", "optBoolean"),
+    ("ready", "optBoolean"),
+)
+
+
+def _code_mask(source: str) -> list[bool]:
+    """Mark Kotlin code while excluding strings, chars, and nested comments."""
+    mask = [True] * len(source)
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index + 2)
+            end = len(source) if end < 0 else end
+            for offset in range(index, end):
+                mask[offset] = False
+            index = end
+            continue
+        if source.startswith("/*", index):
+            depth = 1
+            start = index
+            index += 2
+            while index < len(source) and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            for offset in range(start, index):
+                mask[offset] = False
+            continue
+        if source.startswith('"""', index):
+            start = index
+            end = source.find('"""', index + 3)
+            end = len(source) if end < 0 else end + 3
+            for offset in range(start, end):
+                mask[offset] = False
+            index = end
+            continue
+        if source[index] in ('"', "'"):
+            quote = source[index]
+            start = index
+            index += 1
+            escaped = False
+            while index < len(source):
+                char = source[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    break
+            for offset in range(start, index):
+                mask[offset] = False
+            continue
+        index += 1
+    return mask
+
+
+def _find_code(source: str, token: str, start: int = 0) -> int:
+    mask = _code_mask(source)
+    cursor = max(start, 0)
+    while True:
+        position = source.find(token, cursor)
+        if position < 0:
+            return -1
+        end = position + len(token)
+        if end <= len(mask) and all(mask[position:end]):
+            return position
+        cursor = position + 1
+
+
+def _extract_member(source: str, signature: str) -> str | None:
+    start = _find_code(source, signature)
+    if start < 0:
+        return None
+    mask = _code_mask(source)
+    opening = next(
+        (position for position in range(start + len(signature), len(source))
+         if source[position] == "{" and mask[position]),
+        -1,
+    )
+    if opening < 0:
+        return None
+    depth = 0
+    for position in range(opening, len(source)):
+        if not mask[position]:
+            continue
+        if source[position] == "{":
+            depth += 1
+        elif source[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:position + 1]
+    return None
+
+
+def _extract_call(source: str, prefix: str) -> str | None:
+    start = _find_code(source, prefix)
+    if start < 0:
+        return None
+    opening = start + len(prefix) - 1
+    if opening < 0 or opening >= len(source) or source[opening] != "(":
+        return None
+    mask = _code_mask(source)
+    depth = 0
+    for position in range(opening, len(source)):
+        if not mask[position]:
+            continue
+        if source[position] == "(":
+            depth += 1
+        elif source[position] == ")":
+            depth -= 1
+            if depth == 0:
+                return source[start:position + 1]
+    return None
+
+
+def _named_arguments(call_source: str, names: set[str]) -> tuple[dict[str, str], set[str]]:
+    """Read complete single-line named arguments; never accept an RHS prefix."""
+    mask = _code_mask(call_source)
+    values: dict[str, str] = {}
+    duplicates: set[str] = set()
+    for line_start, line in _iter_lines(call_source):
+        before, separator, after = line.partition("=")
+        if not separator:
+            continue
+        name = before.strip()
+        if name not in names:
+            continue
+        value = after.strip()
+        if value.endswith(","):
+            value = value[:-1].rstrip()
+        equals_at = line_start + line.index("=")
+        value_start = equals_at + 1
+        while value_start < line_start + len(line) and call_source[value_start].isspace():
+            value_start += 1
+        value_end = line_start + len(line)
+        while value_end > value_start and call_source[value_end - 1].isspace():
+            value_end -= 1
+        if value_end > value_start and call_source[value_end - 1] == ",":
+            value_end -= 1
+            while value_end > value_start and call_source[value_end - 1].isspace():
+                value_end -= 1
+        name_start = line_start + len(before) - len(before.lstrip())
+        name_end = name_start + len(name)
+        if not all(mask[name_start:name_end]) or not all(mask[value_start:value_end]):
+            continue
+        if name in values:
+            duplicates.add(name)
+        values[name] = value
+    return values, duplicates
+
+
+def _iter_lines(source: str):
+    offset = 0
+    for line in source.splitlines(keepends=True):
+        yield offset, line.rstrip("\r\n")
+        offset += len(line)
+    if not source or source.endswith(("\n", "\r")):
+        return
+    # splitlines(keepends=True) already yields the final unterminated line.
+
+
+def _string_argument_calls(source: str, prefix: str) -> list[str]:
+    """Return exact first string arguments for every executable call with prefix."""
+    mask = _code_mask(source)
+    values: list[str] = []
+    cursor = 0
+    while True:
+        start = _find_code(source, prefix, cursor)
+        if start < 0:
+            break
+        index = start + len(prefix)
+        while index < len(source) and source[index].isspace():
+            index += 1
+        if index >= len(source) or source[index] != '"' or mask[index]:
+            cursor = start + 1
+            continue
+        index += 1
+        value: list[str] = []
+        escaped = False
+        while index < len(source):
+            char = source[index]
+            index += 1
+            if escaped:
+                value.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                break
+            else:
+                value.append(char)
+        while index < len(source) and source[index].isspace():
+            index += 1
+        if index < len(source) and source[index] in (",", ")"):
+            values.append("".join(value))
+        cursor = start + 1
+    return values
+
+
+def _string_literals(source: str) -> list[str]:
+    values: list[str] = []
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            newline = source.find("\n", index + 2)
+            index = len(source) if newline < 0 else newline + 1
+            continue
+        if source.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < len(source) and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            continue
+        if source.startswith('"""', index):
+            end = source.find('"""', index + 3)
+            if end < 0:
+                break
+            values.append(source[index + 3:end])
+            index = end + 3
+            continue
+        if source[index] == '"':
+            index += 1
+            value: list[str] = []
+            escaped = False
+            while index < len(source):
+                char = source[index]
+                index += 1
+                if escaped:
+                    value.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    break
+                else:
+                    value.append(char)
+            values.append("".join(value))
+            continue
+        if source[index] == "'":
+            index += 1
+            escaped = False
+            while index < len(source):
+                char = source[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == "'":
+                    break
+            continue
+        index += 1
+    return values
+
+
+def _occurrences(source: str, token: str) -> int:
+    mask = _code_mask(source)
+    count = 0
+    cursor = 0
+    while True:
+        position = source.find(token, cursor)
+        if position < 0:
+            return count
+        end = position + len(token)
+        if all(mask[position:end]):
+            count += 1
+        cursor = position + len(token)
+
+
+def _replace_once_in_member(source: str, signature: str, old: str, new: str) -> str:
+    member = _extract_member(source, signature)
+    if member is None or member.count(old) != 1:
+        raise AssertionError(f"mutation anchor must occur exactly once in {signature}: {old}")
+    start = source.find(signature)
+    position = source.find(old, start, start + len(member))
+    if position < 0:
+        raise AssertionError(f"mutation anchor is outside the target member: {old}")
+    return source[:position] + new + source[position + len(old):]
+
+
+def _readiness_expiry_failures(main_source: str) -> list[str]:
+    failures: list[str] = []
+    method = _extract_member(main_source, METHOD_SIGNATURE)
+    if method is None:
+        return ["readiness-expiry-method-missing"]
+
+    executor = _extract_member(method, "navigationAcceptanceEvidenceExecutor.execute")
+    if executor is None:
+        return ["readiness-expiry-must-use-evidence-executor"]
+
+    if (
+        _find_code(method, "val lockFile = java.io.File(markerFile.parentFile, markerFile.name +") < 0
+        or _string_literals(method).count(".lock") != 1
+    ):
+        failures.append("readiness-expiry-must-use-the-readiness-marker-lock-file")
+    if _string_argument_calls(method, "java.io.RandomAccessFile(lockFile,") != ["rw"]:
+        failures.append("readiness-expiry-file-lock-open-missing-or-invalid")
+    lock_open = _find_code(method, 'java.io.RandomAccessFile(lockFile,')
+    lock_acquire = _find_code(method, "lockHandle.channel.lock()")
+    if lock_open < 0 or lock_acquire < lock_open:
+        failures.append("readiness-expiry-file-lock-order-invalid")
+    lock_block = _extract_member(method, "lockHandle.channel.lock()")
+    if lock_block is None:
+        failures.append("readiness-expiry-marker-write-outside-lock")
+        lock_block = ""
+
+    owner_matcher = _extract_member(method, "fun ownerMatchesCache(")
+    if owner_matcher is None:
+        failures.append("readiness-expiry-owner-matcher-missing")
+        owner_matcher = ""
+    owner_code = (
+        "owner.activityInstanceId == cache.optInt(",
+        "owner.activityInstanceId == System.identityHashCode(activity)",
+        "owner.activityName == cache.optString(",
+        "owner.processName == cache.optString(",
+        "owner.processInstanceId == cache.optString(",
+        "owner.processInstanceId == NQVBApplication.processInstanceId",
+        "owner.processId == cache.optInt(",
+        "owner.processId == android.os.Process.myPid()",
+        "owner.lifecycleGeneration == cache.optLong(",
+        "owner.ownerStateSequence == cache.optLong(",
+        "owner.uiStateRevision == cache.optLong(",
+        "owner.activeTabId == cache.optString(",
+        "owner.pageKind == cache.optString(",
+        "owner.activityResumed == cache.optBoolean(",
+        "owner.activityForeground == cache.optBoolean(",
+        "owner.activityResumed && owner.activityForeground",
+    )
+    owner_codes_missing = [token for token in owner_code if _find_code(owner_matcher, token) < 0]
+    for key, getter in OWNER_CACHE_ARGUMENTS:
+        if key not in _string_argument_calls(owner_matcher, f"cache.{getter}("):
+            owner_codes_missing.append(f'cache.{getter}("{key}"')
+    if owner_codes_missing:
+        failures.append("readiness-expiry-owner-must-match-cache-and-immutable-owner:" + repr(owner_codes_missing))
+
+    required_flow = (
+        "val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock)",
+        "lockedCacheState.first == cacheRevision",
+        "val lockedOwnerState = navigationAcceptanceOwnerState",
+        "val lockedOwnerMatches = ownerMatchesCache(",
+        "val lockedFreshness = NavigationSnapshotFreshnessContract.evaluate(",
+        "val existing = if (markerFile.isFile)",
+        "val existingMarker = acceptanceReadinessMarkerFromJson(existing)",
+        MAY_EXPIRE_CALL,
+        "navigationAcceptanceEvidenceSequence.updateAndGet {",
+        "val atomic = android.util.AtomicFile(markerFile)",
+        "val output = atomic.startWrite()",
+        "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+        "AcceptanceActivityOwnerStateContract.commitFailures(",
+        "val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
+        "val cacheStillCurrent =",
+        "atomic.finishWrite(output)",
+    )
+    for token in required_flow:
+        if _find_code(lock_block, token) < 0:
+            failures.append("readiness-expiry-locked-revalidation-or-commit-stage-missing:" + token)
+    for key in ("snapshotCacheRevision", "snapshotCapturedAtElapsedRealtimeMs"):
+        if key not in _string_argument_calls(lock_block, "lockedCache.optLong("):
+            failures.append("readiness-expiry-locked-revalidation-or-commit-stage-missing:lockedCache." + key)
+
+    may_expire_call = _extract_call(lock_block, MAY_EXPIRE_CALL)
+    if may_expire_call is None:
+        failures.append("readiness-expiry-mayExpire-call-missing")
+        may_expire_call = ""
+    actual_arguments, duplicate_arguments = _named_arguments(may_expire_call, set(EXPECTED_ARGUMENTS))
+    for name, expected_value in EXPECTED_ARGUMENTS.items():
+        if actual_arguments.get(name) != expected_value or name in duplicate_arguments:
+            failures.append("readiness-expiry-identity-argument-value-mismatch:" + name)
+
+    commit_gate = _find_code(lock_block, "AcceptanceActivityOwnerStateContract.commitFailures(")
+    cache_gate = _find_code(lock_block, "val cacheAtCommit = synchronized(")
+    finish = _find_code(lock_block, "atomic.finishWrite(output)")
+    if not (0 <= commit_gate < cache_gate < finish):
+        failures.append("readiness-expiry-owner-and-cache-must-be-rechecked-before-finishWrite")
+    for token in (
+        "captured = lockedOwnerState",
+        "current = navigationAcceptanceOwnerState",
+        "weakReferenceMatches = navigationAcceptanceActivity?.get() === activity",
+        "cacheAtCommit.first == lockedCacheState.first",
+        "cacheAtCommit.second === lockedCacheState.second",
+        "atomic.failWrite(output)",
+    ):
+        if _find_code(lock_block, token) < 0:
+            failures.append("readiness-expiry-commit-barrier-incomplete:" + token)
+
+    counts = {
+        "workerAtomic": _occurrences(executor, "android.util.AtomicFile("),
+        "lockedAtomic": _occurrences(lock_block, "android.util.AtomicFile("),
+        "markerFile": _occurrences(lock_block, "android.util.AtomicFile(markerFile)"),
+        "startWrite": _occurrences(lock_block, "atomic.startWrite()"),
+        "payloadWrite": _occurrences(lock_block, "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))"),
+        "finishWrite": _occurrences(lock_block, "atomic.finishWrite(output)"),
+    }
+    if counts != {
+        "workerAtomic": 1,
+        "lockedAtomic": 1,
+        "markerFile": 1,
+        "startWrite": 1,
+        "payloadWrite": 1,
+        "finishWrite": 1,
+    }:
+        failures.append("readiness-expiry-must-have-one-locked-marker-commit:" + repr(counts))
+    if _find_code(lock_block, "atomic.failWrite(output)") < 0:
+        failures.append("readiness-expiry-commit-barrier-incomplete:atomic.failWrite(output)")
+    return failures
+
+
+def _extract_current_may_expire_arguments(source: str) -> dict[str, str]:
+    method = _extract_member(source, METHOD_SIGNATURE) or ""
+    lock = _extract_member(method, "lockHandle.channel.lock()") or ""
+    call = _extract_call(lock, MAY_EXPIRE_CALL) or ""
+    values, _ = _named_arguments(call, set(EXPECTED_ARGUMENTS))
+    return values
+
+
+def _assert_targeted_mutation(
+    original: str,
+    mutated: str,
+    expected_changed_name: str,
+    expected_failure: str,
+) -> None:
+    before = _extract_current_may_expire_arguments(original)
+    after = _extract_current_may_expire_arguments(mutated)
+    changed = {
+        name for name in set(before) | set(after)
+        if before.get(name) != after.get(name)
+    }
+    if changed != {expected_changed_name}:
+        raise AssertionError(
+            f"mutation did not exclusively change {expected_changed_name}: {sorted(changed)}"
+        )
+    failures = _readiness_expiry_failures(mutated)
+    if expected_failure not in failures:
+        raise AssertionError(
+            f"mutation {expected_changed_name} did not reject for {expected_failure}: {failures!r}"
+        )
+
+
+def _run_mutation_fixtures(source: str) -> int:
+    baseline = _readiness_expiry_failures(source)
+    if baseline:
+        raise AssertionError("valid expiry implementation was rejected: " + repr(baseline))
+
+    checked = 0
+    replacements = {
+        "expectedProcessName": '"wrong.process"',
+        "expectedProcessInstanceId": '"wrong-process-generation"',
+        "expectedPid": "lockedOwnerState.processId + 1",
+        "expectedActivityName": '"DifferentActivity"',
+        "expectedActivityInstanceId": "lockedOwnerState.activityInstanceId + 1",
+        "expectedWriteSequence": "readyWriteSequence - 1L",
+        "expectedCacheRevision": "cacheRevision + 1L",
+        "expectedCapturedAtElapsedRealtimeMs": "capturedAt + 1L",
+        "expectedUiStateRevision": "uiRevision + 1L",
+        "expectedLifecycleGeneration": "lockedOwnerState.lifecycleGeneration + 1L",
+        "expectedOwnerStateSequence": "lockedOwnerState.ownerStateSequence + 1L",
+    }
+    for name, replacement in replacements.items():
+        old = f"{name} = {EXPECTED_ARGUMENTS[name]}"
+        new = f"{name} = {replacement}"
+        mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
+        _assert_targeted_mutation(
+            source,
+            mutated,
+            name,
+            "readiness-expiry-identity-argument-value-mismatch:" + name,
+        )
+        checked += 1
+
+    owner_mutations = (
+        ('owner.processName == cache.optString("processName")', 'owner.processName == cache.optString("wrongProcessName")', "processName"),
+        ('owner.processInstanceId == cache.optString("processInstanceId")', 'owner.processInstanceId == cache.optString("wrongProcessInstanceId")', "processInstanceId"),
+        ('owner.processId == cache.optInt("processId", 0)', 'owner.processId == cache.optInt("wrongProcessId", 0)', "processId"),
+        ('owner.activityName == cache.optString("activity")', 'owner.activityName == cache.optString("wrongActivity")', "activity"),
+        ('owner.activityInstanceId == cache.optInt("activityInstanceId", 0)', 'owner.activityInstanceId == cache.optInt("wrongActivityInstanceId", 0)', "activityInstanceId"),
+        ('owner.lifecycleGeneration == cache.optLong("activityLifecycleGeneration", 0L)', 'owner.lifecycleGeneration == cache.optLong("wrongLifecycleGeneration", 0L)', "activityLifecycleGeneration"),
+        ('owner.ownerStateSequence == cache.optLong("activityOwnerStateSequence", 0L)', 'owner.ownerStateSequence == cache.optLong("wrongOwnerStateSequence", 0L)', "activityOwnerStateSequence"),
+        ('owner.uiStateRevision == cache.optLong("uiStateRevision", -1L)', 'owner.uiStateRevision == cache.optLong("wrongUiStateRevision", -1L)', "uiStateRevision"),
+        ('owner.activeTabId == cache.optString("tabId")', 'owner.activeTabId == cache.optString("wrongTabId")', "tabId"),
+        ('owner.pageKind == cache.optString("pageKind")', 'owner.pageKind == cache.optString("wrongPageKind")', "pageKind"),
+        ('owner.activityResumed == cache.optBoolean("activityResumed", false)', 'owner.activityResumed == cache.optBoolean("wrongActivityResumed", false)', "activityResumed"),
+        ('owner.activityForeground == cache.optBoolean("activityForeground", false)', 'owner.activityForeground == cache.optBoolean("wrongActivityForeground", false)', "activityForeground"),
+        ('cache.optBoolean("ready", false)', 'cache.optBoolean("wrongReady", false)', "ready"),
+    )
+    for old, new, field in owner_mutations:
+        mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
+        failures = _readiness_expiry_failures(mutated)
+        prefix = "readiness-expiry-owner-must-match-cache-and-immutable-owner:"
+        if not any(item.startswith(prefix) and field in item for item in failures):
+            raise AssertionError(f"owner/cache mutation did not reject the exact {field} field: {failures!r}")
+        checked += 1
+
+    structural_mutations = (
+        (
+            'markerFile.name + ".lock"',
+            'markerFile.name + ".different-lock"',
+            "readiness-expiry-must-use-the-readiness-marker-lock-file",
+        ),
+        (
+            'java.io.RandomAccessFile(lockFile, "rw")',
+            'java.io.RandomAccessFile(lockFile, "r")',
+            "readiness-expiry-file-lock-open-missing-or-invalid",
+        ),
+        (
+            "lockHandle.channel.lock()",
+            "lockHandle.channel.tryLock()",
+            "readiness-expiry-file-lock-order-invalid",
+        ),
+        (
+            'val atomic = android.util.AtomicFile(markerFile)',
+            'val atomic = android.util.AtomicFile(otherFile)',
+            "readiness-expiry-locked-revalidation-or-commit-stage-missing:val atomic = android.util.AtomicFile(markerFile)",
+        ),
+        (
+            "atomic.finishWrite(output)",
+            "",
+            "readiness-expiry-must-have-one-locked-marker-commit:",
+        ),
+        (
+            "atomic.finishWrite(output)",
+            "atomic.finishWrite(output); atomic.finishWrite(output)",
+            "readiness-expiry-must-have-one-locked-marker-commit:",
+        ),
+        (
+            "val output = atomic.startWrite()",
+            "",
+            "readiness-expiry-locked-revalidation-or-commit-stage-missing:val output = atomic.startWrite()",
+        ),
+        (
+            "output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+            "",
+            "readiness-expiry-locked-revalidation-or-commit-stage-missing:output.write(invalidated.toString().toByteArray(Charsets.UTF_8))",
+        ),
+        (
+            "AcceptanceActivityOwnerStateContract.commitFailures(",
+            "AcceptanceActivityOwnerStateContract.commitFailuresRemoved(",
+            "readiness-expiry-locked-revalidation-or-commit-stage-missing:AcceptanceActivityOwnerStateContract.commitFailures(",
+        ),
+        (
+            "val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
+            "val cacheAtCommit = lockedCacheState",
+            "readiness-expiry-locked-revalidation-or-commit-stage-missing:val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock)",
+        ),
+    )
+    for old, new, expected in structural_mutations:
+        mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
+        failures = _readiness_expiry_failures(mutated)
+        if expected.endswith(":"):
+            valid = any(item.startswith(expected) for item in failures)
+        else:
+            valid = expected in failures
+        if not valid:
+            raise AssertionError(f"structural mutation did not reject for {expected}: {failures!r}")
+        checked += 1
+
+    for cache_key in ("snapshotCacheRevision", "snapshotCapturedAtElapsedRealtimeMs"):
+        old = f'lockedCache.optLong("{cache_key}"'
+        new = f'lockedCache.optLong("wrong-{cache_key}"'
+        mutated = _replace_once_in_member(source, METHOD_SIGNATURE, old, new)
+        expected = "readiness-expiry-locked-revalidation-or-commit-stage-missing:lockedCache." + cache_key
+        failures = _readiness_expiry_failures(mutated)
+        if expected not in failures:
+            raise AssertionError(f"cache generation mutation did not reject for {cache_key}: {failures!r}")
+        checked += 1
+
+    outside_lock = _replace_once_in_member(source, METHOD_SIGNATURE, "val existing = if (markerFile.isFile)", "")
+    outside_lock = _replace_once_in_member(
+        outside_lock,
+        METHOD_SIGNATURE,
+        'java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+        'val existing = if (markerFile.isFile); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+    )
+    failures = _readiness_expiry_failures(outside_lock)
+    if not any(
+        item.startswith("readiness-expiry-locked-revalidation-or-commit-stage-missing:val existing")
+        for item in failures
+    ):
+        raise AssertionError("marker reread moved outside the lock was not rejected at the marker-read gate")
+    checked += 1
+
+    zero_atomic = _replace_once_in_member(source, METHOD_SIGNATURE, "val atomic = android.util.AtomicFile(markerFile)", "")
+    if not any(item.startswith("readiness-expiry-must-have-one-locked-marker-commit:") for item in _readiness_expiry_failures(zero_atomic)):
+        raise AssertionError("zero AtomicFile constructor mutation was accepted")
+    checked += 1
+
+    duplicate_atomic = _replace_once_in_member(
+        source,
+        METHOD_SIGNATURE,
+        "val atomic = android.util.AtomicFile(markerFile)",
+        "val atomic = android.util.AtomicFile(markerFile); val duplicateAtomic = android.util.AtomicFile(markerFile)",
+    )
+    if not any(item.startswith("readiness-expiry-must-have-one-locked-marker-commit:") for item in _readiness_expiry_failures(duplicate_atomic)):
+        raise AssertionError("duplicate AtomicFile constructor mutation was accepted")
+    checked += 1
+
+    atomic_outside_lock = _replace_once_in_member(source, METHOD_SIGNATURE, "val atomic = android.util.AtomicFile(markerFile)", "")
+    atomic_outside_lock = _replace_once_in_member(
+        atomic_outside_lock,
+        METHOD_SIGNATURE,
+        'java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+        'val atomic = android.util.AtomicFile(markerFile); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
+    )
+    failures = _readiness_expiry_failures(atomic_outside_lock)
+    if not any(
+        item.startswith("readiness-expiry-locked-revalidation-or-commit-stage-missing:val atomic =")
+        for item in failures
+    ):
+        raise AssertionError("AtomicFile construction moved outside the marker lock was not rejected")
+    checked += 1
+    return checked
+
+
+def readiness_expiry_preflight_errors(source_path: Path) -> list[str]:
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"{source_path}: unable to read MainActivity expiry source: {error}"]
+    try:
+        checked = _run_mutation_fixtures(source)
+    except AssertionError as error:
+        return [f"readiness-expiry preflight fixture failure: {error}"]
+    print(
+        "[preflight][readiness-expiry] PASS "
+        f"valid implementation plus {checked} targeted invalid mutations rejected by exact field/reason."
+    )
+    return []
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--source",
+        default="app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt",
+    )
+    arguments = parser.parse_args()
+    errors = readiness_expiry_preflight_errors(Path(arguments.source))
+    if errors:
+        for error in errors:
+            print(error)
+        raise SystemExit(1)
