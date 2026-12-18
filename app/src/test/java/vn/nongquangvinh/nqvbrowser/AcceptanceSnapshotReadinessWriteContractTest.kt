@@ -1,0 +1,210 @@
+package vn.nongquangvinh.nqvbrowser
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AcceptanceSnapshotReadinessWriteContractTest {
+    private fun marker(
+        state: String = "ready",
+        processName: String = "vn.nongquangvinh.nqvbrowser",
+        processInstanceId: String = "process-generation-2",
+        pid: Int = 12339,
+        activityName: String = "MainActivity",
+        activityInstanceId: Int = 59512194,
+        tabId: String = "tab-current",
+        expectedTabId: String = tabId,
+        pageKind: String = "website",
+        expectedPageKind: String = pageKind,
+        uiStateRevision: Long = 22L,
+        cacheRequestId: String = AcceptanceSnapshotReadinessContract.CACHE_REQUEST_ID,
+        cacheCapturedAt: Long = 60_000L,
+        cacheRevision: Long = 42L,
+        payloadRevision: Long = cacheRevision,
+        writeSequence: Long = 8L,
+        enqueuedAt: Long = 60_120L
+    ) = AcceptanceSnapshotReadinessWriteContract.Marker(
+        state, processName, processInstanceId, pid, activityName, activityInstanceId,
+        tabId, expectedTabId, pageKind, expectedPageKind, uiStateRevision, cacheRequestId,
+        cacheCapturedAt, cacheRevision, payloadRevision, writeSequence, enqueuedAt
+    )
+
+    private fun live(
+        processName: String = "vn.nongquangvinh.nqvbrowser",
+        processInstanceId: String = "process-generation-2",
+        pid: Int = 12339,
+        activityName: String = "MainActivity",
+        activityInstanceId: Int? = 59512194,
+        activityResumed: Boolean = true,
+        activityForeground: Boolean = true,
+        uiStateRevision: Long = 22L,
+        activeTabId: String = "tab-current",
+        cacheRequestId: String = AcceptanceSnapshotReadinessContract.CACHE_REQUEST_ID,
+        cacheCapturedAt: Long = 60_000L,
+        cacheRevision: Long = 42L,
+        cachePayloadRevision: Long = 42L,
+        cacheProcessName: String = "vn.nongquangvinh.nqvbrowser",
+        cacheProcessInstanceId: String = "process-generation-2",
+        cachePid: Int = 12339,
+        cacheActivityName: String = "MainActivity",
+        cacheActivityInstanceId: Int = 59512194,
+        cacheUiStateRevision: Long = 22L,
+        cacheTabId: String = "tab-current",
+        cachePageKind: String = "website",
+        cacheReady: Boolean = true
+    ) = AcceptanceSnapshotReadinessWriteContract.LiveOwner(
+        processName, processInstanceId, pid, activityName, activityInstanceId,
+        activityResumed, activityForeground, uiStateRevision, activeTabId, cacheRequestId,
+        cacheCapturedAt, cacheRevision, cachePayloadRevision, cacheProcessName,
+        cacheProcessInstanceId, cachePid, cacheActivityName, cacheActivityInstanceId,
+        cacheUiStateRevision, cacheTabId, cachePageKind, cacheReady
+    )
+
+    @Test
+    fun currentReadyMarkerIsPublishableOnlyForExactLiveCacheIdentity() {
+        val decision = AcceptanceSnapshotReadinessWriteContract.evaluate(marker(), null, live())
+        assertTrue(decision.allowed)
+        assertEquals("current-owner-and-generation", decision.reason)
+    }
+
+    @Test
+    fun staleProcessInstanceCannotPublishAgainstCurrentProcess() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(processInstanceId = "previous-process"), null, live()
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-process-identity-stale", result.reason)
+    }
+
+    @Test
+    fun stalePidCannotPublishAgainstCurrentProcess() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(pid = 12338), null, live()
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-pid-stale", result.reason)
+    }
+
+    @Test
+    fun staleActivityInstanceCannotPublishAfterActivityReplacement() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(activityInstanceId = 59512193), null, live()
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-activity-identity-stale", result.reason)
+    }
+
+    @Test
+    fun staleTabCannotPublishAfterTabSwitch() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(tabId = "tab-before", expectedTabId = "tab-before"),
+            null,
+            live(activeTabId = "tab-after", cacheTabId = "tab-after")
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-expected-tab-stale", result.reason)
+    }
+
+    @Test
+    fun staleUiStateRevisionCannotPublishAfterUiTransition() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(uiStateRevision = 21L), null, live()
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-ui-state-revision-stale", result.reason)
+    }
+
+    @Test
+    fun staleCacheRevisionCannotPublishEvenWhenTabAndUiRevisionMatch() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(cacheRevision = 41L, payloadRevision = 41L),
+            null,
+            live(cacheRevision = 42L, cachePayloadRevision = 42L)
+        )
+        assertFalse(result.allowed)
+        assertEquals("live-cache-identity-or-revision-changed", result.reason)
+    }
+
+    @Test
+    fun delayedSameOwnerWriteCannotReplaceNewerSequence() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(writeSequence = 8L), marker(writeSequence = 9L), live()
+        )
+        assertFalse(result.allowed)
+        assertEquals("existing-write-sequence-is-newer-or-equal", result.reason)
+    }
+
+    @Test
+    fun delayedSameOwnerWriteCannotReplaceNewerUiOrConflictingTab() {
+        val newerUi = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(uiStateRevision = 22L),
+            marker(uiStateRevision = 23L, writeSequence = 7L),
+            live()
+        )
+        assertFalse(newerUi.allowed)
+        assertEquals("existing-ui-state-revision-is-newer", newerUi.reason)
+
+        val conflictingTab = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(expectedTabId = "tab-current"),
+            marker(expectedTabId = "tab-other", writeSequence = 7L),
+            live()
+        )
+        assertFalse(conflictingTab.allowed)
+        assertEquals("existing-tab-conflicts-at-same-ui-revision", conflictingTab.reason)
+    }
+
+    @Test
+    fun newLiveProcessCanReplaceStalePreviousProcessMarkerWithResetSequence() {
+        val oldMarker = marker(
+            processInstanceId = "process-generation-1",
+            pid = 2301,
+            activityInstanceId = 59512193,
+            writeSequence = 900L
+        )
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            marker(writeSequence = 1L), oldMarker, live()
+        )
+        assertTrue(result.allowed)
+    }
+
+    @Test
+    fun notReadyMarkerCanInvalidateCurrentGenerationWithoutReadyCache() {
+        val pending = marker(
+            state = "not-ready", tabId = "", expectedTabId = "tab-current",
+            cacheCapturedAt = 0L, cacheRevision = 0L, payloadRevision = -1L, writeSequence = 9L
+        )
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            pending, marker(writeSequence = 8L), live()
+        )
+        assertTrue(result.allowed)
+    }
+
+    @Test
+    fun staleExpiryCannotInvalidateAReplacedReadinessMarker() {
+        val current = marker(writeSequence = 12L)
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.mayExpire(
+            current, current.processName, current.processInstanceId, current.pid,
+            current.activityName, current.activityInstanceId, 11L,
+            current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
+            current.uiStateRevision
+        ))
+    }
+
+    @Test
+    fun expiryRequiresExactProcessActivitySequenceCacheAndUiIdentity() {
+        val current = marker(writeSequence = 12L)
+        assertTrue(AcceptanceSnapshotReadinessWriteContract.mayExpire(
+            current, current.processName, current.processInstanceId, current.pid,
+            current.activityName, current.activityInstanceId, current.writeSequence,
+            current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
+            current.uiStateRevision
+        ))
+        assertFalse(AcceptanceSnapshotReadinessWriteContract.mayExpire(
+            current, current.processName, "old-process", current.pid,
+            current.activityName, current.activityInstanceId, current.writeSequence,
+            current.cacheRevision, current.cacheCapturedAtElapsedRealtimeMs,
+            current.uiStateRevision
+        ))
+    }
+}

@@ -1,0 +1,169 @@
+package vn.nongquangvinh.nqvbrowser
+
+/**
+ * Revalidates a readiness marker at the asynchronous disk-write boundary.
+ * The initial snapshot validator runs before enqueue; this policy prevents a delayed
+ * callback from publishing for a process, Activity, tab, or UI/cache generation that
+ * is no longer live when the executor reaches AtomicFile.
+ */
+internal object AcceptanceSnapshotReadinessWriteContract {
+    data class Marker(
+        val state: String,
+        val processName: String,
+        val processInstanceId: String,
+        val pid: Int,
+        val activityName: String,
+        val activityInstanceId: Int,
+        val tabId: String,
+        val expectedTabId: String,
+        val pageKind: String,
+        val expectedPageKind: String,
+        val uiStateRevision: Long,
+        val cacheRequestId: String,
+        val cacheCapturedAtElapsedRealtimeMs: Long,
+        val cacheRevision: Long,
+        val payloadRevision: Long,
+        val writeSequence: Long,
+        val writeEnqueuedAtElapsedRealtimeMs: Long
+    )
+
+    data class LiveOwner(
+        val processName: String,
+        val processInstanceId: String,
+        val pid: Int,
+        val activityName: String,
+        val activityInstanceId: Int?,
+        val activityResumed: Boolean,
+        val activityForeground: Boolean,
+        val uiStateRevision: Long,
+        val activeTabId: String,
+        val cacheRequestId: String,
+        val cacheCapturedAtElapsedRealtimeMs: Long,
+        val cacheRevision: Long,
+        val cachePayloadRevision: Long,
+        val cacheProcessName: String,
+        val cacheProcessInstanceId: String,
+        val cachePid: Int,
+        val cacheActivityName: String,
+        val cacheActivityInstanceId: Int,
+        val cacheUiStateRevision: Long,
+        val cacheTabId: String,
+        val cachePageKind: String,
+        val cacheReady: Boolean
+    )
+
+    data class Decision(val allowed: Boolean, val reason: String)
+
+    fun evaluate(candidate: Marker, existing: Marker?, liveOwner: LiveOwner): Decision {
+        fun reject(reason: String) = Decision(false, reason)
+
+        if (candidate.state != "ready" && candidate.state != "not-ready") {
+            return reject("candidate-state-invalid")
+        }
+        if (candidate.processName.isBlank() ||
+            candidate.processName != liveOwner.processName ||
+            candidate.processInstanceId.isBlank() ||
+            candidate.processInstanceId != liveOwner.processInstanceId
+        ) return reject("candidate-process-identity-stale")
+        if (candidate.pid <= 0 || candidate.pid != liveOwner.pid) {
+            return reject("candidate-pid-stale")
+        }
+        if (candidate.activityName.isBlank() ||
+            candidate.activityName != liveOwner.activityName ||
+            candidate.activityInstanceId <= 0 ||
+            liveOwner.activityInstanceId != candidate.activityInstanceId
+        ) return reject("candidate-activity-identity-stale")
+        if (candidate.writeSequence <= 0L || candidate.writeEnqueuedAtElapsedRealtimeMs <= 0L) {
+            return reject("candidate-write-sequence-invalid")
+        }
+        if (candidate.uiStateRevision < 0L ||
+            candidate.uiStateRevision != liveOwner.uiStateRevision
+        ) return reject("candidate-ui-state-revision-stale")
+        if (candidate.expectedTabId != liveOwner.activeTabId) {
+            return reject("candidate-expected-tab-stale")
+        }
+
+        if (candidate.state == "ready") {
+            if (!liveOwner.activityResumed || !liveOwner.activityForeground) {
+                return reject("candidate-activity-not-foreground")
+            }
+            if (candidate.tabId.isBlank() || candidate.tabId != candidate.expectedTabId) {
+                return reject("candidate-tab-identity-stale")
+            }
+            if (candidate.pageKind !in setOf("home", "website", "other") ||
+                candidate.expectedPageKind != candidate.pageKind
+            ) return reject("candidate-page-identity-invalid")
+            if (candidate.cacheRequestId != AcceptanceSnapshotReadinessContract.CACHE_REQUEST_ID ||
+                candidate.cacheCapturedAtElapsedRealtimeMs <= 0L ||
+                candidate.cacheRevision <= 0L ||
+                candidate.payloadRevision != candidate.cacheRevision
+            ) return reject("candidate-cache-revision-invalid")
+            if (!liveOwner.cacheReady ||
+                liveOwner.cacheRequestId != candidate.cacheRequestId ||
+                liveOwner.cacheCapturedAtElapsedRealtimeMs != candidate.cacheCapturedAtElapsedRealtimeMs ||
+                liveOwner.cacheRevision != candidate.cacheRevision ||
+                liveOwner.cachePayloadRevision != candidate.payloadRevision ||
+                liveOwner.cacheProcessName != candidate.processName ||
+                liveOwner.cacheProcessInstanceId != candidate.processInstanceId ||
+                liveOwner.cachePid != candidate.pid ||
+                liveOwner.cacheActivityName != candidate.activityName ||
+                liveOwner.cacheActivityInstanceId != candidate.activityInstanceId ||
+                liveOwner.cacheUiStateRevision != candidate.uiStateRevision ||
+                liveOwner.cacheTabId != candidate.tabId ||
+                liveOwner.cachePageKind != candidate.pageKind
+            ) return reject("live-cache-identity-or-revision-changed")
+        }
+
+        if (existing != null) {
+            val sameProcess = existing.processName == candidate.processName &&
+                existing.processInstanceId == candidate.processInstanceId &&
+                existing.pid == candidate.pid
+            if (sameProcess) {
+                // Sequence is process-wide, not Activity-local. This blocks a delayed
+                // callback from a replaced Activity as well as an out-of-order write.
+                if (existing.writeSequence >= candidate.writeSequence) {
+                    return reject("existing-write-sequence-is-newer-or-equal")
+                }
+                if (existing.uiStateRevision > candidate.uiStateRevision) {
+                    return reject("existing-ui-state-revision-is-newer")
+                }
+                if (existing.uiStateRevision == candidate.uiStateRevision &&
+                    existing.expectedTabId != candidate.expectedTabId
+                ) return reject("existing-tab-conflicts-at-same-ui-revision")
+                if (candidate.state == "ready" && existing.state == "ready" &&
+                    existing.uiStateRevision == candidate.uiStateRevision &&
+                    existing.cacheRevision > candidate.cacheRevision
+                ) return reject("existing-cache-revision-is-newer")
+            }
+            // A different process/PID is a prior process generation. It can only be
+            // replaced by the candidate after the candidate itself matches the live owner.
+        }
+        return Decision(true, "current-owner-and-generation")
+    }
+
+    fun mayExpire(
+        existing: Marker?,
+        expectedProcessName: String,
+        expectedProcessInstanceId: String,
+        expectedPid: Int,
+        expectedActivityName: String,
+        expectedActivityInstanceId: Int,
+        expectedWriteSequence: Long,
+        expectedCacheRevision: Long,
+        expectedCapturedAtElapsedRealtimeMs: Long,
+        expectedUiStateRevision: Long
+    ): Boolean {
+        if (existing == null) return false
+        return existing.state == "ready" &&
+            existing.processName == expectedProcessName &&
+            existing.processInstanceId == expectedProcessInstanceId &&
+            existing.pid == expectedPid &&
+            existing.activityName == expectedActivityName &&
+            existing.activityInstanceId == expectedActivityInstanceId &&
+            expectedWriteSequence > 0L &&
+            existing.writeSequence == expectedWriteSequence &&
+            existing.cacheRevision == expectedCacheRevision &&
+            existing.cacheCapturedAtElapsedRealtimeMs == expectedCapturedAtElapsedRealtimeMs &&
+            existing.uiStateRevision == expectedUiStateRevision
+    }
+}

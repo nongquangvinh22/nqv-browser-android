@@ -5314,11 +5314,12 @@ private fun afterProbe() { return }
         _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessContract.validate("),
         _find_kotlin_code_token(readiness_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
         _find_kotlin_code_token(readiness_method, "navigationAcceptanceEvidenceExecutor.execute {"),
+        _find_kotlin_code_token(readiness_method, "java.io.RandomAccessFile(lockFile, \"rw\")"),
+        _find_kotlin_code_token(readiness_method, "lockHandle.channel.lock()"),
         _find_kotlin_code_token(readiness_method, "val existing = if (file.isFile)"),
-        _find_kotlin_code_token(readiness_method, "val sameProcess ="),
-        _find_kotlin_code_token(readiness_method, "val sameActivity ="),
-        _find_kotlin_code_token(readiness_method, "val existingSequence ="),
-        _find_kotlin_code_token(readiness_method, "if (olderActivityWriter || (sameActivity && existingSequence > writeSequence))"),
+        _find_kotlin_code_token(readiness_method, "acceptanceReadinessMarkerFromJson(existing)"),
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluate("),
+        _find_kotlin_code_token(readiness_method, "if (!writeDecision.allowed)"),
         _find_kotlin_code_token(readiness_method, "val atomic = android.util.AtomicFile(file)"),
         _find_kotlin_code_token(readiness_method, "val output = atomic.startWrite()"),
         _find_kotlin_code_token(readiness_method, "atomic.finishWrite(output)"),
@@ -5327,30 +5328,90 @@ private fun afterProbe() { return }
     )
     if any(position < 0 for position in readiness_positions) or readiness_positions != tuple(sorted(readiness_positions)):
         raise AssertionError(
-            "Readiness publication must validate owner/revision, allocate sequence, enqueue, "
-            "reject stale owner/sequence, then AtomicFile-write and schedule expiry: "
-            + repr(readiness_positions)
+            "Readiness publication must validate, sequence, lock, re-read marker, evaluate live process/Activity/tab/UI/cache identity, "
+            "then AtomicFile-write and schedule expiry: " + repr(readiness_positions)
         )
     readiness_identity_tokens = (
-        "expectedProcessName =",
-        "expectedProcessInstanceId = NQVBApplication.processInstanceId",
-        "expectedPid = android.os.Process.myPid()",
-        "expectedActivityInstanceId = System.identityHashCode(activity)",
-        "expectedTabId = expectedTabId",
-        "expectedUiStateRevision = navigationAcceptanceUiStateRevision",
-        "existing?.optString(\"processInstanceId\")",
-        "existing?.optInt(\"pid\", 0)",
-        "navigationAcceptanceActivity?.get() !== activity",
-        "payload.put(\"writeSequence\", writeSequence)",
+        "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)",
+        "currentActivityInstanceId = currentActivity?.let { System.identityHashCode(it) }",
+        "uiStateRevision = navigationAcceptanceUiStateRevision",
+        "activeTabId = activity.activeTab?.id.orEmpty()",
+        "cacheRevision = cacheState.first",
+        'cachePayloadRevision = currentCache?.optLong("snapshotCacheRevision", -1L) ?: -1L',
+        "candidate = candidateMarker",
+        "existing = existingMarker",
+        "liveOwner = liveOwner",
+        "writeDecision.reason",
+        "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=",
     )
     missing_readiness_identity = [
         token for token in readiness_identity_tokens if token not in readiness_method
     ]
     if missing_readiness_identity:
         raise AssertionError(
-            "Readiness writer lost process/PID/Activity/tab/UI-revision/sequence identity: "
+            "Readiness writer no longer revalidates candidate/existing/live process, PID, Activity, tab, UI/cache revision and sequence: "
             + repr(missing_readiness_identity)
         )
+
+    marker_parser = _extract_kotlin_braced_member(
+        main_source, "private fun acceptanceReadinessMarkerFromJson("
+    )
+    if marker_parser is None:
+        raise AssertionError("Readiness marker identity parser boundary is missing")
+    marker_parser_tokens = (
+        'marker.optString("processName")',
+        'marker.optString("processInstanceId")',
+        'marker.optInt("pid", 0)',
+        'marker.optString("activity")',
+        'marker.optInt("activityInstanceId", 0)',
+        'marker.optString("tabId")',
+        'marker.optString("expectedTabId")',
+        'marker.optLong("uiStateRevision", -1L)',
+        'marker.optLong("cacheRevision", 0L)',
+        'marker.optLong("payloadRevision", -1L)',
+        'marker.optLong("writeSequence", 0L)',
+        'marker.optLong("writeEnqueuedAtElapsedRealtimeMs", 0L)',
+    )
+    missing_marker_parser = [token for token in marker_parser_tokens if token not in marker_parser]
+    if missing_marker_parser:
+        raise AssertionError("Readiness marker parser drops identity/revision/sequence fields: " + repr(missing_marker_parser))
+
+    readiness_contract_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessWriteContract.kt"
+    ).read_text(encoding="utf-8")
+    readiness_contract_tokens = (
+        "candidate.processName != liveOwner.processName",
+        "candidate.processInstanceId != liveOwner.processInstanceId",
+        "candidate.pid != liveOwner.pid",
+        "liveOwner.activityInstanceId != candidate.activityInstanceId",
+        "candidate.uiStateRevision != liveOwner.uiStateRevision",
+        "candidate.expectedTabId != liveOwner.activeTabId",
+        "liveOwner.cacheRevision != candidate.cacheRevision",
+        "existing.writeSequence >= candidate.writeSequence",
+        "existing.uiStateRevision > candidate.uiStateRevision",
+        "existing.writeSequence == expectedWriteSequence",
+    )
+    missing_readiness_contract = [token for token in readiness_contract_tokens if token not in readiness_contract_source]
+    if missing_readiness_contract:
+        raise AssertionError("Readiness write/expiry contract omits stale identity guards: " + repr(missing_readiness_contract))
+
+    readiness_contract_tests = Path(
+        "app/src/test/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessWriteContractTest.kt"
+    ).read_text(encoding="utf-8")
+    readiness_fixture_cases = (
+        "staleProcessInstanceCannotPublishAgainstCurrentProcess",
+        "stalePidCannotPublishAgainstCurrentProcess",
+        "staleActivityInstanceCannotPublishAfterActivityReplacement",
+        "staleTabCannotPublishAfterTabSwitch",
+        "staleUiStateRevisionCannotPublishAfterUiTransition",
+        "staleCacheRevisionCannotPublishEvenWhenTabAndUiRevisionMatch",
+        "delayedSameOwnerWriteCannotReplaceNewerSequence",
+        "newLiveProcessCanReplaceStalePreviousProcessMarkerWithResetSequence",
+        "staleExpiryCannotInvalidateAReplacedReadinessMarker",
+    )
+    missing_readiness_fixtures = [name for name in readiness_fixture_cases if name not in readiness_contract_tests]
+    if missing_readiness_fixtures:
+        raise AssertionError("Readiness stale identity/sequence fixtures are missing: " + repr(missing_readiness_fixtures))
 
     expiry_method = _extract_kotlin_braced_member(
         main_source, "private fun scheduleAcceptanceSnapshotReadinessExpiry("
@@ -5364,7 +5425,7 @@ private fun afterProbe() { return }
         _find_kotlin_code_token(expiry_method, "if (cacheState.first != cacheRevision) return@execute"),
         _find_kotlin_code_token(expiry_method, "val ownerMatches = currentOwner === activity"),
         _find_kotlin_code_token(expiry_method, "NavigationSnapshotFreshnessContract.evaluate("),
-        _find_kotlin_code_token(expiry_method, "if (existing == null || existing.optString(\"state\") != \"ready\""),
+        _find_kotlin_code_token(expiry_method, "AcceptanceSnapshotReadinessWriteContract.mayExpire("),
         _find_kotlin_code_token(expiry_method, "val invalidationSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
         _find_kotlin_code_token(expiry_method, "val atomic = android.util.AtomicFile(markerFile)"),
         _find_kotlin_code_token(expiry_method, "val output = atomic.startWrite()"),
@@ -5373,24 +5434,23 @@ private fun afterProbe() { return }
     )
     if any(position < 0 for position in expiry_positions) or expiry_positions != tuple(sorted(expiry_positions)):
         raise AssertionError(
-            "Readiness expiry must recheck cache generation/owner/freshness/marker identity "
-            "on the evidence executor before sequenced AtomicFile invalidation: "
-            + repr(expiry_positions)
+            "Readiness expiry must recheck cache generation/owner/freshness/exact marker write sequence "
+            "before sequenced AtomicFile invalidation: " + repr(expiry_positions)
         )
     expiry_identity_tokens = (
-        "cacheState.first != cacheRevision",
-        "currentCache.optLong(\"snapshotCapturedAtElapsedRealtimeMs\", 0L) != capturedAt",
-        "currentOwner === activity",
-        "currentCache.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
-        "currentCache.optInt(\"processId\", 0) == android.os.Process.myPid()",
-        "currentCache.optInt(\"activityInstanceId\", 0) == System.identityHashCode(activity)",
-        "existing.optLong(\"cacheRevision\", -1L) != cacheRevision",
-        "existing.optLong(\"uiStateRevision\", -1L) != uiRevision",
-        "readyWriteSequence",
+        'expectedProcessName = currentCache.optString("processName")',
+        "expectedProcessInstanceId = NQVBApplication.processInstanceId",
+        "expectedPid = android.os.Process.myPid()",
+        'expectedActivityName = if (activity.privateMode) "PrivateActivity" else "MainActivity"',
+        "expectedActivityInstanceId = System.identityHashCode(activity)",
+        "expectedWriteSequence = readyWriteSequence",
+        "expectedCacheRevision = cacheRevision",
+        "expectedCapturedAtElapsedRealtimeMs = capturedAt",
+        "expectedUiStateRevision = uiRevision",
     )
     missing_expiry_identity = [token for token in expiry_identity_tokens if token not in expiry_method]
     if missing_expiry_identity:
-        raise AssertionError("Readiness expiry identity/revision guard is incomplete: " + repr(missing_expiry_identity))
+        raise AssertionError("Readiness expiry lost exact process/Activity/sequence/cache/UI identity: " + repr(missing_expiry_identity))
 
     snapshot_method = _extract_kotlin_braced_member(
         main_source,
