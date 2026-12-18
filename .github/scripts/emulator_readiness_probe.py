@@ -592,61 +592,99 @@ def _base_checks(
     checks: dict = {}
     observations: dict = {}
 
-    _probe(
-        serial, deadline, observations, checks, "bootCompleted",
+    def probe(name: str, args: list[str], predicate) -> str:
+        result = _run(
+            serial, args, deadline,
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        observations[name] = result
+        checks[name] = (
+            result["rc"] == 0 and bool(predicate(str(result["output"])))
+        )
+        return str(result["output"])
+
+    def shell(name: str, *args: str) -> dict:
+        result = _shell(
+            serial, deadline, *args,
+            command_limit=INFRA_COMMAND_LIMIT_SECONDS,
+        )
+        observations[name] = result
+        return result
+
+    probe(
+        "bootCompleted",
         ["shell", "getprop", "sys.boot_completed"],
         lambda value: value.strip() == "1",
     )
-    guest_uptime = _shell(serial, deadline, "cat", "/proc/uptime")
-    observations["guestUptime"] = guest_uptime
+    guest_uptime = shell("guestUptime", "cat", "/proc/uptime")
     try:
         observations["guestUptimeSeconds"] = float(guest_uptime["output"].split()[0])
     except (IndexError, ValueError):
         observations["guestUptimeSeconds"] = None
-    bootanim = _probe(
-        serial, deadline, observations, checks, "bootAnimationService",
+
+    bootanim = probe(
+        "bootAnimationService",
         ["shell", "getprop", "init.svc.bootanim"],
-        lambda value: True,
+        lambda _value: True,
     )
-    exit_property = _shell(serial, deadline, "getprop", "service.bootanim.exit")
-    dev_bootcomplete = _shell(serial, deadline, "getprop", "dev.bootcomplete")
-    observations["bootAnimationExitDiagnostic"] = exit_property
-    observations["devBootCompleteDiagnostic"] = dev_bootcomplete
+    observations["bootAnimationExitDiagnostic"] = shell(
+        "bootAnimationExitDiagnostic", "getprop", "service.bootanim.exit"
+    )
+    observations["devBootCompleteDiagnostic"] = shell(
+        "devBootCompleteDiagnostic", "getprop", "dev.bootcomplete"
+    )
     checks["bootAnimationStopped"] = _boot_animation_stopped(bootanim)
     observations["bootAnimationState"] = bootanim.strip()
     for service in ("package", "window", "input"):
-        _probe(
-            serial, deadline, observations, checks, service + "Manager",
+        probe(
+            service + "Manager",
             ["shell", "service", "check", service],
             lambda value: "found" in value.casefold(),
         )
 
-    # Run /data probes before any expensive dumpsys; bind df and mount to one device.
-    df_primary = _shell(serial, deadline, "df", "-kP", "/data")
-    df_fallback = (
-        df_primary if df_primary["rc"] == 0 and _data_available_bytes(df_primary["output"]) is not None
-        else _shell(serial, deadline, "df", "-k", "/data")
+    # Run the filesystem commands before nonessential diagnostics. Each ADB
+    # command has its own bounded budget; an unrun command remains a failure.
+    df_primary = shell("dfPrimary", "df", "-kP", "/data")
+    if (
+        df_primary["rc"] == 0
+        and df_primary.get("termination") == "completed"
+        and _data_available_bytes(df_primary["output"]) is not None
+    ):
+        df_fallback = df_primary
+    else:
+        df_fallback = shell("dfFallback", "df", "-k", "/data")
+    df_info = (
+        _data_df_info(str(df_fallback["output"]))
+        if df_fallback["rc"] == 0 and df_fallback.get("termination") == "completed"
+        else _data_df_info("")
     )
-    df_info = _data_df_info(str(df_fallback["output"]))
-    statfs = _shell(serial, deadline, "stat", "-f", "-c", "%a:%S", "/data")
-    statfs_available = _statfs_available_bytes(str(statfs["output"]))
-    mounts = _shell(serial, deadline, "cat", "/proc/mounts")
-    mount_info = _data_mount_info(str(mounts["output"]))
+    statfs = shell("statfs", "stat", "-f", "-c", "%a:%S", "/data")
+    statfs_available = _statfs_record_bytes(statfs)
+    mounts = shell("mountsCommand", "cat", "/proc/mounts")
+    mount_info = (
+        _data_mount_info(str(mounts["output"]))
+        if mounts["rc"] == 0 and mounts.get("termination") == "completed"
+        else _data_mount_info("")
+    )
     write_path = (
         "/data/local/tmp/.nqv-readiness-probe-"
         + str(os.getpid()) + "-" + str(time.time_ns())
     )
-    write_probe = _shell(serial, deadline, "touch", write_path)
-    remove_probe = (
-        _shell(serial, deadline, "rm", "-f", write_path)
-        if write_probe["rc"] == 0
-        else {
-            "rc": 0,
-            "output": "not-created; no cleanup required",
+    write_probe = shell("writeProbe", "touch", write_path)
+    if write_probe["rc"] == 0 and write_probe.get("termination") == "completed":
+        remove_probe = shell("removeProbe", "rm", "-f", write_path)
+    else:
+        remove_probe = {
+            "rc": 124,
+            "output": "not-run-write-probe-did-not-complete",
             "elapsedMs": 0,
+            "command": ["shell", "rm", "-f", write_path],
+            "deadlineRemainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+            "commandTimeoutMs": 0,
             "termination": "not-required",
         }
-    )
+        observations["removeProbe"] = remove_probe
+
     df_available = df_info["availableBytes"]
     available_bytes = df_available if df_available is not None else statfs_available
     checks["dataFilesystem"] = _data_filesystem_ready(
@@ -679,10 +717,14 @@ def _base_checks(
         "writeProbe": write_probe,
         "removeProbe": remove_probe,
         "writeProbePath": write_path,
+        "filesystemCommandEvidenceComplete": all(
+            record.get("rc") == 0 and record.get("termination") == "completed"
+            for record in (df_fallback, statfs, mounts, write_probe, remove_probe)
+        ),
     }
 
-    guest_epoch_text = _probe(
-        serial, deadline, observations, checks, "guestClock",
+    guest_epoch_text = probe(
+        "guestClock",
         ["shell", "date", "+%s"],
         lambda value: value.strip().isdigit(),
     )
@@ -690,11 +732,15 @@ def _base_checks(
         clock_skew = abs(time.time() - int(guest_epoch_text.strip()))
     except ValueError:
         clock_skew = None
-    observations["clockSkewSeconds"] = round(clock_skew, 3) if clock_skew is not None else None
-    checks["clockSkew"] = clock_skew is not None and clock_skew <= CLOCK_SKEW_LIMIT_SECONDS
+    observations["clockSkewSeconds"] = (
+        round(clock_skew, 3) if clock_skew is not None else None
+    )
+    checks["clockSkew"] = (
+        clock_skew is not None and clock_skew <= CLOCK_SKEW_LIMIT_SECONDS
+    )
 
-    guest_memory = _probe(
-        serial, deadline, observations, checks, "guestMemory",
+    guest_memory = probe(
+        "guestMemory",
         ["shell", "cat", "/proc/meminfo"],
         lambda value: "MemTotal:" in value and "MemAvailable:" in value,
     )
@@ -711,9 +757,10 @@ def _base_checks(
         checks.update(diagnostic_checks)
         observations.update(diagnostic_observations)
     observations["hostResources"] = _host_resources()
+    observations["baseProbeDeadlineRemainingMs"] = round(
+        max(0.0, deadline - time.monotonic()) * 1000
+    )
     return checks, observations
-
-
 
 
 def _network_observations(serial: str, deadline: float) -> dict:
