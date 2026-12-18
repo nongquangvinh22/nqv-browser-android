@@ -579,6 +579,26 @@ open class MainActivity : android.app.Activity() {
                     }
                 }
             }
+            fun scheduleReadinessWriteDrain() {
+                try {
+                    navigationAcceptanceEvidenceExecutor.execute {
+                        while (true) {
+                            val latestWrite = navigationAcceptanceReadinessWriteQueue.poll() ?: break
+                            runCatching { latestWrite.invoke() }.onFailure { failure ->
+                                android.util.Log.e(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_READINESS_DRAIN_TASK_FAILED",
+                                    failure
+                                )
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    navigationAcceptanceReadinessWriteQueue.onDrainSchedulingFailed()
+                    throw error
+                }
+            }
+
             val readinessWriteTask: () -> Unit = {
                     val writeStartedAt = android.os.SystemClock.elapsedRealtime()
                     var writeSequence = 0L
@@ -748,25 +768,7 @@ open class MainActivity : android.app.Activity() {
             }
             val enqueued = runCatching {
                 val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)
-                if (scheduleDrain) {
-                    try {
-                        navigationAcceptanceEvidenceExecutor.execute {
-                            while (true) {
-                                val latestWrite = navigationAcceptanceReadinessWriteQueue.poll() ?: break
-                                runCatching { latestWrite.invoke() }.onFailure { failure ->
-                                    android.util.Log.e(
-                                        "NQV-NavigationState",
-                                        "SNAPSHOT_READINESS_DRAIN_TASK_FAILED",
-                                        failure
-                                    )
-                                }
-                            }
-                        }
-                    } catch (error: Throwable) {
-                        navigationAcceptanceReadinessWriteQueue.onDrainSchedulingFailed()
-                        throw error
-                    }
-                }
+                if (scheduleDrain) scheduleReadinessWriteDrain()
                 true
             }.getOrElse { error ->
                 android.util.Log.e(
