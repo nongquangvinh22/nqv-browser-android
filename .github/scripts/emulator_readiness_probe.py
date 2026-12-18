@@ -52,6 +52,8 @@ HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
 HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
 HOME_STATE_COMMAND_LIMIT_SECONDS = 0.9
 HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.9
+HOME_DUMP_OUTPUT_LIMIT_CHARS = 48000
+HOME_DUMP_OUTPUT_HEAD_CHARS = 24000
 HOME_FIRST_SAMPLE_RESERVE_SECONDS = 8.5
 HOME_NEXT_SAMPLE_RESERVE_SECONDS = 3.4
 
@@ -83,7 +85,11 @@ def _home_sample_can_start(deadline: float, now: float, home_state: dict) -> boo
     return deadline - now >= _home_sample_reserve_seconds(home_state)
 
 
-def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
+def _bounded_output(
+    output: str,
+    limit: int = OUTPUT_LIMIT_CHARS,
+    head_limit: int = OUTPUT_HEAD_CHARS,
+) -> str:
     text = str(output or "").strip()
     if len(text) <= limit:
         return text
@@ -104,13 +110,20 @@ def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
         + str(omitted) + " characters]...\n"
     )
     payload_limit = max(0, limit - len(marker))
-    head = min(OUTPUT_HEAD_CHARS, max(0, payload_limit - 1))
+    head = min(head_limit, max(0, payload_limit - 1))
     tail = payload_limit - head
     bounded = text[:head] + marker + (text[-tail:] if tail else "")
     return bounded[:limit]
 
 
-def _run(serial: str, args: list[str], deadline: float, command_limit: float | None = None) -> dict:
+def _run(
+    serial: str,
+    args: list[str],
+    deadline: float,
+    command_limit: float | None = None,
+    output_limit: int | None = None,
+    output_head_limit: int | None = None,
+) -> dict:
     started = time.monotonic()
     remaining = deadline - started
     limit = COMMAND_LIMIT_SECONDS if command_limit is None else command_limit
@@ -141,7 +154,11 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
         return {
             **metadata,
             "rc": result.returncode,
-            "output": _bounded_output(result.stdout),
+            "output": _bounded_output(
+                result.stdout,
+                limit=OUTPUT_LIMIT_CHARS if output_limit is None else output_limit,
+                head_limit=OUTPUT_HEAD_CHARS if output_head_limit is None else output_head_limit,
+            ),
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "completed",
         }
@@ -152,7 +169,11 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
         return {
             **metadata,
             "rc": 124,
-            "output": _bounded_output(str(output)) + " command-timeout",
+            "output": _bounded_output(
+                str(output),
+                limit=OUTPUT_LIMIT_CHARS if output_limit is None else output_limit,
+                head_limit=OUTPUT_HEAD_CHARS if output_head_limit is None else output_head_limit,
+            ) + " command-timeout",
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "command-timeout",
         }
@@ -171,11 +192,17 @@ def _shell(
     deadline: float,
     *args: str,
     command_limit: float | None = None,
+    output_limit: int | None = None,
+    output_head_limit: int | None = None,
 ) -> dict:
-    return _run(serial, ["shell", *args], deadline, command_limit=command_limit)
-
-
-
+    return _run(
+        serial,
+        ["shell", *args],
+        deadline,
+        command_limit=command_limit,
+        output_limit=output_limit,
+        output_head_limit=output_head_limit,
+    )
 
 def _probe(serial: str, deadline: float, observations: dict, checks: dict,
            name: str, args: list[str], predicate) -> str:
@@ -293,33 +320,39 @@ def _window_focus_line(dump: str, package: str) -> str:
 
 
 def _keyguard_showing(dump: str) -> bool | None:
-    """Parse keyguard section headers and state values printed on following lines."""
+    """Parse explicit keyguard booleans across API 35 policy-dump layouts."""
     lines = dump.splitlines()
-    anchors = (
-        "keyguardcontroller", "keyguardservicedelegate",
-        "keyguardstatemonitor", "keyguardviewmediator",
+    direct_state_pattern = re.compile(
+        r"\b(?:m?keyguardshowing|m?keyguardisshowing|m?showinglockscreen)\s*[:=]\s*(true|false)\b",
+        re.IGNORECASE,
     )
-    state_pattern = re.compile(
-        r"\b(?:m?keyguardshowing|m?isshowing|m?showing(?:lockscreen)?)\s*[:=]\s*(true|false)\b",
+    scoped_state_pattern = re.compile(
+        r"\b(?:m?isshowing|m?showing)\s*[:=]\s*(true|false)\b",
         re.IGNORECASE,
     )
     states = []
     for index, line in enumerate(lines):
-        if any(anchor in line.casefold() for anchor in anchors):
-            # dumpsys often separates the keyguard section label from its state line.
-            for candidate in lines[index:min(len(lines), index + 6)]:
+        states.extend(
+            match.group(1).casefold() == "true"
+            for match in direct_state_pattern.finditer(line)
+        )
+        if "keyguard" in line.casefold() or "lockscreen" in line.casefold():
+            # Older policy dumps put generic showing fields beneath a
+            # keyguard delegate or monitor on following lines.
+            for candidate in lines[index:min(len(lines), index + 8)]:
                 states.extend(
                     match.group(1).casefold() == "true"
-                    for match in state_pattern.finditer(candidate)
+                    for match in scoped_state_pattern.finditer(candidate)
                 )
     if not states:
         return None
+    # A positive showing observation wins contradictory vendor fields.
     return any(states)
-
 
 def _focus_diagnostic_lines(dump: str) -> list[str]:
     markers = (
-        "mcurrentfocus", "mfocusedwindow", "mfocusedapp", "focusedwindow",
+        "resumedactivity", "topresumedactivity", "mcurrentfocus",
+        "mfocusedwindow", "mfocusedapp", "focusedwindow", "focusedwindows",
         "keyguard", "lockscreen", "showinglockscreen", "setupwizard",
     )
     return [
@@ -990,38 +1023,32 @@ def _home_checks(
     if home_state is None:
         home_state = {}
 
-    def observe(name: str, *args: str, command_limit: float | None = None) -> dict:
+    def observe(
+        name: str,
+        *args: str,
+        command_limit: float | None = None,
+        output_limit: int | None = None,
+        output_head_limit: int | None = None,
+    ) -> dict:
         probe_order.append(name)
-        result = _shell(serial, deadline, *args, command_limit=command_limit)
+        result = _shell(
+            serial,
+            deadline,
+            *args,
+            command_limit=command_limit,
+            output_limit=output_limit,
+            output_head_limit=output_head_limit,
+        )
         observations[name] = result
         return result
 
-    # Filter large dumpsys outputs on-device. Preserve the original dumpsys rc so
-    # a grep with no matching state is an observed negative, not a false success.
-    activity_filter = (
-        "dump=$(dumpsys activity activities 2>&1); dump_rc=$?; "
-        "printf '%s\\n' \"$dump\" | grep -E -i "
-        "'ResumedActivity|mResumedActivity|topResumedActivity|mTopResumedActivity|mFocusedActivity' "
-        "|| true; exit \"$dump_rc\""
-    )
-    window_filter = (
-        "dump=$(dumpsys window windows 2>&1); dump_rc=$?; "
-        "printf '%s\\n' \"$dump\" | grep -E -i "
-        "'mCurrentFocus|mFocusedWindow|FocusedWindow|mFocusedApp' "
-        "|| true; exit \"$dump_rc\""
-    )
-    input_filter = (
-        "dump=$(dumpsys input 2>&1); dump_rc=$?; "
-        "printf '%s\\n' \"$dump\" | grep -E -i -A 6 "
-        "'FocusedWindows|Focused window|FocusedWindow|mFocusedWindow' "
-        "|| true; exit \"$dump_rc\""
-    )
-    keyguard_filter = (
-        "dump=$(dumpsys window policy 2>&1); dump_rc=$?; "
-        "printf '%s\\n' \"$dump\" | grep -E -i -B 1 -A 6 "
-        "'KeyguardController|KeyguardServiceDelegate|KeyguardStateMonitor|KeyguardViewMediator|mIsShowing|mShowingLockscreen' "
-        "|| true; exit \"$dump_rc\""
-    )
+    # Capture bounded raw API output and parse it on the host. Direct dumpsys
+    # calls preserve the service return code and avoid nested shell quoting and
+    # grep/pipe stages that previously returned rc=0 with empty diagnostics.
+    home_dump_capture = {
+        "output_limit": HOME_DUMP_OUTPUT_LIMIT_CHARS,
+        "output_head_limit": HOME_DUMP_OUTPUT_HEAD_CHARS,
+    }
 
     if not home_state.get("homeStarted"):
         previous_dismiss_attempted = bool(home_state.get("keyguardDismissAttempted"))
@@ -1131,20 +1158,24 @@ def _home_checks(
     # Priority observation order: top-resumed Activity, current/focused Window,
     # then InputDispatcher. No policy/network/filesystem probe can precede these.
     activity = observe(
-        "homeActivity", "sh", "-c", activity_filter,
+        "homeActivity", "dumpsys", "activity", "activities",
         command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
+        **home_dump_capture,
     )
     window = observe(
-        "homeWindow", "sh", "-c", window_filter,
+        "homeWindow", "dumpsys", "window", "windows",
         command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
+        **home_dump_capture,
     )
     input_dump = observe(
-        "homeInput", "sh", "-c", input_filter,
+        "homeInput", "dumpsys", "input",
         command_limit=HOME_INPUT_COMMAND_LIMIT_SECONDS,
+        **home_dump_capture,
     )
     policy = observe(
-        "homeWindowPolicy", "sh", "-c", keyguard_filter,
+        "homeWindowPolicy", "dumpsys", "window", "policy",
         command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
+        **home_dump_capture,
     )
     initial_keyguard = (
         _keyguard_showing(str(policy["output"])) if policy["rc"] == 0 else None
@@ -1174,8 +1205,9 @@ def _home_checks(
         )
         after_wm = observe(
             "homeWindowPolicyAfterWmDismiss",
-            "sh", "-c", keyguard_filter,
+            "dumpsys", "window", "policy",
             command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
+            **home_dump_capture,
         )
         after_wm_state = (
             _keyguard_showing(str(after_wm["output"])) if after_wm["rc"] == 0 else None
@@ -1187,8 +1219,9 @@ def _home_checks(
             )
             policy = observe(
                 "homeWindowPolicyAfterFallback",
-                "sh", "-c", keyguard_filter,
+                "dumpsys", "window", "policy",
                 command_limit=HOME_POLICY_COMMAND_LIMIT_SECONDS,
+                **home_dump_capture,
             )
         else:
             policy = after_wm
@@ -1198,16 +1231,19 @@ def _home_checks(
         observations["homeWindowBeforeKeyguardDismissal"] = window
         observations["homeInputBeforeKeyguardDismissal"] = input_dump
         activity = observe(
-            "homeActivityAfterKeyguardDismissal", "sh", "-c", activity_filter,
+            "homeActivityAfterKeyguardDismissal", "dumpsys", "activity", "activities",
             command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
+            **home_dump_capture,
         )
         window = observe(
-            "homeWindowAfterKeyguardDismissal", "sh", "-c", window_filter,
+            "homeWindowAfterKeyguardDismissal", "dumpsys", "window", "windows",
             command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
+            **home_dump_capture,
         )
         input_dump = observe(
-            "homeInputAfterKeyguardDismissal", "sh", "-c", input_filter,
+            "homeInputAfterKeyguardDismissal", "dumpsys", "input",
             command_limit=HOME_INPUT_COMMAND_LIMIT_SECONDS,
+            **home_dump_capture,
         )
 
     final_keyguard = (
@@ -1970,31 +2006,45 @@ def self_test() -> int:
     home_component = home_pkg + "/.NexusLauncherActivity"
     system_component = "com.android.systemui/.StatusBar"
     home_activity_dump = (
-        "topResumedActivity=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
-        "ResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
-        "mFocusedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\r\n"
+        "  topResumedActivity=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  mResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  ResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  mFocusedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  unrelatedDiagnostic=not a resumed owner\r\n"
     )
     home_window_dump = (
-        "mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-        "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "WINDOW MANAGER WINDOWS (dumpsys window windows)\r\n"
+        "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+        "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "  unrelatedDiagnostic=no-focus-state\r\n"
     )
     home_input_dump = (
-        "FocusedWindows:\r\n"
-        "  0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
+        "Input Dispatcher State:\r\n"
+        "  DispatchEnabled: 1\r\n"
+        "  FocusedWindow: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
+        "  FocusedWindows:\r\n"
+        "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
     )
     home_policy_unlocked = (
-        "KeyguardServiceDelegate\r\n"
-        "  showing=false\r\n"
-        "  occluded=false\r\n"
-        "KeyguardStateMonitor\r\n"
-        "  mIsShowing=false\r\n"
+        "WINDOW MANAGER POLICY STATE (dumpsys window policy)\r\n"
+        "  mKeyguardShowing=false\r\n"
+        "  mKeyguardOccluded=false\r\n"
+        "  KeyguardServiceDelegate\r\n"
+        "    showing=false\r\n"
+        "    occluded=false\r\n"
+        "  KeyguardStateMonitor\r\n"
+        "    mIsShowing=false\r\n"
     )
     home_policy_locked = (
-        "KeyguardServiceDelegate\r\n"
-        "  showing=true\r\n"
-        "  occluded=false\r\n"
-        "KeyguardStateMonitor\r\n"
-        "  mIsShowing=true\r\n"
+        "WINDOW MANAGER POLICY STATE (dumpsys window policy)\r\n"
+        "  mKeyguardShowing=true\r\n"
+        "  mKeyguardOccluded=false\r\n"
+        "  KeyguardServiceDelegate\r\n"
+        "    showing=true\r\n"
+        "    occluded=false\r\n"
+        "  KeyguardStateMonitor\r\n"
+        "    mIsShowing=true\r\n"
     )
     home_start_output = (
         "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }\r\n"
@@ -2046,18 +2096,14 @@ def self_test() -> int:
                 key = "resolve"
             elif args[:2] == ("am", "start"):
                 key = "start"
-            elif args[:2] == ("sh", "-c"):
-                script = args[2]
-                if "dumpsys activity activities" in script:
-                    key = "activity"
-                elif "dumpsys window windows" in script:
-                    key = "window"
-                elif "dumpsys input" in script:
-                    key = "input"
-                elif "dumpsys window policy" in script:
-                    key = "policy"
-                else:
-                    raise AssertionError("Unexpected filtered HOME shell: " + script)
+            elif args[:3] == ("dumpsys", "activity", "activities"):
+                key = "activity"
+            elif args[:3] == ("dumpsys", "window", "windows"):
+                key = "window"
+            elif args[:2] == ("dumpsys", "input"):
+                key = "input"
+            elif args[:3] == ("dumpsys", "window", "policy"):
+                key = "policy"
             elif args[:3] == ("input", "keyevent", "KEYCODE_WAKEUP"):
                 key = "wake"
             elif args[:2] == ("wm", "dismiss-keyguard"):
@@ -2114,20 +2160,25 @@ def self_test() -> int:
             "homeInput", "homeWindowPolicy",
         ]
     )))
-    checks.append(("HOME filtered commands retain required top-resumed/focus markers", (
-        "topResumedActivity" in home_observations["homeActivity"]["command"][3]
-        and "mResumedActivity" in home_observations["homeActivity"]["command"][3]
-        and "mCurrentFocus" in home_observations["homeWindow"]["command"][3]
-        and "mFocusedApp" in home_observations["homeWindow"]["command"][3]
-        and "FocusedWindows" in home_observations["homeInput"]["command"][3]
-        and "KeyguardServiceDelegate" in home_observations["homeWindowPolicy"]["command"][3]
+    checks.append(("HOME uses direct raw dumpsys commands without grep or shell pipelines", (
+        home_observations["homeActivity"]["command"][1:] == ["dumpsys", "activity", "activities"]
+        and home_observations["homeWindow"]["command"][1:] == ["dumpsys", "window", "windows"]
+        and home_observations["homeInput"]["command"][1:] == ["dumpsys", "input"]
+        and home_observations["homeWindowPolicy"]["command"][1:] == ["dumpsys", "window", "policy"]
+        and "sh" not in home_observations["homeActivity"]["command"]
+        and home_observations["homeActivity"]["output"].startswith("ACTIVITY MANAGER ACTIVITIES")
+        and home_observations["homeWindow"]["output"].startswith("WINDOW MANAGER WINDOWS")
     )))
-    checks.append(("HOME Activity/Window/Input/Keyguard each receive a bounded command timeout", (
+    checks.append(("HOME raw dumps retain bounded evidence while commands keep their own timeout", (
         home_observations["homeActivity"]["commandTimeoutMs"] == 900
         and home_observations["homeWindow"]["commandTimeoutMs"] == 900
         and home_observations["homeInput"]["commandTimeoutMs"] == 900
         and home_observations["homeWindowPolicy"]["commandTimeoutMs"] == 500
         and home_observations["homeStart"]["commandTimeoutMs"] == 2500
+        and home_observations["homeActivity"]["output"]
+        and home_observations["homeWindow"]["output"]
+        and home_observations["homeInput"]["output"]
+        and home_observations["homeWindowPolicy"]["output"]
     )))
     repeated_checks, repeated_observations, _, repeated_order, _, repeated_result = run_home_fixture(
         repeat=True
@@ -2206,6 +2257,15 @@ def self_test() -> int:
         not wrong_started
         and not wrong_started_checks["homeLaunchAccepted"]
         and wrong_started_observations["homeStartWaitObservable"]
+    )))
+
+    failed_activity_dump_checks, failed_activity_dump_observations, _, _, _, _ = run_home_fixture({
+        "activity": {"rc": 1, "output": home_activity_dump},
+    })
+    checks.append(("nonzero dumpsys Activity status cannot pass from positive-looking output", (
+        not failed_activity_dump_checks["homeTopResumed"]
+        and not failed_activity_dump_checks["homeObservationCommandsComplete"]
+        and failed_activity_dump_observations["homeActivity"]["rc"] == 1
     )))
 
     wrong_resumed_checks, wrong_resumed_observations, _, _, _, _ = run_home_fixture({
@@ -2346,6 +2406,24 @@ def self_test() -> int:
         and _keyguard_showing(home_policy_unlocked) is False
         and _keyguard_showing("KeyguardServiceDelegate\r\n  mIsShowing=true\r\n") is True
         and _keyguard_showing("empty policy output") is None
+    )))
+    api35_keyguard_locked = (
+        "WINDOW MANAGER POLICY STATE (dumpsys window policy)\r\n"
+        "  mKeyguardShowing=true\r\n"
+        "  mKeyguardOccluded=false\r\n"
+        "  mKeyguardGoingAway=false\r\n"
+    )
+    api35_keyguard_unlocked = (
+        "policy diagnostics: no state here\r\n"
+        "  mKeyguardShowing=false\r\n"
+        "  mKeyguardOccluded=false\r\n"
+        "  mKeyguardGoingAway=false\r\n"
+    )
+    checks.append(("API35 keyguard parser reads mKeyguardShowing true/false amid CRLF noise", (
+        _keyguard_showing(api35_keyguard_locked) is True
+        and _keyguard_showing(api35_keyguard_unlocked) is False
+        and _keyguard_showing("WINDOW POLICY\r\n  mKeyguardOccluded=false\r\n") is None
+        and _keyguard_showing("WINDOW POLICY\r\n  unrelated showing=false\r\n") is None
     )))
     slow_activity_checks, slow_activity_observations, _, _, _, _ = run_home_fixture({
         "activity": {
