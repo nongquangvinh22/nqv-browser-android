@@ -2091,7 +2091,14 @@ def self_test() -> int:
         command_order = []
         home_state = {}
 
-        def fake_home_shell(_serial, _deadline, *args, command_limit=None):
+        def fake_home_shell(
+            _serial,
+            _deadline,
+            *args,
+            command_limit=None,
+            output_limit=None,
+            output_head_limit=None,
+        ):
             if args[:3] == ("cmd", "package", "resolve-activity"):
                 key = "resolve"
             elif args[:2] == ("am", "start"):
@@ -2280,6 +2287,11 @@ def self_test() -> int:
     )))
     checks.append(("NexusLauncherActivity is parsed from topResumedActivity", bool(_resumed_line(
         "topResumedActivity=ActivityRecord{abc u0 " + home_component + " t1}\r\n",
+        home_pkg,
+    ))))
+    checks.append(("API35 mResumedActivity colon form is parsed with CRLF and noise", bool(_resumed_line(
+        "ACTIVITY MANAGER ACTIVITIES\r\nnoise=ignore\r\nmResumedActivity: ActivityRecord{abc u0 "
+        + home_component + " t1}\r\n",
         home_pkg,
     ))))
     checks.append(("resumed Activity package comparison is exact", not _resumed_line(
