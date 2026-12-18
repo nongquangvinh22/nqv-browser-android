@@ -116,6 +116,67 @@ def _bounded_output(
     return bounded[:limit]
 
 
+def _project_focus_dump(
+    args: list[str], output: str
+) -> tuple[str | None, dict | None]:
+    """Project only ownership fields before the generic dumpsys output cap.
+
+    ADB still receives the complete dumpsys result, so the original command
+    return code is preserved. The projection prevents a long window/input
+    inventory from hiding the small focus records in the middle of the dump.
+    """
+    command = tuple(args)
+    if command == ("shell", "dumpsys", "window", "windows"):
+        name = "window-focus-fields-v1"
+        pattern = re.compile(
+            r"^\s*(?:mCurrentFocus|mFocusedWindow|FocusedWindow|"
+            r"FocusedWindows|mFocusedApp)\s*[:=]",
+            re.IGNORECASE,
+        )
+        selected = [
+            line.rstrip() for line in str(output or "").splitlines()
+            if pattern.match(line)
+        ]
+    elif command == ("shell", "dumpsys", "activity", "activities"):
+        name = "activity-resumed-fields-v1"
+        pattern = re.compile(
+            r"^\s*(?:topResumedActivity|mTopResumedActivity|"
+            r"mResumedActivity|ResumedActivity)\s*[:=]",
+            re.IGNORECASE,
+        )
+        selected = [
+            line.rstrip() for line in str(output or "").splitlines()
+            if pattern.match(line)
+        ]
+    elif command == ("shell", "dumpsys", "input"):
+        name = "input-focused-windows-v1"
+        lines = str(output or "").splitlines()
+        marker = re.compile(
+            r"^\s*(?:FocusedWindows?|Focused\s+Window|Input\s+Focus)\s*[:=]",
+            re.IGNORECASE,
+        )
+        selected_indexes: set[int] = set()
+        for index, line in enumerate(lines):
+            if not marker.match(line):
+                continue
+            selected_indexes.add(index)
+            if "focusedwindows" in line.casefold():
+                selected_indexes.update(
+                    range(index + 1, min(len(lines), index + 9))
+                )
+        selected = [lines[index].rstrip() for index in sorted(selected_indexes)]
+    else:
+        return None, None
+
+    raw_lines = str(output or "").splitlines()
+    return "\n".join(selected), {
+        "name": name,
+        "sourceChars": len(str(output or "")),
+        "sourceLines": len(raw_lines),
+        "selectedLines": len(selected),
+    }
+
+
 def _run(
     serial: str,
     args: list[str],
@@ -151,32 +212,45 @@ def _run(
             text=True,
             timeout=timeout_seconds,
         )
-        return {
+        raw_output = result.stdout or ""
+        if isinstance(raw_output, bytes):
+            raw_output = raw_output.decode("utf-8", "replace")
+        projected_output, projection = _project_focus_dump(args, str(raw_output))
+        captured_output = raw_output if projected_output is None else projected_output
+        record = {
             **metadata,
             "rc": result.returncode,
             "output": _bounded_output(
-                result.stdout,
+                captured_output,
                 limit=OUTPUT_LIMIT_CHARS if output_limit is None else output_limit,
                 head_limit=OUTPUT_HEAD_CHARS if output_head_limit is None else output_head_limit,
             ),
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "completed",
         }
+        if projection is not None:
+            record["outputProjection"] = projection
+        return record
     except subprocess.TimeoutExpired as error:
         output = error.stdout or ""
         if isinstance(output, bytes):
             output = output.decode("utf-8", "replace")
-        return {
+        projected_output, projection = _project_focus_dump(args, str(output))
+        captured_output = str(output) if projected_output is None else projected_output
+        record = {
             **metadata,
             "rc": 124,
             "output": _bounded_output(
-                str(output),
+                captured_output,
                 limit=OUTPUT_LIMIT_CHARS if output_limit is None else output_limit,
                 head_limit=OUTPUT_HEAD_CHARS if output_head_limit is None else output_head_limit,
             ) + " command-timeout",
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "command-timeout",
         }
+        if projection is not None:
+            record["outputProjection"] = projection
+        return record
     except OSError as error:
         return {
             **metadata,
@@ -1042,9 +1116,9 @@ def _home_checks(
         observations[name] = result
         return result
 
-    # Capture bounded raw API output and parse it on the host. Direct dumpsys
-    # calls preserve the service return code and avoid nested shell quoting and
-    # grep/pipe stages that previously returned rc=0 with empty diagnostics.
+    # Keep direct dumpsys commands and their real return codes. _run projects
+    # only exact focus/resumed fields before applying the output cap, so a long
+    # API-35 window/input inventory cannot truncate ownership evidence.
     home_dump_capture = {
         "output_limit": HOME_DUMP_OUTPUT_LIMIT_CHARS,
         "output_head_limit": HOME_DUMP_OUTPUT_HEAD_CHARS,
@@ -2026,6 +2100,121 @@ def self_test() -> int:
         "  FocusedWindows:\r\n"
         "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
     )
+
+    # Focus fields must survive even when they occur beyond the generic
+    # dumpsys head/tail capture window. These fixtures also retain CRLF and
+    # negative ownership states instead of treating a missing match as success.
+    focus_noise = (
+        "WindowManager diagnostic noise with no ownership fields\r\n" * 3600
+    )
+    noisy_window_dump = (
+        "WINDOW MANAGER WINDOWS\r\n" + focus_noise
+        + "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+        + "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    )
+    projected_window, window_projection = _project_focus_dump(
+        ["shell", "dumpsys", "window", "windows"], noisy_window_dump
+    )
+    checks.append(("API35 window projection preserves late Nexus focus fields before output truncation", (
+        projected_window is not None
+        and "mCurrentFocus=Window{bb34 u0 " + home_component + "}" in projected_window
+        and "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}" in projected_window
+        and bool(_window_focus_line(projected_window, home_pkg))
+        and bool(_focused_app_line(projected_window, home_pkg))
+        and window_projection == {
+            "name": "window-focus-fields-v1",
+            "sourceChars": len(noisy_window_dump),
+            "sourceLines": len(noisy_window_dump.splitlines()),
+            "selectedLines": 2,
+        }
+    )))
+    noisy_activity_dump = (
+        "ACTIVITY MANAGER ACTIVITIES\r\n" + focus_noise
+        + "  topResumedActivity=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        + "  mResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    )
+    projected_activity, activity_projection = _project_focus_dump(
+        ["shell", "dumpsys", "activity", "activities"], noisy_activity_dump
+    )
+    checks.append(("API35 Activity projection preserves topResumed and mResumed fields with CRLF", (
+        projected_activity is not None
+        and bool(_resumed_line(projected_activity, home_pkg))
+        and "mResumedActivity:" in projected_activity
+        and activity_projection["selectedLines"] == 2
+    )))
+    noisy_input_dump = (
+        "INPUT MANAGER STATE\r\n" + focus_noise
+        + "  FocusedWindows:\r\n"
+        + "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
+        + "  DispatchEnabled: 1\r\n"
+    )
+    projected_input, input_projection = _project_focus_dump(
+        ["shell", "dumpsys", "input"], noisy_input_dump
+    )
+    checks.append(("InputDispatcher projection keeps the FocusedWindows owner and bounded context", (
+        projected_input is not None
+        and bool(_input_focus_region(projected_input, home_pkg))
+        and "DispatchEnabled" in projected_input
+        and input_projection["sourceChars"] > HOME_DUMP_OUTPUT_LIMIT_CHARS
+        and input_projection["selectedLines"] == 3
+        and len(projected_input) < 1000
+    )))
+    null_focus_dump = (
+        "mCurrentFocus=null\r\n"
+        "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    )
+    projected_null_focus, _ = _project_focus_dump(
+        ["shell", "dumpsys", "window", "windows"], null_focus_dump
+    )
+    system_ui_focus_dump = (
+        "mCurrentFocus=Window{bb34 u0 " + system_component + "}\r\n"
+        "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    )
+    projected_system_ui_focus, _ = _project_focus_dump(
+        ["shell", "dumpsys", "window", "windows"], system_ui_focus_dump
+    )
+    wrong_app_focus_dump = (
+        "mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+        "mFocusedApp=ActivityRecord{9f2 u0 " + system_component + " t1}\r\n"
+    )
+    projected_wrong_app_focus, _ = _project_focus_dump(
+        ["shell", "dumpsys", "window", "windows"], wrong_app_focus_dump
+    )
+    checks.append(("filtered focus fixtures reject null, SystemUI, and mismatched app owners", (
+        projected_null_focus is not None
+        and not _window_focus_line(projected_null_focus, home_pkg)
+        and projected_system_ui_focus is not None
+        and not _window_focus_line(projected_system_ui_focus, home_pkg)
+        and projected_wrong_app_focus is not None
+        and not _window_focus_line(projected_wrong_app_focus, home_pkg)
+        and not _focused_app_line(projected_wrong_app_focus, home_pkg)
+    )))
+    checks.append(("unknown focus dumps remain unknown rather than inheriting a prior owner", (
+        _project_focus_dump(
+            ["shell", "dumpsys", "window", "windows"], focus_noise
+        )[0] == ""
+    )))
+    # Integration: the projection runs inside _run before the size cap but does
+    # not replace a nonzero dumpsys exit status with the filter's result.
+    focus_completed = subprocess.CompletedProcess(
+        args=["adb"], returncode=7, stdout=noisy_window_dump, stderr=""
+    )
+    with patch(__name__ + "._adb_executable", return_value="adb"), patch(
+        __name__ + ".subprocess.run", return_value=focus_completed
+    ):
+        focused_record = _run(
+            "emulator-5554",
+            ["shell", "dumpsys", "window", "windows"],
+            time.monotonic() + 5.0,
+            command_limit=1.0,
+        )
+    checks.append(("ADB focus projection preserves original dumpsys rc and raw-source metadata", (
+        focused_record["rc"] == 7
+        and focused_record["termination"] == "completed"
+        and focused_record["outputProjection"]["sourceChars"] == len(noisy_window_dump)
+        and focused_record["outputProjection"]["selectedLines"] == 2
+        and bool(_window_focus_line(focused_record["output"], home_pkg))
+    )))
     home_policy_unlocked = (
         "WINDOW MANAGER POLICY STATE (dumpsys window policy)\r\n"
         "  mKeyguardShowing=false\r\n"
