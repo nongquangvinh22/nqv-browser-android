@@ -77,14 +77,14 @@ internal object AcceptanceActivityOwnerStateContract {
     }
 
     /**
-     * Rebind only the Activity epoch/owner sequence when the *same* Activity and process
-     * have advanced through a foreground resume while the exact same tab navigation,
-     * page, WebView and UI revision remain current. No identity, focus, tab or content
-     * field is rewritten by this policy.
+     * Rebind only the Activity epoch/owner sequence when the same foreground Activity,
+     * process, UI revision, tab navigation, page and WebView remain current. A resume may
+     * advance lifecycleGeneration; a same-epoch owner publication may advance only the
+     * monotonic ownerStateSequence. Both clocks are normalized together in the returned
+     * immutable copy, while focus/modal/IME differences remain independently validated.
      *
-     * A paused/background owner, replaced Activity/process, changed tab navigation,
-     * changed page/WebView, regressed generation or non-monotonic owner sequence fails
-     * closed. The returned copy is the normalized view of one current owner snapshot.
+     * Background, replaced Activity/process, changed tab/navigation/page/WebView/revision,
+     * regressed lifecycle generation or non-monotonic owner sequence fails closed.
      */
     fun rebaseSameResumedActivityLifecycle(
         captured: Snapshot,
@@ -92,11 +92,18 @@ internal object AcceptanceActivityOwnerStateContract {
         weakReferenceMatches: Boolean
     ): Snapshot? {
         if (current == null || !weakReferenceMatches) return null
-        if (current.lifecycleGeneration == captured.lifecycleGeneration) return captured
-        if (current.lifecycleGeneration < captured.lifecycleGeneration) return null
-        if (captured.ownerStateSequence <= 0L ||
-            current.ownerStateSequence <= captured.ownerStateSequence
+        if (captured.lifecycleGeneration < 0L ||
+            current.lifecycleGeneration < captured.lifecycleGeneration
         ) return null
+        if (captured.ownerStateSequence <= 0L ||
+            current.ownerStateSequence < captured.ownerStateSequence
+        ) return null
+        val lifecycleAdvanced = current.lifecycleGeneration > captured.lifecycleGeneration
+        val ownerSequenceAdvanced = current.ownerStateSequence > captured.ownerStateSequence
+        // A lifecycle transition must publish a newer owner sequence as part of the same
+        // immutable state swap. Same-epoch owner-only updates may also advance the sequence.
+        if (lifecycleAdvanced && !ownerSequenceAdvanced) return null
+
         if (captured.activityInstanceId <= 0 ||
             current.activityInstanceId != captured.activityInstanceId ||
             current.activityName != captured.activityName
@@ -120,6 +127,7 @@ internal object AcceptanceActivityOwnerStateContract {
             current.webViewInstanceId != captured.webViewInstanceId
         ) return null
 
+        if (!lifecycleAdvanced && !ownerSequenceAdvanced) return captured
         return captured.copy(
             lifecycleGeneration = current.lifecycleGeneration,
             ownerStateSequence = current.ownerStateSequence
