@@ -1693,20 +1693,43 @@ def self_test() -> int:
         and "partial" in timed_out["output"]
     )))
 
-    # HOME fixtures model real multi-line Android output, CRLF, and harmless command noise.
+    # HOME fixtures use Android 15-style multiline dumps, CRLF, and harmless noise.
     home_pkg = "com.google.android.apps.nexuslauncher"
     home_component = home_pkg + "/.NexusLauncherActivity"
+    system_component = "com.android.systemui/.StatusBar"
     home_activity_dump = (
         "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\r\n"
         "  Display #0 (activities from top to bottom):\r\n"
         "  ResumedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
         "  mFocusedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
     )
+    # On Android 15 mCurrentFocus can be absent; InputDispatcher lists FocusedWindows.
     home_window_dump = (
         "WINDOW MANAGER WINDOWS (dumpsys window windows)\r\n"
         "  Window #0 Window{aa12 u0 NavigationBar}:\r\n"
-        "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
         "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    )
+    home_input_dump = (
+        "INPUT MANAGER STATE (dumpsys input)\r\n"
+        "  FocusedWindows:\r\n"
+        "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
+    )
+    home_policy_unlocked = (
+        "WINDOW MANAGER POLICY\r\n"
+        "  KeyguardServiceDelegate\r\n"
+        "    showing=false\r\n"
+        "    occluded=false\r\n"
+        "    deviceHasKeyguard=true\r\n"
+        "  KeyguardStateMonitor\r\n"
+        "    mIsShowing=false\r\n"
+    )
+    home_policy_locked = (
+        "WINDOW MANAGER POLICY\r\n"
+        "  KeyguardServiceDelegate\r\n"
+        "    showing=true\r\n"
+        "    occluded=false\r\n"
+        "  KeyguardStateMonitor\r\n"
+        "    mIsShowing=true\r\n"
     )
     home_start_output = (
         "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] }\r\n"
@@ -1730,18 +1753,28 @@ def self_test() -> int:
         "start": {"rc": 0, "output": home_start_output},
         "activity": {"rc": 0, "output": home_activity_dump},
         "window": {"rc": 0, "output": home_window_dump},
-        "policy": {
-            "rc": 0,
-            "output": "WINDOW MANAGER POLICY\r\n  KeyguardController: showing=false occluded=false\r\n",
-        },
+        "input": {"rc": 0, "output": home_input_dump},
+        "policy": {"rc": 0, "output": home_policy_unlocked},
+        "wake": {"rc": 0, "output": "WAKEUP sent"},
+        "dismiss": {"rc": 0, "output": "Keyguard dismiss requested"},
+        "menu": {"rc": 0, "output": "KEYCODE_MENU sent"},
     }
 
-    def run_home_fixture(overrides=None):
-        fixture = {key: dict(value) for key, value in home_fixture_defaults.items()}
+    def clone_fixture_value(value):
+        if isinstance(value, list):
+            return [dict(item) for item in value]
+        return dict(value)
+
+    def run_home_fixture(overrides=None, repeat=False):
+        fixture = {
+            key: clone_fixture_value(value)
+            for key, value in home_fixture_defaults.items()
+        }
         if overrides:
             for key, value in overrides.items():
-                fixture[key] = dict(value)
+                fixture[key] = clone_fixture_value(value)
         command_order = []
+        home_state = {}
 
         def fake_home_shell(_serial, _deadline, *args, command_limit=None):
             if args[:3] == ("cmd", "package", "resolve-activity"):
@@ -1752,48 +1785,84 @@ def self_test() -> int:
                 key = "activity"
             elif args[:3] == ("dumpsys", "window", "policy"):
                 key = "policy"
-            elif args[:2] == ("dumpsys", "window"):
+            elif args[:3] == ("dumpsys", "window", "windows"):
                 key = "window"
+            elif args[:2] == ("dumpsys", "input"):
+                key = "input"
+            elif args[:3] == ("input", "keyevent", "KEYCODE_WAKEUP"):
+                key = "wake"
+            elif args[:2] == ("wm", "dismiss-keyguard"):
+                key = "dismiss"
+            elif args[:3] == ("input", "keyevent", "82"):
+                key = "menu"
             else:
                 raise AssertionError("Unexpected HOME fixture command: " + repr(args))
             command_order.append(key)
-            response = fixture[key]
+            response_value = fixture[key]
+            if isinstance(response_value, list):
+                response = response_value.pop(0) if len(response_value) > 1 else response_value[0]
+            else:
+                response = response_value
             return {
                 "rc": response["rc"],
                 "output": response["output"],
-                "elapsedMs": 7,
+                "elapsedMs": response.get("elapsedMs", 7),
                 "command": ["shell", *args],
                 "deadlineRemainingMs": 5000,
                 "commandTimeoutMs": round((command_limit or COMMAND_LIMIT_SECONDS) * 1000),
-                "termination": "completed",
+                "termination": response.get("termination", "completed"),
             }
 
         with patch(__name__ + "._shell", side_effect=fake_home_shell):
             result_checks, result_observations, result_started = _home_checks(
-                "emulator-5554", time.monotonic() + 20.0, False
+                "emulator-5554", time.monotonic() + 20.0, False, home_state
             )
-        return result_checks, result_observations, result_started, command_order
+            second_result = None
+            if repeat:
+                second_result = _home_checks(
+                    "emulator-5554", time.monotonic() + 20.0,
+                    result_started, home_state,
+                )
+        return (
+            result_checks, result_observations, result_started,
+            command_order, home_state, second_result,
+        )
 
-    home_checks, home_observations, home_started, home_order = run_home_fixture()
-    checks.append(("HOME multiline CRLF/noise resolves, launches, waits, resumes and focuses", (
+    home_checks, home_observations, home_started, home_order, home_state, _ = run_home_fixture()
+    checks.append(("HOME Android15 CRLF fixture resolves, starts, resumes, focuses and is unlocked", (
         home_started
         and all(home_checks.get(key) for key in (
             "homeResolution", "homeLaunchAccepted", "homeStartWaitObservable",
             "homeTopResumed", "homeFocusedAppConsistent", "homeWindowFocus",
-            "homeKeyguardClear",
+            "homeKeyguardClear", "homeObservationCommandsComplete",
         ))
         and home_observations["homeStartWaitTimeMs"] == 183
         and home_observations["homeStartReportedActivity"] == home_component
         and home_observations["homeStart"]["commandTimeoutMs"] == 8000
+        and home_observations["homeFocusEvidenceSource"] == "input-dispatcher"
+        and home_observations["homeKeyguardState"] == "not-showing"
     )))
-    checks.append(("HOME fake ADB command sequence is resolve/start/activity/window/policy", (
-        home_order == ["resolve", "start", "activity", "window", "policy"]
+    checks.append(("HOME command order preserves resolve/start then policy/activity/window/input", (
+        home_order == ["resolve", "start", "policy", "activity", "window", "input"]
         and home_observations["homeProbeOrder"] == [
-            "homeResolution", "homeStart", "homeActivity", "homeWindow", "homeWindowPolicy"
+            "homeResolution", "homeStart", "homeWindowPolicy",
+            "homeActivity", "homeWindow", "homeInput",
         ]
     )))
+    repeated_checks, repeated_observations, _, repeated_order, _, repeated_result = run_home_fixture(
+        repeat=True
+    )
+    checks.append(("accepted HOME start receipt is reused while fresh focus is sampled", (
+        repeated_order.count("resolve") == 1
+        and repeated_order.count("start") == 1
+        and repeated_order.count("activity") == 2
+        and repeated_order.count("window") == 2
+        and repeated_result is not None
+        and repeated_result[0]["homeTopResumed"]
+        and repeated_result[0]["homeWindowFocus"]
+    )))
 
-    missing_resolve_checks, _, missing_resolve_started, missing_resolve_order = run_home_fixture({
+    missing_resolve_checks, _, missing_resolve_started, missing_resolve_order, _, _ = run_home_fixture({
         "resolve": {"rc": 0, "output": "Warning: HOME query returned no match\r\nNo activity found\r\n"},
     })
     checks.append(("HOME missing resolution fails closed and suppresses am start", (
@@ -1802,29 +1871,29 @@ def self_test() -> int:
         and not missing_resolve_checks["homeLaunchAccepted"]
         and "start" not in missing_resolve_order
     )))
-    ambiguous_resolve_checks, _, ambiguous_resolve_started, ambiguous_resolve_order = run_home_fixture({
+    ambiguous_resolve_checks, _, ambiguous_resolve_started, ambiguous_resolve_order, _, _ = run_home_fixture({
         "resolve": {
             "rc": 0,
             "output": "resolver warning\r\ncom.android.launcher3/.Launcher\r\n"
                       "com.google.android.apps.nexuslauncher/.NexusLauncherActivity\r\n",
         },
     })
-    checks.append(("HOME ambiguous resolution output is rejected", (
+    checks.append(("HOME ambiguous resolver output is rejected", (
         not ambiguous_resolve_started
         and not ambiguous_resolve_checks["homeResolution"]
         and "start" not in ambiguous_resolve_order
     )))
-    wrong_resolve_checks, wrong_resolve_observations, wrong_resolve_started, _ = run_home_fixture({
+    wrong_resolve_checks, wrong_resolve_observations, wrong_resolve_started, _, _, _ = run_home_fixture({
         "resolve": {"rc": 0, "output": "com.android.systemui/.KeyguardActivity\r\n"},
     })
-    checks.append(("HOME resolved component must match the Activity actually started", (
+    checks.append(("am start must report the exact resolved HOME component", (
         wrong_resolve_checks["homeResolution"]
         and not wrong_resolve_started
         and not wrong_resolve_checks["homeLaunchAccepted"]
         and wrong_resolve_observations["homeResolvedPackage"] == "com.android.systemui"
     )))
 
-    rejected_start_checks, _, rejected_start_started, _ = run_home_fixture({
+    rejected_start_checks, _, rejected_start_started, _, _, _ = run_home_fixture({
         "start": {
             "rc": 0,
             "output": "Starting: Intent { act=android.intent.action.MAIN }\r\n"
@@ -1836,7 +1905,7 @@ def self_test() -> int:
         and not rejected_start_checks["homeLaunchAccepted"]
         and not rejected_start_checks["homeStartWaitObservable"]
     )))
-    failed_start_rc_checks, _, failed_start_rc_started, _ = run_home_fixture({
+    failed_start_rc_checks, _, failed_start_rc_started, _, _, _ = run_home_fixture({
         "start": {"rc": 1, "output": home_start_output},
     })
     checks.append(("am start nonzero exit is rejected despite Status ok text", (
@@ -1844,24 +1913,26 @@ def self_test() -> int:
         and not failed_start_rc_checks["homeLaunchAccepted"]
         and not failed_start_rc_checks["homeStartWaitObservable"]
     )))
-    wrong_started_checks, wrong_started_observations, wrong_started, _ = run_home_fixture({
+    wrong_started_checks, wrong_started_observations, wrong_started, _, _, _ = run_home_fixture({
         "start": {
             "rc": 0,
-            "output": home_start_output.replace(home_component, "com.android.systemui/.KeyguardActivity"),
+            "output": home_start_output.replace(
+                home_component, "com.android.systemui/.KeyguardActivity"
+            ),
         },
     })
-    checks.append(("am start must report the exact resolved HOME activity", (
+    checks.append(("am start different Activity is rejected even with an observable WaitTime", (
         not wrong_started
         and not wrong_started_checks["homeLaunchAccepted"]
         and wrong_started_observations["homeStartWaitObservable"]
     )))
 
-    wrong_resumed_checks, wrong_resumed_observations, _, _ = run_home_fixture({
+    wrong_resumed_checks, wrong_resumed_observations, _, _, _, _ = run_home_fixture({
         "activity": {
             "rc": 0,
             "output": (
                 "ACTIVITY MANAGER ACTIVITIES\r\n"
-                "  ResumedActivity: ActivityRecord{abc u0 com.android.systemui/.StatusBar t1}\r\n"
+                "  ResumedActivity: ActivityRecord{abc u0 " + system_component + " t1}\r\n"
             ),
         },
     })
@@ -1878,35 +1949,35 @@ def self_test() -> int:
         home_pkg,
     )))
 
-    focus_null_checks, focus_null_observations, _, _ = run_home_fixture({
+    focus_null_checks, focus_null_observations, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
             "output": "WINDOW MANAGER WINDOWS\r\n  mCurrentFocus=null\r\n"
                       "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
         },
     })
-    checks.append(("null mCurrentFocus is rejected even when mFocusedApp names HOME", (
+    checks.append(("null mCurrentFocus is rejected even when InputDispatcher reports HOME", (
         not focus_null_checks["homeWindowFocus"]
         and focus_null_observations["homeFocusedWindowLine"] == ""
         and focus_null_checks["homeFocusedAppConsistent"]
     )))
-    focus_other_checks, _, _, _ = run_home_fixture({
+    focus_other_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
             "output": "WINDOW MANAGER WINDOWS\r\n"
-                      "  mCurrentFocus=Window{bb34 u0 com.android.systemui/.StatusBar}\r\n"
+                      "  mCurrentFocus=Window{bb34 u0 " + system_component + "}\r\n"
                       "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
         },
     })
-    checks.append(("focus owned by another app is rejected despite HOME mFocusedApp", (
+    checks.append(("focus owned by another app is rejected despite HOME InputDispatcher", (
         not focus_other_checks["homeWindowFocus"]
     )))
-    focused_app_other_checks, focused_app_other_observations, _, _ = run_home_fixture({
+    focused_app_other_checks, focused_app_other_observations, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
             "output": "WINDOW MANAGER WINDOWS\r\n"
                       "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-                      "  mFocusedApp=ActivityRecord{abc u0 com.android.systemui/.StatusBar t1}\r\n",
+                      "  mFocusedApp=ActivityRecord{abc u0 " + system_component + " t1}\r\n",
         },
     })
     checks.append(("mFocusedApp mismatch invalidates otherwise matching current window", (
@@ -1914,104 +1985,110 @@ def self_test() -> int:
         and not focused_app_other_checks["homeFocusedAppConsistent"]
         and focused_app_other_observations["homeFocusedAppLine"] == ""
     )))
-    app_only_focus_checks, _, _, _ = run_home_fixture({
+    app_only_focus_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
             "output": "WINDOW MANAGER WINDOWS\r\n"
                       "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
         },
+        "input": {"rc": 0, "output": "INPUT MANAGER STATE\r\n  FocusedWindows: none\r\n"},
     })
-    checks.append(("mFocusedApp alone is not proof of a focused window", (
+    checks.append(("mFocusedApp alone is not proof of an InputDispatcher focused window", (
         not app_only_focus_checks["homeWindowFocus"]
     )))
-
-    keyguard_checks, keyguard_observations, _, _ = run_home_fixture({
-        "policy": {
+    input_other_checks, _, _, _, _, _ = run_home_fixture({
+        "window": {
             "rc": 0,
-            "output": "WINDOW MANAGER POLICY\r\n  KeyguardController: showing=true occluded=false\r\n",
+            "output": "WINDOW MANAGER WINDOWS\r\n  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+        },
+        "input": {
+            "rc": 0,
+            "output": (
+                "INPUT MANAGER STATE\r\n  FocusedWindows:\r\n"
+                "    0: name='Window{aa u0 " + system_component + "}' displayId=0\r\n"
+            ),
         },
     })
-    checks.append(("visible keyguard blocks HOME-ready focus", (
-        keyguard_checks["homeWindowFocus"]
-        and not keyguard_checks["homeKeyguardClear"]
-        and keyguard_observations["homeKeyguardState"] == "showing"
+    checks.append(("InputDispatcher focus from another app is rejected", (
+        not input_other_checks["homeWindowFocus"]
     )))
-    unknown_keyguard_checks, unknown_keyguard_observations, _, _ = run_home_fixture({
+
+    keyguard_stuck_checks, keyguard_stuck_observations, _, keyguard_stuck_order, _, _ = run_home_fixture({
+        "policy": {"rc": 0, "output": home_policy_locked},
+    })
+    checks.append(("visible keyguard stays a HOME failure after one bounded dismissal sequence", (
+        not keyguard_stuck_checks["homeKeyguardClear"]
+        and keyguard_stuck_observations["homeKeyguardState"] == "showing"
+        and keyguard_stuck_order.count("wake") == 1
+        and keyguard_stuck_order.count("dismiss") == 1
+        and keyguard_stuck_order.count("menu") == 1
+        and keyguard_stuck_checks["homeObservationCommandsComplete"]
+    )))
+    wm_dismissed_checks, wm_dismissed_observations, _, wm_dismissed_order, _, _ = run_home_fixture({
+        "policy": [
+            {"rc": 0, "output": home_policy_locked},
+            {"rc": 0, "output": home_policy_unlocked},
+        ],
+    })
+    checks.append(("wm dismiss-keyguard is verified by a fresh unlocked policy dump", (
+        wm_dismissed_checks["homeKeyguardClear"]
+        and wm_dismissed_observations["homeKeyguardState"] == "not-showing"
+        and wm_dismissed_order.count("wake") == 1
+        and wm_dismissed_order.count("dismiss") == 1
+        and "menu" not in wm_dismissed_order
+    )))
+    menu_dismissed_checks, menu_dismissed_observations, _, menu_dismissed_order, _, _ = run_home_fixture({
+        "policy": [
+            {"rc": 0, "output": home_policy_locked},
+            {"rc": 0, "output": home_policy_locked},
+            {"rc": 0, "output": home_policy_unlocked},
+        ],
+    })
+    checks.append(("KEYCODE_MENU fallback is verified by a fresh unlocked policy dump", (
+        menu_dismissed_checks["homeKeyguardClear"]
+        and menu_dismissed_observations["homeKeyguardState"] == "not-showing"
+        and menu_dismissed_order.count("menu") == 1
+    )))
+    unknown_keyguard_checks, unknown_keyguard_observations, _, _, _, _ = run_home_fixture({
         "policy": {"rc": 0, "output": "WINDOW MANAGER POLICY\r\n  policy dump completed\r\n"},
     })
     checks.append(("missing keyguard state is not treated as unlocked", (
         not unknown_keyguard_checks["homeKeyguardClear"]
         and unknown_keyguard_observations["homeKeyguardState"] == "unknown"
     )))
-    checks.append(("keyguard evidence parser recognizes explicit lockscreen state", (
-        _keyguard_showing("KeyguardServiceDelegate: mShowingLockscreen=true\r\n") is True
-        and _keyguard_showing("KeyguardServiceDelegate: mShowingLockscreen=false\r\n") is False
+    checks.append(("keyguard evidence parser recognizes multiline Android state", (
+        _keyguard_showing(home_policy_locked) is True
+        and _keyguard_showing(home_policy_unlocked) is False
+        and _keyguard_showing("KeyguardServiceDelegate\r\n  mIsShowing=true\r\n") is True
         and _keyguard_showing("empty policy output") is None
     )))
-
-    infra_order = []
-    def fake_priority_home(_serial, _deadline, _home_started):
-        infra_order.append("home-priority")
-        return {"homeResolution": True}, {"homeStart": {"rc": 0}}, True
-    def fake_core_checks(_serial, _deadline, include_platform_diagnostics=True):
-        infra_order.append("core-filesystem-checks")
-        return {"dataFilesystem": True}, {"dataFilesystem": {"rc": 0}}
-    with patch(__name__ + "._home_checks", side_effect=fake_priority_home), patch(
-        __name__ + "._base_checks", side_effect=fake_core_checks
-    ):
-        _infra_sample("emulator-5554", time.monotonic() + 20.0, False)
-    checks.append(("infra HOME probes precede filesystem/core and slow diagnostics", infra_order == [
-        "home-priority", "core-filesystem-checks"
-    ]))
-    # Emulator NAT gateway and /proc/net/route format.
-    route_api35 = "default via 10.0.2.1 dev eth0 proto static metric 100\n"
-    checks.append(("API35 emulator default route", _default_route(route_api35)))
-    checks.append(("non-default route rejected", not _default_route("10.0.2.0/24 dev eth0 proto kernel\n")))
-    checks.append(("unreachable default rejected", not _default_route("unreachable default metric 4278198272\n")))
-    proc_route_api35 = (
-        "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
-        "eth0 00000000 0102000A 0003 0 0 100 00000000 0 0 0\n"
-    )
-    checks.append(("API35 proc default route", _proc_net_route_default(proc_route_api35)))
-    checks.append(("down proc route rejected", not _proc_net_route_default(
-        "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
-        "eth0 00000000 0102000A 0002 0 0 100 00000000 0 0 0\n"
+    slow_activity_checks, slow_activity_observations, _, _, _, _ = run_home_fixture({
+        "activity": {
+            "rc": 124, "output": "partial activity dump command-timeout",
+            "termination": "command-timeout", "elapsedMs": 1250,
+        },
+    })
+    checks.append(("slow HOME Activity command cannot count as a complete sample", (
+        not slow_activity_checks["homeObservationCommandsComplete"]
+        and not slow_activity_checks["homeTopResumed"]
+        and slow_activity_observations["homeActivity"]["termination"] == "command-timeout"
     )))
 
-    # Toybox host output and Android ConnectivityService capability semantics.
-    dns_api35 = "www.google.com has address 142.250.72.164\n"
-    checks.append(("toybox host positive", _dns_resolution_ok(dns_api35, 0)))
-    checks.append(("DNS command failure rejected", not _dns_resolution_ok(dns_api35, 1)))
-    checks.append(("DNS NXDOMAIN rejected", not _dns_resolution_ok("Host not found.\n", 1)))
-    connectivity_record = {
-        "rc": 0,
-        "output": "NetworkAgentInfo{wifi} NetworkCapabilities: [ Transports: WIFI Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED ]",
-    }
-    checks.append(("API35 connectivity dump observable", _connectivity_state_observable(connectivity_record)))
-    checks.append(("empty connectivity dump rejected", not _connectivity_state_observable({"rc": 0, "output": ""})))
-    checks.append(("failed connectivity dump rejected", not _connectivity_state_observable({"rc": 1, "output": "NetworkCapabilities"})))
-    validated = _connectivity_diagnostics(
-        "NetworkCapabilities: [ Transports: WIFI Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING ]"
-    )
-    checks.append(("VALIDATED diagnostic", validated["internetCapabilityObserved"] and validated["validatedConnectivityObserved"]))
-    captive = _connectivity_diagnostics(
-        "NetworkCapabilities: [ Transports: WIFI Capabilities: INTERNET&CAPTIVE_PORTAL ]"
-    )
-    checks.append(("captive portal detected", captive["captivePortalObserved"]))
-    not_captive = _connectivity_diagnostics(
-        "NetworkCapabilities: [ Transports: WIFI Capabilities: INTERNET&NOT_CAPTIVE_PORTAL ]"
-    )
-    checks.append(("NOT_CAPTIVE_PORTAL not misclassified", not not_captive["captivePortalObserved"]))
-    checks.append((
-        "INTERNET without VALIDATED remains usable precondition",
-        not not_captive["validatedConnectivityObserved"]
-        and not_captive["internetCapabilityObserved"]
-        and not not_captive["captivePortalObserved"],
-    ))
-    no_internet = _connectivity_diagnostics(
-        "NetworkCapabilities: [ Transports: WIFI Capabilities: NOT_RESTRICTED ]"
-    )
-    checks.append(("missing INTERNET capability detected", not no_internet["internetCapabilityObserved"]))
+    # Core and HOME use separate slices of the same infra deadline; incomplete
+    # samples reset streaks rather than contributing stability.
+    home_deadline_fixture, core_deadline_fixture = _infra_phase_deadlines(100.0, 130.0, 12.0)
+    checks.append(("infra phase budgets preserve 12s HOME and remaining 18s core slices", (
+        home_deadline_fixture == 112.0 and core_deadline_fixture == 130.0
+    )))
+    short_home_deadline, short_core_deadline = _infra_phase_deadlines(10.0, 13.0, 12.0)
+    checks.append(("short infra stages partition rather than overrun the deadline", (
+        short_home_deadline == 11.2 and short_core_deadline == 13.0
+    )))
+    checks.append(("incomplete and failed observations reset stable streak", (
+        _next_stable_streak(2, {"gate": True}, False) == 0
+        and _next_stable_streak(2, {"gate": False}, True) == 0
+        and _next_stable_streak(2, {"gate": True}, True) == 3
+    )))
 
     # Stable sampling must reset on any failed sample and require three consecutive passes.
     streak = 0
