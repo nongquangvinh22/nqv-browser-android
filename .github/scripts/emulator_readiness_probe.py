@@ -2012,7 +2012,7 @@ def self_test() -> int:
         ))
         and home_observations["homeStartWaitTimeMs"] == 183
         and home_observations["homeStartReportedActivity"] == home_component
-        and home_observations["homeStart"]["commandTimeoutMs"] == 8000
+        and home_observations["homeStart"]["commandTimeoutMs"] == round(HOME_START_COMMAND_LIMIT_SECONDS * 1000)
         and home_observations["homeFocusEvidenceSource"] == "input-dispatcher"
         and home_observations["homeKeyguardState"] == "not-showing"
     )))
@@ -2022,6 +2022,16 @@ def self_test() -> int:
             "homeResolution", "homeStart", "homeWindowPolicy",
             "homeActivity", "homeWindow", "homeInput",
         ]
+    )))
+    checks.append(("HOME commands use reserved per-command caps inside the 12s phase", (
+        HOME_RESOLVE_COMMAND_LIMIT_SECONDS == 0.8
+        and HOME_START_COMMAND_LIMIT_SECONDS == 4.0
+        and HOME_POLICY_COMMAND_LIMIT_SECONDS == 0.8
+        and HOME_KEYEVENT_COMMAND_LIMIT_SECONDS == 0.5
+        and HOME_STATE_COMMAND_LIMIT_SECONDS == 1.0
+        and home_observations["homeStart"]["commandTimeoutMs"] == 4000
+        and home_observations["homeWindowPolicy"]["commandTimeoutMs"] == 800
+        and home_observations["homeActivity"]["commandTimeoutMs"] == 1000
     )))
     repeated_checks, repeated_observations, _, repeated_order, _, repeated_result = run_home_fixture(
         repeat=True
