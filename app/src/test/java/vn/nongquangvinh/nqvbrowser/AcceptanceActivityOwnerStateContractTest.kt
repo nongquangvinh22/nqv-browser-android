@@ -148,6 +148,60 @@ class AcceptanceActivityOwnerStateContractTest {
     }
 
     @Test
+    fun sameActivityOwnerSequenceCanAdvanceWithoutLifecycleChangeAndFocusStillFailsClosed() {
+        val captured = state(
+            lifecycleGeneration = 10L,
+            ownerStateSequence = 21L,
+            activeTabNavigationGeneration = 14L
+        )
+        val sequenceAdvanced = state(
+            lifecycleGeneration = 10L,
+            ownerStateSequence = 22L,
+            activeTabNavigationGeneration = 14L
+        )
+        val rebased = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            captured, sequenceAdvanced, weakReferenceMatches = true
+        )
+        assertTrue("same Activity/process/tab may rebase a forward owner sequence", rebased != null)
+        assertTrue(failures(captured, sequenceAdvanced).isEmpty())
+        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(rebased!!, sequenceAdvanced).isEmpty())
+        assertTrue(rebased.lifecycleGeneration == 10L)
+        assertTrue(rebased.ownerStateSequence == 22L)
+        assertTrue(rebased.activeTabNavigationGeneration == 14L)
+
+        val focusChanged = sequenceAdvanced.copy(
+            ownerStateSequence = 23L,
+            focusOwnerHasFocus = false
+        )
+        val focusRebased = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            captured, focusChanged, weakReferenceMatches = true
+        )
+        assertTrue("same owner may be normalized before focus validation", focusRebased != null)
+        assertTrue(
+            "a real focus change must remain a snapshot failure",
+            AcceptanceActivityOwnerStateContract.focusFailures(focusRebased!!, focusChanged)
+                .contains("focus-owner-focus-state-changed")
+        )
+    }
+
+    @Test
+    fun lifecycleRebaseRejectsNonMonotonicOwnerSequenceEvenWhenActivityIsUnchanged() {
+        val captured = state(lifecycleGeneration = 10L, ownerStateSequence = 21L)
+        val regressed = state(lifecycleGeneration = 10L, ownerStateSequence = 20L)
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                captured, regressed, weakReferenceMatches = true
+            ) == null
+        )
+        val lifecycleWithoutSequence = state(lifecycleGeneration = 11L, ownerStateSequence = 21L)
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                captured, lifecycleWithoutSequence, weakReferenceMatches = true
+            ) == null
+        )
+    }
+
+    @Test
     fun lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges() {
         val captured = state(
             lifecycleGeneration = 10L,
