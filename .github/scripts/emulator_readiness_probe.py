@@ -54,8 +54,24 @@ HOME_STATE_COMMAND_LIMIT_SECONDS = 0.9
 HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.9
 HOME_DUMP_OUTPUT_LIMIT_CHARS = 48000
 HOME_DUMP_OUTPUT_HEAD_CHARS = 24000
-HOME_FIRST_SAMPLE_RESERVE_SECONDS = 8.5
-HOME_NEXT_SAMPLE_RESERVE_SECONDS = 3.4
+# Reserve the worst-case first HOME sample, including one bounded keyguard
+# dismissal, optional MENU fallback, and a fresh post-dismissal owner snapshot.
+HOME_FIRST_SAMPLE_RESERVE_SECONDS = (
+    HOME_RESOLVE_COMMAND_LIMIT_SECONDS
+    + HOME_START_COMMAND_LIMIT_SECONDS
+    + (4 * HOME_STATE_COMMAND_LIMIT_SECONDS)
+    + (2 * HOME_INPUT_COMMAND_LIMIT_SECONDS)
+    + (3 * HOME_POLICY_COMMAND_LIMIT_SECONDS)
+    + (3 * HOME_KEYEVENT_COMMAND_LIMIT_SECONDS)
+    + 0.2
+)
+# Once the first sample is complete, no second keyguard dismissal is attempted.
+HOME_NEXT_SAMPLE_RESERVE_SECONDS = (
+    (2 * HOME_STATE_COMMAND_LIMIT_SECONDS)
+    + HOME_INPUT_COMMAND_LIMIT_SECONDS
+    + HOME_POLICY_COMMAND_LIMIT_SECONDS
+    + 0.2
+)
 
 
 def _infra_phase_deadlines(
@@ -119,25 +135,52 @@ def _bounded_output(
 def _project_focus_dump(
     args: list[str], output: str
 ) -> tuple[str | None, dict | None]:
-    """Project only ownership fields before the generic dumpsys output cap.
-
-    ADB still receives the complete dumpsys result, so the original command
-    return code is preserved. The projection prevents a long window/input
-    inventory from hiding the small focus records in the middle of the dump.
-    """
+    """Project exact display-0 focus/resume records before bounding large dumpsys output."""
     command = tuple(args)
-    if command == ("shell", "dumpsys", "window", "windows"):
-        name = "window-focus-fields-v1"
-        pattern = re.compile(
-            r"^\s*(?:mCurrentFocus|mFocusedWindow|FocusedWindow|"
-            r"FocusedWindows|mFocusedApp)\s*[:=]",
+    raw_text = str(output or "")
+    lines = raw_text.splitlines()
+
+    if command == ("shell", "dumpsys", "window", "displays"):
+        name = "window-display-focus-fields-v2"
+        display_header = re.compile(
+            r"^\s*Display:\s*mDisplayId\s*=\s*(\d+)\b",
             re.IGNORECASE,
         )
-        selected = [
-            line.rstrip() for line in str(output or "").splitlines()
-            if pattern.match(line)
-        ]
-    elif command == ("shell", "dumpsys", "activity", "activities"):
+        focus_field = re.compile(
+            r"^\s*(?:mCurrentFocus|mFocusedApp|mFocusedWindow|FocusedWindow)\s*[:=]",
+            re.IGNORECASE,
+        )
+        display_ids = []
+        selected = []
+        active_display = None
+        display_zero_sections = 0
+        for line in lines:
+            header = display_header.match(line)
+            if header:
+                active_display = int(header.group(1))
+                display_ids.append(active_display)
+                if active_display == 0:
+                    display_zero_sections += 1
+                    selected.append(line.rstrip())
+                continue
+            if active_display == 0 and focus_field.match(line):
+                selected.append(line.rstrip())
+
+        # Duplicate default-display sections are ambiguous: retain metadata,
+        # but do not publish fields from an ambiguous source.
+        if display_zero_sections != 1:
+            selected = []
+        return "\n".join(selected), {
+            "name": name,
+            "sourceChars": len(raw_text),
+            "sourceLines": len(lines),
+            "targetDisplayId": 0,
+            "displayIds": sorted(set(display_ids)),
+            "targetDisplaySections": display_zero_sections,
+            "selectedLines": len(selected),
+        }
+
+    if command == ("shell", "dumpsys", "activity", "activities"):
         name = "activity-resumed-fields-v1"
         pattern = re.compile(
             r"^\s*(?:topResumedActivity|mTopResumedActivity|"
@@ -145,36 +188,83 @@ def _project_focus_dump(
             re.IGNORECASE,
         )
         selected = [
-            line.rstrip() for line in str(output or "").splitlines()
+            line.rstrip() for line in lines
             if pattern.match(line)
         ]
-    elif command == ("shell", "dumpsys", "input"):
-        name = "input-focused-windows-v1"
-        lines = str(output or "").splitlines()
+        return "\n".join(selected), {
+            "name": name,
+            "sourceChars": len(raw_text),
+            "sourceLines": len(lines),
+            "selectedLines": len(selected),
+        }
+
+    if command == ("shell", "dumpsys", "input"):
+        name = "input-focused-windows-display-0-v2"
         marker = re.compile(
-            r"^\s*(?:FocusedWindows?|Focused\s+Window|Input\s+Focus)\s*[:=]",
+            r"^\s*FocusedWindows?\s*:\s*(.*?)\s*$",
             re.IGNORECASE,
         )
-        selected_indexes: set[int] = set()
-        for index, line in enumerate(lines):
-            if not marker.match(line):
-                continue
-            selected_indexes.add(index)
-            if "focusedwindows" in line.casefold():
-                selected_indexes.update(
-                    range(index + 1, min(len(lines), index + 9))
-                )
-        selected = [lines[index].rstrip() for index in sorted(selected_indexes)]
-    else:
-        return None, None
+        direct_focus = re.compile(
+            r"^\s*(?:FocusedWindow|Focused\s+Window|Input\s+Focus)\s*[:=]",
+            re.IGNORECASE,
+        )
+        display_id_pattern = re.compile(r"\bdisplayId\s*=\s*(\d+)\b", re.IGNORECASE)
 
-    raw_lines = str(output or "").splitlines()
-    return "\n".join(selected), {
-        "name": name,
-        "sourceChars": len(str(output or "")),
-        "sourceLines": len(raw_lines),
-        "selectedLines": len(selected),
-    }
+        def display_zero_owner(line: str) -> bool:
+            display_match = display_id_pattern.search(line)
+            return (
+                display_match is not None
+                and int(display_match.group(1)) == 0
+                and COMPONENT_RE.search(line) is not None
+            )
+
+        selected_indexes: set[int] = set()
+        focused_windows_sections = 0
+        ignored_other_display_lines = 0
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            header = marker.match(line)
+            if header:
+                focused_windows_sections += 1
+                selected_indexes.add(index)
+                if display_zero_owner(line):
+                    index += 1
+                    continue
+                header_indent = len(line) - len(line.lstrip())
+                cursor = index + 1
+                while cursor < len(lines):
+                    candidate = lines[cursor]
+                    if candidate.strip():
+                        candidate_indent = len(candidate) - len(candidate.lstrip())
+                        if candidate_indent <= header_indent:
+                            break
+                        if display_zero_owner(candidate):
+                            selected_indexes.add(cursor)
+                        elif display_id_pattern.search(candidate):
+                            ignored_other_display_lines += 1
+                    cursor += 1
+                index = cursor
+                continue
+            if direct_focus.match(line):
+                if display_zero_owner(line):
+                    selected_indexes.add(index)
+                elif display_id_pattern.search(line):
+                    ignored_other_display_lines += 1
+            index += 1
+
+        selected = [lines[index].rstrip() for index in sorted(selected_indexes)]
+        return "\n".join(selected), {
+            "name": name,
+            "sourceChars": len(raw_text),
+            "sourceLines": len(lines),
+            "targetDisplayId": 0,
+            "focusedWindowsSections": focused_windows_sections,
+            "ignoredOtherDisplayLines": ignored_other_display_lines,
+            "selectedLines": len(selected),
+        }
+
+    return None, None
 
 
 def _run(
@@ -426,7 +516,7 @@ def _keyguard_showing(dump: str) -> bool | None:
 def _focus_diagnostic_lines(dump: str) -> list[str]:
     markers = (
         "resumedactivity", "topresumedactivity", "mcurrentfocus",
-        "mfocusedwindow", "mfocusedapp", "focusedwindow", "focusedwindows",
+        "mfocusedwindow", "mfocusedapp", "focusedwindow", "focusedwindows", "display: mdisplayid=",
         "keyguard", "lockscreen", "showinglockscreen", "setupwizard",
     )
     return [
@@ -436,29 +526,45 @@ def _focus_diagnostic_lines(dump: str) -> list[str]:
 
 
 def _input_focus_region(dump: str, package: str) -> str:
-    """Extract exact-package InputDispatcher FocusedWindows evidence for Android 15+."""
+    """Return only the exact HOME owner reported for InputDispatcher display 0."""
     lines = dump.splitlines()
+    display_id_pattern = re.compile(r"\bdisplayId\s*=\s*(\d+)\b", re.IGNORECASE)
+    section_pattern = re.compile(r"^\s*FocusedWindows\s*:\s*(.*?)\s*$", re.IGNORECASE)
+    direct_pattern = re.compile(
+        r"^\s*(?:FocusedWindow|Focused\s+Window|Input\s+Focus)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
 
-    def owns_region(region: str) -> bool:
+    def owns_display_zero(line: str) -> bool:
+        display_match = display_id_pattern.search(line)
+        if display_match is None or int(display_match.group(1)) != 0:
+            return False
         return any(
             match.group(1).split("/", 1)[0] == package
-            for match in COMPONENT_RE.finditer(region)
+            for match in COMPONENT_RE.finditer(line)
         )
 
-    section_markers = (
-        "focusedwindows", "focused window", "focusedwindow",
-        "mfocusedwindow", "input focus",
-    )
     for index, line in enumerate(lines):
-        if any(marker in line.casefold() for marker in section_markers):
-            region = " ".join(lines[index:min(len(lines), index + 8)])
-            if owns_region(region):
-                return region[-1600:]
-    for index, line in enumerate(lines):
-        if "focus" in line.casefold():
-            region = " ".join(lines[max(0, index - 1):min(len(lines), index + 5)])
-            if owns_region(region):
-                return region[-1600:]
+        direct = direct_pattern.match(line)
+        if direct:
+            if owns_display_zero(line):
+                return "InputDispatcher displayId=0 " + line.strip()
+            continue
+
+        section = section_pattern.match(line)
+        if not section:
+            continue
+        if owns_display_zero(line):
+            return "InputDispatcher displayId=0 " + line.strip()
+
+        header_indent = len(line) - len(line.lstrip())
+        for candidate in lines[index + 1:]:
+            if candidate.strip():
+                candidate_indent = len(candidate) - len(candidate.lstrip())
+                if candidate_indent <= header_indent:
+                    break
+                if owns_display_zero(candidate):
+                    return "InputDispatcher displayId=0 " + candidate.strip()
     return ""
 
 
@@ -1116,9 +1222,9 @@ def _home_checks(
         observations[name] = result
         return result
 
-    # Keep direct dumpsys commands and their real return codes. _run projects
-    # only exact focus/resumed fields before applying the output cap, so a long
-    # API-35 window/input inventory cannot truncate ownership evidence.
+    # Keep direct dumpsys commands and their real return codes. On API 35+
+    # WindowManager focus moved to "window displays"; _run selects display-0
+    # focus fields and InputDispatcher display-0 owners before applying caps.
     home_dump_capture = {
         "output_limit": HOME_DUMP_OUTPUT_LIMIT_CHARS,
         "output_head_limit": HOME_DUMP_OUTPUT_HEAD_CHARS,
@@ -1237,7 +1343,7 @@ def _home_checks(
         **home_dump_capture,
     )
     window = observe(
-        "homeWindow", "dumpsys", "window", "windows",
+        "homeWindow", "dumpsys", "window", "displays",
         command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
         **home_dump_capture,
     )
@@ -1310,7 +1416,7 @@ def _home_checks(
             **home_dump_capture,
         )
         window = observe(
-            "homeWindowAfterKeyguardDismissal", "dumpsys", "window", "windows",
+            "homeWindowAfterKeyguardDismissal", "dumpsys", "window", "displays",
             command_limit=HOME_STATE_COMMAND_LIMIT_SECONDS,
             **home_dump_capture,
         )
@@ -1341,11 +1447,21 @@ def _home_checks(
     input_focus = _input_focus_region(str(input_dump["output"]), home_package)
     window_records = _focus_window_records(str(window["output"]))
     if window_records:
-        window_focus_ok = bool(focused) and focused_app_consistent
-        focus_source = "window-manager"
+        # WindowManager's current window, focused app, and independent
+        # InputDispatcher owner must agree on the default display.
+        window_focus_ok = (
+            bool(focused) and focused_app_consistent and bool(input_focus)
+        )
+        focus_source = (
+            "window-manager+input-dispatcher"
+            if window_focus_ok else "window-manager-input-disagreement"
+        )
     else:
+        # Do not infer a window owner from mFocusedApp alone.
         window_focus_ok = bool(input_focus) and focused_app_consistent
-        focus_source = "input-dispatcher" if input_focus else "unobserved"
+        focus_source = (
+            "input-dispatcher+focused-app" if window_focus_ok else "unobserved"
+        )
 
     observations["homeTopResumedLine"] = resumed
     observations["homeFocusedWindowLine"] = focused
@@ -1705,7 +1821,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                     and "MainActivity" in component
                 )
                 activity = _shell(serial, deadline, "dumpsys", "activity", "activities")
-                window = _shell(serial, deadline, "dumpsys", "window", "windows")
+                window = _shell(serial, deadline, "dumpsys", "window", "displays")
                 input_dump = _shell(serial, deadline, "dumpsys", "input")
                 memory = _shell(serial, deadline, "dumpsys", "meminfo", PACKAGE)
                 observations["applicationActivity"] = activity
@@ -2087,45 +2203,74 @@ def self_test() -> int:
         "  mFocusedActivity: ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
         "  unrelatedDiagnostic=not a resumed owner\r\n"
     )
-    home_window_dump = (
-        "WINDOW MANAGER WINDOWS (dumpsys window windows)\r\n"
-        "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-        "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
-        "  unrelatedDiagnostic=no-focus-state\r\n"
+    def api35_window_dump(current_focus, focused_app, secondary=None):
+        lines = [
+            "WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)",
+            " Display: mDisplayId=0",
+            "  mCurrentFocus=" + current_focus,
+            "  mFocusedApp=" + focused_app,
+        ]
+        if secondary is not None:
+            display_id, secondary_focus, secondary_app = secondary
+            lines.extend([
+                " Display: mDisplayId=" + str(display_id),
+                "  mCurrentFocus=" + secondary_focus,
+                "  mFocusedApp=" + secondary_app,
+            ])
+        return "\r\n".join(lines) + "\r\n"
+
+    home_window_dump = api35_window_dump(
+        "Window{bb34 u0 " + home_component + "}",
+        "ActivityRecord{9f2 u0 " + home_component + " t1}",
     )
     home_input_dump = (
         "Input Dispatcher State:\r\n"
         "  DispatchEnabled: 1\r\n"
-        "  FocusedWindow: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
         "  FocusedWindows:\r\n"
-        "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
+        "    displayId=0, name='ea186bc " + home_component + "'\r\n"
+        "    displayId=2, name='aa77 " + system_component + "'\r\n"
+        "  FocusRequests:\r\n"
+        "    displayId=0, name='ea186bc " + home_component + "' result='OK'\r\n"
     )
 
-    # Focus fields must survive even when they occur beyond the generic
-    # dumpsys head/tail capture window. These fixtures also retain CRLF and
-    # negative ownership states instead of treating a missing match as success.
+    # API-35 WindowManager moved owner fields into one Display section.
+    # Verify display 0 survives long raw dumps and secondary displays cannot
+    # satisfy HOME ownership.
     focus_noise = (
         "WindowManager diagnostic noise with no ownership fields\r\n" * 3600
     )
     noisy_window_dump = (
-        "WINDOW MANAGER WINDOWS\r\n" + focus_noise
-        + "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-        + "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+        "WINDOW MANAGER DISPLAY CONTENTS\r\n" + focus_noise
+        + api35_window_dump(
+            "Window{bb34 u0 " + home_component + "}",
+            "ActivityRecord{9f2 u0 " + home_component + " t1}",
+            secondary=(
+                2,
+                "Window{aa77 u0 " + system_component + "}",
+                "ActivityRecord{aa77 u0 " + system_component + " t2}",
+            ),
+        )
     )
+    window_args = ["shell", "dumpsys", "window", "displays"]
     projected_window, window_projection = _project_focus_dump(
-        ["shell", "dumpsys", "window", "windows"], noisy_window_dump
+        window_args, noisy_window_dump
     )
-    checks.append(("API35 window projection preserves late Nexus focus fields before output truncation", (
+    checks.append(("API35 WindowManager projection selects only display-0 focus fields after long noise", (
         projected_window is not None
+        and "Display: mDisplayId=0" in projected_window
         and "mCurrentFocus=Window{bb34 u0 " + home_component + "}" in projected_window
         and "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}" in projected_window
+        and "Display: mDisplayId=2" not in projected_window
         and bool(_window_focus_line(projected_window, home_pkg))
         and bool(_focused_app_line(projected_window, home_pkg))
         and window_projection == {
-            "name": "window-focus-fields-v1",
+            "name": "window-display-focus-fields-v2",
             "sourceChars": len(noisy_window_dump),
             "sourceLines": len(noisy_window_dump.splitlines()),
-            "selectedLines": 2,
+            "targetDisplayId": 0,
+            "displayIds": [0, 2],
+            "targetDisplaySections": 1,
+            "selectedLines": 3,
         }
     )))
     noisy_activity_dump = (
@@ -2145,42 +2290,76 @@ def self_test() -> int:
     noisy_input_dump = (
         "INPUT MANAGER STATE\r\n" + focus_noise
         + "  FocusedWindows:\r\n"
-        + "    0: name='Window{bb34 u0 " + home_component + "}' displayId=0\r\n"
-        + "  DispatchEnabled: 1\r\n"
+        + "    displayId=0, name='ea186bc " + home_component + "'\r\n"
+        + "    displayId=2, name='aa77 " + system_component + "'\r\n"
+        + "  FocusRequests:\r\n"
+        + "    displayId=0, name='ea186bc " + home_component + "' result='OK'\r\n"
     )
     projected_input, input_projection = _project_focus_dump(
         ["shell", "dumpsys", "input"], noisy_input_dump
     )
-    checks.append(("InputDispatcher projection keeps the FocusedWindows owner and bounded context", (
+    checks.append(("InputDispatcher projection keeps only the display-0 FocusedWindows owner", (
         projected_input is not None
         and bool(_input_focus_region(projected_input, home_pkg))
-        and "DispatchEnabled" in projected_input
+        and system_component not in projected_input
+        and "FocusRequests" not in projected_input
         and input_projection["sourceChars"] > HOME_DUMP_OUTPUT_LIMIT_CHARS
-        and input_projection["selectedLines"] == 3
+        and input_projection["targetDisplayId"] == 0
+        and input_projection["ignoredOtherDisplayLines"] == 1
+        and input_projection["selectedLines"] == 2
         and len(projected_input) < 1000
     )))
-    null_focus_dump = (
-        "mCurrentFocus=null\r\n"
-        "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    secondary_only_input = (
+        "FocusedWindows:\r\n"
+        "  displayId=2, name='ea186bc " + home_component + "'\r\n"
+        "FocusRequests:\r\n"
     )
-    projected_null_focus, _ = _project_focus_dump(
-        ["shell", "dumpsys", "window", "windows"], null_focus_dump
+    projected_secondary_input, _ = _project_focus_dump(
+        ["shell", "dumpsys", "input"], secondary_only_input
     )
-    system_ui_focus_dump = (
-        "mCurrentFocus=Window{bb34 u0 " + system_component + "}\r\n"
-        "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+    checks.append(("InputDispatcher focus on display 2 cannot satisfy display-0 HOME ownership", (
+        projected_secondary_input == "FocusedWindows:"
+        and not _input_focus_region(projected_secondary_input, home_pkg)
+    )))
+
+    null_focus_dump = api35_window_dump(
+        "null",
+        "ActivityRecord{9f2 u0 " + home_component + " t1}",
     )
-    projected_system_ui_focus, _ = _project_focus_dump(
-        ["shell", "dumpsys", "window", "windows"], system_ui_focus_dump
+    projected_null_focus, _ = _project_focus_dump(window_args, null_focus_dump)
+    system_ui_focus_dump = api35_window_dump(
+        "Window{bb34 u0 " + system_component + "}",
+        "ActivityRecord{9f2 u0 " + home_component + " t1}",
     )
-    wrong_app_focus_dump = (
-        "mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-        "mFocusedApp=ActivityRecord{9f2 u0 " + system_component + " t1}\r\n"
+    projected_system_ui_focus, _ = _project_focus_dump(window_args, system_ui_focus_dump)
+    wrong_app_focus_dump = api35_window_dump(
+        "Window{bb34 u0 " + home_component + "}",
+        "ActivityRecord{abc u0 " + system_component + " t1}",
     )
-    projected_wrong_app_focus, _ = _project_focus_dump(
-        ["shell", "dumpsys", "window", "windows"], wrong_app_focus_dump
+    projected_wrong_app_focus, _ = _project_focus_dump(window_args, wrong_app_focus_dump)
+    secondary_home_only = api35_window_dump(
+        "Window{bb34 u0 " + system_component + "}",
+        "ActivityRecord{bb34 u0 " + system_component + " t1}",
+        secondary=(
+            2,
+            "Window{aa77 u0 " + home_component + "}",
+            "ActivityRecord{aa77 u0 " + home_component + " t2}",
+        ),
     )
-    checks.append(("filtered focus fixtures reject null, SystemUI, and mismatched app owners", (
+    projected_secondary_home, secondary_home_projection = _project_focus_dump(
+        window_args, secondary_home_only
+    )
+    no_display_focus, no_display_projection = _project_focus_dump(
+        window_args, "WINDOW MANAGER DISPLAY CONTENTS\r\n" + focus_noise
+    )
+    duplicate_default_focus, duplicate_default_projection = _project_focus_dump(
+        window_args,
+        "Display: mDisplayId=0\r\n"
+        "  mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+        "Display: mDisplayId=0\r\n"
+        "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+    )
+    checks.append(("WindowManager rejects null, SystemUI, mismatched app, secondary-only and duplicate display-0 owners", (
         projected_null_focus is not None
         and not _window_focus_line(projected_null_focus, home_pkg)
         and projected_system_ui_focus is not None
@@ -2188,14 +2367,22 @@ def self_test() -> int:
         and projected_wrong_app_focus is not None
         and not _window_focus_line(projected_wrong_app_focus, home_pkg)
         and not _focused_app_line(projected_wrong_app_focus, home_pkg)
+        and projected_secondary_home == ""
+        and secondary_home_projection["targetDisplaySections"] == 1
+        and no_display_focus == ""
+        and no_display_projection["targetDisplaySections"] == 0
+        and duplicate_default_focus == ""
+        and duplicate_default_projection["targetDisplaySections"] == 2
     )))
-    checks.append(("unknown focus dumps remain unknown rather than inheriting a prior owner", (
+    checks.append(("window windows output is not accepted as the API35 focused-owner source", (
         _project_focus_dump(
-            ["shell", "dumpsys", "window", "windows"], focus_noise
-        )[0] == ""
+            ["shell", "dumpsys", "window", "windows"],
+            "mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
+            "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+        ) == (None, None)
     )))
-    # Integration: the projection runs inside _run before the size cap but does
-    # not replace a nonzero dumpsys exit status with the filter's result.
+    # Integration: projection runs inside _run before output cap, preserves the
+    # original ADB exit code, and leaves source metadata for diagnostics.
     focus_completed = subprocess.CompletedProcess(
         args=["adb"], returncode=7, stdout=noisy_window_dump, stderr=""
     )
@@ -2204,15 +2391,16 @@ def self_test() -> int:
     ):
         focused_record = _run(
             "emulator-5554",
-            ["shell", "dumpsys", "window", "windows"],
+            window_args,
             time.monotonic() + 5.0,
             command_limit=1.0,
         )
-    checks.append(("ADB focus projection preserves original dumpsys rc and raw-source metadata", (
+    checks.append(("ADB display-0 focus projection preserves real dumpsys rc and raw-source metadata", (
         focused_record["rc"] == 7
         and focused_record["termination"] == "completed"
         and focused_record["outputProjection"]["sourceChars"] == len(noisy_window_dump)
-        and focused_record["outputProjection"]["selectedLines"] == 2
+        and focused_record["outputProjection"]["targetDisplaySections"] == 1
+        and focused_record["outputProjection"]["selectedLines"] == 3
         and bool(_window_focus_line(focused_record["output"], home_pkg))
     )))
     home_policy_unlocked = (
@@ -2294,7 +2482,7 @@ def self_test() -> int:
                 key = "start"
             elif args[:3] == ("dumpsys", "activity", "activities"):
                 key = "activity"
-            elif args[:3] == ("dumpsys", "window", "windows"):
+            elif args[:3] == ("dumpsys", "window", "displays"):
                 key = "window"
             elif args[:2] == ("dumpsys", "input"):
                 key = "input"
@@ -2358,12 +2546,12 @@ def self_test() -> int:
     )))
     checks.append(("HOME uses direct raw dumpsys commands without grep or shell pipelines", (
         home_observations["homeActivity"]["command"][1:] == ["dumpsys", "activity", "activities"]
-        and home_observations["homeWindow"]["command"][1:] == ["dumpsys", "window", "windows"]
+        and home_observations["homeWindow"]["command"][1:] == ["dumpsys", "window", "displays"]
         and home_observations["homeInput"]["command"][1:] == ["dumpsys", "input"]
         and home_observations["homeWindowPolicy"]["command"][1:] == ["dumpsys", "window", "policy"]
         and "sh" not in home_observations["homeActivity"]["command"]
         and home_observations["homeActivity"]["output"].startswith("ACTIVITY MANAGER ACTIVITIES")
-        and home_observations["homeWindow"]["output"].startswith("WINDOW MANAGER WINDOWS")
+        and home_observations["homeWindow"]["output"].startswith("WINDOW MANAGER DISPLAY CONTENTS")
     )))
     checks.append(("HOME raw dumps retain bounded evidence while commands keep their own timeout", (
         home_observations["homeActivity"]["commandTimeoutMs"] == 900
@@ -2491,8 +2679,10 @@ def self_test() -> int:
     focus_null_checks, focus_null_observations, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
-            "output": "mCurrentFocus=null\r\n"
-                      "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+            "output": api35_window_dump(
+                "null",
+                "ActivityRecord{9f2 u0 " + home_component + " t1}",
+            ),
         },
     })
     checks.append(("null mCurrentFocus is rejected even when InputDispatcher reports Nexus HOME", (
@@ -2503,18 +2693,22 @@ def self_test() -> int:
     focus_other_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
-            "output": "mCurrentFocus=Window{bb34 u0 " + system_component + "}\r\n"
-                      "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+            "output": api35_window_dump(
+                "Window{bb34 u0 " + system_component + "}",
+                "ActivityRecord{9f2 u0 " + home_component + " t1}",
+            ),
         },
     })
-    checks.append(("focus owned by another app is rejected despite Nexus mFocusedApp", (
+    checks.append(("display-0 focus owned by SystemUI is rejected despite Nexus mFocusedApp", (
         not focus_other_checks["homeWindowFocus"]
     )))
     focused_app_other_checks, focused_app_other_observations, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
-            "output": "mCurrentFocus=Window{bb34 u0 " + home_component + "}\r\n"
-                      "mFocusedApp=ActivityRecord{abc u0 " + system_component + " t1}\r\n",
+            "output": api35_window_dump(
+                "Window{bb34 u0 " + home_component + "}",
+                "ActivityRecord{abc u0 " + system_component + " t1}",
+            ),
         },
     })
     checks.append(("mFocusedApp mismatch invalidates matching Nexus current window", (
@@ -2525,32 +2719,65 @@ def self_test() -> int:
     app_only_focus_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
-            "output": "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+            "output": (
+                "Display: mDisplayId=0\r\n"
+                "  mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n"
+            ),
         },
         "input": {"rc": 0, "output": "FocusedWindows:\r\n"},
     })
-    checks.append(("mFocusedApp alone is not proof of focused window", (
+    checks.append(("mFocusedApp alone is not proof of a focused window", (
         not app_only_focus_checks["homeWindowFocus"]
     )))
     input_other_checks, _, _, _, _, _ = run_home_fixture({
         "window": {
             "rc": 0,
-            "output": "mFocusedApp=ActivityRecord{9f2 u0 " + home_component + " t1}\r\n",
+            "output": api35_window_dump(
+                "Window{bb34 u0 " + home_component + "}",
+                "ActivityRecord{9f2 u0 " + home_component + " t1}",
+            ),
         },
         "input": {
             "rc": 0,
             "output": (
                 "FocusedWindows:\r\n"
-                "  0: name='Window{aa u0 " + system_component + "}' displayId=0\r\n"
+                "  displayId=0, name='aa u0 " + system_component + "'\r\n"
             ),
         },
     })
-    checks.append(("InputDispatcher focus from another app is rejected", (
+    checks.append(("InputDispatcher focus owned by another app on display 0 is rejected", (
         not input_other_checks["homeWindowFocus"]
     )))
-    checks.append(("InputDispatcher package match rejects a prefix package", (
+    secondary_only_checks, _, _, _, _, _ = run_home_fixture({
+        "window": {
+            "rc": 0,
+            "output": api35_window_dump(
+                "Window{bb34 u0 " + system_component + "}",
+                "ActivityRecord{bb34 u0 " + system_component + " t1}",
+                secondary=(
+                    2,
+                    "Window{aa77 u0 " + home_component + "}",
+                    "ActivityRecord{aa77 u0 " + home_component + " t2}",
+                ),
+            ),
+        },
+        "input": {
+            "rc": 0,
+            "output": (
+                "FocusedWindows:\r\n"
+                "  displayId=0, name='aa u0 " + system_component + "'\r\n"
+                "  displayId=2, name='ea186bc " + home_component + "'\r\n"
+            ),
+        },
+    })
+    checks.append(("Nexus HOME on display 2 cannot override SystemUI ownership on display 0", (
+        not secondary_only_checks["homeWindowFocus"]
+        and not secondary_only_checks["homeFocusedAppConsistent"]
+    )))
+    checks.append(("InputDispatcher package match rejects a prefix package on display 0", (
         not _input_focus_region(
-            "FocusedWindows:\n  0: name='Window{a u0 com.google.android.apps.nexuslauncher.fake/.Launcher}'",
+            "FocusedWindows:\n"
+            "  displayId=0, name='Window{a u0 com.google.android.apps.nexuslauncher.fake/.Launcher}'",
             home_pkg,
         )
     )))
@@ -2638,10 +2865,10 @@ def self_test() -> int:
         and slow_activity_observations["homeActivity"]["termination"] == "command-timeout"
     )))
     checks.append(("HOME sample reserve prevents a partial last observation", (
-        _home_sample_reserve_seconds({}) == 8.5
-        and _home_sample_reserve_seconds({"homeObservationSampleCompleted": True}) == 3.4
-        and _home_sample_can_start(100.0, 91.5, {}) is True
-        and _home_sample_can_start(100.0, 91.6, {}) is False
+        abs(_home_sample_reserve_seconds({}) - 11.9) < 1e-6
+        and abs(_home_sample_reserve_seconds({"homeObservationSampleCompleted": True}) - 3.4) < 1e-6
+        and _home_sample_can_start(100.0, 88.1, {}) is True
+        and _home_sample_can_start(100.0, 88.1001, {}) is False
         and _home_sample_can_start(
             100.0, 96.61, {"homeObservationSampleCompleted": True}
         ) is False
