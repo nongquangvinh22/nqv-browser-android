@@ -52,7 +52,7 @@ HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
 HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
 HOME_STATE_COMMAND_LIMIT_SECONDS = 0.7
 HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.7
-HOME_FIRST_SAMPLE_RESERVE_SECONDS = 5.2
+HOME_FIRST_SAMPLE_RESERVE_SECONDS = 7.6
 HOME_NEXT_SAMPLE_RESERVE_SECONDS = 2.8
 
 
@@ -1076,6 +1076,7 @@ def _home_checks(
             wait_time_ms = int(wait_match.group(1)) if wait_match else None
             start_wait_observable = (
                 home_start["rc"] == 0
+                and start_status_accepted
                 and wait_match is not None
                 and bool(re.search(r"(?im)^\s*Complete\s*$", home_start_text))
             )
