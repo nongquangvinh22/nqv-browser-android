@@ -147,15 +147,16 @@ def _resolved_home_component(output: str) -> str:
 
 
 def _started_component(output: str) -> str:
-    """Parse the Activity field emitted by am start -W, not arbitrary log noise."""
-    components = []
+    """Parse and preserve the Activity field emitted by am start -W."""
+    components = {}
     for line in output.splitlines():
         match = re.match(r"^\s*Activity:\s*(.*?)\s*$", line, re.IGNORECASE)
         if match:
-            normalized = _normalize_component(match.group(1))
-            if normalized and normalized not in components:
-                components.append(normalized)
-    return components[0] if len(components) == 1 else ""
+            reported = match.group(1).strip()
+            normalized = _normalize_component(reported)
+            if normalized:
+                components.setdefault(normalized, reported)
+    return next(iter(components.values())) if len(components) == 1 else ""
 
 
 def _resumed_line(dump: str, package: str) -> str:
