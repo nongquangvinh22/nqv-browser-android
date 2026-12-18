@@ -64,28 +64,48 @@ NQV_APP_SOURCE_PREFLIGHT
 ADB_DEVICE="${ANDROID_SERIAL:-emulator-5554}"
 export ANDROID_SERIAL="$ADB_DEVICE"
 ADB_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/platform-tools/adb"
+run_transport_probe() {
+  local label="$1" duration="$2" output status
+  shift 2
+  if output="$(timeout --signal=TERM --kill-after=2s "$duration" "$@" 2>&1)"; then
+    status=0
+  else
+    status=$?
+  fi
+  REPLY="$output"
+  printf '[adb-recovery] probe=%s rc=%s output=%s\n' "$label" "$status" "${output:0:800}" >&2
+  return "$status"
+}
 adb_recover() {
-  timeout --signal=TERM --kill-after=2s 10s "$ADB_BIN" start-server >/dev/null 2>&1 || true
+  local state="" attempt
+  if run_transport_probe "start-server" 10s "$ADB_BIN" start-server; then :; else :; fi
   for attempt in 1 2 3 4; do
-    local state
-    state=$(timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    if run_transport_probe "get-state-before" 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state; then
+      state="$REPLY"
+    else
+      state="$REPLY"
+    fi
     if [[ "$state" == "device" ]]; then return 0; fi
     echo "[adb-recovery] $ADB_DEVICE state='$state' attempt=$attempt/4" >&2
-    timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" reconnect offline >/dev/null 2>&1 || true
-    timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" reconnect device >/dev/null 2>&1 || true
-    timeout 15s "$ADB_BIN" -s "$ADB_DEVICE" wait-for-device >/dev/null 2>&1 || true
-    state=$(timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state 2>/dev/null || true)
+    if run_transport_probe "reconnect-offline" 8s "$ADB_BIN" reconnect offline; then :; else :; fi
+    if run_transport_probe "reconnect-device" 8s "$ADB_BIN" reconnect device; then :; else :; fi
+    if run_transport_probe "wait-for-device" 15s "$ADB_BIN" -s "$ADB_DEVICE" wait-for-device; then :; else :; fi
+    if run_transport_probe "get-state-after" 8s "$ADB_BIN" -s "$ADB_DEVICE" get-state; then
+      state="$REPLY"
+    else
+      state="$REPLY"
+    fi
     if [[ "$state" == "device" ]]; then
       echo "[adb-recovery] $ADB_DEVICE is online" >&2
       return 0
     fi
     if [[ "$attempt" -eq 2 ]]; then
-      timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" kill-server >/dev/null 2>&1 || true
-      timeout --signal=TERM --kill-after=2s 10s "$ADB_BIN" start-server >/dev/null 2>&1 || true
+      if run_transport_probe "kill-server" 8s "$ADB_BIN" kill-server; then :; else :; fi
+      if run_transport_probe "restart-server" 10s "$ADB_BIN" start-server; then :; else :; fi
     fi
     sleep 2
   done
-  timeout --signal=TERM --kill-after=2s 8s "$ADB_BIN" devices -l >&2 || true
+  if run_transport_probe "devices-final" 8s "$ADB_BIN" devices -l; then :; else :; fi
   echo "[adb-recovery] unable to restore $ADB_DEVICE" >&2
   return 1
 }
@@ -123,7 +143,7 @@ adb_capture() {
     else
       status=$?
     fi
-    details="$(cat "$errfile" 2>/dev/null || true)"
+    details="$(cat "$errfile")"
     case "$details" in
       *"device offline"*|*"not found"*|*"error: closed"*|*"Connection refused"*|*"no devices/emulators found"*)
         echo "[adb-recovery] retrying screenshot capture ($attempt/3): $details" >&2
@@ -154,11 +174,35 @@ adb shell wm size 1080x2400
 adb shell wm density 440
 adb shell settings put system screen_off_timeout 1800000
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell pm grant vn.nongquangvinh.nqvbrowser android.permission.POST_NOTIFICATIONS || true
+adb shell pm grant vn.nongquangvinh.nqvbrowser android.permission.POST_NOTIFICATIONS
 adb shell am force-stop vn.nongquangvinh.nqvbrowser
 adb logcat -c
 adb shell am start -W -n vn.nongquangvinh.nqvbrowser/.MainActivity
-sleep 7
+wait_for_browser_activity() {
+  local deadline=$((SECONDS + 45)) activity_dump="" resumed_line=""
+  while (( SECONDS < deadline )); do
+    if activity_dump="$(adb shell dumpsys activity activities 2>&1)"; then
+      resumed_line="$(awk -v component="vn.nongquangvinh.nqvbrowser/.MainActivity" '
+        /mResumedActivity|topResumedActivity/ && index($0, component) { print; exit }
+      ' <<< "$activity_dump")"
+      if [[ -n "$resumed_line" ]]; then
+        printf '[startup-readiness] resumed=%s\n' "$resumed_line"
+        return 0
+      fi
+    fi
+    sleep 0.25
+  done
+  {
+    echo "Timed out waiting for browser MainActivity to become top-resumed."
+    echo "deadlineSeconds=45"
+    echo "===== last activity dump ====="
+    printf '%s\n' "$activity_dump"
+    echo "===== last matching resumed line ====="
+    printf '%s\n' "$resumed_line"
+  } > screenshots/startup-readiness-failure.txt
+  return 1
+}
+wait_for_browser_activity
 # Preserve the one-time startup migration event before later acceptance probes
 # deliberately clear logcat to isolate thumbnail/video/player events.
 adb logcat -d -b main -t 1000 -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-media-migration.log
@@ -663,17 +707,29 @@ def collect_host_diagnostics():
             details.append(f"===== {label} =====\n" + Path(path).read_text(encoding="utf-8"))
         except Exception as error:
             details.append(f"===== {label} unavailable =====\n{error}")
-    for command in (
-        ["bash", "-lc", "ps -eo pid,ppid,rss,stat,comm,args | grep -E '[e]mulator|[q]emu' || true"],
-        ["bash", "-lc", "dmesg --ctime 2>/dev/null | tail -120 || true"],
-        ["bash", "-lc", r"find /tmp/android-runner $HOME/.android/avd -maxdepth 5 -type f \( -iname '*crash*' -o -iname '*.db' -o -iname '*emulator*.log' -o -iname 'qemu*.log' \) -printf '%p %s bytes\n' 2>/dev/null || true"],
+    for label, command in (
+        ("process-list", ["ps", "-eo", "pid,ppid,rss,stat,comm,args"]),
+        ("kernel-ring-buffer", ["dmesg", "--ctime"]),
+        ("emulator-crash-files", [
+            "find", "/tmp/android-runner", str(Path.home() / ".android" / "avd"),
+            "-maxdepth", "5", "-type", "f",
+            "(", "-iname", "*crash*", "-o", "-iname", "*.db",
+            "-o", "-iname", "*emulator*.log", "-o", "-iname", "qemu*.log", ")",
+            "-printf", "%p %s bytes\\n",
+        ]),
     ):
         try:
             result = subprocess.run(command, check=False, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, timeout=15)
-            details.append("===== " + " ".join(command) + " =====\n" + result.stdout)
+                                    stderr=subprocess.PIPE, text=True, timeout=15)
+            output = result.stdout
+            if label == "kernel-ring-buffer":
+                output = "\n".join(output.splitlines()[-120:])
+            details.append(
+                "===== " + label + " exitCode=" + str(result.returncode) + " =====\n" +
+                output + ("\nSTDERR:\n" + result.stderr if result.stderr else "")
+            )
         except Exception as error:
-            details.append("===== host command unavailable =====\n" + str(error))
+            details.append("===== " + label + " unavailable =====\n" + str(error))
     # Crash database and emulator log files are the best evidence when the
     # QEMU process exits without an Android-side kernel panic.
     crash_root = Path("/tmp/android-runner")
@@ -6745,7 +6801,10 @@ private fun afterProbe() { return }
     )
     if focus_method is None:
         raise AssertionError("Focused navigation-cache refresh method is missing")
-    focus_owner_capture = _find_kotlin_code_token(focus_method, "val focusOwnerKind = when {")
+    focus_owner_capture = _find_kotlin_code_token(
+        focus_method,
+        "val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind("
+    )
     focus_owner_validation = _find_kotlin_code_token(focus_method, "AcceptanceSnapshotFocusOwnerContract.validate(")
     focus_ready = _find_kotlin_code_token(
         focus_method, "val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()"
@@ -6753,12 +6812,18 @@ private fun afterProbe() { return }
     cache_capture = _find_kotlin_code_token(focus_method, "emitNavigationAcceptanceSnapshot(")
     focus_state_markers = (
         "val userOwnedOverlay = modalEntry != null || suggestionsVisible",
-        'modalEntry != null -> "modal"',
-        'suggestionsVisible -> "suggestion"',
-        'imeVisible -> "ime"',
-        'dockPageVisible -> "dock-page"',
-        'addressFocused -> "address"',
-        'else -> "webview"',
+        "val identityOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(",
+        "modalVisible = identityModal != null",
+        "suggestionPopupVisible = identitySuggestion != null",
+        "addressInputHasFocus = identityAddressFocus",
+        "imeVisible = identityIme",
+        "dockPageVisible = identityDock",
+        "val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(",
+        "modalVisible = modalEntry != null",
+        "suggestionPopupVisible = suggestionsVisible",
+        "addressInputHasFocus = addressFocused",
+        "imeVisible = imeVisible",
+        "dockPageVisible = dockPageVisible",
         "val effectiveWindowFocus = when (focusOwnerKind)",
         "ownerModalKind = modalEntry?.value.orEmpty()",
         "modalKinds = currentModalKinds",
@@ -6770,6 +6835,17 @@ private fun afterProbe() { return }
     missing_focus_state = [token for token in focus_state_markers if token not in focus_method]
     if missing_focus_state:
         raise AssertionError("Cache refresh lost live focus-owner/modal/window state: " + repr(missing_focus_state))
+    ime_visibility_method = _extract_kotlin_braced_member(
+        main_source, "private fun isAddressEditorImeVisible(): Boolean"
+    )
+    if (
+        ime_visibility_method is None
+        or "!addressInput.hasFocus()" not in ime_visibility_method
+        or "WindowInsets.Type.ime()" not in ime_visibility_method
+    ):
+        raise AssertionError(
+            "IME visibility must be tied to the actual address EditText focus owner"
+        )
     normal_focus_attempt = _find_kotlin_code_token(focus_method, "attemptNormalNavigationSnapshotFocusRecovery(")
     if normal_focus_attempt < 0 or not (normal_focus_attempt < focus_owner_capture):
         raise AssertionError("Normal WebView recovery must run before classifying a no-overlay WebView owner")
@@ -9326,7 +9402,13 @@ def dismiss_system_anr(max_attempts=8):
                         x = (bounds[0] + bounds[2]) // 2
                         y = (bounds[1] + bounds[3]) // 2
                         adb("shell", "input", "tap", str(x), str(y))
-        time.sleep(8)
+        # Observe the ANR dialog and stop waiting as soon as Android dismisses it.
+        wait_deadline = time.monotonic() + 8.0
+        while time.monotonic() < wait_deadline:
+            visible, present = anr_visible()
+            if not present:
+                break
+            time.sleep(min(0.25, max(0.0, wait_deadline - time.monotonic())))
 
     visible, present = anr_visible()
     if not present:
@@ -9355,21 +9437,35 @@ def dismiss_system_anr(max_attempts=8):
         raise AssertionError("ANR owner is Pixel Launcher but HOME resolved to unexpected package: " + home_package)
 
     adb("shell", "am", "force-stop", home_package)
-    time.sleep(3)
     adb(
         "shell", "am", "start", "-W", "-n",
         "vn.nongquangvinh.nqvbrowser/.MainActivity"
     )
-    time.sleep(6)
+    resume_deadline = time.monotonic() + 12.0
     visible, present = anr_visible()
+    resumed = ""
+    resumed_line = ""
+    while time.monotonic() < resume_deadline:
+        visible, present = anr_visible()
+        resumed = adb("shell", "dumpsys", "activity", "activities")
+        resumed_line = next((
+            line for line in resumed.splitlines()
+            if ("mResumedActivity" in line or "topResumedActivity" in line)
+            and "vn.nongquangvinh.nqvbrowser/.MainActivity" in line
+        ), "")
+        if not present and resumed_line:
+            break
+        time.sleep(min(0.25, max(0.0, resume_deadline - time.monotonic())))
     if present:
         raise AssertionError(
             "Pixel Launcher ANR dialog remained after restarting HOME package " +
             home_package + ": " + visible[-1000:]
         )
-    resumed = adb("shell", "dumpsys", "activity", "activities")
-    if "vn.nongquangvinh.nqvbrowser/.MainActivity" not in resumed:
-        raise AssertionError("Browser MainActivity did not resume after launcher recovery")
+    if not resumed_line:
+        raise AssertionError(
+            "Browser MainActivity did not become top-resumed after launcher recovery; " +
+            resumed[-3000:]
+        )
     (out / "00-system-anr-recovery.txt").write_text(
         "Pixel Launcher HOME process restarted: " + home_package +
         "\nBrowser MainActivity resumed and ANR dialog cleared\n",

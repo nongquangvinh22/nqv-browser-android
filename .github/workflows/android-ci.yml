@@ -17,11 +17,20 @@ concurrency:
 jobs:
   build-and-test:
     name: Kiểm thử và đóng gói APK
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Lấy mã nguồn
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record GitHub runner image
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ImageOS=${ImageOS:-unknown}"
+          echo "ImageVersion=${ImageVersion:-unknown}"
+          cat /etc/os-release
+          uname -a
 
       - name: Preflight all embedded Python (compile + undefined names)
         run: |
@@ -612,7 +621,7 @@ jobs:
           PY
 
       - name: Validate translation WebView JavaScript
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
 
@@ -704,32 +713,68 @@ jobs:
           print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
           PY
 
+      - name: Verify official Gradle 9.5.0 wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check gradle/wrapper/gradle-wrapper.jar.sha256
+
       - name: Cài Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Cài Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
+          cmdline-tools-version: 15859902
           packages: platform-tools
 
       - name: Cài Android API 37 preview và Build Tools 36
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
+          set +e
+          yes | sdkmanager --licenses > "$RUNNER_TEMP/android-sdk-licenses.log" 2>&1
+          license_status=( "${PIPESTATUS[@]}" )
+          set -e
+          cat "$RUNNER_TEMP/android-sdk-licenses.log"
+          printf 'license feeder rc=%s; sdkmanager rc=%s\\n' "${license_status[0]}" "${license_status[1]}"
+          if (( license_status[1] != 0 )); then
+            exit "${license_status[1]}"
+          fi
           sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
           sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
 
-      - name: Cài Gradle 9.5.0
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.5.0'
+      - name: Set up Gradle from the checked-in wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
-      - name: Chạy unit test, Lint và build APK Debug
-        run: gradle --no-daemon --stacktrace clean testDebugUnitTest lintDebug assembleDebug
+      - name: Resolve and bootstrap dependency locks, verify checksums, test and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --version
+          ./gradlew --no-daemon --stacktrace :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+
+      - name: Export generated dependency locks and SHA-256 metadata for review
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t lock_files < <(
+            find . -type f \\( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \\) \\
+              -not -path './.gradle/*' -print | sort
+          )
+          if (( ${#lock_files[@]} == 0 )); then
+            echo "::error::Gradle produced no dependency lock or verification metadata."
+            exit 1
+          fi
+          for file in "${lock_files[@]}"; do
+            printf 'NQV_LOCKFILE_BEGIN %s\\n' "$file"
+            base64 --wrap=2400 "$file" | sed "s|^|NQV_LOCKFILE_CHUNK $file |"
+            printf 'NQV_LOCKFILE_END %s\\n' "$file"
+          done
 
       - name: Kiểm tra APK đầu ra
         shell: bash
@@ -788,7 +833,7 @@ jobs:
           echo "PASS: proprietary ML Kit exception, data disclosures, Google Translate attribution, and disclaimer are present in the UI and notices."
 
       - name: Lưu APK cài đặt được
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NQV-Browser-2.0.3-debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -797,7 +842,7 @@ jobs:
 
       - name: Lưu báo cáo kiểm thử
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NQV-Browser-build-reports
           path: |
