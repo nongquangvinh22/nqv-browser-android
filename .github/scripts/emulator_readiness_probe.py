@@ -119,7 +119,7 @@ def _run(serial: str, args: list[str], deadline: float, command_limit: float | N
         return {
             **metadata,
             "rc": 124,
-            "output": _bounded_output(str(output)[-OUTPUT_LIMIT_CHARS:]) + " command-timeout",
+            "output": _bounded_output(str(output)) + " command-timeout",
             "elapsedMs": round((time.monotonic() - started) * 1000),
             "termination": "command-timeout",
         }
@@ -296,8 +296,15 @@ def _focus_diagnostic_lines(dump: str) -> list[str]:
 
 
 def _input_focus_region(dump: str, package: str) -> str:
-    """Extract InputDispatcher FocusedWindows evidence for Android 15+."""
+    """Extract exact-package InputDispatcher FocusedWindows evidence for Android 15+."""
     lines = dump.splitlines()
+
+    def owns_region(region: str) -> bool:
+        return any(
+            match.group(1).split("/", 1)[0] == package
+            for match in COMPONENT_RE.finditer(region)
+        )
+
     section_markers = (
         "focusedwindows", "focused window", "focusedwindow",
         "mfocusedwindow", "input focus",
@@ -305,12 +312,12 @@ def _input_focus_region(dump: str, package: str) -> str:
     for index, line in enumerate(lines):
         if any(marker in line.casefold() for marker in section_markers):
             region = " ".join(lines[index:min(len(lines), index + 8)])
-            if package in region:
+            if owns_region(region):
                 return region[-1600:]
     for index, line in enumerate(lines):
         if "focus" in line.casefold():
             region = " ".join(lines[max(0, index - 1):min(len(lines), index + 5)])
-            if package in region:
+            if owns_region(region):
                 return region[-1600:]
     return ""
 
@@ -467,7 +474,8 @@ def _default_route(output: str) -> bool:
         lower = line.casefold()
         if any(word in lower for word in ("unreachable", "blackhole", "prohibit", "throw")):
             continue
-        if any(word in fields for word in ("dev", "via")) or destination == "default":
+        # A bare 'default' without a device/next-hop is not route evidence.
+        if any(word in fields for word in ("dev", "via")):
             return True
     return False
 
@@ -516,7 +524,9 @@ def _connectivity_diagnostics(output: str) -> dict:
     return {
         "internetCapabilityObserved": bool(re.search(r"\bINTERNET\b", upper)),
         "validatedConnectivityObserved": bool(re.search(r"\bVALIDATED\b", upper)),
-        "captivePortalObserved": captive and not not_captive,
+        # Any network advertising CAPTIVE_PORTAL is a failure, even when
+        # another simultaneous network reports NOT_CAPTIVE_PORTAL.
+        "captivePortalObserved": captive,
         "notCaptivePortalCapabilityObserved": not_captive,
     }
 
@@ -2153,6 +2163,12 @@ def self_test() -> int:
     checks.append(("InputDispatcher focus from another app is rejected", (
         not input_other_checks["homeWindowFocus"]
     )))
+    checks.append(("InputDispatcher focus package match is exact, not a prefix", (
+        not _input_focus_region(
+            "FocusedWindows:\n  0: name='Window{a u0 com.google.android.apps.nexuslauncher.fake/.Launcher}'",
+            home_pkg,
+        )
+    )))
 
     keyguard_stuck_checks, keyguard_stuck_observations, _, keyguard_stuck_order, _, _ = run_home_fixture({
         "policy": {"rc": 0, "output": home_policy_locked},
@@ -2374,6 +2390,11 @@ def self_test() -> int:
         not captive_network_checks["noCaptivePortal"]
         and captive_network_checks["guestDnsResolution"]
     )))
+    mixed_portal = _connectivity_diagnostics(
+        "NetworkCapabilities: INTERNET&NOT_CAPTIVE_PORTAL\n"
+        "OtherNetworkCapabilities: INTERNET&CAPTIVE_PORTAL"
+    )
+    checks.append(("any simultaneous captive network is still reported", mixed_portal["captivePortalObserved"]))
     incomplete_network_checks, incomplete_network_observations, _ = run_network_fixture(
         "www.youtube.com",
         {"connectivity": {
