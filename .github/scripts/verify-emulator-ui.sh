@@ -5534,6 +5534,459 @@ scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
         return None
 
 
+    def _kotlin_code_occurrences(source, token):
+        code_mask = _kotlin_code_mask(source)
+        result = []
+        cursor = 0
+        while True:
+            position = _find_kotlin_code_token(source, token, cursor, code_mask=code_mask)
+            if position < 0:
+                return result
+            result.append(position)
+            cursor = position + len(token)
+
+
+    def _extract_kotlin_call(source, call_prefix, start=0):
+        code_mask = _kotlin_code_mask(source)
+        call_start = _find_kotlin_code_token(source, call_prefix, start, code_mask=code_mask)
+        if call_start < 0:
+            return None
+        opening = call_start + len(call_prefix) - 1
+        if opening < 0 or opening >= len(source) or source[opening] != "(":
+            return None
+        depth = 0
+        for index in range(opening, len(source)):
+            if not code_mask[index]:
+                continue
+            if source[index] == "(":
+                depth += 1
+            elif source[index] == ")":
+                depth -= 1
+                if depth == 0:
+                    return call_start, source[call_start:index + 1]
+        return None
+
+
+    def _kotlin_string_literals(source):
+        # Return actual Kotlin string contents; comments and character literals are ignored.
+        values = []
+        index = 0
+        while index < len(source):
+            if source.startswith("//", index):
+                newline = source.find("\n", index + 2)
+                index = len(source) if newline < 0 else newline + 1
+                continue
+            if source.startswith("/*", index):
+                depth = 1
+                index += 2
+                while index < len(source) and depth:
+                    if source.startswith("/*", index):
+                        depth += 1
+                        index += 2
+                    elif source.startswith("*/", index):
+                        depth -= 1
+                        index += 2
+                    else:
+                        index += 1
+                continue
+            if source.startswith('"""', index):
+                end = source.find('"""', index + 3)
+                if end < 0:
+                    break
+                values.append(source[index + 3:end])
+                index = end + 3
+                continue
+            if source[index] == '"':
+                index += 1
+                value = []
+                escaped = False
+                while index < len(source):
+                    char = source[index]
+                    if escaped:
+                        value.append({"n": "\n", "r": "\r", "t": "\t"}.get(char, char))
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        index += 1
+                        break
+                    else:
+                        value.append(char)
+                    index += 1
+                values.append("".join(value))
+                continue
+            if source[index] == "'":
+                index += 1
+                escaped = False
+                while index < len(source):
+                    char = source[index]
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == "'":
+                        index += 1
+                        break
+                    index += 1
+                continue
+            index += 1
+        return values
+
+
+    def _find_kotlin_log_event(source, event, start=0):
+        cursor = start
+        while True:
+            call = _extract_kotlin_call(source, "android.util.Log.i(", cursor)
+            if call is None:
+                return -1
+            position, call_source = call
+            if any(event in literal for literal in _kotlin_string_literals(call_source)):
+                return position
+            cursor = position + 1
+
+
+    def _lifecycle_writer_contract_failures(main_source):
+        failures = []
+        lifecycle_method = _extract_kotlin_braced_member(
+            main_source,
+            "fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)"
+        )
+        if lifecycle_method is None:
+            return ["lifecycle-writer-boundary-missing"]
+
+        diagnostics_executor = _extract_kotlin_braced_member(
+            main_source,
+            "private val navigationAcceptanceDiagnosticsExecutor by lazy("
+        )
+        if diagnostics_executor is None:
+            failures.append("diagnostics-executor-must-be-an-immutable-val")
+        else:
+            executor_tokens = (
+                "java.util.concurrent.ThreadPoolExecutor(",
+                "1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS",
+                "java.util.concurrent.ArrayBlockingQueue<Runnable>(128)",
+                "java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()",
+                "Thread(runnable,"
+            )
+            for token in executor_tokens:
+                if _find_kotlin_code_token(diagnostics_executor, token) < 0:
+                    failures.append("diagnostics-executor-contract-missing:" + token)
+            if "NQV-Acceptance-Diagnostics" not in _kotlin_string_literals(diagnostics_executor):
+                failures.append("diagnostics-executor-thread-identity-missing")
+        if _find_kotlin_code_token(main_source, "var navigationAcceptanceDiagnosticsExecutor") >= 0:
+            failures.append("diagnostics-executor-is-mutable")
+        if _find_kotlin_code_token(main_source, "navigationAcceptanceDiagnosticsExecutor =") >= 0:
+            failures.append("diagnostics-executor-is-reassigned")
+
+        writer = _extract_kotlin_braced_member(
+            lifecycle_method,
+            "navigationAcceptanceDiagnosticsExecutor.execute"
+        )
+        if writer is None:
+            failures.append("lifecycle-writer-not-enqueued-to-serialized-diagnostics-executor")
+            writer = ""
+
+        ordered_tokens = (
+            ("timestamp", lifecycle_method, "val now = android.os.SystemClock.elapsedRealtime()"),
+            ("sequence", lifecycle_method, "val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()"),
+            ("immutable-payload", lifecycle_method, "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
+            ("enqueue", lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute"),
+            ("worker-start-timestamp", writer, "val writeStartedAt = android.os.SystemClock.elapsedRealtime()"),
+            ("current-activity-snapshot", writer, "val currentOwnerInstanceId = navigationAcceptanceActivity?.get()"),
+            ("sequence-identity-guard", writer, "AcceptanceActivityLifecycleWriteContract.mayPublish("),
+            ("atomic-file", writer, "val atomic = android.util.AtomicFile(file)"),
+            ("atomic-start", writer, "val output = atomic.startWrite()"),
+            ("atomic-complete", writer, "atomic.finishWrite(output)"),
+        )
+        positions = []
+        for label, scope, token in ordered_tokens:
+            position = _find_kotlin_code_token(scope, token)
+            if position < 0:
+                failures.append("lifecycle-" + label + "-missing")
+            positions.append(position)
+        if all(position >= 0 for position in positions) and positions != sorted(positions):
+            failures.append("lifecycle-enqueue-guard-and-AtomicFile-order-invalid")
+
+        for token in (
+            "candidateSequence = writeSequence",
+            "existingSequence = existing?.optLong(",
+            "candidateActivityInstanceId = System.identityHashCode(activity)",
+            "currentActivityInstanceId = currentOwnerInstanceId",
+        ):
+            if _find_kotlin_code_token(writer, token) < 0:
+                failures.append("lifecycle-live-owner-guard-incomplete:" + token)
+        if _find_kotlin_call_with_string_argument(
+            writer, "existing?.optLong(", "writeSequence"
+        ) < 0:
+            failures.append("lifecycle-existing-sequence-not-read-from-sidecar")
+        if _find_kotlin_call_with_string_argument(
+            lifecycle_method, "payload.put(", "activityLifecycleElapsedRealtimeMs",
+            allow_trailing_arguments=True
+        ) < 0 or _find_kotlin_call_with_string_argument(
+            lifecycle_method, "payload.put(", "writeEnqueuedAtElapsedRealtimeMs",
+            allow_trailing_arguments=True
+        ) < 0:
+            failures.append("lifecycle-capture-timestamp-not-published")
+        completion = _find_kotlin_log_event(
+            writer, "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE"
+        )
+        enqueued = _find_kotlin_log_event(
+            lifecycle_method, "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED"
+        )
+        finish = _find_kotlin_code_token(writer, "atomic.finishWrite(output)")
+        dispatch = _find_kotlin_code_token(
+            lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute"
+        )
+        if completion < 0 or finish < 0 or completion <= finish:
+            failures.append("lifecycle-completion-evidence-missing-or-before-AtomicFile-finish")
+        if enqueued < 0 or dispatch < 0 or enqueued <= dispatch:
+            failures.append("lifecycle-enqueue-evidence-missing-or-before-submit")
+        if _kotlin_code_occurrences(lifecycle_method, "android.util.AtomicFile(file)") != \
+                _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)"):
+            failures.append("lifecycle-AtomicFile-call-outside-worker")
+        for mutable in (
+            "var now =",
+            "var writeSequence =",
+            "var payloadBytes =",
+        ):
+            if _find_kotlin_code_token(lifecycle_method, mutable) >= 0:
+                failures.append("lifecycle-writer-capture-mutable:" + mutable)
+        if _kotlin_code_occurrences(lifecycle_method, "navigationAcceptanceDiagnosticsExecutor.execute") != 1:
+            failures.append("lifecycle-writer-has-ambiguous-executor-call-sites")
+        return failures
+
+
+    def _readiness_writer_contract_failures(main_source):
+        failures = []
+        readiness_method = _extract_kotlin_braced_member(
+            main_source, "private fun persistNavigationSnapshotReadiness("
+        )
+        if readiness_method is None:
+            return ["readiness-writer-boundary-missing"]
+        evidence_executor = _extract_kotlin_braced_member(
+            main_source,
+            "private val navigationAcceptanceEvidenceExecutor by lazy("
+        )
+        if evidence_executor is None:
+            failures.append("evidence-executor-must-be-an-immutable-val")
+        else:
+            if _find_kotlin_code_token(
+                evidence_executor, "java.util.concurrent.Executors.newSingleThreadExecutor"
+            ) < 0:
+                failures.append("evidence-executor-is-not-single-threaded")
+            if "NQV-Acceptance-Evidence-IO" not in _kotlin_string_literals(evidence_executor):
+                failures.append("evidence-executor-thread-identity-missing")
+        if _find_kotlin_code_token(main_source, "var navigationAcceptanceEvidenceExecutor") >= 0:
+            failures.append("evidence-executor-is-mutable")
+        if _find_kotlin_code_token(main_source, "navigationAcceptanceEvidenceExecutor =") >= 0:
+            failures.append("evidence-executor-is-reassigned")
+
+        drain = _extract_kotlin_braced_member(
+            readiness_method, "fun scheduleReadinessWriteDrain()"
+        )
+        if drain is None:
+            failures.append("readiness-drain-helper-missing")
+            drain = ""
+        for token in (
+            "navigationAcceptanceEvidenceExecutor.execute",
+            "while (true)",
+            "navigationAcceptanceReadinessWriteQueue.poll()",
+            "latestWrite.invoke()",
+        ):
+            if _find_kotlin_code_token(drain, token) < 0:
+                failures.append("readiness-drain-execution-path-missing:" + token)
+
+        writer = _extract_kotlin_braced_member(
+            readiness_method, "val readinessWriteTask: () -> Unit ="
+        )
+        if writer is None:
+            failures.append("readiness-writer-must-be-an-immutable-val")
+            writer = ""
+        lock_block = _extract_kotlin_braced_member(
+            writer, "lockHandle.channel.lock()"
+        )
+        if lock_block is None:
+            failures.append("readiness-AtomicFile-writer-not-inside-file-lock")
+            lock_block = ""
+        for token in (
+            "val existing = if (file.isFile)",
+            "acceptanceReadinessMarkerFromJson(existing)",
+            "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner(",
+            "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)",
+            "val atomic = android.util.AtomicFile(file)",
+            "val output = atomic.startWrite()",
+            "atomic.finishWrite(output)",
+        ):
+            if _find_kotlin_code_token(lock_block, token) < 0:
+                failures.append("readiness-snapshot-or-write-outside-lock:" + token)
+        if _find_kotlin_call_with_string_argument(
+            writer, "java.io.RandomAccessFile(lockFile,", "rw"
+        ) < 0:
+            failures.append("readiness-file-lock-open-missing")
+        if _find_kotlin_code_token(writer, "val writeStartedAt = android.os.SystemClock.elapsedRealtime()") < 0:
+            failures.append("readiness-write-timestamp-not-captured-in-worker")
+        if _find_kotlin_code_token(readiness_method, "val now = android.os.SystemClock.elapsedRealtime()") < 0:
+            failures.append("readiness-request-timestamp-missing")
+        if _find_kotlin_code_token(readiness_method, "val readinessWriteTask: () -> Unit =") < 0:
+            failures.append("readiness-writer-is-not-immutable")
+        if _find_kotlin_code_token(
+            readiness_method, "navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)"
+        ) < 0:
+            failures.append("readiness-writer-not-enqueued")
+        if _find_kotlin_code_token(
+            readiness_method, "if (scheduleDrain) scheduleReadinessWriteDrain()"
+        ) < 0:
+            failures.append("readiness-drain-not-scheduled-after-enqueue")
+        completion = _find_kotlin_log_event(
+            writer, "SNAPSHOT_READINESS_WRITE_COMPLETE"
+        )
+        finish = _find_kotlin_code_token(writer, "atomic.finishWrite(output)")
+        if completion < 0 or finish < 0 or completion <= finish:
+            failures.append("readiness-completion-evidence-missing-or-before-AtomicFile-finish")
+        if _kotlin_code_occurrences(writer, "android.util.AtomicFile(file)") != \
+                _kotlin_code_occurrences(lock_block, "android.util.AtomicFile(file)"):
+            failures.append("readiness-AtomicFile-call-outside-file-lock")
+        if _find_kotlin_code_token(writer, "var writeStartedAt =") >= 0:
+            failures.append("readiness-worker-timestamp-is-mutable")
+        return failures
+
+
+    def _test_evidence_pipeline_contract_fixtures():
+        # These snippets deliberately include nested lambdas, comments, strings and
+        # a second similarly named call site. Only real Kotlin code may satisfy a contract.
+        valid = r'''
+private val navigationAcceptanceDiagnosticsExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    java.util.concurrent.ThreadPoolExecutor(
+        1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+        java.util.concurrent.ArrayBlockingQueue<Runnable>(128),
+        java.util.concurrent.ThreadFactory { runnable ->
+            Thread(runnable, "NQV-Acceptance-Diagnostics").apply { isDaemon = true }
+        },
+        java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+    )
+}
+private val navigationAcceptanceEvidenceExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+    java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "NQV-Acceptance-Evidence-IO").apply { isDaemon = true }
+    }
+}
+private val navigationAcceptanceReadinessWriteQueue = Any()
+private fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String) {
+    // navigationAcceptanceDiagnosticsExecutor.execute { android.util.AtomicFile(file) }
+    val commentDecoy = "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE"
+    val now = android.os.SystemClock.elapsedRealtime()
+    val file = java.io.File(activity.cacheDir, "lifecycle.json")
+    val payload = JSONObject().put("activityLifecycleElapsedRealtimeMs", now)
+    val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
+    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)
+    val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+    val enqueued = runCatching {
+        navigationAcceptanceDiagnosticsExecutor.execute {
+            val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+            val existing = if (file.isFile) JSONObject(file.readText()) else null
+            val currentOwnerInstanceId = navigationAcceptanceActivity?.get()?.let { System.identityHashCode(it) }
+            val mayWrite = AcceptanceActivityLifecycleWriteContract.mayPublish(
+                candidateSequence = writeSequence,
+                existingSequence = existing?.optLong("writeSequence", 0L) ?: 0L,
+                candidateActivityInstanceId = System.identityHashCode(activity),
+                currentActivityInstanceId = currentOwnerInstanceId
+            )
+            if (!mayWrite) return@runCatching false
+            val atomic = android.util.AtomicFile(file)
+            val output = atomic.startWrite()
+            try { atomic.finishWrite(output) } catch (error: Throwable) {
+                atomic.failWrite(output)
+                throw error
+            }
+            android.util.Log.i("NQV-Acceptance",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE|state=" + state)
+        }
+        true
+    }
+    android.util.Log.i("NQV-Acceptance",
+        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state)
+}
+private fun persistNavigationSnapshotReadiness(file: java.io.File) {
+    val now = android.os.SystemClock.elapsedRealtime()
+    fun scheduleReadinessWriteDrain() {
+        navigationAcceptanceEvidenceExecutor.execute {
+            while (true) {
+                val latestWrite = navigationAcceptanceReadinessWriteQueue.poll() ?: break
+                runCatching { latestWrite.invoke() }
+            }
+        }
+    }
+    val readinessWriteTask: () -> Unit = {
+        val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+        val lockFile = java.io.File(file.parentFile, file.name + ".lock")
+        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->
+            lockHandle.channel.lock().use {
+                val existing = if (file.isFile) JSONObject(file.readText()) else null
+                val existingMarker = acceptanceReadinessMarkerFromJson(existing)
+                val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner(
+                    activityInstanceId = System.identityHashCode(this)
+                )
+                val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+                val atomic = android.util.AtomicFile(file)
+                val output = atomic.startWrite()
+                atomic.finishWrite(output)
+            }
+        }
+        android.util.Log.i("NQV-NavigationState", "SNAPSHOT_READINESS_WRITE_COMPLETE|state=ready")
+    }
+    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)
+    if (scheduleDrain) scheduleReadinessWriteDrain()
+}
+'''.strip("\n")
+
+        if _lifecycle_writer_contract_failures(valid):
+            raise AssertionError("Valid lifecycle writer fixture was rejected: " + repr(_lifecycle_writer_contract_failures(valid)))
+        if _readiness_writer_contract_failures(valid):
+            raise AssertionError("Valid readiness writer fixture was rejected: " + repr(_readiness_writer_contract_failures(valid)))
+
+        lifecycle_mutations = (
+            (valid.replace("navigationAcceptanceDiagnosticsExecutor.execute {", "runOnUiThread {", 1),
+             "missing lifecycle enqueue"),
+            (valid.replace("private val navigationAcceptanceDiagnosticsExecutor", "private var navigationAcceptanceDiagnosticsExecutor", 1),
+             "mutable lifecycle executor"),
+            (valid.replace("val payloadBytes = payload.toString()", "var payloadBytes = payload.toString()", 1),
+             "mutable lifecycle payload"),
+            (valid.replace("AcceptanceActivityLifecycleWriteContract.mayPublish(", "true && (", 1),
+             "missing lifecycle sequence and Activity guard"),
+            (valid.replace("ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE", "LIFECYCLE_COMPLETE_MISSING", 1),
+             "missing lifecycle completion evidence"),
+            (valid.replace("val atomic = android.util.AtomicFile(file)\n            val output = atomic.startWrite()", "val output = atomic.startWrite()", 1)
+                 .replace("val writeStartedAt = android.os.SystemClock.elapsedRealtime()", "val atomic = android.util.AtomicFile(file)\n            val writeStartedAt = android.os.SystemClock.elapsedRealtime()", 1),
+             "AtomicFile outside lifecycle worker"),
+        )
+        for candidate, label in lifecycle_mutations:
+            if not _lifecycle_writer_contract_failures(candidate):
+                raise AssertionError("Invalid lifecycle fixture was accepted: " + label)
+
+        readiness_mutations = (
+            (valid.replace("val readinessWriteTask: () -> Unit =", "var readinessWriteTask: () -> Unit =", 1),
+             "mutable readiness writer"),
+            (valid.replace("private val navigationAcceptanceEvidenceExecutor", "private var navigationAcceptanceEvidenceExecutor", 1),
+             "mutable evidence executor"),
+            (valid.replace("val writeStartedAt = android.os.SystemClock.elapsedRealtime()", "var writeStartedAt = android.os.SystemClock.elapsedRealtime()", 1),
+             "mutable readiness timestamp"),
+            (valid.replace("SNAPSHOT_READINESS_WRITE_COMPLETE", "READINESS_COMPLETE_MISSING", 1),
+             "missing readiness completion evidence"),
+            (valid.replace("val existing = if (file.isFile) JSONObject(file.readText()) else null\n                val existingMarker",
+                           "val existingMarker", 1)
+                 .replace("java.io.RandomAccessFile(lockFile, \"rw\").use { lockHandle ->",
+                           "val existing = if (file.isFile) JSONObject(file.readText()) else null\n        java.io.RandomAccessFile(lockFile, \"rw\").use { lockHandle ->", 1),
+             "readiness snapshot outside file lock"),
+            (valid.replace("val atomic = android.util.AtomicFile(file)\n                val output = atomic.startWrite()",
+                           "val output = android.util.AtomicFile(file).startWrite()", 1),
+             "AtomicFile outside readiness lock"),
+            (valid.replace("navigationAcceptanceEvidenceExecutor.execute {", "/* navigationAcceptanceEvidenceExecutor.execute { */", 1),
+             "missing readiness worker dispatch"),
+        )
+        for candidate, label in readiness_mutations:
+            if not _readiness_writer_contract_failures(candidate):
+                raise AssertionError("Invalid readiness fixture was accepted: " + label)
+
     def _test_kotlin_braced_member_extractor_fixtures():
         # Fake declarations, braces and comment delimiters occur in every Kotlin
         # lexical form below. Only braces in actual code may affect member depth.
@@ -5584,42 +6037,33 @@ private fun afterProbe() { return }
     _test_kotlin_braced_member_extractor_fixtures()
     _test_kotlin_call_string_argument_fixtures()
     _test_readiness_publication_order_fixtures()
+    _test_evidence_pipeline_contract_fixtures()
 
-    lifecycle_method = _extract_kotlin_braced_member(
-        main_source,
-        "fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)"
-    )
-    if lifecycle_method is None:
-        raise AssertionError("Activity lifecycle sidecar writer boundary is missing")
-    lifecycle_sequence = lifecycle_method.find("navigationAcceptanceEvidenceSequence.incrementAndGet()")
-    lifecycle_dispatch = lifecycle_method.find("navigationAcceptanceEvidenceExecutor.execute")
-    lifecycle_identity_guard = lifecycle_method.find("AcceptanceActivityLifecycleWriteContract.mayPublish(")
-    lifecycle_atomic_file = lifecycle_method.find("val atomic = android.util.AtomicFile(file)")
-    lifecycle_atomic_start = lifecycle_method.find("atomic.startWrite()")
-    lifecycle_enqueued_marker = lifecycle_method.find("ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED")
-    lifecycle_order = (
-        lifecycle_sequence, lifecycle_dispatch, lifecycle_identity_guard,
-        lifecycle_atomic_file, lifecycle_atomic_start, lifecycle_enqueued_marker,
-    )
-    if (
-        any(position < 0 for position in lifecycle_order)
-        or lifecycle_order != tuple(sorted(lifecycle_order))
-        or "candidateActivityInstanceId" not in lifecycle_method
-        or "currentActivityInstanceId" not in lifecycle_method
-        or "writeSequence" not in lifecycle_method
-    ):
+    lifecycle_failures = _lifecycle_writer_contract_failures(main_source)
+    if lifecycle_failures:
         raise AssertionError(
-            "Lifecycle writer must enqueue first, check sequence + current Activity identity, then AtomicFile write: "
-            + repr(lifecycle_order)
+            "Lifecycle sidecar writer must preserve timestamp, immutable captures, serialized enqueue, "
+            "sequence/Activity guard, AtomicFile and exact completion evidence: " + repr(lifecycle_failures)
         )
     lifecycle_policy_contract = (
         "candidateSequence <= 0L",
         "currentActivityInstanceId != candidateActivityInstanceId",
         "existingSequence >= candidateSequence",
     )
-    missing_lifecycle_policy = [token for token in lifecycle_policy_contract if token not in lifecycle_source]
+    missing_lifecycle_policy = [
+        token for token in lifecycle_policy_contract
+        if _find_kotlin_code_token(lifecycle_source, token) < 0
+    ]
     if missing_lifecycle_policy:
         raise AssertionError("Lifecycle write ownership/sequence guard is incomplete: " + repr(missing_lifecycle_policy))
+
+    readiness_writer_failures = _readiness_writer_contract_failures(main_source)
+    if readiness_writer_failures:
+        raise AssertionError(
+            "Readiness writer must drain on evidence IO and hold file lock across snapshot/AtomicFile: "
+            + repr(readiness_writer_failures)
+        )
+
 
     readiness_method = _extract_kotlin_braced_member(
         main_source, "private fun persistNavigationSnapshotReadiness("
