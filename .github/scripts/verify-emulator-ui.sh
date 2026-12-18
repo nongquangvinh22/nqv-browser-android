@@ -5184,10 +5184,10 @@ def _test_cold_start_navigation_main_looper_contract():
             cursor = found + 1
 
 
-    def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument, allow_trailing_arguments=False):
+    def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument, allow_trailing_arguments=False, start=0):
         """Find a code call whose next argument is an exact Kotlin string literal."""
         code_mask = _kotlin_code_mask(source)
-        cursor = 0
+        cursor = max(0, start)
         while True:
             call_start = _find_kotlin_code_token(
                 source, call_prefix, cursor, code_mask=code_mask
@@ -5289,6 +5289,38 @@ payload.put("writeSequence", assignedWriteSequence)
             payload_source, payload_prefix, "writeSequence"
         ) >= 0:
             raise AssertionError("Exact-argument matcher accepted a call with an unexpected trailing argument")
+
+
+        emitter_source = r'''
+// Call-looking text in comments and strings is not executable Kotlin.
+val decoy = "persistSnapshot(snapshot, \\"home-dom\\")"
+persistSnapshot(snapshot, "activity")
+snapshot.put("snapshotCacheRevision", refinedRevision)
+persistSnapshot(snapshot, "home-dom")
+'''
+        home_revision = _find_kotlin_call_with_string_argument(
+            emitter_source, "snapshot.put(", "snapshotCacheRevision",
+            allow_trailing_arguments=True
+        )
+        home_revision_expected = emitter_source.index('snapshot.put("snapshotCacheRevision", refinedRevision)')
+        if home_revision < 0 or home_revision != home_revision_expected:
+            raise AssertionError(
+                "Snapshot cache revision call with a trailing value argument was not recognized: "
+                + repr((home_revision, home_revision_expected))
+            )
+        wrong_early_dom = _find_kotlin_call_with_string_argument(
+            emitter_source, "persistSnapshot(snapshot,", "home-dom"
+        )
+        right_dom = _find_kotlin_call_with_string_argument(
+            emitter_source, "persistSnapshot(snapshot,", "home-dom",
+            start=emitter_source.index('persistSnapshot(snapshot, "activity")') + 1
+        )
+        right_dom_expected = emitter_source.rindex('persistSnapshot(snapshot, "home-dom")')
+        if wrong_early_dom >= 0 or right_dom < 0 or right_dom != right_dom_expected:
+            raise AssertionError(
+                "Start-aware matcher did not select the post-skip home-dom write: "
+                + repr((wrong_early_dom, right_dom, right_dom_expected))
+            )
 
 
     def _test_readiness_publication_order_fixtures():
@@ -5788,8 +5820,9 @@ private fun afterProbe() { return }
     home_dom_next_revision = _find_kotlin_code_token(
         snapshot_method, "NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(", home_dom_refinement_gate
     )
-    home_dom_payload_revision = _find_kotlin_code_token(
-        snapshot_method, 'snapshot.put("snapshotCacheRevision", refinedRevision)', home_dom_next_revision
+    home_dom_payload_revision = _find_kotlin_call_with_string_argument(
+        snapshot_method, "snapshot.put(", "snapshotCacheRevision",
+        allow_trailing_arguments=True, start=home_dom_next_revision
     )
     home_dom_revision_assignment = _find_kotlin_code_token(
         snapshot_method, "navigationAcceptanceSnapshotCacheRevision = refinedRevision", home_dom_payload_revision
@@ -5806,8 +5839,9 @@ private fun afterProbe() { return }
     home_dom_skip_branch = _find_kotlin_code_token(
         snapshot_method, "} else if (cacheOnly) {", home_dom_readiness_republish
     )
-    request_dom_branch = _find_kotlin_code_token(
-        snapshot_method, 'persistSnapshot(snapshot, "home-dom")', home_dom_skip_branch
+    request_dom_branch = _find_kotlin_call_with_string_argument(
+        snapshot_method, "persistSnapshot(snapshot,", "home-dom",
+        start=home_dom_skip_branch
     )
     if not (
         0 <= revision_capture < revision_else < request_scope_zero
