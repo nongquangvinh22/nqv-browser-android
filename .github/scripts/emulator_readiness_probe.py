@@ -195,14 +195,14 @@ def _shell(
     output_limit: int | None = None,
     output_head_limit: int | None = None,
 ) -> dict:
-    return _run(
-        serial,
-        ["shell", *args],
-        deadline,
-        command_limit=command_limit,
-        output_limit=output_limit,
-        output_head_limit=output_head_limit,
-    )
+    run_options = {"command_limit": command_limit}
+    # Keep existing probe mocks/callers source-compatible: opt into extended raw
+    # capture only when HOME explicitly supplies non-default output bounds.
+    if output_limit is not None:
+        run_options["output_limit"] = output_limit
+    if output_head_limit is not None:
+        run_options["output_head_limit"] = output_head_limit
+    return _run(serial, ["shell", *args], deadline, **run_options)
 
 def _probe(serial: str, deadline: float, observations: dict, checks: dict,
            name: str, args: list[str], predicate) -> str:
