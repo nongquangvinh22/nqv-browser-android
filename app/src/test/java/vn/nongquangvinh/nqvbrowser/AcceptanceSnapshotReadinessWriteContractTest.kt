@@ -27,12 +27,15 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         focusOwnerKind: String = "webview",
         focusOwnerInstanceId: Long = 26738895L,
         focusOwnerHasFocus: Boolean = true,
-        focusOwnerHasWindowFocus: Boolean = true
+        focusOwnerHasWindowFocus: Boolean = true,
+        lifecycleGeneration: Long = 7L,
+        ownerStateSequence: Long = 12L
     ) = AcceptanceSnapshotReadinessWriteContract.Marker(
         state, processName, processInstanceId, pid, activityName, activityInstanceId,
         tabId, expectedTabId, pageKind, expectedPageKind, uiStateRevision, cacheRequestId,
         cacheCapturedAt, cacheRevision, payloadRevision, writeSequence, enqueuedAt,
-        focusOwnerKind, focusOwnerInstanceId, focusOwnerHasFocus, focusOwnerHasWindowFocus
+        focusOwnerKind, focusOwnerInstanceId, focusOwnerHasFocus, focusOwnerHasWindowFocus,
+        lifecycleGeneration, ownerStateSequence
     )
 
     private fun live(
@@ -61,14 +64,19 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         cacheFocusOwnerKind: String = "webview",
         cacheFocusOwnerInstanceId: Long = 26738895L,
         cacheFocusOwnerHasFocus: Boolean = true,
-        cacheFocusOwnerHasWindowFocus: Boolean = true
+        cacheFocusOwnerHasWindowFocus: Boolean = true,
+        lifecycleGeneration: Long = 7L,
+        cacheLifecycleGeneration: Long = 7L,
+        ownerStateSequence: Long = 12L,
+        cacheOwnerStateSequence: Long = 12L
     ) = AcceptanceSnapshotReadinessWriteContract.LiveOwner(
         processName, processInstanceId, pid, activityName, activityInstanceId,
         activityResumed, activityForeground, uiStateRevision, activeTabId, cacheRequestId,
         cacheCapturedAt, cacheRevision, cachePayloadRevision, cacheProcessName,
         cacheProcessInstanceId, cachePid, cacheActivityName, cacheActivityInstanceId,
         cacheUiStateRevision, cacheTabId, cachePageKind, cacheReady,
-        cacheFocusOwnerKind, cacheFocusOwnerInstanceId, cacheFocusOwnerHasFocus, cacheFocusOwnerHasWindowFocus
+        cacheFocusOwnerKind, cacheFocusOwnerInstanceId, cacheFocusOwnerHasFocus, cacheFocusOwnerHasWindowFocus,
+        lifecycleGeneration, cacheLifecycleGeneration, ownerStateSequence, cacheOwnerStateSequence
     )
 
     @Test
@@ -100,6 +108,55 @@ class AcceptanceSnapshotReadinessWriteContractTest {
         )
         assertFalse(result.allowed)
         assertEquals("live-cache-focus-owner-changed", result.reason)
+    }
+
+    @Test
+    fun focusOrCacheSequenceMovementRequestsOneFreshMainThreadCapture() {
+        assertTrue(
+            AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+                "candidate-owner-state-sequence-stale"
+            )
+        )
+        assertTrue(
+            AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+                "live-cache-owner-state-sequence-changed"
+            )
+        )
+        assertFalse(
+            AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(
+                "candidate-lifecycle-generation-stale"
+            )
+        )
+    }
+
+    @Test
+    fun staleActivityLifecycleGenerationCannotPublishAfterPauseResume() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            marker(lifecycleGeneration = 7L),
+            live(lifecycleGeneration = 9L, cacheLifecycleGeneration = 9L)
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-lifecycle-generation-stale", result.reason)
+    }
+
+    @Test
+    fun staleOwnerStateSequenceCannotPublishAgainstNewerImmutableSnapshot() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            marker(ownerStateSequence = 12L),
+            live(ownerStateSequence = 14L, cacheOwnerStateSequence = 14L)
+        )
+        assertFalse(result.allowed)
+        assertEquals("candidate-owner-state-sequence-stale", result.reason)
+    }
+
+    @Test
+    fun liveCacheOwnerSequenceMustMatchTheCapturedReadinessMarker() {
+        val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            marker(ownerStateSequence = 12L),
+            live(ownerStateSequence = 12L, cacheOwnerStateSequence = 13L)
+        )
+        assertFalse(result.allowed)
+        assertEquals("live-cache-owner-state-sequence-changed", result.reason)
     }
 
     @Test

@@ -28,7 +28,9 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         val focusOwnerKind: String = "",
         val focusOwnerInstanceId: Long = 0L,
         val focusOwnerHasFocus: Boolean = false,
-        val focusOwnerHasWindowFocus: Boolean = false
+        val focusOwnerHasWindowFocus: Boolean = false,
+        val lifecycleGeneration: Long = 1L,
+        val ownerStateSequence: Long = 1L
     )
 
     data class LiveOwner(
@@ -57,7 +59,11 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         val cacheFocusOwnerKind: String = "",
         val cacheFocusOwnerInstanceId: Long = 0L,
         val cacheFocusOwnerHasFocus: Boolean = false,
-        val cacheFocusOwnerHasWindowFocus: Boolean = false
+        val cacheFocusOwnerHasWindowFocus: Boolean = false,
+        val lifecycleGeneration: Long = 1L,
+        val cacheLifecycleGeneration: Long = 1L,
+        val ownerStateSequence: Long = 1L,
+        val cacheOwnerStateSequence: Long = 1L
     )
 
     data class Decision(val allowed: Boolean, val reason: String)
@@ -71,7 +77,9 @@ internal object AcceptanceSnapshotReadinessWriteContract {
     fun shouldRefreshAfterSkippedLiveState(reason: String): Boolean = reason in setOf(
         "candidate-ui-state-revision-stale",
         "candidate-expected-tab-stale",
+        "candidate-owner-state-sequence-stale",
         "live-cache-identity-or-revision-changed",
+        "live-cache-owner-state-sequence-changed",
         "candidate-cache-revision-invalid"
     )
 
@@ -89,6 +97,12 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         if (candidate.pid <= 0 || candidate.pid != liveOwner.pid) {
             return reject("candidate-pid-stale")
         }
+        if (candidate.lifecycleGeneration <= 0L ||
+            candidate.lifecycleGeneration != liveOwner.lifecycleGeneration
+        ) return reject("candidate-lifecycle-generation-stale")
+        if (candidate.ownerStateSequence <= 0L ||
+            candidate.ownerStateSequence != liveOwner.ownerStateSequence
+        ) return reject("candidate-owner-state-sequence-stale")
         if (candidate.activityName.isBlank() ||
             candidate.activityName != liveOwner.activityName ||
             candidate.activityInstanceId <= 0 ||
@@ -125,6 +139,12 @@ internal object AcceptanceSnapshotReadinessWriteContract {
                 candidate.cacheRevision <= 0L ||
                 candidate.payloadRevision != candidate.cacheRevision
             ) return reject("candidate-cache-revision-invalid")
+            if (liveOwner.cacheLifecycleGeneration != candidate.lifecycleGeneration) {
+                return reject("live-cache-lifecycle-generation-changed")
+            }
+            if (liveOwner.cacheOwnerStateSequence != candidate.ownerStateSequence) {
+                return reject("live-cache-owner-state-sequence-changed")
+            }
             if (!liveOwner.cacheReady ||
                 liveOwner.cacheRequestId != candidate.cacheRequestId ||
                 liveOwner.cacheCapturedAtElapsedRealtimeMs != candidate.cacheCapturedAtElapsedRealtimeMs ||

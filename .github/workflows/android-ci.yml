@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      refresh_dependency_baseline:
+        description: "Deliberately regenerate Gradle lockfiles and SHA-256 verification metadata for review"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -96,9 +102,17 @@ jobs:
               "val effectiveWindowFocus = when (focusOwnerKind)",
               "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
               "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
-              'parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
-              'latest?.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision',
-              "navigationAcceptanceUiStateRevision += 1L",
+              "acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotFocusOwnerChanged(parsed, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(it, activity, currentOwner)",
+              "acceptanceSnapshotFocusOwnerChanged(it, currentOwner)",
+              "advanceNavigationAcceptanceUiStateRevision(event: String): Long",
+              "ACCEPTANCE_UI_REVISION_TRANSITION|event=",
+              "ACCEPTANCE_OWNER_TRANSITION|event=",
+              "ACCEPTANCE_FOCUS_TRANSITION|",
+              "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_PAYLOAD_CONFIRM_REJECTED|requestId=",
+              "ACCEPTANCE_WINDOW_FOCUS_STALE_ACTIVITY_IGNORED|",
               'expectedTabId = expectedTabId',
               'expectedPageKind = expectedPageKind',
               '.put("focusOwnerKind", focusOwnerKind)',
@@ -165,6 +179,69 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed-Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
+          owner_contract_markers = (
+              "internal object AcceptanceActivityOwnerStateContract",
+              "lifecycleGeneration",
+              "ownerStateSequence",
+              "confirmationFailures(",
+              "focusFailures(",
+              "commitFailures(",
+              "owner-state-changed-during-readiness-write",
+              "activity-no-longer-foreground",
+              "lifecycle-generation-changed",
+              "focus-owner-kind-changed",
+              "modal-identity-state-changed",
+              "ime-visibility-changed",
+          )
+          missing_owner_state = [item for item in owner_contract_markers if item not in owner_state_source]
+          if missing_owner_state:
+              raise SystemExit("Immutable acceptance owner contract is incomplete: " + repr(missing_owner_state))
+
+          sidecar_start = source.find("val readinessWriteTask: () -> Unit = {")
+          sidecar_end = source.find("val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", sidecar_start)
+          if sidecar_start < 0 or sidecar_end <= sidecar_start:
+              raise SystemExit("Readiness sidecar writer boundary is missing")
+          sidecar_source = source[sidecar_start:sidecar_end]
+          forbidden_sidecar_reads = (
+              "activity.activityInBackground",
+              "activity.isFinishing",
+              "activity.isDestroyed",
+              "currentActivity?.activeTab",
+              "currentActivity.activeTab",
+              "navigationAcceptanceActivityResumed",
+          )
+          found_sidecar_reads = [item for item in forbidden_sidecar_reads if item in sidecar_source]
+          if found_sidecar_reads:
+              raise SystemExit("Background readiness writer must use one immutable owner snapshot, not Activity flags/View state: " + repr(found_sidecar_reads))
+
+          for method_name in (
+              "fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String)",
+              "fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String)",
+          ):
+              method_start = source.find(method_name)
+              main_start = source.find("fun executeSnapshot", method_start)
+              if method_start < 0 or main_start <= method_start:
+                  raise SystemExit("Acceptance receiver lacks a main-Looper dispatch boundary: " + method_name)
+              receiver_gate = source[method_start:main_start]
+              forbidden_receiver_reads = (
+                  "activity.activityInBackground",
+                  "activity.isFinishing",
+                  "activity.isDestroyed",
+                  "activity.activeTab",
+                  "webView.",
+                  "View.",
+              )
+              if "navigationAcceptanceUiStateRevision" in receiver_gate:
+                  raise SystemExit("Off-main acceptance receiver must read UI revision from the immutable owner snapshot")
+              found_receiver_reads = [item for item in forbidden_receiver_reads if item in receiver_gate]
+              import re
+              if re.search(r"\bnavigationAcceptanceActivityResumed\b", receiver_gate):
+                  found_receiver_reads.append("navigationAcceptanceActivityResumed")
+              if found_receiver_reads:
+                  raise SystemExit("Off-main acceptance receiver must only read immutable owner state: " + repr(found_receiver_reads))
+          if "SNAPSHOT_READINESS_WRITE_COMPLETE|state=" not in source:
+              raise SystemExit("Readiness sidecar completion marker is required")
           readiness_contract = (
               'if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"',
               'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
@@ -750,12 +827,79 @@ jobs:
       - name: Set up Gradle from the checked-in wrapper
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
-      - name: Resolve and bootstrap dependency locks, verify checksums, test and build
+      - name: Test Gradle lock discovery with and without baseline files
+        shell: bash
+        run: |
+          set -euo pipefail
+          temporary_root="$(mktemp -d)"
+          trap 'rm -rf "$temporary_root"' EXIT
+          discover_lock_files() {
+            find "$1" -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path "$1/.gradle/*" -print | sort
+          }
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 0 )); then
+            echo "::error::Empty fixture unexpectedly contained Gradle baseline files."
+            exit 1
+          fi
+          mkdir -p "$temporary_root/app" "$temporary_root/gradle"
+          : > "$temporary_root/app/gradle.lockfile"
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 1 )) || [[ "${found_files[0]}" != "$temporary_root/app/gradle.lockfile" ]]; then
+            echo "::error::Gradle lockfile discovery failed for the single-lockfile fixture."
+            exit 1
+          fi
+          : > "$temporary_root/gradle/verification-metadata.xml"
+          mapfile -t found_files < <(discover_lock_files "$temporary_root")
+          if (( ${#found_files[@]} != 2 )); then
+            echo "::error::Gradle lock and verification metadata discovery failed."
+            exit 1
+          fi
+          marker="$(printf 'NQV_LOCKFILE_BEGIN %s\n' fixture.lock)"
+          if [[ "$marker" != "NQV_LOCKFILE_BEGIN fixture.lock" ]]; then
+            echo "::error::Gradle lock export printf newline contract failed."
+            exit 1
+          fi
+          echo "PASS: no baseline, lockfile-only, lockfile+verification-metadata, and printf marker fixtures."
+
+      - name: Deliberately regenerate Gradle dependency baseline
+        if: github.event_name == 'workflow_dispatch' && inputs.refresh_dependency_baseline == true
         shell: bash
         run: |
           set -euo pipefail
           ./gradlew --version
           ./gradlew --no-daemon --stacktrace :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+
+      - name: Resolve dependencies, verify committed baseline when present, test and build
+        if: success() && inputs.refresh_dependency_baseline != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --version
+          mapfile -t lock_files < <(
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
+              -not -path './.gradle/*' -print | sort
+          )
+          lock_count=0
+          verification_count=0
+          for file in "${lock_files[@]}"; do
+            case "$file" in
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+            esac
+          done
+          if (( lock_count == 0 || verification_count == 0 )); then
+            echo "::warning::Dependency baseline incomplete: gradle.lockfile count=$lock_count; verification-metadata.xml count=$verification_count. Build is read-only; run workflow_dispatch with refresh_dependency_baseline=true, review generated files, then commit them."
+            {
+              echo "### Gradle dependency baseline"
+              echo "- P0 pending: lockfiles=$lock_count; verification-metadata.xml=$verification_count."
+              echo "- This run did not rewrite dependency locks or checksum metadata."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Committed Gradle lockfiles and verification metadata detected; regular build will use them read-only."
+            sha256sum "${lock_files[@]}"
+          fi
+          ./gradlew --no-daemon --stacktrace clean testDebugUnitTest lintDebug assembleDebug
 
       - name: Export generated dependency locks and SHA-256 metadata for review
         if: success()
@@ -763,18 +907,32 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t lock_files < <(
-            find . -type f \\( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \\) \\
+            find . -type f \( -name 'gradle.lockfile' -o -name 'verification-metadata.xml' \) \
               -not -path './.gradle/*' -print | sort
           )
-          if (( ${#lock_files[@]} == 0 )); then
-            echo "::error::Gradle produced no dependency lock or verification metadata."
-            exit 1
-          fi
+          lock_count=0
+          verification_count=0
           for file in "${lock_files[@]}"; do
-            printf 'NQV_LOCKFILE_BEGIN %s\\n' "$file"
-            base64 --wrap=2400 "$file" | sed "s|^|NQV_LOCKFILE_CHUNK $file |"
-            printf 'NQV_LOCKFILE_END %s\\n' "$file"
+            case "$file" in
+              */verification-metadata.xml) verification_count=$((verification_count + 1)) ;;
+              */gradle.lockfile) lock_count=$((lock_count + 1)) ;;
+            esac
+            stat --printf='LOCK_FILE_BYTES %n %s\n' "$file"
+            sha256sum "$file"
           done
+          if (( lock_count == 0 || verification_count == 0 )); then
+            echo "::warning::No complete dependency baseline to export; exact blocker is missing lockfile and/or verification-metadata.xml."
+            if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.refresh_dependency_baseline }}" == "true" ]]; then
+              echo "::error::Explicit baseline refresh did not generate both required file classes."
+              exit 1
+            fi
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.refresh_dependency_baseline }}" == "true" ]]; then
+            for file in "${lock_files[@]}"; do
+              printf 'NQV_LOCKFILE_BEGIN %s\n' "$file"
+              base64 --wrap=2400 "$file" | sed "s|^|NQV_LOCKFILE_CHUNK $file |"
+              printf 'NQV_LOCKFILE_END %s\n' "$file"
+            done
+          fi
 
       - name: Kiểm tra APK đầu ra
         shell: bash

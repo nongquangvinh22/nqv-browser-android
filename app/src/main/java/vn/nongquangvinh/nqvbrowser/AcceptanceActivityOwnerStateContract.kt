@@ -1,0 +1,173 @@
+package vn.nongquangvinh.nqvbrowser
+
+/**
+ * One immutable snapshot of the acceptance owner, published only from MainActivity's
+ * main-thread lifecycle/UI boundary. Receiver and evidence-IO threads consume this
+ * value and never sample Activity flags, active tabs, Views or WebViews directly.
+ */
+internal object AcceptanceActivityOwnerStateContract {
+    data class Snapshot(
+        val activityInstanceId: Int,
+        val activityName: String,
+        val processId: Int,
+        val processName: String,
+        val processInstanceId: String,
+        val lifecycleGeneration: Long,
+        val ownerStateSequence: Long,
+        val uiStateRevision: Long,
+        val activityResumed: Boolean,
+        val activityInBackground: Boolean,
+        val activityFinishing: Boolean,
+        val activityDestroyed: Boolean,
+        val activityWindowHasFocus: Boolean,
+        val activeTabId: String,
+        val pageKind: String,
+        val pageUrl: String,
+        val pageTitle: String,
+        val webViewInstanceId: Int,
+        val focusOwnerKind: String,
+        val focusOwnerInstanceId: Long,
+        val focusOwnerHasFocus: Boolean,
+        val focusOwnerHasWindowFocus: Boolean,
+        val modalKinds: List<String>,
+        val modalInstanceIds: List<Long>,
+        val imeVisible: Boolean,
+        val addressInputHasFocus: Boolean,
+        val suggestionPopupVisible: Boolean,
+        val dockPageVisible: Boolean,
+        val observedAtElapsedRealtimeMs: Long
+    ) {
+        val activityForeground: Boolean
+            get() = activityResumed && !activityInBackground && !activityFinishing && !activityDestroyed
+    }
+
+    fun currentOwnerFailures(
+        state: Snapshot?,
+        expectedActivityInstanceId: Int,
+        expectedActivityName: String,
+        expectedProcessId: Int,
+        expectedProcessName: String,
+        expectedProcessInstanceId: String,
+        expectedLifecycleGeneration: Long,
+        expectedUiStateRevision: Long,
+        expectedActiveTabId: String,
+        weakReferenceMatches: Boolean
+    ): List<String> {
+        val failures = ArrayList<String>()
+        if (state == null) return listOf("owner-state-missing")
+        if (!weakReferenceMatches) failures += "weak-reference-identity-mismatch"
+        if (state.activityInstanceId != expectedActivityInstanceId) failures += "activity-instance-id-mismatch"
+        if (state.activityName != expectedActivityName) failures += "activity-name-mismatch"
+        if (state.processId != expectedProcessId) failures += "process-id-mismatch"
+        if (state.processName != expectedProcessName) failures += "process-name-mismatch"
+        if (state.processInstanceId != expectedProcessInstanceId) failures += "process-instance-id-mismatch"
+        if (state.lifecycleGeneration != expectedLifecycleGeneration) failures += "lifecycle-generation-mismatch"
+        if (state.uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"
+        if (state.activeTabId != expectedActiveTabId) failures += "active-tab-identity-mismatch"
+        if (state.ownerStateSequence <= 0L) failures += "owner-state-sequence-missing"
+        if (!state.activityResumed) failures += "activity-not-resumed"
+        if (state.activityInBackground) failures += "activity-in-background"
+        if (state.activityFinishing) failures += "activity-finishing"
+        if (state.activityDestroyed) failures += "activity-destroyed"
+        return failures
+    }
+
+    /**
+     * OWNER_CHANGED is limited to Activity/process/lifecycle/tab/page/revision identity.
+     * Focus, modal and IME differences are deliberately classified separately as
+     * SNAPSHOT_INVALID by focusFailures().
+     */
+    fun confirmationFailures(
+        captured: Snapshot,
+        current: Snapshot?,
+        weakReferenceMatches: Boolean,
+        currentUiStateRevision: Long
+    ): List<String> {
+        val failures = ArrayList<String>()
+        if (current == null) return listOf("owner-state-missing-at-confirm")
+        if (!weakReferenceMatches) failures += "weak-reference-identity-mismatch"
+        if (current.activityInstanceId != captured.activityInstanceId) failures += "activity-instance-id-changed"
+        if (current.activityName != captured.activityName) failures += "activity-name-changed"
+        if (current.processId != captured.processId) failures += "process-id-changed"
+        if (current.processName != captured.processName) failures += "process-name-changed"
+        if (current.processInstanceId != captured.processInstanceId) failures += "process-instance-id-changed"
+        if (current.lifecycleGeneration != captured.lifecycleGeneration) failures += "lifecycle-generation-changed"
+        if (current.activityResumed != captured.activityResumed || !current.activityResumed) {
+            failures += "activity-resumed-state-changed"
+        }
+        if (current.activityInBackground || current.activityFinishing || current.activityDestroyed) {
+            failures += "activity-no-longer-foreground"
+        }
+        if (currentUiStateRevision != captured.uiStateRevision ||
+            current.uiStateRevision != captured.uiStateRevision
+        ) failures += "ui-state-revision-changed"
+        if (current.activeTabId != captured.activeTabId) failures += "active-tab-identity-changed"
+        if (current.pageKind != captured.pageKind) failures += "page-kind-changed"
+        if (current.pageUrl != captured.pageUrl) failures += "page-url-changed"
+        if (current.pageTitle != captured.pageTitle) failures += "page-title-changed"
+        if (current.webViewInstanceId != captured.webViewInstanceId) failures += "webview-instance-changed"
+        return failures
+    }
+
+    /**
+     * A readiness file is committed only while the exact immutable owner snapshot
+     * used for validation is still current. Object identity closes the read/validate/write
+     * window without blocking Main Looper on disk I/O.
+     */
+    fun commitFailures(
+        captured: Snapshot?,
+        current: Snapshot?,
+        weakReferenceMatches: Boolean
+    ): List<String> {
+        if (captured == null) return listOf("owner-state-capture-missing-before-commit")
+        if (!weakReferenceMatches) return listOf("weak-reference-identity-changed-before-commit")
+        if (current == null) return listOf("owner-state-missing-before-commit")
+        if (current !== captured) {
+            val failures = ArrayList<String>()
+            if (current.activityInstanceId != captured.activityInstanceId) failures += "activity-instance-changed-before-commit"
+            if (current.processId != captured.processId) failures += "process-id-changed-before-commit"
+            if (current.processInstanceId != captured.processInstanceId) failures += "process-instance-changed-before-commit"
+            if (current.lifecycleGeneration != captured.lifecycleGeneration) failures += "lifecycle-generation-changed-before-commit"
+            if (current.ownerStateSequence != captured.ownerStateSequence) failures += "owner-state-sequence-changed-before-commit"
+            if (current.activityResumed != captured.activityResumed ||
+                current.activityInBackground != captured.activityInBackground ||
+                current.activityFinishing != captured.activityFinishing ||
+                current.activityDestroyed != captured.activityDestroyed
+            ) failures += "foreground-state-changed-before-commit"
+            if (current.uiStateRevision != captured.uiStateRevision) failures += "ui-state-revision-changed-before-commit"
+            if (current.activeTabId != captured.activeTabId) failures += "active-tab-changed-before-commit"
+            if (current.pageKind != captured.pageKind || current.pageUrl != captured.pageUrl ||
+                current.pageTitle != captured.pageTitle || current.webViewInstanceId != captured.webViewInstanceId
+            ) failures += "page-identity-changed-before-commit"
+            if (current.focusOwnerKind != captured.focusOwnerKind ||
+                current.focusOwnerInstanceId != captured.focusOwnerInstanceId ||
+                current.modalKinds != captured.modalKinds ||
+                current.modalInstanceIds != captured.modalInstanceIds ||
+                current.imeVisible != captured.imeVisible
+            ) failures += "focus-modal-ime-changed-before-commit"
+            if (failures.isEmpty()) failures += "owner-state-reference-changed-before-commit"
+            return failures
+        }
+        return emptyList()
+    }
+
+    /** Focus/modal/IME differences invalidate the captured payload, never its owner identity. */
+    fun focusFailures(captured: Snapshot, current: Snapshot?): List<String> {
+        if (current == null) return listOf("focus-owner-state-missing-at-confirm")
+        val failures = ArrayList<String>()
+        if (current.ownerStateSequence != captured.ownerStateSequence) failures += "owner-state-sequence-changed"
+        if (current.activityWindowHasFocus != captured.activityWindowHasFocus) failures += "activity-window-focus-changed"
+        if (current.focusOwnerKind != captured.focusOwnerKind) failures += "focus-owner-kind-changed"
+        if (current.focusOwnerInstanceId != captured.focusOwnerInstanceId) failures += "focus-owner-instance-changed"
+        if (current.focusOwnerHasFocus != captured.focusOwnerHasFocus) failures += "focus-owner-focus-state-changed"
+        if (current.focusOwnerHasWindowFocus != captured.focusOwnerHasWindowFocus) failures += "focus-owner-window-state-changed"
+        if (current.modalKinds != captured.modalKinds || current.modalInstanceIds != captured.modalInstanceIds) {
+            failures += "modal-identity-state-changed"
+        }
+        if (current.imeVisible != captured.imeVisible) failures += "ime-visibility-changed"
+        if (current.addressInputHasFocus != captured.addressInputHasFocus) failures += "address-focus-changed"
+        if (current.suggestionPopupVisible != captured.suggestionPopupVisible) failures += "suggestion-popup-state-changed"
+        if (current.dockPageVisible != captured.dockPageVisible) failures += "dock-page-state-changed"
+        return failures
+    }
+}

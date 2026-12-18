@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: nqv-browser-emulator-ui-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-and-emulator-ui:
@@ -1022,55 +1022,135 @@ jobs:
           else
             echo "last-section.txt was not created by the Python acceptance harness."
           fi
-          echo "===== acceptance failure summary ====="
-          if [ -f screenshots/acceptance-failure-summary.txt ]; then
-            cat screenshots/acceptance-failure-summary.txt
-          fi
-          echo "===== acceptance-timeout-evidence.txt ====="
-          if [ -f screenshots/acceptance-timeout-evidence.txt ]; then
-            cat screenshots/acceptance-timeout-evidence.txt
-          fi
-          echo "===== acceptance-python-stack-trace.txt ====="
-          if [ -f screenshots/acceptance-python-stack-trace.txt ]; then
-            cat screenshots/acceptance-python-stack-trace.txt
-          fi
-          echo "===== newest screenshots and evidence ====="
+          for evidence_file in \
+            screenshots/acceptance-failure-summary.txt \
+            screenshots/acceptance-timeout-evidence.txt \
+            screenshots/acceptance-python-stack-trace.txt \
+            screenshots/acceptance-evidence-index.txt; do
+            echo "===== $evidence_file ====="
+            if [ -f "$evidence_file" ]; then cat "$evidence_file"; fi
+          done
+          echo "===== newest screenshot and failure evidence inventory ====="
           python3 - <<'PY'
           from pathlib import Path
           folder = Path("screenshots")
           if not folder.is_dir():
-              raise SystemExit("screenshots/ is missing; failure evidence inventory cannot be produced")
-          entries = sorted(folder.iterdir(), key=lambda item: item.stat().st_mtime_ns, reverse=True)
-          for item in entries[:100]:
-              try:
-                  size = item.stat().st_size if item.is_file() else 0
-                  print(f"{item.stat().st_mtime_ns} {size:>10} {item.name}")
-              except OSError as error:
-                  print(f"STAT-ERROR {item.name}: {error}")
+              print("screenshots/: missing")
+          else:
+              entries = sorted(folder.rglob("*"), key=lambda item: item.stat().st_mtime_ns if item.exists() else 0, reverse=True)
+              for item in entries[:160]:
+                  if item.is_file():
+                      try:
+                          print(f"{item.stat().st_mtime_ns} {item.stat().st_size:>12} {item}")
+                      except OSError as error:
+                          print(f"STAT-ERROR {item}: {error}")
           PY
 
-      - name: Prepare APK artifact
+      - name: Prepare compact emulator failure evidence
         if: always()
+        shell: bash
         run: |
-          mkdir -p release
-          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.3-debug.apk
-          fi
+          set -euo pipefail
+          mkdir -p failure-evidence
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
 
-      - name: Upload APK and emulator screenshots
+          source = Path("screenshots")
+          target = Path("failure-evidence")
+          target.mkdir(parents=True, exist_ok=True)
+          critical_names = {
+              "last-section.txt",
+              "acceptance-failure-summary.txt",
+              "acceptance-timeout-evidence.txt",
+              "acceptance-python-stack-trace.txt",
+              "acceptance-evidence-index.txt",
+          }
+          text_suffixes = {".txt", ".log", ".json"}
+          candidates = []
+          if source.is_dir():
+              for path in source.rglob("*"):
+                  if not path.is_file():
+                      continue
+                  name = path.name.casefold()
+                  suffix = path.suffix.casefold()
+                  critical = path.name in critical_names
+                  diagnostic = (
+                      any(token in name for token in
+                          ("checkpoint", "logcat", "hierarchy", "traceback", "stack",
+                           "failure", "timeout", "last-section", "anr", "dispatch", "progress"))
+                      and suffix in text_suffixes | {".xml"}
+                  )
+                  hierarchy = suffix == ".xml" and any(
+                      token in name for token in ("hierarchy", "ui-tree", "window", "dump")
+                  )
+                  if critical or diagnostic or hierarchy:
+                      candidates.append((0 if critical else 1, path.stat().st_mtime_ns, path))
+          candidates.sort(key=lambda item: (item[0], -item[1], str(item[2])))
+          copied = []
+          copied_bytes = 0
+          budget = 24 * 1024 * 1024
+          for priority, _, path in candidates:
+              size = path.stat().st_size
+              if priority and copied_bytes + size > budget:
+                  continue
+              relative = path.relative_to(source)
+              destination = target / relative
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, destination)
+              copied.append((str(relative), size))
+              copied_bytes += size
+
+          screenshots = []
+          if source.is_dir():
+              screenshots = sorted(
+                  (p for p in source.rglob("*.png") if p.is_file()),
+                  key=lambda p: p.stat().st_mtime_ns,
+                  reverse=True,
+              )[:8]
+          screenshot_budget = 12 * 1024 * 1024
+          screenshot_bytes = 0
+          for path in screenshots:
+              size = path.stat().st_size
+              if size > 4 * 1024 * 1024 or screenshot_bytes + size > screenshot_budget:
+                  continue
+              relative = path.relative_to(source)
+              destination = target / "recent-screenshots" / relative.name
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, destination)
+              copied.append((str(relative), size))
+              copied_bytes += size
+              screenshot_bytes += size
+
+          lines = [
+              "NQV Browser 2.0.3 — compact emulator failure evidence",
+              "This diagnostic artifact is separate from the full APK/screenshots artifact.",
+              "Critical failure summary, traceback, timeout, last-section, checkpoint/logcat/UI hierarchy files are retained when present.",
+              "Up to eight newest PNG screenshots are copied; the full screenshots tree is uploaded separately.",
+              f"Copied files: {len(copied)}",
+              f"Copied bytes: {copied_bytes}",
+              "",
+          ]
+          lines.extend(f"{size:>12}  {name}" for name, size in copied)
+          (target / "manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+          du -sh failure-evidence
+          find failure-evidence -type f -printf 'FAILURE_EVIDENCE_FILE %s %p\n' | sort -k2
+
+      - name: Upload compact emulator failure evidence
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: NQV-Browser-2.0.3-APK-and-Emulator-Screenshots
-          path: |
-            release/NQV-Browser-2.0.3-debug.apk
-            screenshots/
-          if-no-files-found: warn
-          retention-days: 14
+          name: NQV-Emulator-Failure-Evidence
+          path: failure-evidence/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
 
-      # Publish only PNGs on an isolated branch so the README renders a directly viewable gallery.
-      # APKs, logs, XML dumps and device data are deliberately excluded from this branch.
-      - name: Publish visual evidence gallery for direct browser review
+      # Publish the small PNG-only gallery before uploading the large APK/screenshots artifact.
+      # A failed/early run still publishes a truthful NOT PASSED manifest (including 0/32).
+      - name: Publish validated Light/Dark visual gallery before bulk artifact
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         shell: bash
         run: |
@@ -1082,46 +1162,208 @@ jobs:
           if [ -d screenshots/visual-matrix ]; then
             find screenshots/visual-matrix -maxdepth 1 -type f -name '*.png' -exec cp {} "$evidence_tmp/visual-matrix/" \;
           fi
-          if [ -f screenshots/visual-matrix/README.md ]; then
-            cp screenshots/visual-matrix/README.md "$evidence_tmp/visual-matrix/README.md"
-          fi
           python3 - "$evidence_tmp/visual-matrix" "$GITHUB_SHA" <<'PY'
           from pathlib import Path
+          import struct
           import sys
+
           folder = Path(sys.argv[1])
           sha = sys.argv[2]
-          images = sorted(p.name for p in folder.glob("*.png"))
-          if not (folder / "README.md").exists():
-              lines = [
-                  "# NQV Browser 2.0.3 — Emulator visual evidence",
-                  "",
-                  "- Source SHA: " + sha,
-                  "- Only emulator PNG screenshots are published; no APK or logs.",
-                  "- Partial screenshots may be present when the acceptance run fails.",
-                  ""
-              ]
-              for name in images:
-                  lines.extend(["## " + name, "", "![" + name + "](./" + name + ")", ""])
-              (folder / "README.md").write_text("\n".join(lines), encoding="utf-8")
+          screens = (
+              "settings-theme", "home", "web-full-bleed-dock", "shield",
+              "menu", "settings-main", "settings-footer", "about",
+              "licenses", "tabs", "history", "bookmarks",
+              "downloads", "private-home", "private-tabs", "video-toolbar",
+          )
+          expected = {f"{screen}-{theme}.png" for theme in ("light", "dark") for screen in screens}
+          actual_paths = sorted(folder.glob("*.png"))
+          actual = {path.name for path in actual_paths}
+          missing = sorted(expected - actual)
+          unexpected = sorted(actual - expected)
+          invalid = []
+          image_bytes = 0
+          def validate_png(data):
+              if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                  raise ValueError("invalid-png-signature-or-truncated")
+              offset = 8
+              width = height = 0
+              saw_ihdr = False
+              saw_iend = False
+              import zlib
+              while offset + 12 <= len(data):
+                  chunk_length = struct.unpack(">I", data[offset:offset + 4])[0]
+                  chunk_type = data[offset + 4:offset + 8]
+                  chunk_end = offset + 12 + chunk_length
+                  if chunk_end > len(data):
+                      raise ValueError("truncated-png-chunk")
+                  chunk_data = data[offset + 8:offset + 8 + chunk_length]
+                  expected_crc = struct.unpack(">I", data[offset + 8 + chunk_length:chunk_end])[0]
+                  actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xffffffff
+                  if actual_crc != expected_crc:
+                      raise ValueError("png-chunk-crc-mismatch:" + chunk_type.decode("ascii", "replace"))
+                  if not saw_ihdr:
+                      if chunk_type != b"IHDR" or chunk_length != 13:
+                          raise ValueError("png-ihdr-invalid")
+                      width, height = struct.unpack(">II", chunk_data[:8])
+                      saw_ihdr = True
+                  if chunk_type == b"IEND":
+                      if chunk_length != 0 or chunk_end != len(data):
+                          raise ValueError("png-iend-invalid-or-trailing-bytes")
+                      saw_iend = True
+                      break
+                  offset = chunk_end
+              if not saw_ihdr or not saw_iend:
+                  raise ValueError("png-ihdr-or-iend-missing")
+              if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+                  raise ValueError("invalid-dimensions-%dx%d" % (width, height))
+              return width, height
+
+          for path in actual_paths:
+              try:
+                  data = path.read_bytes()
+                  image_bytes += len(data)
+                  if len(data) > 20 * 1024 * 1024:
+                      invalid.append(f"{path.name}:over-20MiB")
+                      continue
+                  width, height = validate_png(data)
+              except (OSError, ValueError) as error:
+                  invalid.append(f"{path.name}:{error}")
+
+          counts = {
+              theme: sum(1 for name in actual if name.endswith(f"-{theme}.png"))
+              for theme in ("light", "dark")
+          }
+          passed = len(actual) == 32 and actual == expected and not missing and not unexpected and not invalid
+          status = "PASSED 32/32 (16 Light + 16 Dark)" if passed else "NOT PASSED"
+          lines = [
+              "# NQV Browser 2.0.3 — Light/Dark visual evidence",
+              "",
+              f"- Status: **{status}**",
+              f"- Source SHA: {sha}",
+              f"- Total PNGs: {len(actual)}/32",
+              f"- Light: {counts['light']}/16",
+              f"- Dark: {counts['dark']}/16",
+              f"- PNG bytes: {image_bytes}",
+              f"- Missing required names: {len(missing)}",
+              f"- Unexpected names: {len(unexpected)}",
+              f"- Invalid content/size/dimensions: {len(invalid)}",
+              "- Only PNG screenshots are published in this branch. APKs, logs, XML and device data are excluded.",
+              "",
+          ]
+          for title, values in (("Missing", missing), ("Unexpected", unexpected), ("Invalid", invalid)):
+              if values:
+                  lines.extend([f"## {title}", ""])
+                  lines.extend(f"- {value}" for value in values)
+                  lines.append("")
+          for theme in ("light", "dark"):
+              lines.extend([f"## {theme.title()} screenshots", ""])
+              for name in sorted(n for n in actual if n.endswith(f"-{theme}.png")):
+                  lines.extend([f"### {name}", "", f"![{name}](./{name})", ""])
+          (folder / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          (folder / "gallery-status.txt").write_text(
+              f"{status}\nTotal={len(actual)}/32\nLight={counts['light']}/16\nDark={counts['dark']}/16\n"
+              f"Missing={len(missing)} Unexpected={len(unexpected)} Invalid={len(invalid)}\n",
+              encoding="utf-8",
+          )
+          print("\n".join(lines[:16]))
+          print("GALLERY_COUNTS total=%d light=%d dark=%d pngBytes=%d passed=%s" %
+                (len(actual), counts["light"], counts["dark"], image_bytes, passed))
+          if not passed:
+              print("GALLERY_NOT_PASSED missing=%r unexpected=%r invalid=%r" %
+                    (missing, unexpected, invalid))
+          (folder / "validation-result.txt").write_text(
+              "passed=" + str(passed) + "\n" + "\n".join(missing + unexpected + invalid),
+              encoding="utf-8",
+          )
           PY
+          gallery_status="$(sed -n '1p' "$evidence_tmp/visual-matrix/gallery-status.txt")"
+          gallery_repo="$RUNNER_TEMP/nqv-gallery-repo"
+          git worktree add --detach "$gallery_repo" "$GITHUB_SHA"
+          cd "$gallery_repo"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch --orphan "$evidence_branch"
-          # git switch --orphan has already cleared the tracked index/worktree.
-          git clean -fdx -q
+          git ls-files -z | xargs -0 -r git rm --cached --force --
           git clean -fdx -q
           mkdir -p visual-matrix
           cp -a "$evidence_tmp/visual-matrix/." visual-matrix/
           cat > README.md <<'EOF'
           # NQV Browser 2.0.3 — Direct visual evidence
 
-          This branch contains only PNG screenshots captured by the Android emulator acceptance workflow.
-          It intentionally excludes APKs, logs, XML dumps, and device data.
-          Open visual-matrix/README.md for the Light/Dark screenshot gallery.
+          The visual-matrix directory is a PNG-only Light/Dark evidence gallery.
+          Its README and gallery-status.txt report whether the strict 32-image matrix passed.
+          APKs, logs, XML dumps and device data are deliberately excluded.
           EOF
           git add README.md visual-matrix
-          git commit -m "docs: publish emulator visual evidence [skip ci]"
+          git commit -m "docs: publish validated emulator visual evidence [skip ci]"
           git push origin "HEAD:refs/heads/$evidence_branch"
           gallery_url="https://github.com/$GITHUB_REPOSITORY/tree/$evidence_branch"
-          echo "Visual evidence gallery: $gallery_url" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Visual evidence gallery"
+            echo "- $gallery_status"
+            echo "- $gallery_url"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           echo "::notice title=Visual evidence gallery::$gallery_url"
+          if [[ "$gallery_status" != "PASSED 32/32 (16 Light + 16 Dark)" ]]; then
+            echo "::error::Visual gallery is incomplete; it was published with a NOT PASSED manifest."
+            exit 1
+          fi
+
+      - name: Prepare APK artifact and evidence inventory
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          if [ -f "$apk" ]; then
+            cp "$apk" release/NQV-Browser-2.0.3-debug.apk
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path(".")
+          apk_dir = root / "release"
+          screenshots = root / "screenshots"
+          groups = {
+              "APK": list(apk_dir.glob("*.apk")),
+              "PNG_SCREENSHOTS": list(screenshots.rglob("*.png")) if screenshots.is_dir() else [],
+              "XML_HIERARCHY": [p for p in screenshots.rglob("*.xml")] if screenshots.is_dir() else [],
+              "LOGS_AND_TEXT": [
+                  p for p in screenshots.rglob("*")
+                  if p.is_file() and p.suffix.casefold() in {".txt", ".log"}
+              ] if screenshots.is_dir() else [],
+              "JSON_CHECKPOINTS": [
+                  p for p in screenshots.rglob("*.json")
+                  if p.is_file()
+              ] if screenshots.is_dir() else [],
+          }
+          total_count = 0
+          total_bytes = 0
+          for label, paths in groups.items():
+              size = sum(p.stat().st_size for p in paths)
+              total_count += len(paths)
+              total_bytes += size
+              print(f"ARTIFACT_INVENTORY {label} files={len(paths)} bytes={size}")
+              for path in paths:
+                  print(f"ARTIFACT_FILE {path.stat().st_size} {path}")
+          print(f"ARTIFACT_INVENTORY TOTAL files={total_count} bytes={total_bytes}")
+          PY
+          du -sh release
+          if [ -d screenshots ]; then
+            du -sh screenshots
+          else
+            echo "screenshots/: absent"
+          fi
+
+      - name: Upload APK and full emulator screenshots/evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: NQV-Browser-2.0.3-APK-and-Emulator-Screenshots
+          path: |
+            release/NQV-Browser-2.0.3-debug.apk
+            screenshots/
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 14
