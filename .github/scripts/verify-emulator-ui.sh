@@ -14898,9 +14898,24 @@ def assert_fixed_dock_page(expected_title, evidence_name):
         or host_contract["focusable"] is not False
     ):
         raise AssertionError(
-            "Dock page host is intercepting its dynamic children on " + expected_title +
-            "; expected a passive Activity-root child: " + repr(host_contract) +
-            "; snapshot=" + repr(snapshot)
+            "Dock page host is not a passive Activity-root child on " + expected_title +
+            ": " + repr(host_contract) + "; snapshot=" + repr(snapshot)
+        )
+    descendant_focus = {
+        "hostHasFocus": snapshot.get("dockPageHostHasFocus"),
+        "hostOwnsFocus": snapshot.get("dockPageHostOwnsFocus"),
+        "focusedDescendantClass": snapshot.get("dockPageHostFocusedDescendantClass"),
+        "focusDescendantsFirst": snapshot.get("dockPageHostDescendantFocusabilityAfterDescendants"),
+    }
+    if (
+        descendant_focus["hostHasFocus"] is not True
+        or descendant_focus["hostOwnsFocus"] is not False
+        or not descendant_focus["focusedDescendantClass"]
+        or descendant_focus["focusDescendantsFirst"] is not True
+    ):
+        raise AssertionError(
+            "Dock page focus must be held by a real dynamic child, not the full-screen host, on " +
+            expected_title + ": " + repr(descendant_focus) + "; snapshot=" + repr(snapshot)
         )
 
     density_output = adb("shell", "wm", "density", check=False)

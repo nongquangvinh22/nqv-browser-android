@@ -3661,6 +3661,19 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageBounds", if (::dockPageHost.isInitialized) rectSnapshot(dockPageHost) else JSONObject())
             .put("dockPageHostClickable", ::dockPageHost.isInitialized && dockPageHost.isClickable)
             .put("dockPageHostFocusable", ::dockPageHost.isInitialized && dockPageHost.isFocusable)
+            .put("dockPageHostHasFocus", ::dockPageHost.isInitialized && dockPageHost.hasFocus())
+            .put("dockPageHostOwnsFocus", ::dockPageHost.isInitialized && dockPageHost.isFocused)
+            .put(
+                "dockPageHostFocusedDescendantClass",
+                if (::dockPageHost.isInitialized) {
+                    dockPageHost.findFocus()?.takeIf { it !== dockPageHost }?.javaClass?.name.orEmpty()
+                } else ""
+            )
+            .put(
+                "dockPageHostDescendantFocusabilityAfterDescendants",
+                ::dockPageHost.isInitialized &&
+                    dockPageHost.descendantFocusability == ViewGroup.FOCUS_AFTER_DESCENDANTS
+            )
             .put("dockPageHostParentIsRoot", ::dockPageHost.isInitialized && dockPageHost.parent === root)
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
@@ -4213,13 +4226,14 @@ open class MainActivity : android.app.Activity() {
         // Real browser pages sit between WebView content and the always-visible dock.
         dockPageHost = FrameLayout(this).apply {
             visibility = View.GONE
-            // Dynamic page host, not a standalone button. The root LiquidTouchStyler
-            // is installed while this frame is empty; marking it clickable at that
-            // moment wraps it as an atomic touch target. That wrapper intercepts
-            // subsequent ScrollView gestures and child taps after Settings/About
-            // content is attached. Keep touch ownership with the real child views.
-            isClickable = false
-            isFocusable = false
+            // Dynamic page host is a passive Activity-root container, never a
+            // clickable/focusable target. Real content descendants own touch and focus.
+            // LiquidTouchStyler is installed while this frame is empty; keeping the
+            // container passive also prevents it becoming an atomic glass click target.
+            isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE
+            isFocusable = DockPageHostInteractionPolicy.HOST_FOCUSABLE
+            isFocusableInTouchMode = DockPageHostInteractionPolicy.HOST_FOCUSABLE_IN_TOUCH_MODE
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             clipChildren = false
             clipToPadding = false
@@ -11176,22 +11190,38 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { closeDockPage() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         surface.addView(header, LinearLayout.LayoutParams(-1, dp(54)))
+        surface.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         (content as? ScrollView)?.apply {
             isFillViewport = true
             isSmoothScrollingEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         surface.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         val pageSurface = createDockPageGlassHost(surface)
+        (pageSurface as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         dockPageHost.addView(pageSurface, FrameLayout.LayoutParams(-1, -1))
         // Dynamic Settings/About/licence surfaces are created after root setup.
         // Apply the same touch-lens styling to their live controls on insertion.
         NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)
+        // Reassert the passive root-host contract on every insertion. Focus is requested
+        // from the real scroll/content subtree so controls remain eligible after a tap.
+        dockPageHost.isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE
+        dockPageHost.isFocusable = DockPageHostInteractionPolicy.HOST_FOCUSABLE
+        dockPageHost.isFocusableInTouchMode = DockPageHostInteractionPolicy.HOST_FOCUSABLE_IN_TOUCH_MODE
+        dockPageHost.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         dockPageHost.visibility = View.VISIBLE
-        dockPageHost.isFocusable = true
-        dockPageHost.isFocusableInTouchMode = true
-        dockPageHost.requestFocus()
+        content.requestFocus(View.FOCUS_DOWN)
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "DOCK_PAGE_FOCUS_TARGET|title=${Uri.encode(title)}" +
+                "|hostFocusable=${dockPageHost.isFocusable}" +
+                "|hostOwnsFocus=${dockPageHost.isFocused}" +
+                "|focusedDescendant=${dockPageHost.findFocus()?.javaClass?.simpleName.orEmpty()}"
+        )
         browserChromeVisible = true
         toolbarRoot.visibility = View.VISIBLE
         toolbarRoot.alpha = 1f

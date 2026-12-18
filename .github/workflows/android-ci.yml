@@ -54,6 +54,7 @@ jobs:
             .github/scripts/emulator_readiness_probe.py \
             .github/scripts/navigation_cache_contract.py \
             .github/scripts/navigation_dispatch_preflight.py \
+            .github/scripts/dock_page_host_preflight.py \
             .github/scripts/animation_scale_restore.py
 
       - name: Validate cold-start navigation cache contract before device startup
@@ -61,6 +62,9 @@ jobs:
 
       - name: Test navigation dispatch and startup fixtures before build
         run: python3 .github/scripts/navigation_dispatch_preflight.py
+
+      - name: Test passive dock page host and child interaction before build
+        run: python3 .github/scripts/dock_page_host_preflight.py
 
       - name: Test animation-scale output parsing fixtures
         run: python3 .github/scripts/animation_scale_restore.py --self-test
