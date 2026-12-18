@@ -18,7 +18,7 @@ jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 100
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +45,10 @@ jobs:
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py \
             .github/scripts/emulator_readiness_probe.py
+
+      - name: Validate Gradle watchdog Bash syntax
+        shell: bash
+        run: bash -n .github/scripts/run-gradle-with-watchdog.sh
 
       - name: Test Android 15 API-35 readiness output fixtures
         run: python3 .github/scripts/emulator_readiness_probe.py --self-test
@@ -1018,14 +1022,22 @@ jobs:
       - name: Install Android API 37 and Build Tools 36
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
-      - name: Build and run unit tests with locked Gradle wrapper
+      - name: Build Debug APK and run unit tests (bounded Gradle)
+        timeout-minutes: 8
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew --version
-          ./gradlew --no-daemon :app:dependencies clean testDebugUnitTest lintDebug assembleDebug --write-locks --write-verification-metadata sha256
+          bash .github/scripts/run-gradle-with-watchdog.sh build 360 clean testDebugUnitTest assembleDebug
+
+      - name: Run mandatory Android Lint (bounded Gradle)
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-gradle-with-watchdog.sh lint 240 lintDebug
 
       - name: Enable KVM hardware acceleration
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euxo pipefail
@@ -1132,7 +1144,15 @@ jobs:
             screenshots/acceptance-failure-summary.txt \
             screenshots/acceptance-timeout-evidence.txt \
             screenshots/acceptance-python-stack-trace.txt \
-            screenshots/acceptance-evidence-index.txt; do
+            screenshots/acceptance-evidence-index.txt \
+            screenshots/gradle-build.log \
+            screenshots/gradle-build-watchdog.txt \
+            screenshots/gradle-build-failure-evidence.txt \
+            screenshots/gradle-build-thread-dump.txt \
+            screenshots/gradle-lint.log \
+            screenshots/gradle-lint-watchdog.txt \
+            screenshots/gradle-lint-failure-evidence.txt \
+            screenshots/gradle-lint-thread-dump.txt; do
             echo "===== $evidence_file ====="
             if [ -f "$evidence_file" ]; then cat "$evidence_file"; fi
           done
@@ -1184,7 +1204,8 @@ jobs:
                   diagnostic = (
                       any(token in name for token in
                           ("checkpoint", "logcat", "hierarchy", "traceback", "stack",
-                           "failure", "timeout", "last-section", "anr", "dispatch", "progress"))
+                           "failure", "timeout", "last-section", "anr", "dispatch", "progress",
+                           "gradle"))
                       and suffix in text_suffixes | {".xml"}
                   )
                   hierarchy = suffix == ".xml" and any(
