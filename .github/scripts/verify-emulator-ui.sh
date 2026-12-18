@@ -1567,7 +1567,9 @@ def _classify_navigation_dispatch_observation(
 _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS = 1.10
 _NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS = 1.80
 _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS = 0.55
-_NAVIGATION_RETRY_MIN_COMMAND_SECONDS = 1.50
+_NAVIGATION_RETRY_MIN_COMMAND_SECONDS = 1.80
+_NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS = 2.20
+_NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS = 0.25
 
 
 def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
@@ -1576,9 +1578,12 @@ def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
     available = remaining - _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
     if (
         not math.isfinite(remaining)
-        or available < _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS
+        or available < _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS - 0.000001
     ):
         return None
+    # Normalize a value within the 1us floating-point tolerance to exactly
+    # 1,100ms; do not emit a nominal entry window of 1,099ms.
+    available = max(available, _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS)
     return min(_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS, available)
 
 
@@ -1593,14 +1598,17 @@ def _navigation_dispatch_observation_flags(observation_files):
 def _navigation_dispatch_retry_allowed(
     observation_class, attempt, max_attempts, remaining_seconds
 ):
-    """Retry only proven no-entry and only when 1.5s command + 550ms reserve remain."""
+    """Retry only proven no-entry with room for broadcast, app watchdog and owner proof."""
+    required = (
+        _NAVIGATION_RETRY_MIN_COMMAND_SECONDS
+        + _NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS
+        + _NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS
+        + _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
+    )
     return (
         observation_class == "receiver-not-entered-retryable"
         and attempt < max_attempts
-        and float(remaining_seconds) >= (
-            _NAVIGATION_RETRY_MIN_COMMAND_SECONDS +
-            _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
-        )
+        and float(remaining_seconds) >= required
     )
 
 
@@ -1771,9 +1779,11 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
         no_entry_confirmed=no_entry, observation_uncertain=uncertain,
     )
     if observation != "receiver-not-entered-retryable" or not _navigation_dispatch_retry_allowed(
-        observation, 1, 2, 2.5
+        observation, 1, 2, 5.0
     ):
         raise AssertionError("confirmed no-entry timeout did not permit one bounded fresh-nonce retry")
+    if _navigation_dispatch_retry_allowed(observation, 1, 2, 4.79):
+        raise AssertionError("retry proceeded without the second Main-Looper watchdog and owner reserve")
 
     # Simulate attempt 1 transport timeout and attempt 2 successful ACK. Both
     # requests are read-only DEBUG_NAVIGATION_SNAPSHOT commands with distinct IDs.
@@ -1801,7 +1811,7 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
         pass
     else:
         raise AssertionError("attempt 1 timeout fixture unexpectedly acknowledged")
-    if not _navigation_dispatch_retry_allowed(observation, 1, 2, 2.5):
+    if not _navigation_dispatch_retry_allowed(observation, 1, 2, 5.0):
         raise AssertionError("confirmed no-entry attempt 1 did not pass the production retry gate")
     retry_output = _run_navigation_broadcast_once(
         retry_args_2, 1.8, runner=retry_fixture_runner
@@ -12260,8 +12270,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     continue
                 capture_navigation_dispatch_postmortem("bounded-no-entry-dispatch-attempts-exhausted")
                 raise NavigationDispatchTransportTimeout(
-                    "TIMEOUT_TRANSPORT: receiver entry was absent on every permitted attempt; "
-                    "the host transport did not deliver a snapshot request; "
+                    "TIMEOUT_TRANSPORT: navigation-receiver-not-entered-after-bounded-retry: "
+                    "receiver entry was absent on every permitted attempt; the host transport "
+                    "did not deliver a snapshot request; "
                     f"request={request_id}; processAlive={process_alive}; "
                     f"process={process_output!r}; owner={owner_after_timeout_line!r}; "
                     f"attempts={dispatch_attempts!r}"
@@ -12284,8 +12295,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 persist_navigation_dispatch_attempts("receiver-entered-publish-failed")
                 capture_navigation_dispatch_postmortem("receiver-entered-publish-failed")
                 raise NavigationDispatchPublishFailure(
-                    "FAIL_APP_NAVIGATION_PUBLISH: the receiver entered but its app-owned "
-                    "snapshot did not publish; "
+                    "FAIL_APP_NAVIGATION_PUBLISH: navigation-main-looper-start-failed: "
+                    "the receiver entered but its app-owned snapshot did not publish; "
                     f"request={request_id}; progress={terminal_progress!r}; "
                     "diagnostics=" + terminal_detail +
                     "; refusing stale cache, guessed URL/title/focus, or a second write nonce"
@@ -12325,9 +12336,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 persist_navigation_dispatch_attempts("receiver-entered-processing-timeout")
                 capture_navigation_dispatch_postmortem("receiver-entered-processing-timeout")
                 raise NavigationDispatchPublishFailure(
-                    "FAIL_APP_NAVIGATION_PUBLISH: the receiver entered and queued/started "
-                    "the same nonce, but did not publish a terminal snapshot before its "
-                    "deadline; keep observing this nonce and never replay it; "
+                    "FAIL_APP_NAVIGATION_PUBLISH: navigation-receiver-processing-timeout: "
+                    "the receiver entered and queued/started the same nonce, but did not "
+                    "publish a terminal snapshot before its deadline; keep observing this "
+                    "nonce and never replay it; "
                     f"request={request_id}; observation={observation_class}; "
                     f"ingress={observation_files.get('ingress')!r}; "
                     f"progress={observation_files.get('progress')!r}; "
