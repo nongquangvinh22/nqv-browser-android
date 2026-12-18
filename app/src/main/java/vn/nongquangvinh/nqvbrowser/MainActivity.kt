@@ -1422,6 +1422,7 @@ open class MainActivity : android.app.Activity() {
             var cacheAgeForPublication = -1L
             var publishedUrl = ""
             var publishedTitle = ""
+            var ownerChangeDiagnostic = ""
 
             val result = NavigationSnapshotRevisionPublisher.publishStable(
                 maxAttempts = maxAttempts,
@@ -1598,6 +1599,10 @@ open class MainActivity : android.app.Activity() {
                                     "|observedUiStateRevision=" + observed(currentOwner?.uiStateRevision) +
                                     "|expectedTabId=" + latest?.optString("tabId") +
                                     "|observedTabId=" + observed(currentOwner?.activeTabId) +
+                                    "|expectedActiveTabNavigationGeneration=" +
+                                        latest?.optLong("activeTabNavigationGeneration", -1L) +
+                                    "|observedActiveTabNavigationGeneration=" +
+                                        observed(currentOwner?.activeTabNavigationGeneration) +
                                     "|expectedPageKind=" + latest?.optString("pageKind") +
                                     "|observedPageKind=" + observed(currentOwner?.pageKind) +
                                     "|expectedPageUrl=" + latest?.optString("webViewUrl") +
@@ -1634,6 +1639,7 @@ open class MainActivity : android.app.Activity() {
                                 latest.optString("webViewUrl") == publishedUrl &&
                                 latest.optString("webViewTitle") == publishedTitle
                             if (!ownerStillMatches) {
+                                ownerChangeDiagnostic = ownerFailureDiagnostic
                                 android.util.Log.w(
                                     "NQV-NavigationState",
                                     "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
@@ -1721,6 +1727,18 @@ open class MainActivity : android.app.Activity() {
                                         persistedRebase.optString("processInstanceId") == ownerNow.processInstanceId &&
                                         persistedRebase.optString("tabId") == ownerNow.activeTabId
                                     if (!ownerStillSameReference || !persistedOwnerMatches) {
+                                        ownerChangeDiagnostic =
+                                            "owner-lifecycle-rebase-raced" +
+                                                "|ownerStillSameReference=" + ownerStillSameReference +
+                                                "|persistedOwnerMatches=" + persistedOwnerMatches +
+                                                "|expectedActivityInstanceId=" + ownerNow.activityInstanceId +
+                                                "|expectedPid=" + ownerNow.processId +
+                                                "|expectedProcessInstanceId=" + ownerNow.processInstanceId +
+                                                "|expectedLifecycleGeneration=" + ownerNow.lifecycleGeneration +
+                                                "|expectedOwnerStateSequence=" + ownerNow.ownerStateSequence +
+                                                "|expectedTabId=" + ownerNow.activeTabId +
+                                                "|expectedActiveTabNavigationGeneration=" +
+                                                    ownerNow.activeTabNavigationGeneration
                                         android.util.Log.w(
                                             "NQV-NavigationState",
                                             "SNAPSHOT_OWNER_LIFECYCLE_REBASE_RACED|requestId=" + requestId +
@@ -1773,6 +1791,30 @@ open class MainActivity : android.app.Activity() {
                                         "; instance=" + identity + "; pid=" + pid
                                 )
                                 if (navigationAcceptanceOwnerState !== ownerNow) {
+                                    val observedOwner = navigationAcceptanceOwnerState
+                                    ownerChangeDiagnostic =
+                                        "owner-state-reference-changed-before-stable-return" +
+                                            "|expectedActivityInstanceId=" + ownerNow.activityInstanceId +
+                                            "|observedActivityInstanceId=" +
+                                                (observedOwner?.activityInstanceId ?: 0) +
+                                            "|expectedPid=" + ownerNow.processId +
+                                            "|observedPid=" + (observedOwner?.processId ?: 0) +
+                                            "|expectedLifecycleGeneration=" + ownerNow.lifecycleGeneration +
+                                            "|observedLifecycleGeneration=" +
+                                                (observedOwner?.lifecycleGeneration ?: -1L) +
+                                            "|expectedOwnerStateSequence=" + ownerNow.ownerStateSequence +
+                                            "|observedOwnerStateSequence=" +
+                                                (observedOwner?.ownerStateSequence ?: -1L) +
+                                            "|expectedTabId=" + ownerNow.activeTabId +
+                                            "|observedTabId=" + (observedOwner?.activeTabId.orEmpty()) +
+                                            "|expectedActiveTabNavigationGeneration=" +
+                                                ownerNow.activeTabNavigationGeneration +
+                                            "|observedActiveTabNavigationGeneration=" +
+                                                (observedOwner?.activeTabNavigationGeneration ?: -1L)
+                                    writeAcceptanceSnapshotProgress(
+                                        activity, "navigation", requestId, "write-failed",
+                                        ownerChangeDiagnostic
+                                    )
                                     return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
                                         NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
                                         revisionAfter
@@ -1831,7 +1873,8 @@ open class MainActivity : android.app.Activity() {
                         "owner-changed-during-publish|revisionBefore=" +
                             (result.revisionBefore?.toString() ?: "unknown") +
                             "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
-                            "|ownerConfirmation=see-SNAPSHOT_OWNER_CONFIRM_REJECTED"
+                            "|ownerConfirmation=see-SNAPSHOT_OWNER_CONFIRM_REJECTED" +
+                            (ownerChangeDiagnostic.takeIf { it.isNotBlank() }?.let { "|" + it } ?: "")
                     else ->
                         result.reason + "|revisionBefore=" +
                             (result.revisionBefore?.toString() ?: "unknown") +
