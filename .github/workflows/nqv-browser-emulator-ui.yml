@@ -1023,6 +1023,7 @@ jobs:
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Build Debug APK and run unit tests (bounded Gradle)
+        id: gradle_build
         timeout-minutes: 8
         shell: bash
         run: |
@@ -1030,6 +1031,7 @@ jobs:
           bash .github/scripts/run-gradle-with-watchdog.sh build 360 clean testDebugUnitTest assembleDebug
 
       - name: Run mandatory Android Lint (bounded Gradle)
+        id: gradle_lint
         timeout-minutes: 6
         shell: bash
         run: |
@@ -1156,6 +1158,28 @@ jobs:
             echo "===== $evidence_file ====="
             if [ -f "$evidence_file" ]; then cat "$evidence_file"; fi
           done
+          if [[ "${{ steps.gradle_build.outcome }}" == "failure" ]] && [[ ! -s screenshots/gradle-build-failure-evidence.txt ]]; then
+            {
+              echo "classification=GRADLE_BUILD_STEP_FAILED_WITHOUT_WATCHDOG_EVIDENCE"
+              echo "stepOutcome=${{ steps.gradle_build.outcome }}"
+              echo "reason=Hard step timeout, runner termination, or wrapper failure before its normal evidence write."
+              echo "log=screenshots/gradle-build.log"
+              echo "heartbeat=screenshots/gradle-build-watchdog.txt"
+              if [ -f screenshots/gradle-build.log ]; then tail -n 100 screenshots/gradle-build.log; fi
+              if [ -f screenshots/gradle-build-watchdog.txt ]; then tail -n 80 screenshots/gradle-build-watchdog.txt; fi
+            } > screenshots/gradle-build-failure-evidence.txt
+          fi
+          if [[ "${{ steps.gradle_lint.outcome }}" == "failure" ]] && [[ ! -s screenshots/gradle-lint-failure-evidence.txt ]]; then
+            {
+              echo "classification=GRADLE_LINT_STEP_FAILED_WITHOUT_WATCHDOG_EVIDENCE"
+              echo "stepOutcome=${{ steps.gradle_lint.outcome }}"
+              echo "reason=Hard step timeout, runner termination, or wrapper failure before its normal evidence write."
+              echo "log=screenshots/gradle-lint.log"
+              echo "heartbeat=screenshots/gradle-lint-watchdog.txt"
+              if [ -f screenshots/gradle-lint.log ]; then tail -n 100 screenshots/gradle-lint.log; fi
+              if [ -f screenshots/gradle-lint-watchdog.txt ]; then tail -n 80 screenshots/gradle-lint-watchdog.txt; fi
+            } > screenshots/gradle-lint-failure-evidence.txt
+          fi
           echo "===== newest screenshot and failure evidence inventory ====="
           python3 - <<'PY'
           from pathlib import Path
