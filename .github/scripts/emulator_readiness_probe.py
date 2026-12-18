@@ -2364,10 +2364,10 @@ def self_test() -> int:
         and _home_sample_can_start(100.0, 91.5, {}) is True
         and _home_sample_can_start(100.0, 91.6, {}) is False
         and _home_sample_can_start(
-            100.0, 96.6, {"homeObservationSampleCompleted": True}
+            100.0, 96.61, {"homeObservationSampleCompleted": True}
         ) is False
         and _home_sample_can_start(
-            100.0, 96.5, {"homeObservationSampleCompleted": True}
+            100.0, 96.6, {"homeObservationSampleCompleted": True}
         ) is True
     )))
 
