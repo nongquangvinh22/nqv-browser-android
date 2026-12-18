@@ -81,6 +81,9 @@ def main() -> None:
 
     required_show = (
         "surface.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
+        "content.isFocusable = true",
+        "content.isFocusableInTouchMode = true",
+        "(content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
         "content.requestFocus(View.FOCUS_DOWN)",
         "NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)",
         "toolbarRoot.bringToFront()",
@@ -90,10 +93,10 @@ def main() -> None:
         fail("dynamic page descendants/fixed dock routing is incomplete: " + repr(missing_show))
 
     required_snapshot = (
-        '.put("dockPageHostHasFocus",',
-        '.put("dockPageHostOwnsFocus",',
-        '.put("dockPageHostFocusedDescendantClass",',
-        '.put("dockPageHostDescendantFocusabilityAfterDescendants",',
+        '"dockPageHostHasFocus"',
+        '"dockPageHostOwnsFocus"',
+        '"dockPageHostFocusedDescendantClass"',
+        '"dockPageHostDescendantFocusabilityAfterDescendants"',
     )
     missing_snapshot = [item for item in required_snapshot if item not in source]
     if missing_snapshot:

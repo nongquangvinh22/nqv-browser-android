@@ -11191,6 +11191,11 @@ open class MainActivity : android.app.Activity() {
         }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         surface.addView(header, LinearLayout.LayoutParams(-1, dp(54)))
         surface.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        // Non-ScrollView pages (for example blocked-request history) need the same
+        // descendant focus route as Settings and About.
+        content.isFocusable = true
+        content.isFocusableInTouchMode = true
+        (content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         (content as? ScrollView)?.apply {
             isFillViewport = true
             isSmoothScrollingEnabled = false
