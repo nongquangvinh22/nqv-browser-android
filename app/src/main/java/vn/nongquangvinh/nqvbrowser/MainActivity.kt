@@ -146,7 +146,8 @@ open class MainActivity : android.app.Activity() {
                 addressInputHasFocus = snapshot.optBoolean("addressInputHasFocus", false),
                 suggestionPopupVisible = snapshot.optBoolean("suggestionPopupVisible", false),
                 dockPageVisible = snapshot.optBoolean("dockPageVisible", false),
-                observedAtElapsedRealtimeMs = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+                observedAtElapsedRealtimeMs = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L),
+                activeTabNavigationGeneration = snapshot.optLong("activeTabNavigationGeneration", -1L)
             )
         }
 
@@ -164,10 +165,22 @@ open class MainActivity : android.app.Activity() {
         private fun acceptanceSnapshotFocusOwnerChanged(
             snapshot: JSONObject,
             currentOwner: AcceptanceActivityOwnerStateContract.Snapshot?
-        ): List<String> = AcceptanceActivityOwnerStateContract.focusFailures(
-            captured = acceptanceOwnerSnapshotFromJson(snapshot),
-            current = currentOwner
-        )
+        ): List<String> {
+            val captured = acceptanceOwnerSnapshotFromJson(snapshot)
+            val referencedActivity = navigationAcceptanceActivity?.get()
+            val weakReferenceMatches = referencedActivity != null &&
+                System.identityHashCode(referencedActivity) == captured.activityInstanceId &&
+                referencedActivity.javaClass.simpleName == captured.activityName
+            val rebased = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                captured = captured,
+                current = currentOwner,
+                weakReferenceMatches = weakReferenceMatches
+            ) ?: return listOf("activity-lifecycle-rebase-rejected")
+            return AcceptanceActivityOwnerStateContract.focusFailures(
+                captured = rebased,
+                current = currentOwner
+            )
+        }
 
         private fun acceptanceCurrentOwnerFailures(
             activity: MainActivity,
@@ -269,6 +282,12 @@ open class MainActivity : android.app.Activity() {
                 weakReferenceMatches: Boolean
             ): Boolean {
                 if (owner == null || !weakReferenceMatches) return false
+                val capturedOwner = acceptanceOwnerSnapshotFromJson(cache)
+                val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                    captured = capturedOwner,
+                    current = owner,
+                    weakReferenceMatches = weakReferenceMatches
+                ) ?: return false
                 return owner.activityInstanceId == cache.optInt("activityInstanceId", 0) &&
                     owner.activityInstanceId == System.identityHashCode(activity) &&
                     owner.activityName == cache.optString("activity") &&
@@ -277,10 +296,12 @@ open class MainActivity : android.app.Activity() {
                     owner.processInstanceId == NQVBApplication.processInstanceId &&
                     owner.processId == cache.optInt("processId", 0) &&
                     owner.processId == android.os.Process.myPid() &&
-                    owner.lifecycleGeneration == cache.optLong("activityLifecycleGeneration", 0L) &&
-                    owner.ownerStateSequence == cache.optLong("activityOwnerStateSequence", 0L) &&
+                    owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration &&
+                    owner.ownerStateSequence == normalizedOwner.ownerStateSequence &&
                     owner.uiStateRevision == cache.optLong("uiStateRevision", -1L) &&
                     owner.activeTabId == cache.optString("tabId") &&
+                    owner.activeTabNavigationGeneration ==
+                        cache.optLong("activeTabNavigationGeneration", -1L) &&
                     owner.pageKind == cache.optString("pageKind") &&
                     owner.activityResumed == cache.optBoolean("activityResumed", false) &&
                     owner.activityForeground == cache.optBoolean("activityForeground", false) &&
@@ -1633,8 +1654,107 @@ open class MainActivity : android.app.Activity() {
                                     revisionAfter
                                 )
                             } else {
-                                // Commit the terminal progress marker under the cache lock:
-                                // a refresh cannot slip between revision verification and publish.
+                                val ownerNow = currentOwner
+                                    ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                val snapshotLifecycleGeneration =
+                                    latest?.optLong("activityLifecycleGeneration", -1L) ?: -1L
+                                val snapshotOwnerSequence =
+                                    latest?.optLong("activityOwnerStateSequence", -1L) ?: -1L
+                                val needsLifecycleRebase =
+                                    snapshotLifecycleGeneration != ownerNow.lifecycleGeneration ||
+                                        snapshotOwnerSequence != ownerNow.ownerStateSequence
+                                if (needsLifecycleRebase) {
+                                    // The same foreground Activity may cross pause/resume while
+                                    // this receiver writes its nonce file. Rewrite the persisted
+                                    // receipt payload to the exact current Activity epoch; tab
+                                    // navigation generation remains independently unchanged.
+                                    val rebasedPayload = JSONObject(latest!!.toString())
+                                        .put("activityLifecycleGeneration", ownerNow.lifecycleGeneration)
+                                        .put("activityOwnerStateSequence", ownerNow.ownerStateSequence)
+                                        .put(
+                                            "activityOwnerStateObservedAtElapsedRealtimeMs",
+                                            ownerNow.observedAtElapsedRealtimeMs
+                                        )
+                                        .put(
+                                            "activeTabNavigationGeneration",
+                                            ownerNow.activeTabNavigationGeneration
+                                        )
+                                    val atomicRebase = android.util.AtomicFile(snapshotFile)
+                                    var rebaseOutput: java.io.FileOutputStream? = null
+                                    try {
+                                        rebaseOutput = atomicRebase.startWrite()
+                                        rebaseOutput.write(rebasedPayload.toString().toByteArray(Charsets.UTF_8))
+                                        atomicRebase.finishWrite(rebaseOutput)
+                                    } catch (error: Throwable) {
+                                        if (rebaseOutput != null) {
+                                            runCatching { atomicRebase.failWrite(rebaseOutput) }
+                                                .exceptionOrNull()?.let(error::addSuppressed)
+                                        }
+                                        android.util.Log.e(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_LIFECYCLE_REBASE_WRITE_FAILED|requestId=" +
+                                                requestId + "|path=" + snapshotFile.absolutePath,
+                                            error
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                            revisionAfter
+                                        )
+                                    }
+                                    val persistedRebase = if (snapshotFile.isFile && snapshotFile.length() > 0L) {
+                                        runCatching { JSONObject(snapshotFile.readText(Charsets.UTF_8)) }.getOrNull()
+                                    } else null
+                                    val ownerStillSameReference = navigationAcceptanceOwnerState === ownerNow
+                                    val persistedOwnerMatches = persistedRebase != null &&
+                                        persistedRebase.optLong("activityLifecycleGeneration", -1L) ==
+                                            ownerNow.lifecycleGeneration &&
+                                        persistedRebase.optLong("activityOwnerStateSequence", -1L) ==
+                                            ownerNow.ownerStateSequence &&
+                                        persistedRebase.optLong("activeTabNavigationGeneration", -1L) ==
+                                            ownerNow.activeTabNavigationGeneration &&
+                                        persistedRebase.optInt("activityInstanceId", 0) ==
+                                            ownerNow.activityInstanceId &&
+                                        persistedRebase.optInt("processId", 0) == ownerNow.processId &&
+                                        persistedRebase.optString("processInstanceId") == ownerNow.processInstanceId &&
+                                        persistedRebase.optString("tabId") == ownerNow.activeTabId
+                                    if (!ownerStillSameReference || !persistedOwnerMatches) {
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_LIFECYCLE_REBASE_RACED|requestId=" + requestId +
+                                                "|ownerStillSameReference=" + ownerStillSameReference +
+                                                "|persistedOwnerMatches=" + persistedOwnerMatches +
+                                                "|expectedLifecycleGeneration=" + ownerNow.lifecycleGeneration +
+                                                "|expectedOwnerStateSequence=" + ownerNow.ownerStateSequence +
+                                                "|activeTabNavigationGeneration=" + ownerNow.activeTabNavigationGeneration
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                            revisionAfter
+                                        )
+                                    }
+                                    android.util.Log.i(
+                                        "NQV-NavigationState",
+                                        "SNAPSHOT_OWNER_LIFECYCLE_REBASED|requestId=" + requestId +
+                                            "|fromGeneration=" + snapshotLifecycleGeneration +
+                                            "|toGeneration=" + ownerNow.lifecycleGeneration +
+                                            "|fromSequence=" + snapshotOwnerSequence +
+                                            "|toSequence=" + ownerNow.ownerStateSequence +
+                                            "|activeTabNavigationGeneration=" +
+                                            ownerNow.activeTabNavigationGeneration +
+                                            "|revision=" + revisionAfter
+                                    )
+                                } else if (navigationAcceptanceOwnerState !== ownerNow) {
+                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                }
+
+                                // Commit the terminal progress marker only after the nonce file
+                                // proves the exact current Activity epoch + tab navigation generation.
                                 writeAcceptanceSnapshotProgress(
                                     activity, "navigation", requestId, "published",
                                     "source=immutable-main-thread-cache; path=cache/" +
@@ -1642,12 +1762,22 @@ open class MainActivity : android.app.Activity() {
                                         "; bytes=" + snapshotFile.length() +
                                         "; revisionBefore=" + candidate.revision +
                                         "; revisionAfter=" + revisionAfter +
+                                        "; activityLifecycleGeneration=" + ownerNow.lifecycleGeneration +
+                                        "; ownerStateSequence=" + ownerNow.ownerStateSequence +
+                                        "; activeTabNavigationGeneration=" +
+                                        ownerNow.activeTabNavigationGeneration +
                                         "; attempts=" + attempt +
                                         "; url=" + publishedUrl +
                                         "; title=" + publishedTitle +
                                         "; owner=" + activity.javaClass.simpleName +
                                         "; instance=" + identity + "; pid=" + pid
                                 )
+                                if (navigationAcceptanceOwnerState !== ownerNow) {
+                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                }
                                 NavigationSnapshotRevisionPublisher.Confirmation(
                                     NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE,
                                     revisionAfter
@@ -2616,6 +2746,7 @@ open class MainActivity : android.app.Activity() {
             activityDestroyed = destroyedOverride,
             activityWindowHasFocus = activityWindowFocus,
             activeTabId = tab?.id.orEmpty(),
+            activeTabNavigationGeneration = tab?.navigationGeneration ?: -1L,
             pageKind = pageKind,
             pageUrl = webUrl,
             pageTitle = tab?.title.orEmpty(),
@@ -2657,6 +2788,7 @@ open class MainActivity : android.app.Activity() {
                 "|windowFocus=" + publishedState.activityWindowHasFocus +
                 "|uiStateRevision=" + publishedState.uiStateRevision +
                 "|tabId=" + publishedState.activeTabId +
+                "|activeTabNavigationGeneration=" + publishedState.activeTabNavigationGeneration +
                 "|pageKind=" + publishedState.pageKind +
                 "|focusOwner=" + publishedState.focusOwnerKind +
                 "|focusOwnerInstanceId=" + publishedState.focusOwnerInstanceId +
@@ -2767,6 +2899,17 @@ open class MainActivity : android.app.Activity() {
         val nextGeneration = activityResumeGeneration + 1L
         val isCurrentOwner = debugBuild && navigationAcceptanceActivity?.get() === this
         val prior = if (isCurrentOwner) navigationAcceptanceOwnerState else null
+
+        // Update the mutable lifecycle inputs before publishing the immutable owner
+        // reference. Receiver threads use that single reference as the linearization
+        // point and must never observe a new owner generation with old RESUMED flags.
+        activityResumeGeneration = nextGeneration
+        activityInBackground = background
+        if (isCurrentOwner) {
+            navigationAcceptanceActivityResumed = resumed
+            navigationAcceptanceWindowHasFocus = false
+        }
+
         if (prior != null && prior.activityInstanceId == System.identityHashCode(this)) {
             val nextSequence = maxOf(navigationAcceptanceOwnerStateSequence, prior.ownerStateSequence) + 1L
             val transitioned = prior.copy(
@@ -2779,8 +2922,8 @@ open class MainActivity : android.app.Activity() {
                 activityWindowHasFocus = false,
                 observedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
             )
-            // The single volatile reference swap is the linearization point for
-            // this lifecycle transition. No observer can read mixed old/new flags.
+            // Single volatile reference swap: generation, foreground flags and the
+            // corresponding immutable owner state become visible as one transition.
             navigationAcceptanceOwnerStateSequence = nextSequence
             navigationAcceptanceOwnerState = transitioned
             android.util.Log.i(
@@ -2793,6 +2936,7 @@ open class MainActivity : android.app.Activity() {
                     "|lifecycleGenerationAfter=" + transitioned.lifecycleGeneration +
                     "|ownerStateSequenceBefore=" + prior.ownerStateSequence +
                     "|ownerStateSequenceAfter=" + transitioned.ownerStateSequence +
+                    "|activeTabNavigationGeneration=" + transitioned.activeTabNavigationGeneration +
                     "|resumedBefore=" + prior.activityResumed +
                     "|resumedAfter=" + transitioned.activityResumed +
                     "|backgroundBefore=" + prior.activityInBackground +
@@ -2801,19 +2945,15 @@ open class MainActivity : android.app.Activity() {
                     "|destroyed=" + transitioned.activityDestroyed
             )
         }
-        activityResumeGeneration = nextGeneration
-        activityInBackground = background
-        if (isCurrentOwner) {
-            navigationAcceptanceActivityResumed = resumed
-            navigationAcceptanceWindowHasFocus = false
-            if (prior == null || prior.activityInstanceId != System.identityHashCode(this)) {
-                publishNavigationAcceptanceOwnerState(
-                    event,
-                    activityWindowHasFocusOverride = false,
-                    finishingOverride = finishing,
-                    destroyedOverride = destroyed
-                )
-            }
+        if (isCurrentOwner &&
+            (prior == null || prior.activityInstanceId != System.identityHashCode(this))
+        ) {
+            publishNavigationAcceptanceOwnerState(
+                event,
+                activityWindowHasFocusOverride = false,
+                finishingOverride = finishing,
+                destroyedOverride = destroyed
+            )
         }
     }
 
@@ -3513,6 +3653,9 @@ open class MainActivity : android.app.Activity() {
             expectedActiveTabId = tab.id,
             weakReferenceMatches = navigationAcceptanceActivity?.get() === this
         ).toMutableList()
+        if (ownerStateAtCapture?.activeTabNavigationGeneration != tab.navigationGeneration) {
+            ownerStateCaptureFailures += "active-tab-navigation-generation-capture-mismatch"
+        }
         if (ownerStateAtCapture?.pageKind != pageKind) ownerStateCaptureFailures += "page-kind-capture-mismatch"
         if (ownerStateAtCapture?.pageUrl != webUrl) ownerStateCaptureFailures += "page-url-capture-mismatch"
         if (ownerStateAtCapture?.pageTitle != tab.title) ownerStateCaptureFailures += "page-title-capture-mismatch"
@@ -3608,6 +3751,7 @@ open class MainActivity : android.app.Activity() {
             .put("homeSuggestionsPopupFocusable", suggestionsPopupFocusable)
             .put("privateMode", privateMode)
             .put("tabId", tab.id)
+            .put("activeTabNavigationGeneration", tab.navigationGeneration)
             .put("tabCount", tabs.size)
             .put("pageKind", pageKind)
             .put("tabUrl", tab.url)

@@ -4,6 +4,9 @@ package vn.nongquangvinh.nqvbrowser
  * One immutable snapshot of the acceptance owner, published only from MainActivity's
  * main-thread lifecycle/UI boundary. Receiver and evidence-IO threads consume this
  * value and never sample Activity flags, active tabs, Views or WebViews directly.
+ *
+ * Activity lifecycleGeneration and activeTabNavigationGeneration are different clocks:
+ * a pause/resume advances the former without implying a tab navigation.
  */
 internal object AcceptanceActivityOwnerStateContract {
     data class Snapshot(
@@ -35,7 +38,8 @@ internal object AcceptanceActivityOwnerStateContract {
         val addressInputHasFocus: Boolean,
         val suggestionPopupVisible: Boolean,
         val dockPageVisible: Boolean,
-        val observedAtElapsedRealtimeMs: Long
+        val observedAtElapsedRealtimeMs: Long,
+        val activeTabNavigationGeneration: Long = -1L
     ) {
         val activityForeground: Boolean
             get() = activityResumed && !activityInBackground && !activityFinishing && !activityDestroyed
@@ -73,6 +77,56 @@ internal object AcceptanceActivityOwnerStateContract {
     }
 
     /**
+     * Rebind only the Activity epoch/owner sequence when the *same* Activity and process
+     * have advanced through a foreground resume while the exact same tab navigation,
+     * page, WebView and UI revision remain current. No identity, focus, tab or content
+     * field is rewritten by this policy.
+     *
+     * A paused/background owner, replaced Activity/process, changed tab navigation,
+     * changed page/WebView, regressed generation or non-monotonic owner sequence fails
+     * closed. The returned copy is the normalized view of one current owner snapshot.
+     */
+    fun rebaseSameResumedActivityLifecycle(
+        captured: Snapshot,
+        current: Snapshot?,
+        weakReferenceMatches: Boolean
+    ): Snapshot? {
+        if (current == null || !weakReferenceMatches) return null
+        if (current.lifecycleGeneration == captured.lifecycleGeneration) return captured
+        if (current.lifecycleGeneration < captured.lifecycleGeneration) return null
+        if (captured.ownerStateSequence <= 0L ||
+            current.ownerStateSequence <= captured.ownerStateSequence
+        ) return null
+        if (captured.activityInstanceId <= 0 ||
+            current.activityInstanceId != captured.activityInstanceId ||
+            current.activityName != captured.activityName
+        ) return null
+        if (captured.processId <= 0 || current.processId != captured.processId ||
+            current.processName != captured.processName ||
+            captured.processInstanceId.isBlank() ||
+            current.processInstanceId != captured.processInstanceId
+        ) return null
+        if (!captured.activityForeground || !current.activityForeground) return null
+        if (captured.uiStateRevision <= 0L ||
+            current.uiStateRevision != captured.uiStateRevision
+        ) return null
+        if (captured.activeTabId.isBlank() || current.activeTabId != captured.activeTabId) return null
+        if (captured.activeTabNavigationGeneration < 0L ||
+            current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration
+        ) return null
+        if (current.pageKind != captured.pageKind ||
+            current.pageUrl != captured.pageUrl ||
+            current.pageTitle != captured.pageTitle ||
+            current.webViewInstanceId != captured.webViewInstanceId
+        ) return null
+
+        return captured.copy(
+            lifecycleGeneration = current.lifecycleGeneration,
+            ownerStateSequence = current.ownerStateSequence
+        )
+    }
+
+    /**
      * OWNER_CHANGED is limited to Activity/process/lifecycle/tab/page/revision identity.
      * Focus, modal and IME differences are deliberately classified separately as
      * SNAPSHOT_INVALID by focusFailures().
@@ -86,22 +140,26 @@ internal object AcceptanceActivityOwnerStateContract {
         val failures = ArrayList<String>()
         if (current == null) return listOf("owner-state-missing-at-confirm")
         if (!weakReferenceMatches) failures += "weak-reference-identity-mismatch"
-        if (current.activityInstanceId != captured.activityInstanceId) failures += "activity-instance-id-changed"
-        if (current.activityName != captured.activityName) failures += "activity-name-changed"
-        if (current.processId != captured.processId) failures += "process-id-changed"
-        if (current.processName != captured.processName) failures += "process-name-changed"
-        if (current.processInstanceId != captured.processInstanceId) failures += "process-instance-id-changed"
-        if (current.lifecycleGeneration != captured.lifecycleGeneration) failures += "lifecycle-generation-changed"
+        val normalized = rebaseSameResumedActivityLifecycle(
+            captured, current, weakReferenceMatches
+        ) ?: captured
+        if (current.activityInstanceId != normalized.activityInstanceId) failures += "activity-instance-id-changed"
+        if (current.activityName != normalized.activityName) failures += "activity-name-changed"
+        if (current.processId != normalized.processId) failures += "process-id-changed"
+        if (current.processName != normalized.processName) failures += "process-name-changed"
+        if (current.processInstanceId != normalized.processInstanceId) failures += "process-instance-id-changed"
+        if (current.lifecycleGeneration != normalized.lifecycleGeneration) failures += "lifecycle-generation-changed"
         if (current.activityResumed != captured.activityResumed || !current.activityResumed) {
             failures += "activity-resumed-state-changed"
         }
-        if (current.activityInBackground || current.activityFinishing || current.activityDestroyed) {
-            failures += "activity-no-longer-foreground"
-        }
+        if (!current.activityForeground) failures += "activity-no-longer-foreground"
         if (currentUiStateRevision != captured.uiStateRevision ||
             current.uiStateRevision != captured.uiStateRevision
         ) failures += "ui-state-revision-changed"
         if (current.activeTabId != captured.activeTabId) failures += "active-tab-identity-changed"
+        if (current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration) {
+            failures += "active-tab-navigation-generation-changed"
+        }
         if (current.pageKind != captured.pageKind) failures += "page-kind-changed"
         if (current.pageUrl != captured.pageUrl) failures += "page-url-changed"
         if (current.pageTitle != captured.pageTitle) failures += "page-title-changed"
@@ -135,7 +193,9 @@ internal object AcceptanceActivityOwnerStateContract {
                 current.activityDestroyed != captured.activityDestroyed
             ) failures += "foreground-state-changed-before-commit"
             if (current.uiStateRevision != captured.uiStateRevision) failures += "ui-state-revision-changed-before-commit"
-            if (current.activeTabId != captured.activeTabId) failures += "active-tab-changed-before-commit"
+            if (current.activeTabId != captured.activeTabId ||
+                current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration
+            ) failures += "active-tab-changed-before-commit"
             if (current.pageKind != captured.pageKind || current.pageUrl != captured.pageUrl ||
                 current.pageTitle != captured.pageTitle || current.webViewInstanceId != captured.webViewInstanceId
             ) failures += "page-identity-changed-before-commit"

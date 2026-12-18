@@ -1873,6 +1873,26 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
     if _navigation_dispatch_retry_allowed(unknown, 1, 2, 5.0):
         raise AssertionError("unobservable dispatch must not trigger a second broadcast")
 
+    # A completed command with a receiver-owned refusal has side effects/entry evidence.
+    # It must not be replayed under a fresh nonce unless the operation is proven idempotent.
+    completed_without_ack_receipt = {
+        "requestId": "completed-without-ack-fixture",
+        "kind": "navigation",
+        "outcome": "owner-changed-during-publish",
+        "accepted": False,
+        "queued": False,
+        "published": False,
+    }
+    completed_without_ack = _classify_navigation_dispatch_observation(
+        {"requestId": "completed-without-ack-fixture", "kind": "navigation", "state": "receiver-entered"},
+        completed_without_ack_receipt,
+        None, None, None, True, "completed-without-ack-fixture",
+    )
+    if completed_without_ack != "receiver-returned-refusal":
+        raise AssertionError("completed-without-ack receipt was not classified as a receiver refusal")
+    if _navigation_dispatch_retry_allowed(completed_without_ack, 1, 2, 5.0):
+        raise AssertionError("completed-without-ack must never be replayed without idempotency proof")
+
     # Receiver-entered + explicit publish failure is an app assertion, not transport timeout.
     publish_failure = _classify_navigation_dispatch_observation(
         {"requestId": "publish-fixture", "kind": "navigation", "state": "receiver-entered"},
@@ -1890,7 +1910,7 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
     print(
         "[acceptance][navigation-dispatch-fixtures] PASS ack=1365ms budget=1800ms "
         "confirmed-no-entry fresh-nonce retry=2/2 unknown-ingress-no-retry "
-        "publish-failure=FAIL_APP_NAVIGATION_PUBLISH",
+        "completed-without-ack-no-retry publish-failure=FAIL_APP_NAVIGATION_PUBLISH",
         flush=True,
     )
 

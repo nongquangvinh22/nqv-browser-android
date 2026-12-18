@@ -32,7 +32,8 @@ class AcceptanceActivityOwnerStateContractTest {
         imeVisible: Boolean = false,
         addressInputHasFocus: Boolean = false,
         suggestionPopupVisible: Boolean = false,
-        dockPageVisible: Boolean = false
+        dockPageVisible: Boolean = false,
+        activeTabNavigationGeneration: Long = 10L
     ) = AcceptanceActivityOwnerStateContract.Snapshot(
         activityInstanceId, activityName, processId, processName, processInstanceId,
         lifecycleGeneration, ownerStateSequence, uiStateRevision, activityResumed,
@@ -41,7 +42,7 @@ class AcceptanceActivityOwnerStateContractTest {
         focusOwnerKind, focusOwnerInstanceId, focusOwnerHasFocus, focusOwnerHasWindowFocus,
         modalKinds, modalInstanceIds, imeVisible, addressInputHasFocus,
         suggestionPopupVisible, dockPageVisible, 1_628_798L
-    )
+    ).copy(activeTabNavigationGeneration = activeTabNavigationGeneration)
 
     private fun failures(
         captured: AcceptanceActivityOwnerStateContract.Snapshot = state(),
@@ -65,7 +66,7 @@ class AcceptanceActivityOwnerStateContractTest {
             state(processId = 1) to "process-id-changed",
             state(processName = "other.process") to "process-name-changed",
             state(processInstanceId = "old-process") to "process-instance-id-changed",
-            state(lifecycleGeneration = 9L) to "lifecycle-generation-changed",
+            state(lifecycleGeneration = 9L, activeTabNavigationGeneration = 11L) to "lifecycle-generation-changed",
             state(activityResumed = false) to "activity-resumed-state-changed",
             state(activityInBackground = true) to "activity-no-longer-foreground",
             state(activityFinishing = true) to "activity-no-longer-foreground",
@@ -124,13 +125,69 @@ class AcceptanceActivityOwnerStateContractTest {
         )
     }
     @Test
-    fun pauseThenResumeSameActivityCannotResurrectCapturedOwnerGeneration() {
-        val captured = state(lifecycleGeneration = 7L, ownerStateSequence = 12L)
-        // Same PID and Activity identity, but onPause + onResume advanced lifecycle generation.
-        val resumed = state(lifecycleGeneration = 9L, ownerStateSequence = 15L)
-        assertTrue(failures(captured, resumed).contains("lifecycle-generation-changed"))
-        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(captured, resumed)
-            .contains("owner-state-sequence-changed"))
+    fun sameResumedActivityGenerationCanAdvanceWhileTabNavigationRemainsStable() {
+        val captured = state(
+            lifecycleGeneration = 10L,
+            ownerStateSequence = 21L,
+            activeTabNavigationGeneration = 10L
+        )
+        val resumed = state(
+            lifecycleGeneration = 11L,
+            ownerStateSequence = 22L,
+            activeTabNavigationGeneration = 10L
+        )
+        val rebased = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            captured, resumed, weakReferenceMatches = true
+        )
+        assertTrue("same resumed Activity + same tab navigation must rebase", rebased != null)
+        assertTrue(failures(captured, resumed).isEmpty())
+        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(rebased!!, resumed).isEmpty())
+        assertTrue(rebased.lifecycleGeneration == 11L)
+        assertTrue(rebased.ownerStateSequence == 22L)
+        assertTrue(rebased.activeTabNavigationGeneration == 10L)
+    }
+
+    @Test
+    fun lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges() {
+        val captured = state(
+            lifecycleGeneration = 10L,
+            ownerStateSequence = 21L,
+            activeTabNavigationGeneration = 10L
+        )
+        val resumed = state(
+            lifecycleGeneration = 11L,
+            ownerStateSequence = 22L,
+            activeTabNavigationGeneration = 10L
+        )
+        val mustReject = listOf(
+            state(activityInstanceId = 999, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(processId = 999, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(processName = "wrong.process", lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(processInstanceId = "wrong-process-instance", lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activityResumed = false, activityInBackground = true, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activityInBackground = true, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activityFinishing = true, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activityDestroyed = true, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activeTabId = "tab-replaced", lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(activeTabNavigationGeneration = 11L, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(pageUrl = "https://example.test/changed", lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(webViewInstanceId = 9911, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(uiStateRevision = 262L, lifecycleGeneration = 11L, ownerStateSequence = 22L),
+            state(lifecycleGeneration = 9L, ownerStateSequence = 22L)
+        )
+        mustReject.forEach { current ->
+            assertTrue(
+                "unexpected lifecycle rebase: current=$current",
+                AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                    captured, current, weakReferenceMatches = true
+                ) == null
+            )
+        }
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                captured, resumed, weakReferenceMatches = false
+            ) == null
+        )
     }
 
     @Test
