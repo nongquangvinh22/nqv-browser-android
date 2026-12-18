@@ -2266,14 +2266,12 @@ open class MainActivity : android.app.Activity() {
         // alertTitle is a platform-internal view ID that is intentionally not
         // exposed as android.R.id.alertTitle in all compile SDK stubs.
         val alertTitleId = resources.getIdentifier("alertTitle", "id", "android")
-        val title = (dialog as? AlertDialog)?.title?.toString().orEmpty().ifBlank {
-            if (alertTitleId != 0) {
-                dialog.window?.decorView
-                    ?.findViewById<TextView>(alertTitleId)
-                    ?.text?.toString().orEmpty()
-            } else {
-                ""
-            }
+        val title = if (alertTitleId != 0) {
+            dialog.window?.decorView
+                ?.findViewById<TextView>(alertTitleId)
+                ?.text?.toString().orEmpty()
+        } else {
+            ""
         }
         return when {
             title.contains("Thanh công cụ video", ignoreCase = true) -> "video-guide"
@@ -2331,10 +2329,11 @@ open class MainActivity : android.app.Activity() {
         val dialogDecor = dialog.window?.decorView
         var focusObserver: android.view.ViewTreeObserver? = null
         val dialogFocusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
-            if (shouldTrack && dialog.isShowing && acceptanceModalDialogs[dialog] == kind) {
+            val activeKind = if (shouldTrack) acceptanceModalDialogs[dialog] else kind
+            if (shouldTrack && dialog.isShowing && activeKind != null) {
                 android.util.Log.i(
                     "NQV-NavigationState",
-                    "SNAPSHOT_MODAL_WINDOW_FOCUS|kind=" + kind +
+                    "SNAPSHOT_MODAL_WINDOW_FOCUS|kind=" + activeKind +
                         "|hasFocus=" + hasFocus +
                         "|instance=" + System.identityHashCode(dialog) +
                         "|activityWindowFocus=" + window.decorView.hasWindowFocus()
@@ -2344,7 +2343,7 @@ open class MainActivity : android.app.Activity() {
                     !isFinishing && !isDestroyed && ::root.isInitialized
                 ) {
                     scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
-                        "dialog-window-focus-" + kind,
+                        "dialog-window-focus-" + activeKind,
                         activityResumeGeneration,
                         advanceUiStateRevision = false,
                         publishPendingReadiness = false
@@ -2365,7 +2364,7 @@ open class MainActivity : android.app.Activity() {
             installDialogFocusListener()
             android.util.Log.i(
                 "NQV-NavigationState",
-                "SNAPSHOT_MODAL_SHOWN|kind=" + kind +
+                "SNAPSHOT_MODAL_SHOWN|kind=" + (if (shouldTrack) acceptanceModalDialogs[dialog] else kind) +
                     "|instance=" + System.identityHashCode(dialog) +
                     "|activityWindowFocus=" + window.decorView.hasWindowFocus() +
                     "|modalWindowFocus=" + (dialog.window?.decorView?.hasWindowFocus() == true)
@@ -2374,16 +2373,18 @@ open class MainActivity : android.app.Activity() {
         dialogDecor?.post {
             installDialogFocusListener()
             NqvLiquidTouchStyler.install(dialogDecor, nativeSurfaceLimit = 8)
-            if (dialog.isShowing) scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-shown-" + kind)
+            val activeKind = if (shouldTrack) acceptanceModalDialogs[dialog] ?: kind else kind
+            if (dialog.isShowing) scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-shown-" + activeKind)
         }
 
         dialog.setOnDismissListener {
+            val dismissedKind = if (shouldTrack) acceptanceModalDialogs[dialog] ?: kind else kind
             focusObserver?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(dialogFocusListener)
             focusObserver = null
             restoreUnderlyingWebViewAccessibility(dialog)
             if (shouldTrack) acceptanceModalDialogs.remove(dialog)
             runCatching { onDismiss?.invoke() }.onFailure { error ->
-                android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$kind", error)
+                android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$dismissedKind", error)
             }
             scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + kind)
             val dismissedResumeGeneration = activityResumeGeneration
@@ -2412,9 +2413,10 @@ open class MainActivity : android.app.Activity() {
         }
         if (shouldTrack) {
             dialog.setOnCancelListener {
+                val cancelledKind = acceptanceModalDialogs[dialog] ?: kind
                 restoreUnderlyingWebViewAccessibility(dialog)
                 acceptanceModalDialogs.remove(dialog)
-                scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-cancelled-" + kind)
+                scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-cancelled-" + cancelledKind)
             }
         }
     }
@@ -11689,8 +11691,11 @@ open class MainActivity : android.app.Activity() {
         dimAmount: Float = 0.30f
     ): AlertDialog {
         val dialog = builder.create()
-        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog), onDismiss)
+        trackAcceptanceDialog(dialog, "dialog", onDismiss)
         dialog.show()
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            acceptanceModalDialogs[dialog] = classifyAcceptanceDialog(dialog)
+        }
         applyGlassWindow(dialog, dimAmount = dimAmount)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
