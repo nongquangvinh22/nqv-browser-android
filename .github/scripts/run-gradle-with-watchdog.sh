@@ -43,10 +43,10 @@ command=(
   printf 'javaVersion='
   java -version 2>&1 | sed -n '1,3p'
   printf 'gradleCommand='
-  printf '%q ' "\${command[@]}"
+  printf '%q ' "${command[@]}"
   printf '\n'
-  printf 'runnerImageOS=%s\n' "\${ImageOS:-unknown}"
-  printf 'runnerImageVersion=%s\n' "\${ImageVersion:-unknown}"
+  printf 'runnerImageOS=%s\n' "${ImageOS:-unknown}"
+  printf 'runnerImageVersion=%s\n' "${ImageVersion:-unknown}"
   printf 'runnerKernel='
   uname -sr
   printf 'gradleHeap='
@@ -61,7 +61,7 @@ echo "[gradle-watchdog] phase=$phase softTimeoutSeconds=$soft_timeout tasks=$*"
 
 # GNU timeout owns the Gradle process group and preserves the command's real
 # status; 124 means this explicit phase deadline expired, not success.
-timeout --signal=TERM --kill-after=20s "\${soft_timeout}s" "\${command[@]}" > "$gradle_log" 2>&1 &
+timeout --signal=TERM --kill-after=20s "${soft_timeout}s" "${command[@]}" > "$gradle_log" 2>&1 &
 monitored_pid=$!
 
 while kill -0 "$monitored_pid" 2>/dev/null; do
@@ -86,7 +86,7 @@ while kill -0 "$monitored_pid" 2>/dev/null; do
   printf '%s\n' "$heartbeat_line" | tee -a "$heartbeat_log"
 
   {
-    echo "===== heartbeat elapsed=\${elapsed}s ====="
+    echo "===== heartbeat elapsed=${elapsed}s ====="
     echo "--- runner load"
     cat /proc/loadavg
     echo "--- runner memory"
@@ -112,7 +112,7 @@ while kill -0 "$monitored_pid" 2>/dev/null; do
       echo "phase=$phase"
       echo "elapsedSeconds=$elapsed"
       echo "noOutputSeconds=$no_output_seconds"
-      echo "daemonPid=\${daemon_pid:-not-found}"
+      echo "daemonPid=${daemon_pid:-not-found}"
       echo "lastTask=$current_task"
       if [[ -n "$daemon_pid" ]] && command -v jcmd >/dev/null 2>&1; then
         echo "threadDumpCommand=jcmd $daemon_pid Thread.print"
