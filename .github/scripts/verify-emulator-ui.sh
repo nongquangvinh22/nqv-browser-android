@@ -5184,7 +5184,7 @@ def _test_cold_start_navigation_main_looper_contract():
             cursor = found + 1
 
 
-    def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument):
+    def _find_kotlin_call_with_string_argument(source, call_prefix, expected_argument, allow_trailing_arguments=False):
         """Find a code call whose next argument is an exact Kotlin string literal."""
         code_mask = _kotlin_code_mask(source)
         cursor = 0
@@ -5232,8 +5232,11 @@ def _test_cold_start_navigation_main_looper_contract():
                 index += 1
             if (
                 closed and not invalid and "".join(value) == expected_argument
-                and index < len(source) and source[index] == ")"
-                and code_mask[index]
+                and index < len(source) and code_mask[index]
+                and (
+                    source[index] == ")"
+                    or (allow_trailing_arguments and source[index] == ",")
+                )
             ):
                 return call_start
             cursor = call_start + 1
@@ -5267,52 +5270,162 @@ run {
             )
 
 
-    def _test_readiness_publication_order_fixtures():
-        ordered_tokens = (
-            ("code", "AcceptanceSnapshotReadinessContract.validate("),
-            ("code", "navigationAcceptanceEvidenceExecutor.execute {"),
-            ("string-call", "java.io.RandomAccessFile(lockFile,"),
-            ("code", "lockHandle.channel.lock()"),
-            ("code", "val existing = if (file.isFile)"),
-            ("code", "acceptanceReadinessMarkerFromJson(existing)"),
-            ("code", "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("),
-            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner("),
-            ("code", "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {"),
-            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluate("),
-            ("code", "val atomic = android.util.AtomicFile(file)"),
-            ("code", "val output = atomic.startWrite()"),
-            ("code", "atomic.finishWrite(output)"),
-            ("code", "scheduleAcceptanceSnapshotReadinessExpiry("),
+        payload_source = r'''
+// payload.put("writeSequence", 99)
+val payloadDecoy = "payload.put(\"writeSequence\", 99)"
+payload.put("writeSequence", assignedWriteSequence)
+'''
+        payload_prefix = "payload.put("
+        payload_found = _find_kotlin_call_with_string_argument(
+            payload_source, payload_prefix, "writeSequence", allow_trailing_arguments=True
         )
+        payload_expected = payload_source.rfind(payload_prefix)
+        if payload_found < 0 or payload_found != payload_expected:
+            raise AssertionError(
+                "Kotlin matcher failed to locate a call with a trailing value argument: "
+                + repr((payload_found, payload_expected))
+            )
+        if _find_kotlin_call_with_string_argument(
+            payload_source, payload_prefix, "writeSequence"
+        ) >= 0:
+            raise AssertionError("Exact-argument matcher accepted a call with an unexpected trailing argument")
+
+
+    def _test_readiness_publication_order_fixtures():
+        # Separate lexical match tokens from the real Kotlin fixture lines:
+        # Kotlin string contents are masked as non-code by _kotlin_code_mask.
+        ordered_tokens = (
+            ("code", "AcceptanceSnapshotReadinessContract.validate(", "AcceptanceSnapshotReadinessContract.validate("),
+            ("code", "navigationAcceptanceEvidenceExecutor.execute {", "navigationAcceptanceEvidenceExecutor.execute {"),
+            ("string-call", "java.io.RandomAccessFile(lockFile,", 'java.io.RandomAccessFile(lockFile, "rw")'),
+            ("code", "lockHandle.channel.lock()", "lockHandle.channel.lock()"),
+            ("code", "val existing = if (file.isFile)", "val existing = if (file.isFile)"),
+            ("code", "acceptanceReadinessMarkerFromJson(existing)", "acceptanceReadinessMarkerFromJson(existing)"),
+            ("code", "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner(", "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("),
+            ("code", "processName = processName", "processName = processName"),
+            ("code", "processInstanceId = NQVBApplication.processInstanceId", "processInstanceId = NQVBApplication.processInstanceId"),
+            ("code", "pid = android.os.Process.myPid()", "pid = android.os.Process.myPid()"),
+            ("code", "activityName = currentActivity?.javaClass?.simpleName.orEmpty()", "activityName = currentActivity?.javaClass?.simpleName.orEmpty()"),
+            ("code", "activityInstanceId = currentActivity?.takeIf { it === activity }", "activityInstanceId = currentActivity?.takeIf { it === activity }"),
+            ("code", "activityResumed = currentActivity === activity &&", "activityResumed = currentActivity === activity &&"),
+            ("code", "activityForeground = currentActivity?.let {", "activityForeground = currentActivity?.let {"),
+            ("code", "uiStateRevision = navigationAcceptanceUiStateRevision", "uiStateRevision = navigationAcceptanceUiStateRevision"),
+            ("code", "activeTabId = currentActivity?.activeTab?.id.orEmpty()", "activeTabId = currentActivity?.activeTab?.id.orEmpty()"),
+            ("code", "cacheRequestId = currentCache?.optString(", "cacheRequestId = currentCache?.optString("),
+            ("code", "cacheCapturedAtElapsedRealtimeMs =", "cacheCapturedAtElapsedRealtimeMs ="),
+            ("code", "cacheRevision = cacheState.first", "cacheRevision = cacheState.first"),
+            ("code", "cachePayloadRevision = currentCache?.optLong(", "cachePayloadRevision = currentCache?.optLong("),
+            ("code", "cacheProcessName = currentCache?.optString(", "cacheProcessName = currentCache?.optString("),
+            ("code", "cacheProcessInstanceId = currentCache?.optString(", "cacheProcessInstanceId = currentCache?.optString("),
+            ("code", "cachePid = currentCache?.optInt(", "cachePid = currentCache?.optInt("),
+            ("code", "cacheActivityName = currentCache?.optString(", "cacheActivityName = currentCache?.optString("),
+            ("code", "cacheActivityInstanceId = currentCache?.optInt(", "cacheActivityInstanceId = currentCache?.optInt("),
+            ("code", "cacheUiStateRevision = currentCache?.optLong(", "cacheUiStateRevision = currentCache?.optLong("),
+            ("code", "cacheTabId = currentCache?.optString(", "cacheTabId = currentCache?.optString("),
+            ("code", "cachePageKind = currentCache?.optString(", "cachePageKind = currentCache?.optString("),
+            ("code", "cacheReady = currentCache?.optBoolean(", "cacheReady = currentCache?.optBoolean("),
+            ("code", "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)"),
+            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(", "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner("),
+            ("code", "if (!ownerDecision.allowed || candidateMarker == null)", "if (!ownerDecision.allowed || candidateMarker == null)"),
+            ("code", "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {", "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {"),
+            ("code", "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(", "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence("),
+            ("string-call-trailing", "payload.put(", 'payload.put("writeSequence", assignedWriteSequence)'),
+            ("code", "AcceptanceSnapshotReadinessWriteContract.evaluate(", "AcceptanceSnapshotReadinessWriteContract.evaluate("),
+            ("code", "if (existing.writeSequence >= candidate.writeSequence)", 'if (existing.writeSequence >= candidate.writeSequence) return reject("existing-write-sequence-is-newer-or-equal")'),
+            ("code", "if (!writeDecision.allowed)", "if (!writeDecision.allowed)"),
+            ("code", "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)", "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)"),
+            ("code", "val atomic = android.util.AtomicFile(file)", "val atomic = android.util.AtomicFile(file)"),
+            ("code", "val output = atomic.startWrite()", "val output = atomic.startWrite()"),
+            ("code", "atomic.finishWrite(output)", "atomic.finishWrite(output)"),
+            ("code", "scheduleExpiryAfterWrite = didWrite && ready && snapshot != null", "scheduleExpiryAfterWrite = didWrite && ready && snapshot != null"),
+            ("code", "scheduleAcceptanceSnapshotReadinessExpiry(", "scheduleAcceptanceSnapshotReadinessExpiry("),
+        )
+        required_identity_tokens = (
+            "processName = processName",
+            "processInstanceId = NQVBApplication.processInstanceId",
+            "pid = android.os.Process.myPid()",
+            "activityName = currentActivity?.javaClass?.simpleName.orEmpty()",
+            "activityInstanceId = currentActivity?.takeIf { it === activity }",
+            "activityResumed = currentActivity === activity &&",
+            "activityForeground = currentActivity?.let {",
+            "uiStateRevision = navigationAcceptanceUiStateRevision",
+            "activeTabId = currentActivity?.activeTab?.id.orEmpty()",
+            "cacheRequestId = currentCache?.optString(",
+            "cacheCapturedAtElapsedRealtimeMs =",
+            "cacheRevision = cacheState.first",
+            "cachePayloadRevision = currentCache?.optLong(",
+            "cacheProcessName = currentCache?.optString(",
+            "cacheProcessInstanceId = currentCache?.optString(",
+            "cachePid = currentCache?.optInt(",
+            "cacheActivityName = currentCache?.optString(",
+            "cacheActivityInstanceId = currentCache?.optInt(",
+            "cacheUiStateRevision = currentCache?.optLong(",
+            "cacheTabId = currentCache?.optString(",
+            "cachePageKind = currentCache?.optString(",
+            "cacheReady = currentCache?.optBoolean(",
+        )
+        stale_sequence_fixture = "delayedSameOwnerWriteCannotReplaceNewerSequence"
+        stale_sequence_policy = "if (existing.writeSequence >= candidate.writeSequence)"
+
+        def make_fixture(entries):
+            return "\n".join(entry[2] for entry in entries) + "\n" + stale_sequence_fixture + "\n"
 
         def positions(source):
             result = []
-            for kind, token in ordered_tokens:
+            for kind, token, _fixture_source in ordered_tokens:
                 if kind == "string-call":
                     result.append(_find_kotlin_call_with_string_argument(source, token, "rw"))
+                elif kind == "string-call-trailing":
+                    result.append(
+                        _find_kotlin_call_with_string_argument(
+                            source, token, "writeSequence", allow_trailing_arguments=True
+                        )
+                    )
                 else:
                     result.append(_find_kotlin_code_token(source, token))
             return tuple(result)
 
-        valid_fixture = "\n".join(token for _, token in ordered_tokens)
+        def rejected(source):
+            found = positions(source)
+            if any(position < 0 for position in found) or found != tuple(sorted(found)):
+                return True
+            # Some exact identity expressions contain string literals; use their
+            # complete authored spelling instead of testing every char as code.
+            if any(token not in source for token in required_identity_tokens):
+                return True
+            return stale_sequence_policy not in source or stale_sequence_fixture not in source
+
+        valid_fixture = make_fixture(ordered_tokens)
         valid_positions = positions(valid_fixture)
         if any(position < 0 for position in valid_positions) or valid_positions != tuple(sorted(valid_positions)):
-            raise AssertionError(
-                "Valid readiness publication-order fixture was rejected: " + repr(valid_positions)
-            )
+            raise AssertionError("Valid readiness publication-order fixture was rejected: " + repr(valid_positions))
+        if rejected(valid_fixture):
+            raise AssertionError("Complete readiness identity/sequence fixture was rejected")
 
-        reordered_tokens = list(ordered_tokens)
-        sequence_entry = reordered_tokens.pop(8)
-        reordered_tokens.insert(2, sequence_entry)
-        invalid_fixture = "\n".join(token for _, token in reordered_tokens)
-        invalid_positions = positions(invalid_fixture)
-        if (
-            any(position < 0 for position in invalid_positions)
-            or invalid_positions == tuple(sorted(invalid_positions))
-        ):
-            raise AssertionError(
-                "Out-of-order readiness sequence allocation was accepted: " + repr(invalid_positions)
-            )
+        # Moving allocation ahead of the lock/live owner must fail.
+        reordered_entries = list(ordered_tokens)
+        sequence_entry = reordered_entries.pop(32)
+        reordered_entries.insert(2, sequence_entry)
+        if not rejected(make_fixture(reordered_entries)):
+            raise AssertionError("Out-of-order readiness sequence allocation was accepted")
+
+        no_file_lock_entries = tuple(entry for entry in ordered_tokens if entry[0] != "string-call")
+        if not rejected(make_fixture(no_file_lock_entries)):
+            raise AssertionError("Readiness publication fixture without RandomAccessFile lock was accepted")
+        no_lock_acquire_entries = tuple(entry for entry in ordered_tokens if entry[1] != "lockHandle.channel.lock()")
+        if not rejected(make_fixture(no_lock_acquire_entries)):
+            raise AssertionError("Readiness publication fixture without FileChannel lock acquisition was accepted")
+
+        for missing_identity in required_identity_tokens:
+            no_identity_fixture = valid_fixture.replace(missing_identity + "\n", "", 1)
+            if not rejected(no_identity_fixture):
+                raise AssertionError("Readiness publication fixture without live identity was accepted: " + missing_identity)
+
+        stale_sequence_fixture_source = valid_fixture.replace(
+            stale_sequence_policy, "if (existing.writeSequence > candidate.writeSequence)", 1
+        )
+        if not rejected(stale_sequence_fixture_source):
+            raise AssertionError("Readiness fixture with weakened/stale sequence policy was accepted")
 
 
     def _extract_kotlin_braced_member(source, signature):
@@ -5443,26 +5556,59 @@ private fun afterProbe() { return }
     )
     if readiness_method is None:
         raise AssertionError("Navigation readiness writer boundary is missing")
+    readiness_live_owner_start = _find_kotlin_code_token(
+        readiness_method,
+        "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("
+    )
+    if readiness_live_owner_start < 0:
+        raise AssertionError("LiveOwner publication identity boundary is missing")
     readiness_positions = (
         _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessContract.validate("),
         _find_kotlin_code_token(readiness_method, "navigationAcceptanceEvidenceExecutor.execute {"),
-        _find_kotlin_call_with_string_argument(
-            readiness_method, "java.io.RandomAccessFile(lockFile,", "rw"
-        ),
+        _find_kotlin_call_with_string_argument(readiness_method, "java.io.RandomAccessFile(lockFile,", "rw"),
         _find_kotlin_code_token(readiness_method, "lockHandle.channel.lock()"),
         _find_kotlin_code_token(readiness_method, "val existing = if (file.isFile)"),
         _find_kotlin_code_token(readiness_method, "acceptanceReadinessMarkerFromJson(existing)"),
-        _find_kotlin_code_token(readiness_method, "val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner("),
-        _find_kotlin_code_token(readiness_method, "activityInstanceId = currentActivity?.takeIf { it === activity }"),
-        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner("),
-        _find_kotlin_code_token(readiness_method, "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {"),
-        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluate("),
-        _find_kotlin_code_token(readiness_method, "if (!writeDecision.allowed)"),
-        _find_kotlin_code_token(readiness_method, "val atomic = android.util.AtomicFile(file)"),
-        _find_kotlin_code_token(readiness_method, "val output = atomic.startWrite()"),
-        _find_kotlin_code_token(readiness_method, "atomic.finishWrite(output)"),
+        readiness_live_owner_start,
+        _find_kotlin_code_token(readiness_method, "processName = processName", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "processInstanceId = NQVBApplication.processInstanceId", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "pid = android.os.Process.myPid()", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "activityName = currentActivity?.javaClass?.simpleName.orEmpty()", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "activityInstanceId = currentActivity?.takeIf { it === activity }", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "activityResumed = currentActivity === activity &&", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "activityForeground = currentActivity?.let {", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "uiStateRevision = navigationAcceptanceUiStateRevision", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "activeTabId = currentActivity?.activeTab?.id.orEmpty()", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheRequestId = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheCapturedAtElapsedRealtimeMs =", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheRevision = cacheState.first", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cachePayloadRevision = currentCache?.optLong(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheProcessName = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheProcessInstanceId = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cachePid = currentCache?.optInt(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheActivityName = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheActivityInstanceId = currentCache?.optInt(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheUiStateRevision = currentCache?.optLong(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheTabId = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cachePageKind = currentCache?.optString(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "cacheReady = currentCache?.optBoolean(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "if (!ownerDecision.allowed || candidateMarker == null)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(", readiness_live_owner_start),
+        _find_kotlin_call_with_string_argument(
+            readiness_method, "payload.put(", "writeSequence", allow_trailing_arguments=True
+        ),
+        _find_kotlin_code_token(readiness_method, "AcceptanceSnapshotReadinessWriteContract.evaluate(", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "if (!writeDecision.allowed)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "val atomic = android.util.AtomicFile(file)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "val output = atomic.startWrite()", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "atomic.finishWrite(output)", readiness_live_owner_start),
+        _find_kotlin_code_token(readiness_method, "scheduleExpiryAfterWrite = didWrite && ready && snapshot != null", readiness_live_owner_start),
         readiness_method.find("SNAPSHOT_READINESS_WRITE_COMPLETE"),
-        _find_kotlin_code_token(readiness_method, "scheduleAcceptanceSnapshotReadinessExpiry("),
+        _find_kotlin_code_token(readiness_method, "scheduleAcceptanceSnapshotReadinessExpiry(", readiness_live_owner_start),
     )
     if any(position < 0 for position in readiness_positions) or readiness_positions != tuple(sorted(readiness_positions)):
         raise AssertionError(
@@ -5471,18 +5617,33 @@ private fun afterProbe() { return }
         )
     readiness_identity_tokens = (
         "val candidateMarker = acceptanceReadinessMarkerFromJson(payload)",
+        "processName = processName",
+        "processInstanceId = NQVBApplication.processInstanceId",
+        "pid = android.os.Process.myPid()",
         "activityName = currentActivity?.javaClass?.simpleName.orEmpty()",
         "activityInstanceId = currentActivity?.takeIf { it === activity }",
         "activityResumed = currentActivity === activity &&",
         "activityForeground = currentActivity?.let {",
         "uiStateRevision = navigationAcceptanceUiStateRevision",
         "activeTabId = currentActivity?.activeTab?.id.orEmpty()",
+        "cacheRequestId = currentCache?.optString(",
+        "cacheCapturedAtElapsedRealtimeMs =",
         "cacheRevision = cacheState.first",
-        'cachePayloadRevision = currentCache?.optLong("snapshotCacheRevision", -1L) ?: -1L',
+        "cachePayloadRevision = currentCache?.optLong(",
+        "cacheProcessName = currentCache?.optString(",
+        "cacheProcessInstanceId = currentCache?.optString(",
+        "cachePid = currentCache?.optInt(",
+        "cacheActivityName = currentCache?.optString(",
+        "cacheActivityInstanceId = currentCache?.optInt(",
+        "cacheUiStateRevision = currentCache?.optLong(",
+        "cacheTabId = currentCache?.optString(",
+        "cachePageKind = currentCache?.optString(",
+        "cacheReady = currentCache?.optBoolean(",
         "candidate = candidateMarker",
         "existing = existingMarker",
         "liveOwner = liveOwner",
         "ownerDecision.reason",
+        "if (!ownerDecision.allowed || candidateMarker == null)",
         "val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {",
         "AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(",
         'payload.put("writeSequence", assignedWriteSequence)',
