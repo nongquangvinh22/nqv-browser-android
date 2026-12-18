@@ -48,6 +48,20 @@ NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
 NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
 
 
+def _infra_phase_deadlines(
+    stage_started: float,
+    stage_deadline: float,
+    home_budget_seconds: float = INFRA_HOME_BUDGET_SECONDS,
+) -> tuple[float, float]:
+    total_budget = max(0.0, stage_deadline - stage_started)
+    bounded_home_budget = min(home_budget_seconds, total_budget * 0.40)
+    return min(stage_deadline, stage_started + bounded_home_budget), stage_deadline
+
+
+def _next_stable_streak(current: int, checks: dict, sample_complete: bool) -> int:
+    return current + 1 if checks and all(checks.values()) and sample_complete else 0
+
+
 def _bounded_output(output: str, limit: int = OUTPUT_LIMIT_CHARS) -> str:
     text = str(output or "").strip()
     if len(text) <= limit:
@@ -688,7 +702,11 @@ def _base_checks(
         observations["removeProbe"] = remove_probe
 
     df_available = df_info["availableBytes"]
-    available_bytes = df_available if df_available is not None else statfs_available
+    available_bytes = (
+        min(df_available, statfs_available)
+        if df_available is not None and statfs_available is not None
+        else None
+    )
     checks["dataFilesystem"] = _data_filesystem_ready(
         mount_info,
         str(df_info["device"]),
@@ -1320,9 +1338,10 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         # core-infrastructure slice. If HOME passes early, core receives the
         # entire remaining stage budget; if HOME is slow, core still gets the
         # remainder after its own deadline.
-        home_budget = min(INFRA_HOME_BUDGET_SECONDS, max(6.0, timeout * 0.40))
         home_started_at = time.monotonic()
-        home_deadline = min(deadline, home_started_at + home_budget)
+        home_deadline, core_deadline = _infra_phase_deadlines(
+            home_started_at, deadline, INFRA_HOME_BUDGET_SECONDS
+        )
         home_started_utc = datetime.now(timezone.utc)
         home_streak = 0
         home_samples = 0
@@ -1335,7 +1354,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             )
             complete = checks.get("homeObservationCommandsComplete") is True
             passed = bool(checks) and all(checks.values()) and complete
-            home_streak = home_streak + 1 if passed else 0
+            home_streak = _next_stable_streak(home_streak, checks, complete)
             home_samples += 1
             last_home_checks = checks
             last_home_observations = observations
@@ -1351,7 +1370,6 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         # Base checks run in a fresh budget slice after HOME, never inside the
         # HOME loop. Every sample must contain completed command evidence.
         core_started_at = time.monotonic()
-        core_deadline = deadline
         core_started_utc = datetime.now(timezone.utc)
         core_streak = 0
         core_samples = 0
@@ -1363,7 +1381,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             )
             complete = core_checks.get("baseCommandsComplete") is True
             passed = bool(core_checks) and all(core_checks.values()) and complete
-            core_streak = core_streak + 1 if passed else 0
+            core_streak = _next_stable_streak(core_streak, core_checks, complete)
             core_samples += 1
             last_core_checks = core_checks
             last_core_observations = core_observations
@@ -1466,7 +1484,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 and checks.get("applicationCommandsComplete", True)
             )
             passed = bool(checks) and all(checks.values()) and complete
-            streak = streak + 1 if passed else 0
+            streak = _next_stable_streak(streak, checks, complete)
             last_checks = checks
             last_observations = observations
             record_sample(stage, checks, observations, streak, complete)
