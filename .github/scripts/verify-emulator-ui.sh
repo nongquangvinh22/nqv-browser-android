@@ -656,6 +656,14 @@ class LauncherStateUnavailableError(RuntimeError):
     """The launcher did not reach the expected app-drawer state after bounded gestures."""
 
 
+class NavigationDispatchTransportTimeout(TimeoutError):
+    """The host could not prove whether Android delivered a snapshot broadcast."""
+
+
+class NavigationDispatchPublishFailure(RuntimeError):
+    """The receiver accepted a snapshot request but the app failed to publish it."""
+
+
 def acceptance_excepthook(error_type, error, traceback):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     phase = active_section or "pre-section-unassigned"
@@ -682,6 +690,10 @@ def acceptance_excepthook(error_type, error, traceback):
         failure_class = "TIMEOUT_UI_OBSERVATION"
     elif isinstance(error, LauncherStateUnavailableError):
         failure_class = "FAIL_LAUNCHER_STATE"
+    elif isinstance(error, NavigationDispatchTransportTimeout):
+        failure_class = "TIMEOUT_TRANSPORT"
+    elif isinstance(error, NavigationDispatchPublishFailure):
+        failure_class = "FAIL_APP_NAVIGATION_PUBLISH"
     elif "TIMEOUT_NETWORK:" in str(error):
         failure_class = "TIMEOUT_NETWORK"
     elif isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
@@ -1504,6 +1516,7 @@ def _run_navigation_broadcast_once(args, timeout, runner=None):
 def _classify_navigation_dispatch_observation(
     ingress, receipt, progress, snapshot, error, process_alive,
     expected_request_id, expected_kind="navigation",
+    observation_uncertain=False, no_entry_confirmed=True,
 ):
     """Classify timeout evidence without treating a missing result as delivery failure."""
     def matching(value):
@@ -1542,9 +1555,74 @@ def _classify_navigation_dispatch_observation(
         return "receiver-processing"
     if matching(ingress):
         return "receiver-processing"
-    if process_alive is True:
+    # A failed cat is not a missing file. Without four successful "missing"
+    # observations we cannot claim the receiver did not enter and must not replay.
+    if observation_uncertain:
+        return "dispatch-observation-unknown"
+    if process_alive is True and no_entry_confirmed:
         return "receiver-not-entered-retryable"
     return "dispatch-outcome-unobservable"
+
+
+_NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS = 1.10
+_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS = 1.80
+_NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS = 0.55
+_NAVIGATION_RETRY_MIN_COMMAND_SECONDS = 1.50
+
+
+def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
+    """Allow the measured 1.365s am-broadcast round trip plus 435ms headroom."""
+    remaining = float(dispatch_remaining_seconds)
+    available = remaining - _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
+    if (
+        not math.isfinite(remaining)
+        or available < _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS
+    ):
+        return None
+    return min(_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS, available)
+
+
+def _navigation_dispatch_observation_flags(observation_files):
+    states = observation_files.get("_states", {})
+    primary = ("ingress", "receipt", "progress", "snapshot")
+    no_entry_confirmed = all(states.get(key) == "missing" for key in primary)
+    observation_uncertain = any(states.get(key) == "timeout" for key in primary)
+    return no_entry_confirmed, observation_uncertain
+
+
+def _navigation_dispatch_retry_allowed(
+    observation_class, attempt, max_attempts, remaining_seconds
+):
+    """Retry only proven no-entry and only when 1.5s command + 550ms reserve remain."""
+    return (
+        observation_class == "receiver-not-entered-retryable"
+        and attempt < max_attempts
+        and float(remaining_seconds) >= (
+            _NAVIGATION_RETRY_MIN_COMMAND_SECONDS +
+            _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS
+        )
+    )
+
+
+def _navigation_dispatch_failure_class(observation_class):
+    if observation_class in (
+        "receiver-not-entered-retryable",
+        "dispatch-observation-unknown",
+        "dispatch-outcome-unobservable",
+    ):
+        return "TIMEOUT_TRANSPORT"
+    if observation_class in (
+        "snapshot-write-failed",
+        "receiver-processing",
+        "snapshot-published-awaiting-receipt",
+    ):
+        return "FAIL_APP_NAVIGATION_PUBLISH"
+    if observation_class in (
+        "receiver-process-dead-before-entry",
+        "receiver-process-dead-after-entry",
+    ):
+        return "FAIL_APP_NAVIGATION_RECEIVER"
+    return "FAIL_ASSERT"
 
 
 def _queued_main_looper_start_deadline_seconds(progress):
@@ -1660,6 +1738,125 @@ def _test_navigation_main_looper_watchdog_observation_fixtures():
 
 
 _test_navigation_main_looper_watchdog_observation_fixtures()
+
+
+def _test_navigation_dispatch_timeout_recovery_fixtures():
+    # The largest observed successful adb am-broadcast round trip was 1,365ms.
+    # A 1,800ms command cap gives 435ms transport headroom and is > the
+    # 1,100ms receiver-entry deadline; the 550ms owner reserve remains separate.
+    measured_ack_ms = 1365
+    command_budget = _navigation_broadcast_command_timeout_seconds(2.5)
+    if command_budget is None or int(command_budget * 1000) != 1800:
+        raise AssertionError("1,365ms ACK fixture did not receive the measured 1,800ms budget")
+    if measured_ack_ms > int(command_budget * 1000):
+        raise AssertionError("1,365ms receiver ACK was incorrectly timed out")
+    if round(_navigation_broadcast_command_timeout_seconds(1.65) * 1000) != 1100:
+        raise AssertionError("broadcast command budget must not fall below the 1,100ms entry deadline")
+    if _navigation_broadcast_command_timeout_seconds(1.64) is not None:
+        raise AssertionError("dispatch must fail closed when 1,100ms entry + 550ms reserve cannot fit")
+
+    # An attempt may be retried only after all four lifecycle files were read
+    # successfully and confirmed missing, with process and foreground owner alive.
+    missing = {
+        "_states": {
+            "ingress": "missing", "receipt": "missing",
+            "progress": "missing", "snapshot": "missing",
+        },
+    }
+    no_entry, uncertain = _navigation_dispatch_observation_flags(missing)
+    if not no_entry or uncertain:
+        raise AssertionError("confirmed-missing lifecycle fixture was not proof of no receiver entry")
+    observation = _classify_navigation_dispatch_observation(
+        None, None, None, None, None, True, "retry-fixture-a1",
+        no_entry_confirmed=no_entry, observation_uncertain=uncertain,
+    )
+    if observation != "receiver-not-entered-retryable" or not _navigation_dispatch_retry_allowed(
+        observation, 1, 2, 2.5
+    ):
+        raise AssertionError("confirmed no-entry timeout did not permit one bounded fresh-nonce retry")
+
+    # Simulate attempt 1 transport timeout and attempt 2 successful ACK. Both
+    # requests are read-only DEBUG_NAVIGATION_SNAPSHOT commands with distinct IDs.
+    _NAVIGATION_BROADCAST_NONCES_SENT.discard("retry-fixture-a1")
+    _NAVIGATION_BROADCAST_NONCES_SENT.discard("retry-fixture-a2")
+    dispatched = []
+    def retry_fixture_runner(args, timeout, check):
+        nonce = _navigation_request_id_from_args(args)
+        dispatched.append((nonce, tuple(args), timeout))
+        if nonce == "retry-fixture-a1":
+            raise BoundedAdbCommandTimeout("fixture: first broadcast exceeded 1,800ms")
+        return (
+            'Broadcast completed: result=100, data="published|activity=MainActivity|'
+            'instance=1234|pid=5678|process=vn.nongquangvinh.nqvbrowser|'
+            'requestId=retry-fixture-a2|kind=navigation"'
+        )
+    retry_action = "vn.nongquangvinh.nqvbrowser.action.DEBUG_NAVIGATION_SNAPSHOT"
+    retry_args_1 = ["shell", "am", "broadcast", "-a", retry_action, "-p",
+                    "vn.nongquangvinh.nqvbrowser", "--es", "requestId", "retry-fixture-a1"]
+    retry_args_2 = ["shell", "am", "broadcast", "-a", retry_action, "-p",
+                    "vn.nongquangvinh.nqvbrowser", "--es", "requestId", "retry-fixture-a2"]
+    try:
+        _run_navigation_broadcast_once(retry_args_1, 1.8, runner=retry_fixture_runner)
+    except BoundedAdbCommandTimeout:
+        pass
+    else:
+        raise AssertionError("attempt 1 timeout fixture unexpectedly acknowledged")
+    if not _navigation_dispatch_retry_allowed(observation, 1, 2, 2.5):
+        raise AssertionError("confirmed no-entry attempt 1 did not pass the production retry gate")
+    retry_output = _run_navigation_broadcast_once(
+        retry_args_2, 1.8, runner=retry_fixture_runner
+    )
+    if _parse_broadcast_result(retry_output)[0] != 100:
+        raise AssertionError("fresh-nonce attempt 2 did not accept the ACK")
+    if len(dispatched) != 2 or dispatched[0][0] == dispatched[1][0]:
+        raise AssertionError("retry fixture reused a nonce or dispatched more than two attempts")
+    if any(retry_action not in args for _, args, _ in dispatched):
+        raise AssertionError("retry fixture changed the operation away from read-only snapshot")
+    if _navigation_dispatch_retry_allowed("receiver-not-entered-retryable", 2, 2, 5.0):
+        raise AssertionError("no-entry on every bounded attempt must stop after attempt 2")
+    if _navigation_dispatch_failure_class("receiver-not-entered-retryable") != "TIMEOUT_TRANSPORT":
+        raise AssertionError("two confirmed no-entry attempts must end as TIMEOUT_TRANSPORT")
+
+    # A timed-out lifecycle cat is unknown delivery, never proof of non-entry.
+    unread = {
+        "_states": {
+            "ingress": "timeout", "receipt": "missing",
+            "progress": "missing", "snapshot": "missing",
+        },
+    }
+    no_entry, uncertain = _navigation_dispatch_observation_flags(unread)
+    unknown = _classify_navigation_dispatch_observation(
+        None, None, None, None, None, True, "retry-fixture-unknown",
+        no_entry_confirmed=no_entry, observation_uncertain=uncertain,
+    )
+    if no_entry or not uncertain or unknown != "dispatch-observation-unknown":
+        raise AssertionError("timed-out ingress read was incorrectly treated as receiver-not-entered")
+    if _navigation_dispatch_retry_allowed(unknown, 1, 2, 5.0):
+        raise AssertionError("unobservable dispatch must not trigger a second broadcast")
+
+    # Receiver-entered + explicit publish failure is an app assertion, not transport timeout.
+    publish_failure = _classify_navigation_dispatch_observation(
+        {"requestId": "publish-fixture", "kind": "navigation", "state": "receiver-entered"},
+        None,
+        {"requestId": "publish-fixture", "kind": "navigation", "state": "write-failed"},
+        None, None, True, "publish-fixture",
+    )
+    if publish_failure != "snapshot-write-failed" or (
+        _navigation_dispatch_failure_class(publish_failure) != "FAIL_APP_NAVIGATION_PUBLISH"
+    ):
+        raise AssertionError("accepted receiver publish failure was not classified as an app failure")
+
+    if _navigation_dispatch_failure_class("dispatch-observation-unknown") != "TIMEOUT_TRANSPORT":
+        raise AssertionError("ambiguous broadcast timeout was classified as FAIL_ASSERT")
+    print(
+        "[acceptance][navigation-dispatch-fixtures] PASS ack=1365ms budget=1800ms "
+        "confirmed-no-entry fresh-nonce retry=2/2 unknown-ingress-no-retry "
+        "publish-failure=FAIL_APP_NAVIGATION_PUBLISH",
+        flush=True,
+    )
+
+
+_test_navigation_dispatch_timeout_recovery_fixtures()
 
 
 def _bounded_logcat_read_with_retry(
@@ -11455,6 +11652,99 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     orphaned_request_ids = []
     dispatch_deadline = request_deadline
 
+    def persist_navigation_dispatch_attempts(reason):
+        try:
+            evidence = {
+                "reason": reason,
+                "ownerKind": owner_kind,
+                "expectedActivity": expected_activity,
+                "expectedProcess": expected_process,
+                "attempts": dispatch_attempts,
+            }
+            (out / "navigation-dispatch-attempts.json").write_text(
+                json.dumps(evidence, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as error:
+            print(
+                "[acceptance][navigation-dispatch-evidence] write-failed "
+                + repr(error), flush=True,
+            )
+
+    def capture_navigation_dispatch_postmortem(reason):
+        """Capture process/thread, Android broadcast queue and receiver log evidence after failure."""
+        diagnostics = {"reason": reason, "attempts": dispatch_attempts}
+        commands = [
+            ("receiver-logcat", (
+                "logcat", "-d", "-b", "main", "-b", "system", "-t", "600", "-s",
+                "NQV-NavigationState:I", "NQV-StartupTiming:I",
+                "ActivityManager:I", "BroadcastQueue:I",
+            ), 1.0),
+            ("broadcast-queue", ("shell", "dumpsys", "activity", "broadcasts"), 0.7),
+        ]
+        try:
+            dispatch_validation_pid = str(dispatch_validation.get("pid") or "").strip()
+        except NameError:
+            dispatch_validation_pid = ""
+        pid = dispatch_validation_pid or next(
+            (
+                str(item.get("receiverPid") or item.get("processOutput", "")).strip()
+                for item in reversed(dispatch_attempts)
+                if str(item.get("receiverPid") or item.get("processOutput", "")).strip().isdigit()
+            ),
+            "",
+        )
+        if pid:
+            commands.insert(0, ("process-threads", ("shell", "ps", "-T", "-p", pid), 0.6))
+            commands.insert(1, ("process-id", ("shell", "pidof", expected_process), 0.35))
+        for label, args, cap in commands:
+            try:
+                diagnostics[label] = bounded_adb_command(
+                    list(args), timeout=cap, check=False,
+                )[-18000:]
+            except Exception as error:
+                diagnostics[label + "Error"] = repr(error)
+        try:
+            (out / "navigation-dispatch-postmortem.txt").write_text(
+                json.dumps(diagnostics, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as error:
+            print(
+                "[acceptance][navigation-dispatch-postmortem] write-failed "
+                + repr(error), flush=True,
+            )
+        print(
+            "[acceptance][navigation-dispatch-postmortem] captured "
+            f"attempts={len(dispatch_attempts)} pid={pid or 'unknown'} "
+            "thread-list+receiver-logcat+broadcast-queue",
+            flush=True,
+        )
+
+    def fail_navigation_publish(reason):
+        dispatch_attempts.append({
+            "attempt": dispatch_attempts[-1].get("attempt") if dispatch_attempts else 0,
+            "requestId": request_id,
+            "status": "receiver-accepted-but-not-published",
+            "reason": reason,
+            "receipt": dispatch_receipt,
+            "progressState": progress_state,
+            "progress": progress,
+            "snapshot": snapshot,
+            "progressReadError": progress_read_error,
+            "snapshotReadError": snapshot_read_error,
+        })
+        persist_navigation_dispatch_attempts(reason)
+        capture_navigation_dispatch_postmortem(reason)
+        raise NavigationDispatchPublishFailure(
+            "FAIL_APP_NAVIGATION_PUBLISH: receiver accepted request but no valid "
+            "terminal app snapshot was published; request=" + request_id +
+            "; reason=" + reason + "; receipt=" + repr(dispatch_receipt) +
+            "; progress=" + repr(progress) + "; snapshot=" + repr(snapshot) +
+            "; progressReadError=" + repr(progress_read_error) +
+            "; snapshotReadError=" + repr(snapshot_read_error)
+        )
+
     def read_navigation_file(nonce, key, label, cap=1.0, deadline=None, max_attempts=1):
         """Read one lifecycle file once; phase-level polling owns retries for the same nonce."""
         names = _navigation_attempt_file_paths(nonce)
@@ -11641,14 +11931,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         owner_kind, readiness, expected_activity, expected_process,
         timeout=10.0, label="navigation-snapshot",
     )
+    # Receiver registration, Activity resume and cache readiness have their own
+    # deadlines. Start the dispatch clock only after those gates have passed;
+    # otherwise the printed 2,500ms budget can degrade to the observed 560ms.
+    dispatch_phase_started = time.monotonic()
+    request_deadline = dispatch_phase_started + float(timeout)
+    dispatch_deadline = request_deadline
     print(
         "[acceptance][navigation-request-readiness] "
         f"revision={snapshot_readiness['cacheRevision']} tabId={snapshot_readiness['tabId']} "
         f"pageKind={snapshot_readiness['pageKind']} modalKinds={snapshot_readiness['modalKinds']!r}",
         flush=True,
     )
-    dispatch_phase_started = time.monotonic()
-    request_deadline = dispatch_phase_started + float(timeout)
     print(
         "[acceptance][navigation-deadline] "
         f"ownerElapsedMs={owner_phase_elapsed_ms} "
@@ -11681,7 +11975,26 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "shell", "am", "broadcast", "-a", receiver_action, "-p", package,
             "--es", "requestId", request_id,
         )
-        broadcast_budget = max(0.05, min(1.5, dispatch_deadline - time.monotonic()))
+        dispatch_remaining_before_broadcast = dispatch_deadline - time.monotonic()
+        broadcast_budget = _navigation_broadcast_command_timeout_seconds(
+            dispatch_remaining_before_broadcast
+        )
+        if broadcast_budget is None:
+            raise NavigationDispatchTransportTimeout(
+                "TIMEOUT_TRANSPORT: no bounded broadcast command budget remains; "
+                f"attempt={dispatch_attempt}; remainingMs="
+                f"{int(max(0.0, dispatch_remaining_before_broadcast) * 1000)}; "
+                f"attempts={dispatch_attempts!r}"
+            )
+        print(
+            "[acceptance][navigation-dispatch-attempt] "
+            f"attempt={dispatch_attempt}/{max_dispatch_attempts} requestId={request_id} "
+            f"commandTimeoutMs={int(broadcast_budget * 1000)} "
+            f"dispatchRemainingMs={int(dispatch_remaining_before_broadcast * 1000)} "
+            f"receiverEntryDeadlineMs={int(_NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS * 1000)} "
+            f"mainLooperStartDeadlineMs=2200",
+            flush=True,
+        )
         broadcast_started = time.monotonic()
         try:
             request_output = _run_navigation_broadcast_once(
@@ -11836,6 +12149,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     flush=True,
                 )
         if broadcast_timeout is not None and candidate_receipt is None:
+            no_entry_confirmed, observation_uncertain = _navigation_dispatch_observation_flags(
+                observation_files
+            )
             observation_class = _classify_navigation_dispatch_observation(
                 observation_files.get("ingress"),
                 candidate_receipt,
@@ -11844,7 +12160,43 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 observation_files.get("error"),
                 process_alive,
                 request_id,
+                observation_uncertain=observation_uncertain,
+                no_entry_confirmed=no_entry_confirmed,
             )
+            if observation_class == "dispatch-observation-unknown":
+                owner_dump = snapshot_adb_once(
+                    ("shell", "dumpsys", "activity", "activities"),
+                    0.30, "verify-owner-after-unknown-dispatch-observation-" + str(dispatch_attempt),
+                )
+                owner_after_timeout, owner_after_timeout_line = activity_owner(owner_dump)
+                dispatch_attempts.append({
+                    "attempt": dispatch_attempt,
+                    "requestId": request_id,
+                    "resultCode": result_code,
+                    "broadcastElapsedMs": broadcast_elapsed_ms,
+                    "broadcastCommandTimeoutMs": int(broadcast_budget * 1000),
+                    "broadcastTimeout": repr(broadcast_timeout),
+                    "observation": observation_class,
+                    "noEntryConfirmed": no_entry_confirmed,
+                    "observationUncertain": observation_uncertain,
+                    "processAlive": process_alive,
+                    "processOutput": process_output,
+                    "ownerAfterTimeout": owner_after_timeout_line,
+                    "sidecarStates": observation_files.get("_states", {}),
+                    "catReads": observation_files.get("_catReads", {}),
+                    "catTimeouts": observation_files.get("_catTimeouts", {}),
+                    "receiptReadError": receipt_read_error,
+                })
+                persist_navigation_dispatch_attempts("ambiguous-broadcast-or-sidecar-timeout")
+                capture_navigation_dispatch_postmortem("ambiguous-broadcast-or-sidecar-timeout")
+                raise NavigationDispatchTransportTimeout(
+                    "TIMEOUT_TRANSPORT: broadcast timed out and at least one lifecycle sidecar "
+                    "could not be observed; receiver entry is unknown, so a second nonce is "
+                    "not sent; "
+                    f"request={request_id}; processAlive={process_alive}; "
+                    f"owner={owner_after_timeout_line!r}; states={observation_files.get('_states')!r}; "
+                    f"catTimeouts={observation_files.get('_catTimeouts')!r}; attempts={dispatch_attempts!r}"
+                )
             if observation_class == "receiver-not-entered-retryable":
                 # A live receiver process plus the unchanged resumed Activity, with
                 # no ingress/progress/payload/error for this nonce, means the timed-out
@@ -11858,19 +12210,32 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 dispatch_attempts.append({
                     "attempt": dispatch_attempt,
                     "requestId": request_id,
+                    "action": receiver_action,
                     "resultCode": result_code,
                     "broadcastElapsedMs": broadcast_elapsed_ms,
+                    "broadcastCommandTimeoutMs": int(broadcast_budget * 1000),
                     "broadcastTimeout": repr(broadcast_timeout),
                     "observation": observation_class,
+                    "noEntryConfirmed": no_entry_confirmed,
+                    "observationUncertain": observation_uncertain,
                     "processAlive": process_alive,
                     "processOutput": process_output,
                     "ownerAfterTimeout": owner_after_timeout_line,
                     "activityDump": activity_after_timeout[-700:],
                     "retryUsesFreshNonce": True,
                     "receiptReadError": receipt_read_error,
+                    "sidecarStates": observation_files.get("_states", {}),
                     "catReads": observation_files.get("_catReads", {}),
                     "catTimeouts": observation_files.get("_catTimeouts", {}),
                 })
+                persist_navigation_dispatch_attempts("confirmed-no-entry-timeout")
+                print(
+                    "[acceptance][navigation-dispatch-attempt-result] "
+                    f"attempt={dispatch_attempt} requestId={request_id} "
+                    f"state=confirmed-no-entry processAlive={process_alive} "
+                    f"owner={owner_after_timeout_line!r} sidecarStates={observation_files.get('_states')!r}",
+                    flush=True,
+                )
                 if owner_after_timeout != owner_kind:
                     raise RuntimeError(
                         "navigation-foreground-owner-changed-during-dispatch: "
@@ -11878,17 +12243,25 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                         f"actualOwner={owner_after_timeout!r}; "
                         f"processAlive={process_alive}; process={process_output!r}"
                     )
-                if dispatch_attempt < max_dispatch_attempts and time.monotonic() < dispatch_deadline - 0.20:
+                retry_remaining = dispatch_deadline - time.monotonic()
+                if _navigation_dispatch_retry_allowed(
+                    observation_class, dispatch_attempt, max_dispatch_attempts,
+                    retry_remaining,
+                ):
                     orphaned_request_ids.append(request_id)
                     print(
                         "[acceptance][navigation-dispatch] retrying observational snapshot "
-                        f"with fresh nonce after no receiver-entry evidence; oldRequest={request_id} "
-                        f"processAlive={process_alive} owner={owner_after_timeout}",
+                        f"with fresh nonce after CONFIRMED no-entry; oldRequest={request_id} "
+                        f"processAlive={process_alive} owner={owner_after_timeout} "
+                        f"remainingMs={int(retry_remaining * 1000)} "
+                        f"nextCommandBudgetMs={int((_navigation_broadcast_command_timeout_seconds(retry_remaining) or 0.0) * 1000)}",
                         flush=True,
                     )
                     continue
-                raise RuntimeError(
-                    "navigation-receiver-not-entered-after-bounded-retry: "
+                capture_navigation_dispatch_postmortem("bounded-no-entry-dispatch-attempts-exhausted")
+                raise NavigationDispatchTransportTimeout(
+                    "TIMEOUT_TRANSPORT: receiver entry was absent on every permitted attempt; "
+                    "the host transport did not deliver a snapshot request; "
                     f"request={request_id}; processAlive={process_alive}; "
                     f"process={process_output!r}; owner={owner_after_timeout_line!r}; "
                     f"attempts={dispatch_attempts!r}"
@@ -11899,9 +12272,20 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     str(terminal_progress.get("detail", ""))
                     if isinstance(terminal_progress, dict) else ""
                 )
-                raise RuntimeError(
-                    "navigation-main-looper-start-failed: the current request entered the "
-                    "receiver but its app-owned snapshot did not publish; "
+                dispatch_attempts.append({
+                    "attempt": dispatch_attempt,
+                    "requestId": request_id,
+                    "observation": observation_class,
+                    "processAlive": process_alive,
+                    "sidecarStates": observation_files.get("_states", {}),
+                    "progress": terminal_progress,
+                    "diagnostics": terminal_detail,
+                })
+                persist_navigation_dispatch_attempts("receiver-entered-publish-failed")
+                capture_navigation_dispatch_postmortem("receiver-entered-publish-failed")
+                raise NavigationDispatchPublishFailure(
+                    "FAIL_APP_NAVIGATION_PUBLISH: the receiver entered but its app-owned "
+                    "snapshot did not publish; "
                     f"request={request_id}; progress={terminal_progress!r}; "
                     "diagnostics=" + terminal_detail +
                     "; refusing stale cache, guessed URL/title/focus, or a second write nonce"
@@ -11928,10 +12312,22 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "receiver-processing",
                 "snapshot-published-awaiting-receipt",
             ):
-                raise RuntimeError(
-                    "navigation-receiver-processing-timeout: broadcast client timed out "
-                    "after receiver entry; keep the same request under observation rather "
-                    "than replaying its nonce; "
+                dispatch_attempts.append({
+                    "attempt": dispatch_attempt,
+                    "requestId": request_id,
+                    "observation": observation_class,
+                    "processAlive": process_alive,
+                    "ingress": observation_files.get("ingress"),
+                    "progress": observation_files.get("progress"),
+                    "snapshot": observation_files.get("snapshot"),
+                    "sidecarStates": observation_files.get("_states", {}),
+                })
+                persist_navigation_dispatch_attempts("receiver-entered-processing-timeout")
+                capture_navigation_dispatch_postmortem("receiver-entered-processing-timeout")
+                raise NavigationDispatchPublishFailure(
+                    "FAIL_APP_NAVIGATION_PUBLISH: the receiver entered and queued/started "
+                    "the same nonce, but did not publish a terminal snapshot before its "
+                    "deadline; keep observing this nonce and never replay it; "
                     f"request={request_id}; observation={observation_class}; "
                     f"ingress={observation_files.get('ingress')!r}; "
                     f"progress={observation_files.get('progress')!r}; "
@@ -11988,7 +12384,13 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             ),
             "broadcast": request_output[-900:],
             "receiptRead": (observation_files.get("_raw") or {}).get("receipt", "")[-700:],
+            "sidecarStates": observation_files.get("_states", {}),
+            "processAlive": process_alive,
+            "processOutput": process_output,
         })
+        persist_navigation_dispatch_attempts(
+            "accepted" if dispatch_validation["accepted"] else "dispatch-response-observed"
+        )
         if dispatch_validation["accepted"]:
             if dispatch_validation.get("queued") is True:
                 request_deadline += 0.25
@@ -12014,8 +12416,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 f"receipt={candidate_receipt!r}; attempts={dispatch_attempts!r}"
             )
         if broadcast_timeout is not None:
-            raise RuntimeError(
-                "navigation-broadcast-timeout-without-valid-receipt: "
+            capture_navigation_dispatch_postmortem("broadcast-timeout-without-valid-receipt")
+            raise NavigationDispatchTransportTimeout(
+                "TIMEOUT_TRANSPORT: broadcast client timed out without a validated receiver receipt; "
                 f"request={request_id}; observation={dispatch_attempts[-1].get('observation')}; "
                 f"timeout={broadcast_timeout!r}; processAlive={process_alive}; "
                 f"process={process_output!r}; ingress={observation_files.get('ingress')!r}; "
@@ -12238,12 +12641,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         if progress is None:
             progress_failure = _classify_navigation_progress_read_failure(progress_read_error)
-            raise RuntimeError(
+            progress_detail = (
                 progress_failure + ": accepted receiver dispatch did not yield a readable " +
                 "terminal progress AtomicFile; request=" + request_id +
                 "; progressReadError=" + repr(progress_read_error) +
                 "; receipt=" + repr(dispatch_receipt)
             )
+            if progress_failure == "navigation-progress-read-incomplete":
+                raise NavigationDispatchTransportTimeout(
+                    "TIMEOUT_TRANSPORT: receiver ACK was received, but the host progress-file "
+                    "read timed out; " + progress_detail
+                )
+            fail_navigation_publish(progress_detail)
         if progress_state == "stale-progress-nonce":
             raise RuntimeError(
                 "navigation-progress-stale-nonce-deadline: progress did not advance to the current request nonce; "
@@ -12271,13 +12680,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     f"request={request_id}; problems={pending_owner_problems!r}; "
                     f"receipt={dispatch_receipt!r}; progress={progress!r}"
                 )
-            raise RuntimeError(
-                "navigation-progress-not-terminal: current nonce remained "
-                + progress_state + " after its bounded observation window; "
-                "snapshot payload exists but is not yet corroborated by terminal progress; "
-                "request=" + request_id + "; receipt=" + repr(dispatch_receipt)
-                + "; progress=" + repr(progress)
-                + "; snapshotMetadata=" + repr({
+            fail_navigation_publish(
+                "navigation-progress-not-terminal: current nonce remained " +
+                progress_state + " after bounded observation; progress=" +
+                repr(progress) + "; snapshotMetadata=" + repr({
                     key: snapshot.get(key) for key in (
                         "requestId", "ready", "activity", "activityInstanceId", "processId",
                         "processName", "processInstanceId", "privateMode", "tabId",
@@ -12287,7 +12693,12 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     )
                 })
             )
-        if progress_state in ("write-failed", "activity-instance-changed"):
+        if progress_state == "write-failed":
+            fail_navigation_publish(
+                "navigation-progress-terminal-failure: state=write-failed; progress=" +
+                repr(progress)
+            )
+        if progress_state == "activity-instance-changed":
             raise RuntimeError(
                 "navigation-progress-terminal-failure: request=" + request_id +
                 "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
@@ -12305,9 +12716,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     "navigation-published-mismatch: late progress owner differs from receipt; "
                     f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
                 )
-            raise RuntimeError(
-                "navigation-published-late: request=" + request_id +
-                "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
+            fail_navigation_publish(
+                "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
+                "; progress=" + repr(progress)
             )
         if progress_state == "published-mismatch":
             raise RuntimeError(
@@ -12330,9 +12741,9 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
         )
         if progress_class == "published-late":
-            raise RuntimeError(
-                "navigation-published-late: request=" + request_id +
-                "; timeoutMs=" + str(int(timeout * 1000)) + "; progress=" + repr(progress)
+            fail_navigation_publish(
+                "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
+                "; progress=" + repr(progress)
             )
         if progress_class != "published":
             raise RuntimeError(
@@ -12425,7 +12836,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             failure_kind = "published-payload-read-incomplete"
         else:
             failure_kind = "progress-missing"
-        raise RuntimeError(
+        failure_detail = (
             "navigation-snapshot-" + failure_kind + ": "
             f"request={request_id}; receiptStatus={dispatch_status}; receipt={dispatch_receipt!r}; "
             f"progress={progress!r}; progressReadError={progress_read_error!r}; "
@@ -12434,6 +12845,19 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             f"progressRead={progress_output[-900:]}; fileRead={snapshot_output[-1000:]}; "
             f"owner={owner_line!r}; activityDump={activity_dump[-1000:]}"
         )
+        if failure_kind in (
+            "write-failed", "queued-not-started", "started-not-finished",
+            "published-late", "published-payload-missing", "published-payload-invalid",
+            "progress-missing", "progress-invalid", "missing-file-after-accepted-dispatch",
+            "empty-file-after-accepted-dispatch",
+        ):
+            fail_navigation_publish(failure_detail)
+        if failure_kind in ("published-payload-read-incomplete", "progress-read-incomplete"):
+            raise NavigationDispatchTransportTimeout(
+                "TIMEOUT_TRANSPORT: receiver accepted the request, but the host could not "
+                "complete lifecycle file observation; " + failure_detail
+            )
+        raise RuntimeError(failure_detail)
 
     home_dom_log = ""
 
@@ -13199,7 +13623,12 @@ def enter_url(url):
     last_reason = ""
 
     while time.monotonic() < deadline:
-        snapshot = request_app_navigation_snapshot(timeout=3.0)
+        # One confirmed no-entry retry is bounded to 12s overall, covering:
+        # attempt 1's 1.8s broadcast + 2.4s sidecar reads + owner check,
+        # attempt 2's same transport/observation allowance, the app's 2.2s
+        # Main-Looper start watchdog, and the 550ms independent owner reserve.
+        # Normal 26ms ACKs return immediately; the larger ceiling is failure-only.
+        snapshot = request_app_navigation_snapshot(timeout=12.0)
         last_snapshot = snapshot
 
         # YouTube navigation and the video master-OFF cold-restart probe can
