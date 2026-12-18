@@ -6005,6 +6005,16 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
                 raise AssertionError("Fixture mutation anchor was not found inside member: " + old)
             return source[:position] + new + source[position + len(old):]
 
+        def replace_last_in_member(source, signature, old, new):
+            member = _extract_kotlin_braced_member(source, signature)
+            if member is None:
+                raise AssertionError("Fixture member was not extractable: " + signature)
+            start = source.find(signature)
+            position = source.rfind(old, start, start + len(member))
+            if position < 0:
+                raise AssertionError("Fixture final mutation anchor was not found inside member: " + old)
+            return source[:position] + new + source[position + len(old):]
+
         if _lifecycle_writer_contract_failures(valid):
             raise AssertionError("Valid lifecycle writer fixture was rejected: " + repr(_lifecycle_writer_contract_failures(valid)))
         if _readiness_writer_contract_failures(valid):
@@ -6033,20 +6043,20 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
             (replace_once_in_member(
                 replace_once_in_member(
                     valid, lifecycle_signature,
-                    "            val atomic = android.util.AtomicFile(file)\\n", ""
+                    "            val atomic = android.util.AtomicFile(file)", ""
                 ),
                 lifecycle_signature,
                 "        navigationAcceptanceDiagnosticsExecutor.execute {",
-                "        val atomic = android.util.AtomicFile(file)\\n        navigationAcceptanceDiagnosticsExecutor.execute {"
+                "        val atomic = android.util.AtomicFile(file); navigationAcceptanceDiagnosticsExecutor.execute {"
              ), "AtomicFile outside lifecycle worker"),
-            (replace_once_in_member(
+            (replace_last_in_member(
                 replace_once_in_member(
                     valid, lifecycle_signature,
-                    '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)\\n', ""
+                    '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)', ""
                 ),
                 lifecycle_signature,
-                '    android.util.Log.i("NQV-Acceptance",\\n        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state)',
-                '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now)\\n    android.util.Log.i("NQV-Acceptance",\\n        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state)'
+                '    android.util.Log.i("NQV-Acceptance",',
+                '    payload.put("writeEnqueuedAtElapsedRealtimeMs", now); android.util.Log.i("NQV-Acceptance",'
              ), "lifecycle timestamp captured after enqueue"),
             (replace_once_in_member(
                 valid, lifecycle_signature,
@@ -6073,20 +6083,20 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
             (replace_once_in_member(
                 replace_once_in_member(
                     valid, readiness_signature,
-                    "                val existing = if (file.isFile) JSONObject(file.readText()) else null\\n", ""
+                    "                val existing = if (file.isFile) JSONObject(file.readText()) else null", ""
                 ),
                 readiness_signature,
                 '        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
-                '        val existing = if (file.isFile) JSONObject(file.readText()) else null\\n        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+                '        val existing = if (file.isFile) JSONObject(file.readText()) else null; java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
              ), "readiness snapshot outside file lock"),
             (replace_once_in_member(
                 replace_once_in_member(
                     valid, readiness_signature,
-                    "                val atomic = android.util.AtomicFile(file)\\n", ""
+                    "                val atomic = android.util.AtomicFile(file)", ""
                 ),
                 readiness_signature,
                 '        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->',
-                '        val atomic = android.util.AtomicFile(file)\\n        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
+                '        val atomic = android.util.AtomicFile(file); java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->'
              ), "AtomicFile outside readiness lock"),
             (replace_once_in_member(valid, readiness_signature,
                                     "navigationAcceptanceEvidenceExecutor.execute {", "missingEvidenceDispatch {"),
@@ -6094,11 +6104,11 @@ private fun persistNavigationSnapshotReadiness(file: java.io.File) {
             (replace_once_in_member(
                 replace_once_in_member(
                     valid, readiness_signature,
-                    "    val now = android.os.SystemClock.elapsedRealtime()\\n", ""
+                    "    val now = android.os.SystemClock.elapsedRealtime()", ""
                 ),
                 readiness_signature,
                 "    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)",
-                "    val now = android.os.SystemClock.elapsedRealtime()\\n    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)"
+                "    val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask); val now = android.os.SystemClock.elapsedRealtime()"
              ), "readiness request timestamp captured after enqueue"),
         )
         for candidate, label in readiness_mutations:
