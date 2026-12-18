@@ -246,20 +246,25 @@ def _window_focus_line(dump: str, package: str) -> str:
 
 
 def _keyguard_showing(dump: str) -> bool | None:
-    """Return True/False only when keyguard state is explicitly observable."""
+    """Parse keyguard section headers and state values printed on following lines."""
+    lines = dump.splitlines()
+    anchors = (
+        "keyguardcontroller", "keyguardservicedelegate",
+        "keyguardstatemonitor", "keyguardviewmediator",
+    )
     state_pattern = re.compile(
-        r"\b(?:m?showing(?:lockscreen)?|m?keyguardshowing|m?isshowing)\s*[:=]\s*(true|false)\b",
+        r"\b(?:m?keyguardshowing|m?isshowing|m?showing(?:lockscreen)?)\s*[:=]\s*(true|false)\b",
         re.IGNORECASE,
     )
     states = []
-    for line in dump.splitlines():
-        lower = line.casefold()
-        if "keyguard" not in lower and "lockscreen" not in lower:
-            continue
-        states.extend(
-            match.group(1).casefold() == "true"
-            for match in state_pattern.finditer(line)
-        )
+    for index, line in enumerate(lines):
+        if any(anchor in line.casefold() for anchor in anchors):
+            # dumpsys often separates the keyguard section label from its state line.
+            for candidate in lines[index:min(len(lines), index + 6)]:
+                states.extend(
+                    match.group(1).casefold() == "true"
+                    for match in state_pattern.finditer(candidate)
+                )
     if not states:
         return None
     return any(states)
@@ -277,13 +282,24 @@ def _focus_diagnostic_lines(dump: str) -> list[str]:
 
 
 def _input_focus_region(dump: str, package: str) -> str:
+    """Extract InputDispatcher FocusedWindows evidence for Android 15+."""
     lines = dump.splitlines()
+    section_markers = (
+        "focusedwindows", "focused window", "focusedwindow",
+        "mfocusedwindow", "input focus",
+    )
+    for index, line in enumerate(lines):
+        if any(marker in line.casefold() for marker in section_markers):
+            region = " ".join(lines[index:min(len(lines), index + 8)])
+            if package in region:
+                return region[-1600:]
     for index, line in enumerate(lines):
         if "focus" in line.casefold():
-            region = " ".join(lines[max(0, index - 1):min(len(lines), index + 4)])
+            region = " ".join(lines[max(0, index - 1):min(len(lines), index + 5)])
             if package in region:
-                return region[-1200:]
+                return region[-1600:]
     return ""
+
 
 def _size_to_bytes(value: str) -> int | None:
     match = SIZE_RE.fullmatch(value.strip().replace(",", ""))
