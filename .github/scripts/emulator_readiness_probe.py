@@ -41,7 +41,7 @@ OUTPUT_LIMIT_CHARS = 14000
 OUTPUT_HEAD_CHARS = 9500
 OUTPUT_TAIL_CHARS = OUTPUT_LIMIT_CHARS - OUTPUT_HEAD_CHARS
 INFRA_HOME_BUDGET_SECONDS = 12.0
-INFRA_COMMAND_LIMIT_SECONDS = 1.25
+INFRA_COMMAND_LIMIT_SECONDS = 0.9
 NETWORK_ROUTE_COMMAND_LIMIT_SECONDS = 1.2
 NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
 NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
@@ -2269,6 +2269,10 @@ def self_test() -> int:
     home_deadline_fixture, core_deadline_fixture = _infra_phase_deadlines(100.0, 130.0, 12.0)
     checks.append(("infra phase budgets preserve 12s HOME and remaining 18s core slices", (
         home_deadline_fixture == 112.0 and core_deadline_fixture == 130.0
+    )))
+    checks.append(("core per-command caps fit 16-command fallback path inside 18s core slice", (
+        INFRA_COMMAND_LIMIT_SECONDS == 0.9
+        and 16 * INFRA_COMMAND_LIMIT_SECONDS <= 18.0
     )))
     short_home_deadline, short_core_deadline = _infra_phase_deadlines(10.0, 13.0, 12.0)
     checks.append(("short infra stages partition rather than overrun the deadline", (
