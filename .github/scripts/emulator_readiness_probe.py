@@ -1168,9 +1168,13 @@ def _home_checks(
         required_commands.extend([
             dismissal.get("wake", {}),
             dismissal.get("windowManagerDismiss", {}),
+            observations.get("homeWindowPolicyAfterWmDismiss", {}),
         ])
         if dismissal.get("menuFallback"):
-            required_commands.append(dismissal["menuFallback"])
+            required_commands.extend([
+                dismissal["menuFallback"],
+                observations.get("homeWindowPolicyAfterFallback", {}),
+            ])
     commands_complete = all(
         command.get("rc") == 0 and command.get("termination") == "completed"
         for command in required_commands
@@ -1242,9 +1246,23 @@ def _failure_output(checks: dict, observations: dict) -> None:
             "homeResolve", "homeStart", "homeActivity", "homeTopResumedLine",
         ),
         "homeWindowFocus": (
-            "homeResolve", "homeStart", "homeWindow", "homeWindowPolicy",
+            "homeResolve", "homeStart", "homeWindow", "homeInput",
             "homeFocusedWindowLine", "homeWindowFocusCandidates",
-            "homeKeyguardCandidates",
+            "homeInputFocusRegion", "homeFocusEvidenceSource",
+        ),
+        "homeKeyguardClear": (
+            "homeWindowPolicy", "homeKeyguardDismissal",
+            "homeKeyguardPolicyInitial", "homeKeyguardCandidates",
+        ),
+        "homeObservationCommandsComplete": (
+            "homeProbeOrder", "homeProbeDeadlineRemainingMs",
+            "homeKeyguardDismissal", "homeInput",
+        ),
+        "baseCommandsComplete": ("dataFilesystem", "baseProbeDeadlineRemainingMs"),
+        "networkCommandsComplete": (
+            "ipRouteDefault", "ipRouteMainTable", "procNetRoute",
+            "dns1", "dns2", "dnsHostQuery", "connectivity",
+            "networkStageTiming",
         ),
         "guestDefaultRoute": (
             "ipRouteDefault", "ipRouteMainTable", "procNetRoute",
@@ -1353,7 +1371,6 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 serial, home_deadline, home_started, home_state
             )
             complete = checks.get("homeObservationCommandsComplete") is True
-            passed = bool(checks) and all(checks.values()) and complete
             home_streak = _next_stable_streak(home_streak, checks, complete)
             home_samples += 1
             last_home_checks = checks
@@ -1380,7 +1397,6 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 serial, core_deadline, include_platform_diagnostics=False
             )
             complete = core_checks.get("baseCommandsComplete") is True
-            passed = bool(core_checks) and all(core_checks.values()) and complete
             core_streak = _next_stable_streak(core_streak, core_checks, complete)
             core_samples += 1
             last_core_checks = core_checks
@@ -1483,7 +1499,6 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 and checks.get("networkCommandsComplete", True)
                 and checks.get("applicationCommandsComplete", True)
             )
-            passed = bool(checks) and all(checks.values()) and complete
             streak = _next_stable_streak(streak, checks, complete)
             last_checks = checks
             last_observations = observations
@@ -2108,7 +2123,7 @@ def self_test() -> int:
     )))
     short_home_deadline, short_core_deadline = _infra_phase_deadlines(10.0, 13.0, 12.0)
     checks.append(("short infra stages partition rather than overrun the deadline", (
-        short_home_deadline == 11.2 and short_core_deadline == 13.0
+        abs(short_home_deadline - 11.2) < 1e-6 and short_core_deadline == 13.0
     )))
     checks.append(("incomplete and failed observations reset stable streak", (
         _next_stable_streak(2, {"gate": True}, False) == 0
