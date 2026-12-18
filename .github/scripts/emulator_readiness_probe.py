@@ -990,139 +990,36 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
     started_utc = datetime.now(timezone.utc)
     deadline_utc = datetime.fromtimestamp(time.time() + timeout, timezone.utc)
     next_heartbeat = started + 10.0
-    streak = 0
     samples = []
     last_checks = {}
     last_observations = {}
     home_started = False
+    home_state = {}
     diagnostic_stage = None
+    phase_timing = {}
     classification = {
         "infra": "TIMEOUT_INFRA",
         "app": "TIMEOUT_APP",
         "network": "TIMEOUT_NETWORK",
     }[stage]
 
-    while time.monotonic() < deadline:
-        if stage == "infra":
-            checks, observations, home_started = _infra_sample(serial, deadline, home_started)
-        elif stage == "app":
-            checks, observations = _base_checks(serial, deadline)
-            resolved = _shell(serial, deadline, "cmd", "package", "resolve-activity",
-                              "--brief", PACKAGE)
-            observations["applicationResolve"] = resolved
-            component_match = COMPONENT_RE.search(str(resolved["output"]))
-            component = component_match.group(1) if component_match else ""
-            if resolved["rc"] == 0 and component and (
-                PACKAGE not in component or "MainActivity" not in component
-            ):
-                raise ProbeFailure("FAIL_ASSERT", "Package resolves to an unexpected Activity: " + component)
-            checks["applicationResolve"] = (
-                resolved["rc"] == 0 and PACKAGE in component and "MainActivity" in component
-            )
-            activity = _shell(serial, deadline, "dumpsys", "activity", "activities")
-            window = _shell(serial, deadline, "dumpsys", "window")
-            input_dump = _shell(serial, deadline, "dumpsys", "input")
-            observations["applicationActivity"] = activity
-            observations["applicationWindow"] = window
-            observations["applicationInput"] = input_dump
-            resumed = _resumed_line(str(activity["output"]), PACKAGE)
-            focused = _window_focus_line(str(window["output"]), PACKAGE)
-            input_focus = _input_focus_region(str(input_dump["output"]), PACKAGE)
-            observations["applicationTopResumedLine"] = resumed
-            observations["applicationWindowFocusLine"] = focused
-            observations["applicationInputFocus"] = input_focus
-            checks["applicationTopResumed"] = bool(resumed and "MainActivity" in resumed)
-            checks["applicationWindowFocus"] = bool(focused)
-            checks["applicationInputFocus"] = bool(input_focus)
-            observations["applicationMemory"] = _shell(serial, deadline, "dumpsys", "meminfo", PACKAGE)
-        else:
-            checks, observations = _network_sample(serial, deadline, host_name)
-
-        last_checks = checks
-        last_observations = observations
-        streak = streak + 1 if checks and all(checks.values()) else 0
-        samples.append(_sample(stage, time.monotonic() - started, checks, observations, streak))
+    def record_sample(phase: str, checks: dict, observations: dict, streak: int,
+                      complete: bool) -> None:
+        sample = _sample(stage, time.monotonic() - started, checks, observations, streak)
+        sample["phase"] = phase
+        sample["complete"] = complete
+        samples.append(sample)
         print(
             "[readiness][sample] stage=" + stage
+            + " phase=" + phase
             + " stable=" + str(streak) + "/" + str(STABLE_SAMPLES)
+            + " complete=" + str(complete)
             + " checks=" + json.dumps(checks, sort_keys=True),
             flush=True,
         )
-        if streak >= STABLE_SAMPLES:
-            if stage == "infra":
-                diagnostic_started = time.monotonic()
-                diagnostic_deadline = diagnostic_started + 15.0
-                diagnostic_started_utc = datetime.now(timezone.utc)
-                diagnostic_checks, diagnostic_observations = _platform_diagnostics(
-                    serial, diagnostic_deadline
-                )
-                diagnostic_elapsed_ms = round((time.monotonic() - diagnostic_started) * 1000)
-                diagnostic_stage = {
-                    "stage": "platform-diagnostics",
-                    "startedAtUtc": diagnostic_started_utc.isoformat(),
-                    "deadlineSeconds": 15.0,
-                    "elapsedMs": diagnostic_elapsed_ms,
-                    "remainingMs": round(max(0.0, diagnostic_deadline - time.monotonic()) * 1000),
-                    "checks": diagnostic_checks,
-                    "lastObserved": diagnostic_observations,
-                }
-                checks = {**checks, **diagnostic_checks}
-                observations = {
-                    **observations,
-                    **diagnostic_observations,
-                    "platformDiagnosticStage": diagnostic_stage,
-                }
-                last_checks = checks
-                last_observations = observations
-                samples.append(_sample(
-                    stage, time.monotonic() - started, checks, observations, STABLE_SAMPLES
-                ))
-                if not all(diagnostic_checks.values()):
-                    classification = "TIMEOUT_INFRA_DIAGNOSTICS"
-                    break
 
-            evidence = {
-                "status": "PASS",
-                "classification": "PASS",
-                "stage": stage,
-                "serial": serial,
-                "stableSamplesRequired": STABLE_SAMPLES,
-                "samples": samples,
-                "bootTimeline": {
-                    "stageStartedAtUtc": started_utc.isoformat(),
-                    "stageDeadlineAtUtc": deadline_utc.isoformat(),
-                    "elapsedSeconds": round(time.monotonic() - started, 3),
-                    "remainingSeconds": round(max(0.0, deadline - time.monotonic()), 3),
-                    "samplesRecorded": len(samples),
-                    "homeLaunchAccepted": home_started if stage == "infra" else None,
-                    "platformDiagnosticStage": diagnostic_stage,
-                    "lastSampleAtUtc": samples[-1]["atUtc"] if samples else None,
-                },
-                "avdPolicy": {
-                    "forceAvdCreation": True,
-                    "snapshotRestore": False,
-                    "appDataResetBetweenSections": False,
-                    "cookieResetBetweenSections": False,
-                },
-                "resourceConfiguration": {
-                    "cores": 2,
-                    "ramMb": 2048,
-                    "heapMb": 512,
-                    "diskGb": 6,
-                    "clockSkewLimitSeconds": CLOCK_SKEW_LIMIT_SECONDS,
-                },
-            }
-            try:
-                _write_evidence(output, evidence)
-            except OSError as error:
-                print("[readiness][failure-classification] FAIL_HARNESS_ASSERT " + repr(error),
-                      file=sys.stderr, flush=True)
-                return 3
-            print("[readiness][pass] stage=" + stage
-                  + " stableSamples=" + str(STABLE_SAMPLES)
-                  + " evidence=" + str(output), flush=True)
-            return 0
-
+    def heartbeat() -> None:
+        nonlocal next_heartbeat
         now = time.monotonic()
         if now >= next_heartbeat:
             print(
@@ -1133,15 +1030,192 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 flush=True,
             )
             next_heartbeat = now + 10.0
-        # No fixed sleep: each sample is an actual set of bounded ADB observations.
-        # The next HOME sample therefore measures a fresh OS state, not a timer guess.
 
+    def phase_record(name: str, phase_started: float, phase_deadline: float,
+                     phase_started_utc: datetime, streak: int, phase_samples: int) -> dict:
+        now = time.monotonic()
+        return {
+            "phase": name,
+            "startedAtUtc": phase_started_utc.isoformat(),
+            "deadlineAtUtc": datetime.fromtimestamp(
+                time.time() + max(0.0, phase_deadline - now), timezone.utc
+            ).isoformat(),
+            "budgetSeconds": round(phase_deadline - phase_started, 3),
+            "elapsedSeconds": round(now - phase_started, 3),
+            "remainingSeconds": round(max(0.0, phase_deadline - now), 3),
+            "samplesRecorded": phase_samples,
+            "stableStreak": streak,
+            "stableSamplesRequired": STABLE_SAMPLES,
+        }
+
+    if stage == "infra":
+        # The HOME phase gets a bounded first slice but cannot consume the
+        # core-infrastructure slice. If HOME passes early, core receives the
+        # entire remaining stage budget; if HOME is slow, core still gets the
+        # remainder after its own deadline.
+        home_budget = min(INFRA_HOME_BUDGET_SECONDS, max(6.0, timeout * 0.40))
+        home_started_at = time.monotonic()
+        home_deadline = min(deadline, home_started_at + home_budget)
+        home_started_utc = datetime.now(timezone.utc)
+        home_streak = 0
+        home_samples = 0
+        last_home_checks = {}
+        last_home_observations = {}
+
+        while time.monotonic() < home_deadline:
+            checks, observations, home_started = _home_checks(
+                serial, home_deadline, home_started, home_state
+            )
+            complete = checks.get("homeObservationCommandsComplete") is True
+            passed = bool(checks) and all(checks.values()) and complete
+            home_streak = home_streak + 1 if passed else 0
+            home_samples += 1
+            last_home_checks = checks
+            last_home_observations = observations
+            record_sample("home", checks, observations, home_streak, complete)
+            if home_streak >= STABLE_SAMPLES:
+                break
+            heartbeat()
+        phase_timing["home"] = phase_record(
+            "home", home_started_at, home_deadline, home_started_utc,
+            home_streak, home_samples,
+        )
+
+        # Base checks run in a fresh budget slice after HOME, never inside the
+        # HOME loop. Every sample must contain completed command evidence.
+        core_started_at = time.monotonic()
+        core_deadline = deadline
+        core_started_utc = datetime.now(timezone.utc)
+        core_streak = 0
+        core_samples = 0
+        last_core_checks = {}
+        last_core_observations = {}
+        while time.monotonic() < core_deadline:
+            core_checks, core_observations = _base_checks(
+                serial, core_deadline, include_platform_diagnostics=False
+            )
+            complete = core_checks.get("baseCommandsComplete") is True
+            passed = bool(core_checks) and all(core_checks.values()) and complete
+            core_streak = core_streak + 1 if passed else 0
+            core_samples += 1
+            last_core_checks = core_checks
+            last_core_observations = core_observations
+            record_sample("core-infrastructure", core_checks, core_observations,
+                          core_streak, complete)
+            if core_streak >= STABLE_SAMPLES:
+                break
+            heartbeat()
+        phase_timing["coreInfrastructure"] = phase_record(
+            "core-infrastructure", core_started_at, core_deadline, core_started_utc,
+            core_streak, core_samples,
+        )
+        last_checks = {**last_home_checks, **last_core_checks}
+        last_observations = {
+            **last_home_observations,
+            **last_core_observations,
+            "phaseDeadlines": phase_timing,
+        }
+        infra_ready = (
+            home_streak >= STABLE_SAMPLES
+            and core_streak >= STABLE_SAMPLES
+        )
+        if infra_ready:
+            diagnostic_started = time.monotonic()
+            diagnostic_deadline = diagnostic_started + 15.0
+            diagnostic_started_utc = datetime.now(timezone.utc)
+            diagnostic_checks, diagnostic_observations = _platform_diagnostics(
+                serial, diagnostic_deadline
+            )
+            diagnostic_elapsed_ms = round((time.monotonic() - diagnostic_started) * 1000)
+            diagnostic_stage = {
+                "stage": "platform-diagnostics",
+                "startedAtUtc": diagnostic_started_utc.isoformat(),
+                "deadlineSeconds": 15.0,
+                "elapsedMs": diagnostic_elapsed_ms,
+                "remainingMs": round(max(0.0, diagnostic_deadline - time.monotonic()) * 1000),
+                "checks": diagnostic_checks,
+                "lastObserved": diagnostic_observations,
+            }
+            last_checks.update(diagnostic_checks)
+            last_observations.update(diagnostic_observations)
+            last_observations["platformDiagnosticStage"] = diagnostic_stage
+            if not all(diagnostic_checks.values()):
+                classification = "TIMEOUT_INFRA_DIAGNOSTICS"
+            else:
+                classification = "PASS"
+
+    else:
+        streak = 0
+        while time.monotonic() < deadline:
+            if stage == "app":
+                checks, observations = _base_checks(serial, deadline)
+                resolved = _shell(
+                    serial, deadline, "cmd", "package", "resolve-activity",
+                    "--brief", PACKAGE,
+                )
+                observations["applicationResolve"] = resolved
+                component_match = COMPONENT_RE.search(str(resolved["output"]))
+                component = component_match.group(1) if component_match else ""
+                if resolved["rc"] == 0 and component and (
+                    PACKAGE not in component or "MainActivity" not in component
+                ):
+                    raise ProbeFailure(
+                        "FAIL_ASSERT",
+                        "Package resolves to an unexpected Activity: " + component,
+                    )
+                checks["applicationResolve"] = (
+                    resolved["rc"] == 0 and PACKAGE in component
+                    and "MainActivity" in component
+                )
+                activity = _shell(serial, deadline, "dumpsys", "activity", "activities")
+                window = _shell(serial, deadline, "dumpsys", "window", "windows")
+                input_dump = _shell(serial, deadline, "dumpsys", "input")
+                memory = _shell(serial, deadline, "dumpsys", "meminfo", PACKAGE)
+                observations["applicationActivity"] = activity
+                observations["applicationWindow"] = window
+                observations["applicationInput"] = input_dump
+                observations["applicationMemory"] = memory
+                resumed = _resumed_line(str(activity["output"]), PACKAGE)
+                focused = _window_focus_line(str(window["output"]), PACKAGE)
+                input_focus = _input_focus_region(str(input_dump["output"]), PACKAGE)
+                observations["applicationTopResumedLine"] = resumed
+                observations["applicationWindowFocusLine"] = focused
+                observations["applicationInputFocus"] = input_focus
+                checks["applicationTopResumed"] = bool(
+                    activity["rc"] == 0 and resumed and "MainActivity" in resumed
+                )
+                checks["applicationWindowFocus"] = bool(window["rc"] == 0 and focused)
+                checks["applicationInputFocus"] = bool(input_dump["rc"] == 0 and input_focus)
+                checks["applicationCommandsComplete"] = all(
+                    record.get("rc") == 0 and record.get("termination") == "completed"
+                    for record in (resolved, activity, window, input_dump, memory)
+                )
+            else:
+                checks, observations = _network_sample(serial, deadline, host_name)
+
+            complete = (
+                checks.get("baseCommandsComplete", True)
+                and checks.get("networkCommandsComplete", True)
+                and checks.get("applicationCommandsComplete", True)
+            )
+            passed = bool(checks) and all(checks.values()) and complete
+            streak = streak + 1 if passed else 0
+            last_checks = checks
+            last_observations = observations
+            record_sample(stage, checks, observations, streak, complete)
+            if streak >= STABLE_SAMPLES:
+                classification = "PASS"
+                break
+            heartbeat()
+
+    stage_passed = classification == "PASS"
     evidence = {
-        "status": "FAIL",
+        "status": "PASS" if stage_passed else "FAIL",
         "classification": classification,
         "stage": stage,
         "serial": serial,
         "deadlineSeconds": timeout,
+        "stableSamplesRequired": STABLE_SAMPLES,
         "stageDeadline": {
             "stageStartedAtUtc": started_utc.isoformat(),
             "stageDeadlineAtUtc": deadline_utc.isoformat(),
@@ -1150,6 +1224,7 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             "remainingSeconds": round(max(0.0, deadline - time.monotonic()), 3),
             "samplesRecorded": len(samples),
             "homeLaunchAccepted": home_started if stage == "infra" else None,
+            "phaseDeadlines": phase_timing,
             "platformDiagnosticStage": diagnostic_stage,
             "lastSampleAtUtc": samples[-1]["atUtc"] if samples else None,
         },
@@ -1157,13 +1232,37 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         "lastChecks": last_checks,
         "lastObserved": last_observations,
         "hostResources": _host_resources(),
+        "avdPolicy": {
+            "forceAvdCreation": True,
+            "snapshotRestore": False,
+            "appDataResetBetweenSections": False,
+            "cookieResetBetweenSections": False,
+        },
+        "resourceConfiguration": {
+            "cores": 2,
+            "ramMb": 2048,
+            "heapMb": 512,
+            "diskGb": 6,
+            "clockSkewLimitSeconds": CLOCK_SKEW_LIMIT_SECONDS,
+        },
     }
     try:
         _write_evidence(output, evidence)
     except OSError as error:
-        print("[readiness][failure-classification] FAIL_HARNESS_ASSERT " + repr(error),
-              file=sys.stderr, flush=True)
+        print(
+            "[readiness][failure-classification] FAIL_HARNESS_ASSERT " + repr(error),
+            file=sys.stderr, flush=True,
+        )
         return 3
+
+    if stage_passed:
+        print(
+            "[readiness][pass] stage=" + stage
+            + " stableSamples=" + str(STABLE_SAMPLES)
+            + " evidence=" + str(output),
+            flush=True,
+        )
+        return 0
     _failure_output(last_checks, last_observations)
     print(
         "[readiness][failure-classification] " + classification
@@ -1172,7 +1271,6 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
         file=sys.stderr, flush=True,
     )
     return 2
-
 
 
 
