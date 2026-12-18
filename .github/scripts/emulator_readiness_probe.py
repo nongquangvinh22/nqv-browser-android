@@ -2361,7 +2361,10 @@ def self_test() -> int:
         and projected_wrong_app_focus is not None
         and not _window_focus_line(projected_wrong_app_focus, home_pkg)
         and not _focused_app_line(projected_wrong_app_focus, home_pkg)
-        and projected_secondary_home == ""
+        and "Display: mDisplayId=0" in projected_secondary_home
+        and system_component in projected_secondary_home
+        and home_pkg not in projected_secondary_home
+        and not _window_focus_line(projected_secondary_home, home_pkg)
         and secondary_home_projection["targetDisplaySections"] == 1
         and no_display_focus == ""
         and no_display_projection["targetDisplaySections"] == 0
