@@ -356,7 +356,7 @@ class AcceptanceSnapshotReadinessWriteContractTest {
             oldMarker.cacheRevision, oldMarker.cacheCapturedAtElapsedRealtimeMs, oldMarker.uiStateRevision
         ))
         val delayed = AcceptanceSnapshotReadinessWriteContract.evaluate(
-            oldMarker, latest, live(cacheRevision = 42L, cachePayloadRevision = 42L)
+            oldMarker, latest, live(cacheRevision = 41L, cachePayloadRevision = 41L)
         )
         assertFalse(delayed.allowed)
         assertEquals("existing-write-sequence-is-newer-or-equal", delayed.reason)
