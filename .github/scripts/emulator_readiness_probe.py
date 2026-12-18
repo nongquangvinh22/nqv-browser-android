@@ -47,8 +47,8 @@ NETWORK_PROPERTY_COMMAND_LIMIT_SECONDS = 0.75
 NETWORK_DNS_COMMAND_LIMIT_SECONDS = 4.5
 NETWORK_CONNECTIVITY_COMMAND_LIMIT_SECONDS = 2.5
 HOME_RESOLVE_COMMAND_LIMIT_SECONDS = 0.8
-HOME_START_COMMAND_LIMIT_SECONDS = 4.0
-HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.8
+HOME_START_COMMAND_LIMIT_SECONDS = 3.0
+HOME_POLICY_COMMAND_LIMIT_SECONDS = 0.5
 HOME_KEYEVENT_COMMAND_LIMIT_SECONDS = 0.5
 HOME_STATE_COMMAND_LIMIT_SECONDS = 0.7
 HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.7
@@ -1060,24 +1060,24 @@ def _home_checks(
             )
             home_start_text = str(home_start["output"])
             start_topmost_warning = bool(re.search(
-                r"(?im)^\\s*Warning:\\s*Activity not started, intent has been delivered to currently running top-most instance\\.?\\s*$",
+                r"(?im)^\s*Warning:\s*Activity not started, intent has been delivered to currently running top-most instance\.?\s*$",
                 home_start_text,
             ))
             status_ok = bool(re.search(
-                r"(?im)^\\s*Status:\\s*ok\\s*$", home_start_text
+                r"(?im)^\s*Status:\s*ok\s*$", home_start_text
             ))
             start_status_accepted = home_start["rc"] == 0 and (
                 status_ok or start_topmost_warning
             )
             wait_match = re.search(
-                r"(?im)^\\s*WaitTime:\\s*(\\d+)\\s*$", home_start_text
+                r"(?im)^\s*WaitTime:\s*(\d+)\s*$", home_start_text
             )
             started_component = _started_component(home_start_text)
             wait_time_ms = int(wait_match.group(1)) if wait_match else None
             start_wait_observable = (
                 home_start["rc"] == 0
                 and wait_match is not None
-                and bool(re.search(r"(?im)^\\s*Complete\\s*$", home_start_text))
+                and bool(re.search(r"(?im)^\s*Complete\s*$", home_start_text))
             )
             home_started = (
                 start_status_accepted
