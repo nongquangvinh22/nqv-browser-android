@@ -3423,7 +3423,7 @@ def wait_for_acceptance_snapshot_ready(
                     "accepted": False,
                     "problems": ["readiness-write-sequence-regressed"],
                 }
-                last_read_state = "sequence-regressed"
+                last_read_state = "sequence-regressed-state"
             else:
                 last_seen_sequence = max(last_seen_sequence, sequence)
                 captured_at = last_marker.get("cacheCapturedAtElapsedRealtimeMs")
@@ -3491,7 +3491,7 @@ def wait_for_acceptance_snapshot_ready(
                     break
             elif last_read_state == "clock-read-error":
                 break
-            if last_read_state in ("sequence-regressed", "wrong-owner"):
+            if last_read_state in ("sequence-regressed-state", "wrong-owner"):
                 break
         elif last_read_state == "replace-in-progress":
             replace_retries += 1
