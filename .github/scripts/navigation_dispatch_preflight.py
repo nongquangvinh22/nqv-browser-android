@@ -713,6 +713,56 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             "atomic publish must validate and bounded-rebase the same owner's post-write sequence: " +
             repr(missing_atomic)
         )
+
+    # The post-write decision must use the fresh immutable owner reference, not
+    # the already-normalized value that was used for the preceding AtomicFile write.
+    post_write_owner_race = re.search(
+        r"\\bval\\s+ownerAtCommit\\s*=\\s*navigationAcceptanceOwnerState\\s*"
+        r"val\\s+ownerAtCommitDecision\\s*=\\s*"
+        r"AcceptanceActivityOwnerStateContract\\.prepareForAtomicPublication\\s*"
+        r"\\(\\s*captured\\s*=\\s*normalizedOwner\\s*,\\s*"
+        r"current\\s*=\\s*ownerAtCommit\\s*,\\s*"
+        r"weakReferenceMatches\\s*=\\s*navigationAcceptanceActivity\\?\\.get\\(\\)\\s*===\\s*activity\\s*\\)",
+        confirm,
+        re.DOTALL,
+    )
+    if post_write_owner_race is None:
+        violations.append(
+            "post-write publication must use the latest owner snapshot as current in prepareForAtomicPublication"
+        )
+
+    # Extract the real AtomicFile read-back race guard from the Kotlin block.
+    # The marker is valid only after the entire guard body has been parsed.
+    owner_race = re.search(
+        r"\\bif\\s*\\(\\s*!\\s*persistedOwnerMatches\\s*"
+        r"\\(\\s*persistedOwnerSnapshot\\s*,\\s*normalizedOwner\\s*\\)\\s*\\)\\s*\\{",
+        needs_rebase,
+    )
+    owner_race_body = ""
+    if owner_race is None:
+        violations.append("AtomicFile owner read-back race guard is missing from the normalized rebase block")
+    else:
+        try:
+            owner_race_body = _kotlin_braced_region(
+                needs_rebase, owner_race.end() - 1, "AtomicFile owner read-back race guard"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+    if owner_race_body:
+        required_owner_race_body = (
+            "atomic-owner-rebase-readback-mismatch",
+            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED",
+            "NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID",
+            "return@synchronized",
+        )
+        missing_owner_race_body = [
+            token for token in required_owner_race_body if token not in owner_race_body
+        ]
+        if missing_owner_race_body:
+            violations.append(
+                "AtomicFile read-back race guard must remain fail-closed: " + repr(missing_owner_race_body)
+            )
+
     if "navigationAcceptanceOwnerState !== ownerNow" in confirm:
         violations.append(
             "post-write publication must use semantic same-owner rebase, not object-reference equality"
@@ -813,6 +863,7 @@ def validate_owner_lifecycle_rebase_source() -> None:
             lambda: _replace_in_confirm(
                 main, "SNAPSHOT_OWNER_STATE_REBASED|", "SNAPSHOT_OWNER_LIFECYCLE_REBASED|"
             ),
+            "publish marker must be SNAPSHOT_OWNER_STATE_REBASED",
         ),
         (
             "missing normalizedOwner",
@@ -820,10 +871,12 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 main, "val normalizedOwner =", "val normalizedOwnerMissing =",
                 after="val ownerNow = currentOwner",
             ),
+            "normalizedOwner must be the fail-closed rebase of capturedOwner against ownerNow",
         ),
         (
             "rebase against wrong owner",
             lambda: _replace_in_confirm(main, "current = ownerNow,", "current = capturedOwner,"),
+            "normalizedOwner must be the fail-closed rebase of capturedOwner against ownerNow",
         ),
         (
             "post-write rebase against stale owner",
@@ -831,15 +884,40 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 main, "current = ownerAtCommit,", "current = normalizedOwner,",
                 after="val ownerAtCommit = navigationAcceptanceOwnerState",
             ),
+            "post-write publication must use the latest owner snapshot as current",
+        ),
+        (
+            "missing AtomicFile owner race guard",
+            lambda: _replace_in_confirm(
+                main,
+                "if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedOwner)) {",
+                "if (persistedOwnerMatches(persistedOwnerSnapshot, normalizedOwner)) {",
+                after="var persistedOwnerSnapshot: JSONObject? = latest",
+            ),
+            "AtomicFile owner read-back race guard is missing",
+        ),
+        (
+            "AtomicFile owner race guard loses fail-closed body",
+            lambda: _replace_in_confirm(
+                main,
+                "NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,",
+                "NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE,",
+                after="if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedOwner)) {",
+            ),
+            "AtomicFile read-back race guard must remain fail-closed",
         ),
     )
-    for label, mutate in negative_fixtures:
+    for label, mutate, expected_diagnostic in negative_fixtures:
         try:
             broken_main = mutate()
         except ValueError as error:
             fail(f"owner preflight negative fixture {label} could not be constructed: {error}")
-        if not _owner_source_violations(owner, broken_main, tests):
-            fail(f"owner preflight negative fixture escaped validation: {label}")
+        mutation_violations = _owner_source_violations(owner, broken_main, tests)
+        if not any(expected_diagnostic in issue for issue in mutation_violations):
+            fail(
+                f"owner preflight negative fixture {label} did not fail for the expected reason "
+                f"{expected_diagnostic!r}: {mutation_violations!r}"
+            )
 
 
 
