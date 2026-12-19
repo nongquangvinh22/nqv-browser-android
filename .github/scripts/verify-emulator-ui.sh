@@ -6244,9 +6244,10 @@ def _test_ui_observation_budget_1071():
         '        if owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]:\n'
         '            problems.append("focus-owner-modal-instance-mismatch")'
     )
+    # This check is in the no-modal else suite (8-space body indentation).
     invalid_webview_focus_contract = (
-        '            if marker.get("webViewHasFocus") is not True:\n'
-        '                problems.append("webview-not-focused")'
+        '        if marker.get("webViewHasFocus") is not True:\n'
+        '            problems.append("webview-not-focused")'
     )
 
     # Each live contract below is checked structurally or through its real policy
@@ -6999,7 +7000,7 @@ def _test_ui_observation_budget_1071():
     )
     mutated_webview_focus = mutate_exactly_once(
         focus_member, invalid_webview_focus_contract,
-        '            if False:\n                problems.append("webview-not-focused")',
+        '        if False:\n            problems.append("webview-not-focused")',
         "WebView focus",
     )
     require_mutation_rejected_by(
