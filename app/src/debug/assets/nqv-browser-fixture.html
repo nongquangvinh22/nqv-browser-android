@@ -218,5 +218,31 @@ body.helper-test-mode #youtube-helper-state{display:block;min-height:24px;margin
    console.error('NQV_AUDIO_MEDIA_ERROR code='+(error ? error.code : 'unknown'));
  });
 })();
+
+// Debug-only negative acceptance probe. The runner enables this query only after
+// turning the native master switch OFF. Synthetic media lifecycle events plus DOM
+// mutations must not recreate the toolbar or interpret a media transition as touch.
+(function(){
+  try{
+    var params=new URLSearchParams(location.search);
+    if(params.get('nqv_toolbar_master_off_probe')!=='1')return;
+    var nonce=String(params.get('nqv_toolbar_master_off_nonce')||'unknown');
+    var media=Array.from(document.querySelectorAll('video,audio'));
+    media.forEach(function(element){
+      ['play','playing','pause','waiting','stalled','timeupdate','emptied','ended'].forEach(function(type){
+        element.dispatchEvent(new Event(type));
+      });
+    });
+    var mutation=document.createElement('div');
+    mutation.id='nqv-toolbar-master-off-mutation-'+nonce;
+    mutation.textContent='NQV master-off DOM mutation';
+    document.body.appendChild(mutation);
+    mutation.remove();
+    console.log('NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_DONE|nonce='+nonce+
+      '|mediaCount='+media.length+'|domMutation=true');
+  }catch(error){
+    console.error('NQV_VIDEO_TOOLBAR_OFF_MEDIA_MUTATION_PROBE_ERROR '+String(error));
+  }
+})();
 </script>
 </body></html>

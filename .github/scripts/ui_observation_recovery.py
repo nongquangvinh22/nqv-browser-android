@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Deterministic budget and classification helpers for emulator UI recovery."""
+from __future__ import annotations
+
+import math
+
+
+MIN_UI_ATTEMPT_SECONDS = 1.25
+LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0
+LAUNCHER_OBSERVATION_ATTEMPTS = 3
+LAUNCHER_MIN_ATTEMPT_SECONDS = 3.25
+LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0
+LAUNCHER_MAX_GESTURES = 2
+
+# A complete generic hierarchy attempt must include dump + pull + XML parse.
+# The 3.25s floor is backed by the measured 2.359s dump plus pull/parse overhead.
+UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS
+# The fallback has a 2s foreground-owner probe and at least 2.75s for
+# pidof + receiver marker + resumed-Activity marker, plus a small command margin.
+APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0
+APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75
+APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
+UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5
+UI_OBSERVATION_GRACE_MAX_SECONDS = (
+    UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+    + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+)
+
+
+def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
+                       command_timeout: float,
+                       minimum_attempt_seconds: float = MIN_UI_ATTEMPT_SECONDS) -> float | None:
+    """Allocate fairly across attempts that fit, not retries that cannot start."""
+    values = (remaining_seconds, command_timeout, minimum_attempt_seconds)
+    if any(not math.isfinite(float(value)) for value in values):
+        raise ValueError("UI recovery budgets must be finite")
+    if attempts_remaining <= 0:
+        raise ValueError("attempts_remaining must be positive")
+    if remaining_seconds <= 0 or command_timeout <= 0 or minimum_attempt_seconds <= 0:
+        return None
+    if remaining_seconds < minimum_attempt_seconds:
+        return None
+    attempts_that_fit = max(
+        1,
+        int(math.floor(float(remaining_seconds) / float(minimum_attempt_seconds))),
+    )
+    planned_attempts = min(int(attempts_remaining), attempts_that_fit)
+    fair_share = float(remaining_seconds) / planned_attempts
+    if fair_share < float(minimum_attempt_seconds):
+        return None
+    return min(float(command_timeout), fair_share)
+
+
+def ui_observation_grace_seconds(
+    remaining_seconds: float,
+    minimum_attempt_seconds: float = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    fallback_seconds: float = APP_VIEW_FALLBACK_MINIMUM_SECONDS,
+    cushion_seconds: float = UI_OBSERVATION_GRACE_CUSHION_SECONDS,
+    maximum_grace_seconds: float = UI_OBSERVATION_GRACE_MAX_SECONDS,
+    grace_available: bool = True,
+) -> float | None:
+    """Grant one finite observation reserve only when the section is short of a complete cycle."""
+    values = (
+        remaining_seconds, minimum_attempt_seconds, fallback_seconds,
+        cushion_seconds, maximum_grace_seconds,
+    )
+    if any(not math.isfinite(float(value)) for value in values):
+        raise ValueError("UI observation grace budgets must be finite")
+    if min(float(minimum_attempt_seconds), float(fallback_seconds)) <= 0:
+        raise ValueError("UI observation attempt/fallback budgets must be positive")
+    if remaining_seconds < 0 or cushion_seconds < 0 or maximum_grace_seconds < 0:
+        raise ValueError("UI observation remaining/grace budgets cannot be negative")
+    required = (
+        float(minimum_attempt_seconds)
+        + float(fallback_seconds)
+        + float(cushion_seconds)
+    )
+    if remaining_seconds >= required:
+        return 0.0
+    if not grace_available:
+        return None
+    extension = required - float(remaining_seconds)
+    if extension <= 0:
+        return 0.0
+    if extension > float(maximum_grace_seconds):
+        return None
+    return extension
+
+
+def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
+    """Cap foreground-owner inspection while preserving a separate marker-read window."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view fallback budgets must be finite")
+    owner_budget = remaining - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+    if owner_budget <= 0.05:
+        return None
+    return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
+
+
+def app_view_marker_budget_ready(marker_remaining_seconds: float) -> bool:
+    """Require the independent receiver/Activity marker window after owner probing."""
+    remaining = float(marker_remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view marker budgets must be finite")
+    return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+
+def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
+    """Require the complete owner-probe and marker window before starting app-view fallback."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view fallback budgets must be finite")
+    if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+        return False
+    owner_timeout = app_view_owner_probe_timeout(remaining)
+    if owner_timeout is None:
+        return False
+    return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+
+def classify_ui_observation_outcome(
+    valid_hierarchy_observed: bool, assertion_failed: bool = False,
+) -> str:
+    """Only a real hierarchy can make a UI assertion eligible to fail."""
+    if not valid_hierarchy_observed:
+        return "TIMEOUT_UI_OBSERVATION"
+    return "FAIL_ASSERT" if assertion_failed else "ASSERTION_ELIGIBLE"
+
+
+def launcher_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
+                             command_timeout: float = LAUNCHER_COMMAND_TIMEOUT_SECONDS) -> float | None:
+    """Reserve enough per attempt for a measured ~2.36s dump plus XML pull/parse."""
+    return ui_attempt_timeout(
+        remaining_seconds,
+        attempts_remaining,
+        command_timeout,
+        minimum_attempt_seconds=LAUNCHER_MIN_ATTEMPT_SECONDS,
+    )
+
+
+def classify_launcher_hierarchy(
+    *,
+    launcher_package: str,
+    node_packages: list[str],
+    resource_ids: list[str],
+    visible_text: str,
+    target_prefix: str = "NQV Brow",
+) -> str:
+    """Classify only explicit Launcher3 workspace/drawer accessibility markers."""
+    launcher = launcher_package.casefold()
+    if not launcher or launcher not in {item.casefold() for item in node_packages}:
+        return "foreign-window"
+
+    ids = [item.casefold() for item in resource_ids]
+    text = visible_text.casefold()
+    drawer_markers = (
+        "apps_view",
+        "apps_list_view",
+        "apps_recycler_view",
+        "all_apps",
+        "search_container_all_apps",
+        "search_box_input",
+        "apps_search",
+    )
+    workspace_markers = ("workspace", "hotseat")
+    drawer_visible = any(marker in resource_id for marker in drawer_markers for resource_id in ids)
+    workspace_visible = any(marker in resource_id for marker in workspace_markers for resource_id in ids)
+
+    if drawer_visible:
+        return "app-drawer-target-visible" if target_prefix.casefold() in text else "app-drawer"
+    if workspace_visible:
+        return "home"
+    return "unknown"
+
+
+def launcher_drawer_outcome(state: str, gesture_attempt: int,
+                            max_gestures: int = LAUNCHER_MAX_GESTURES) -> str:
+    """Keep app-label failure separate from a drawer that never opened."""
+    if state == "app-drawer-target-visible":
+        return "pass"
+    if state == "app-drawer":
+        return "target-not-found"
+    if state == "home":
+        return "retry-gesture" if gesture_attempt < max_gestures else "drawer-not-open"
+    return "observation-unavailable"
+
+
+def app_owned_fallback_allowed(resumed_activity_line: str, app_package: str) -> bool:
+    """App-owned snapshots are only meaningful while an NQV Activity is resumed."""
+    line = resumed_activity_line.casefold()
+    package = app_package.casefold()
+    if not package or package not in line:
+        return False
+    return ".mainactivity" in line or ".privateactivity" in line
+
+
+def diagnostic_timeout_budget(requested_seconds: float, suite_remaining_seconds: float,
+                              minimum_seconds: float = 0.05) -> float:
+    """Bound post-mortem commands by the suite hard deadline, not an expired feature phase."""
+    requested = float(requested_seconds)
+    suite_remaining = float(suite_remaining_seconds)
+    if not math.isfinite(requested) or not math.isfinite(suite_remaining):
+        raise ValueError("diagnostic budgets must be finite")
+    if requested <= 0 or suite_remaining <= minimum_seconds:
+        raise TimeoutError(
+            "post-mortem diagnostic budget exhausted by suite hard deadline"
+        )
+    return min(requested, suite_remaining)
+
+
+def classify_postmortem(adb_state: str, pid_probe_succeeded: bool,
+                        app_pid: str, anr_evidence: bool) -> str:
+    """Classify only what successful independent probes actually establish."""
+    if anr_evidence:
+        return "app-anr-evidence"
+    state = adb_state.strip().casefold()
+    if any(marker in state for marker in ("offline", "unauthorized", "no devices")):
+        return "emulator-transport-unavailable"
+    if state != "device":
+        return "unknown-adb-state-probe-failed"
+    if not pid_probe_succeeded:
+        return "unknown-pid-probe-failed"
+    if not app_pid.strip():
+        return "app-process-not-running"
+    return "app-process-alive-main-looper-unverified"
+
+
+def run_fixtures() -> int:
+    assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
+    # With 10 nominal attempts but only one complete minimum-size attempt left,
+    # allocate the real attempt; never divide it into 10 unstartable fragments.
+    assert ui_attempt_timeout(2.089, 10, 14.0) == 2.089
+    assert ui_attempt_timeout(0.223, 10, 14.0) is None
+    assert ui_attempt_timeout(0.036, 10, 14.0) is None
+    assert ui_attempt_timeout(2.4, 10, 14.0) == 2.4
+    assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
+    assert ui_attempt_timeout(0.0, 1, 14.0) is None
+
+    # Regression fixtures for Emulator #1042: one finite section grace reserves
+    # a real dump/pull/parse attempt and an independent app-view marker window.
+    for observed_remaining in (2.089, 0.223, 0.036):
+        extension = ui_observation_grace_seconds(observed_remaining)
+        assert extension is not None
+        assert extension <= UI_OBSERVATION_GRACE_MAX_SECONDS
+        granted = observed_remaining + extension
+        primary_budget = (
+            granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS
+            - UI_OBSERVATION_GRACE_CUSHION_SECONDS
+        )
+        attempt = ui_attempt_timeout(
+            primary_budget, 10, 14.0,
+            minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+        )
+        assert attempt is not None and attempt >= UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+        assert granted - primary_budget >= (
+            APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+        )
+        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
+        assert APP_VIEW_FALLBACK_MINIMUM_SECONDS - APP_VIEW_OWNER_PROBE_MAX_SECONDS >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+        assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
+        assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
+
+    # Exact Emulator #1071 arithmetic: grace begins at 3.324s, but the
+    # section has only 5.2s left when the dump decision is reached.
+    remaining_before_1071 = 3.324
+    extension_1071 = ui_observation_grace_seconds(remaining_before_1071)
+    assert extension_1071 is not None and abs(extension_1071 - 5.426) < 0.001
+    granted_1071 = remaining_before_1071 + extension_1071
+    assert abs(granted_1071 - 8.75) < 0.001
+    reserved_after_1071 = (
+        APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+    )
+    full_dump_window_1071 = granted_1071 - reserved_after_1071
+    full_dump_timeout_1071 = ui_attempt_timeout(
+        full_dump_window_1071, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    assert abs(full_dump_window_1071 - 3.25) < 0.001
+    assert abs((full_dump_timeout_1071 or 0.0) - 3.25) < 0.001
+
+    # Reproduce the observed old failure exactly: a 3.749s dump timeout left
+    # 4.866s, below the required 5.0s owner+marker fallback window.
+    old_dump_timeout_1071 = 3.749
+    old_fallback_remaining_1071 = 4.866
+    assert abs(old_dump_timeout_1071 - 3.749) < 0.001
+    assert not app_view_fallback_budget_ready(old_fallback_remaining_1071)
+
+    # At the measured late entry (5.2s), the 5.5s reserve withholds UIA before
+    # spawn and immediately preserves enough time for a fresh app-owned snapshot.
+    dump_start_remaining_1071 = 5.2
+    delayed_primary_budget_1071 = max(
+        0.0, dump_start_remaining_1071 - reserved_after_1071
+    )
+    delayed_dump_timeout_1071 = ui_attempt_timeout(
+        delayed_primary_budget_1071, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    assert delayed_dump_timeout_1071 is None
+    assert app_view_fallback_budget_ready(dump_start_remaining_1071)
+    delayed_owner_probe_1071 = app_view_owner_probe_timeout(dump_start_remaining_1071)
+    assert delayed_owner_probe_1071 == APP_VIEW_OWNER_PROBE_MAX_SECONDS
+    assert dump_start_remaining_1071 - delayed_owner_probe_1071 >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+    # If the dump starts immediately, it is capped at 3.25s and leaves 5.5s;
+    # even the measured 134ms overhead leaves 5.366s for the fallback.
+    fallback_after_overhead_1071 = granted_1071 - full_dump_timeout_1071 - 0.134
+    assert abs(fallback_after_overhead_1071 - 5.366) < 0.001
+    assert app_view_fallback_budget_ready(fallback_after_overhead_1071)
+    assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
+    assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
+
+    # A section may spend its one observation grace only once. If unavailable,
+    # a no-hierarchy result remains an observation timeout, never FAIL_ASSERT.
+    assert ui_observation_grace_seconds(0.223, grace_available=False) is None
+    assert ui_observation_grace_seconds(0.036, grace_available=False) is None
+    assert app_view_owner_probe_timeout(2.74) is None
+
+    # Measured #1018: the dump consumed 2.359s; the old 3s outer wait gave a
+    # single 2.4s attempt no time to pull/parse XML, then less than MIN_UI_ATTEMPT.
+    first_allowance = launcher_attempt_timeout(
+        LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
+        LAUNCHER_OBSERVATION_ATTEMPTS,
+    )
+    assert first_allowance == 4.0 and first_allowance >= 2.359 + 0.5
+    remaining = LAUNCHER_OBSERVATION_TIMEOUT_SECONDS
+    attempts_remaining = LAUNCHER_OBSERVATION_ATTEMPTS
+    observations = iter((
+        ("transient-empty-after-slow-dump", 2.359 + 0.35),
+        ("valid-hierarchy", 2.1),
+    ))
+    recovered = False
+    attempts_started = 0
+    for _ in range(LAUNCHER_OBSERVATION_ATTEMPTS):
+        allowance = launcher_attempt_timeout(remaining, attempts_remaining)
+        if allowance is None:
+            break
+        outcome, elapsed = next(observations)
+        attempts_started += 1
+        assert elapsed <= allowance
+        remaining -= elapsed
+        attempts_remaining -= 1
+        if outcome == "valid-hierarchy":
+            recovered = True
+            break
+        remaining -= 0.5  # state-aware transient-observation backoff
+    assert recovered and attempts_started == 2
+
+    # A persistent transport/observation failure does not fabricate a hierarchy.
+    remaining = LAUNCHER_OBSERVATION_TIMEOUT_SECONDS
+    attempts_remaining = LAUNCHER_OBSERVATION_ATTEMPTS
+    failures = 0
+    for elapsed in (2.359 + 0.35, 2.359 + 0.35, 2.359 + 0.35):
+        allowance = launcher_attempt_timeout(remaining, attempts_remaining)
+        if allowance is None:
+            break
+        assert elapsed <= allowance
+        failures += 1
+        remaining -= elapsed
+        attempts_remaining -= 1
+        if attempts_remaining:
+            remaining -= 0.5
+    assert failures == 3
+
+    launcher_pkg = "com.google.android.apps.nexuslauncher"
+    drawer_resources = [
+        "com.google.android.apps.nexuslauncher:id/apps_view",
+        "com.google.android.apps.nexuslauncher:id/apps_recycler_view",
+    ]
+    workspace_resources = [
+        "com.google.android.apps.nexuslauncher:id/workspace",
+        "com.google.android.apps.nexuslauncher:id/hotseat",
+    ]
+    packages = [launcher_pkg, launcher_pkg]
+    assert classify_launcher_hierarchy(
+        launcher_package=launcher_pkg,
+        node_packages=packages,
+        resource_ids=workspace_resources,
+        visible_text="Search",
+    ) == "home"
+    assert launcher_drawer_outcome("home", 1) == "retry-gesture"
+    assert launcher_drawer_outcome("home", 2) == "drawer-not-open"
+
+    assert classify_launcher_hierarchy(
+        launcher_package=launcher_pkg,
+        node_packages=packages,
+        resource_ids=drawer_resources,
+        visible_text="Search apps",
+    ) == "app-drawer"
+    assert launcher_drawer_outcome("app-drawer", 2) == "target-not-found"
+    assert launcher_drawer_outcome("app-drawer-target-visible", 1) == "pass"
+    assert launcher_drawer_outcome("unknown", 1) == "observation-unavailable"
+    assert classify_launcher_hierarchy(
+        launcher_package=launcher_pkg,
+        node_packages=["com.android.systemui"],
+        resource_ids=drawer_resources,
+        visible_text="NQV Brow",
+    ) == "foreign-window"
+
+    # Label missing from a valid app-drawer hierarchy remains a real assertion;
+    # a drawer that never opened and a missing hierarchy are separate harness results.
+    assert launcher_drawer_outcome("app-drawer", 1) != "pass"
+    assert launcher_drawer_outcome("home", 2) == "drawer-not-open"
+    assert launcher_drawer_outcome("unknown", 2) == "observation-unavailable"
+
+    assert not app_owned_fallback_allowed(
+        "topResumedActivity=ActivityRecord{u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    assert app_owned_fallback_allowed(
+        "topResumedActivity=ActivityRecord{u0 vn.nongquangvinh.nqvbrowser/.MainActivity}",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+    assert app_owned_fallback_allowed(
+        "topResumedActivity=ActivityRecord{u0 vn.nongquangvinh.nqvbrowser/.PrivateActivity}",
+        "vn.nongquangvinh.nqvbrowser",
+    )
+
+    # A transient first observation can recover on the next fairly-budgeted try.
+    remaining = 6.0
+    simulated_attempts = 2
+    outcomes = iter(("timeout", "valid-hierarchy"))
+    recovered = None
+    attempts_started = 0
+    while simulated_attempts:
+        allowance = ui_attempt_timeout(remaining, simulated_attempts, 4.0)
+        if allowance is None:
+            break
+        attempts_started += 1
+        outcome = next(outcomes)
+        if outcome == "valid-hierarchy":
+            recovered = outcome
+            break
+        remaining -= allowance
+        simulated_attempts -= 1
+    assert recovered == "valid-hierarchy" and attempts_started == 2
+
+    # A real persistent freeze/timeout remains a failure; no retry fabricates success.
+    remaining = 6.0
+    simulated_attempts = 2
+    failures = 0
+    while simulated_attempts:
+        allowance = ui_attempt_timeout(remaining, simulated_attempts, 4.0)
+        if allowance is None:
+            break
+        failures += 1
+        remaining -= allowance
+        simulated_attempts -= 1
+    assert failures == 2 and simulated_attempts == 0
+
+    assert diagnostic_timeout_budget(8.0, 120.0) == 8.0
+    assert diagnostic_timeout_budget(8.0, 2.0) == 2.0
+    try:
+        diagnostic_timeout_budget(8.0, 0.01)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("diagnostics must stop at the suite hard deadline")
+
+    assert classify_postmortem("device", True, "1234", False) == (
+        "app-process-alive-main-looper-unverified"
+    )
+    assert classify_postmortem("device", True, "1234", True) == "app-anr-evidence"
+    assert classify_postmortem("offline", True, "1234", False) == (
+        "emulator-transport-unavailable"
+    )
+    assert classify_postmortem("unknown", True, "1234", False) == (
+        "unknown-adb-state-probe-failed"
+    )
+    assert classify_postmortem("device", True, "", False) == "app-process-not-running"
+    assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
+
+    print(
+        "PASS: UI observations allocate only attempts that fit; #1042 budgets 2.089s/0.223s/0.036s; #1071 reserves 3.25s UIA + 5s app-view + 0.5s cushion "
+        "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
+        "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
+        "valid-hierarchy assertion failures remain FAIL_ASSERT; "
+        "launcher/app-owned fallback and transport/ANR classifications remain strict",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_fixtures())

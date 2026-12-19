@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Static preflight for passive DockPageHost and live descendant touch/focus routing."""
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MAIN = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
+POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicy.kt"
+TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicyTest.kt"
+DOCK_LAYOUT = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt"
+DOCK_LAYOUT_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicyTest.kt"
+FOCUS_OWNER = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt"
+FOCUS_OWNER_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContractTest.kt"
+
+HOST_BINDINGS = (
+    "isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE",
+    "isFocusable = DockPageHostInteractionPolicy.HOST_FOCUSABLE",
+    "isFocusableInTouchMode = DockPageHostInteractionPolicy.HOST_FOCUSABLE_IN_TOUCH_MODE",
+    "descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
+)
+
+
+def fail(message: str) -> None:
+    raise SystemExit("DOCK PAGE HOST PREFLIGHT FAILED: " + message)
+
+
+def is_passive(host: dict[str, bool]) -> bool:
+    return (
+        host["parent_is_root"]
+        and not host["clickable"]
+        and not host["focusable"]
+        and not host["focusable_in_touch_mode"]
+        and not host["host_itself_focused"]
+    )
+
+
+def child_can_receive_touch(host: dict[str, bool], child: dict[str, bool]) -> bool:
+    return host["parent_is_root"] and not host["clickable"] and child["attached"] and child["visible"] and child["clickable"]
+
+
+def child_can_receive_focus(host: dict[str, bool], child: dict[str, bool]) -> bool:
+    return (
+        is_passive(host)
+        and host["descendants_after"]
+        and child["attached"]
+        and child["visible"]
+        and child["focusable_in_touch_mode"]
+    )
+
+
+def resolve_focus_owner(
+    *, modal: bool = False, suggestion: bool = False, address: bool = False,
+    ime: bool = False, dock_visible: bool = False, dock_descendant_focused: bool = False,
+) -> str:
+    if modal:
+        return "modal"
+    if suggestion:
+        return "suggestion"
+    if address and ime:
+        return "ime"
+    if address:
+        return "address"
+    if dock_visible and dock_descendant_focused:
+        return "dock-page-content"
+    return "webview"
+
+
+def main() -> None:
+    for path in (MAIN, POLICY, TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST, FOCUS_OWNER, FOCUS_OWNER_TEST):
+        if not path.is_file():
+            fail("required contract source is missing: " + str(path))
+    source = MAIN.read_text(encoding="utf-8")
+    policy = POLICY.read_text(encoding="utf-8")
+    tests = TEST.read_text(encoding="utf-8")
+    dock_layout = DOCK_LAYOUT.read_text(encoding="utf-8")
+    dock_layout_tests = DOCK_LAYOUT_TEST.read_text(encoding="utf-8")
+    focus_owner_source = FOCUS_OWNER.read_text(encoding="utf-8")
+    focus_owner_tests = FOCUS_OWNER_TEST.read_text(encoding="utf-8")
+
+    required_policy = (
+        "const val HOST_CLICKABLE = false",
+        "const val HOST_FOCUSABLE = false",
+        "const val HOST_FOCUSABLE_IN_TOUCH_MODE = false",
+        "fun isPassiveActivityRootChild(",
+        "fun childCanReceiveTouch(",
+        "fun childCanReceiveFocus(",
+    )
+    missing_policy = [item for item in required_policy if item not in policy]
+    if missing_policy:
+        fail("interaction policy is incomplete: " + repr(missing_policy))
+
+    init_start = source.find("dockPageHost = FrameLayout(this).apply {")
+    init_end = source.find("\n        root.addView(dockPageHost", init_start)
+    show_start = source.find("    private fun showDockPage(")
+    show_end = source.find("\n    private fun closeDockPage()", show_start)
+    if min(init_start, init_end, show_start, show_end) < 0:
+        fail("could not isolate DockPageHost creation and showDockPage() production paths")
+    init_block = source[init_start:init_end]
+    show_method = source[show_start:show_end]
+
+    for label, block in (("initialization", init_block), ("showDockPage", show_method)):
+        missing = [item for item in HOST_BINDINGS if item not in block]
+        if missing:
+            fail(label + " does not reassert the passive root-host contract: " + repr(missing))
+
+    required_show = (
+        "surface.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
+        "content.isFocusable = true",
+        "content.isFocusableInTouchMode = true",
+        "(content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
+        "content.requestFocus(View.FOCUS_DOWN)",
+        "NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)",
+        "toolbarRoot.bringToFront()",
+    )
+    missing_show = [item for item in required_show if item not in show_method]
+    if missing_show:
+        fail("dynamic page descendants/fixed dock routing is incomplete: " + repr(missing_show))
+
+    required_snapshot = (
+        '"dockPageHostHasFocus"',
+        '"dockPageHostOwnsFocus"',
+        '"dockPageHostFocusedDescendantClass"',
+        '"dockPageHostDescendantFocusabilityAfterDescendants"',
+    )
+    missing_snapshot = [item for item in required_snapshot if item not in source]
+    if missing_snapshot:
+        fail("live snapshot cannot distinguish host focus from descendant focus: " + repr(missing_snapshot))
+
+    required_runtime_owner = (
+        'dockPageVisible && dockPageFocusedDescendantHasFocus -> "dock-page-content"',
+        'if (ownerKind == "dock-page") failures += "passive-dock-page-cannot-own-focus"',
+        'ownerKind == "dock-page-content" -> {',
+        'ownerInstanceId != dockPageFocusedDescendantInstanceId',
+        'ownerInstanceId == dockPageHostInstanceId',
+    )
+    missing_runtime_owner = [item for item in required_runtime_owner if item not in focus_owner_source]
+    if missing_runtime_owner:
+        fail("passive-host/focused-descendant policy is incomplete: " + repr(missing_runtime_owner))
+
+    required_runtime_wiring = (
+        "private fun dockPageFocusedDescendant(): View?",
+        "dockPageHost.findFocus()",
+        '"dockPageFocusedDescendantHasFocus"',
+        '"dockPageFocusedDescendantInstanceId"',
+        '"dockPageHostInstanceId"',
+        '"dock-page-content" ->',
+    )
+    missing_runtime_wiring = [item for item in required_runtime_wiring if item not in source]
+    if missing_runtime_wiring:
+        fail("MainActivity lacks the focused-descendant witness: " + repr(missing_runtime_wiring))
+
+    forbidden = (
+        "dockPageHost.isClickable = true",
+        "dockPageHost.isFocusable = true",
+        "dockPageHost.isFocusableInTouchMode = true",
+        "dockPageHost.requestFocus(",
+    )
+    present = [item for item in forbidden if item in source]
+    if present:
+        fail("DockPageHost still takes click/focus ownership: " + repr(present))
+    close_start = source.find("    private fun closeDockPage(): Boolean")
+    close_end = source.find("\n    private fun showSettings()", close_start)
+    if close_start < 0 or close_end <= close_start:
+        fail("closeDockPage() could not be isolated")
+    close_method = source[close_start:close_end]
+    focus_restore = close_method.find("restoredWebView.requestFocus()")
+    focus_refresh = close_method.find('scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")')
+    if focus_restore < 0 or focus_refresh <= focus_restore:
+        fail("final dock close must request WebView focus before scheduling the new cache")
+
+    required_focus_tests = (
+        "passiveDockPageHostIsNeverResolvedAsFocusOwner",
+        "focusedDockPageDescendantUsesItsOwnIdentityInsteadOfPassiveHost",
+        "legacyPassiveDockPageOwnerAndUnfocusedDockChildFailClosed",
+        "dockPageDescendantCannotBorrowHostIdentityOrPassWhenHidden",
+        "closingDockPageRestoresWebViewOrAddressAsRealOwner",
+        "focusedModalChildRemainsOwnerAboveVisibleDockPage",
+        "addressAndImeTransitionsRemainValidWhenDockPageIsVisible",
+    )
+    missing_focus_tests = [item for item in required_focus_tests if item not in focus_owner_tests]
+    if missing_focus_tests:
+        fail("dock-page focus-owner fixtures are missing: " + repr(missing_focus_tests))
+
+    required_tests = (
+        "focusableNonClickableHostFailsPassiveContractButDoesNotClaimToBlockTouch",
+        "passiveRootHostRoutesTouchAndFocusToItsDynamicChildren",
+        "clickableHostOrHostFirstFocusCannotMasqueradeAsPassiveDescendantRouting",
+        "assertFalse(DockPageHostInteractionPolicy.isPassiveActivityRootChild(focusHijackingHost))",
+        "assertTrue(DockPageHostInteractionPolicy.childCanReceiveTouch(focusHijackingHost, child))",
+        "assertFalse(DockPageHostInteractionPolicy.childCanReceiveFocus(focusHijackingHost, child))",
+        "assertTrue(DockPageHostInteractionPolicy.childCanReceiveTouch(passiveHost, child))",
+        "assertTrue(DockPageHostInteractionPolicy.childCanReceiveFocus(passiveHost, child))",
+    )
+    missing_tests = [item for item in required_tests if item not in tests]
+    if missing_tests:
+        fail("positive/negative Kotlin fixtures are missing: " + repr(missing_tests))
+
+    focusable_host = {
+        "parent_is_root": True, "clickable": False, "focusable": True,
+        "focusable_in_touch_mode": True, "descendants_after": True,
+        "host_itself_focused": True,
+    }
+    passive_host = {
+        "parent_is_root": True, "clickable": False, "focusable": False,
+        "focusable_in_touch_mode": False, "descendants_after": True,
+        "host_itself_focused": False,
+    }
+    control = {
+        "attached": True, "visible": True, "clickable": True,
+        "focusable_in_touch_mode": True,
+    }
+    if is_passive(focusable_host):
+        fail("negative fixture accepted a focusable/full-screen host")
+    if not child_can_receive_touch(focusable_host, control):
+        fail("focusability was incorrectly conflated with touch interception")
+    if child_can_receive_focus(focusable_host, control):
+        fail("negative fixture allowed the host to retain focus over its child")
+    if not is_passive(passive_host):
+        fail("passive Activity-root host fixture was rejected")
+    if not child_can_receive_touch(passive_host, control):
+        fail("passive host fixture did not route child touch")
+    if not child_can_receive_focus(passive_host, control):
+        fail("passive host fixture did not route child focus")
+
+    # Resolver fixtures model real focus ownership, not visibility-only ownership.
+    if resolve_focus_owner(dock_visible=True, dock_descendant_focused=False) != "webview":
+        fail("unfocused passive DockPageHost incorrectly became a focus owner")
+    if resolve_focus_owner(dock_visible=True, dock_descendant_focused=True) != "dock-page-content":
+        fail("focused dock descendant did not use its own owner kind")
+    if resolve_focus_owner(dock_visible=False) != "webview":
+        fail("closed dock page did not return to WebView")
+    if resolve_focus_owner(dock_visible=True, address=True) != "address":
+        fail("address focus lost precedence")
+    if resolve_focus_owner(dock_visible=True, address=True, ime=True) != "ime":
+        fail("IME focus lost precedence")
+    if resolve_focus_owner(dock_visible=True, modal=True, dock_descendant_focused=True) != "modal":
+        fail("modal lost precedence over dock content")
+    print(
+        "[preflight][dock-page-focus] PASS passive-host-never-owner; descendant-identity; "
+        "close-to-webview; modal/address/IME precedence; unfocused host FAIL",
+        flush=True,
+    )
+
+    # The dock is laid out edge-to-edge behind the transparent navigation bar.
+    # Its physical root-edge gap is 16dp + one system inset; the user-visible
+    # clearance above the navigation region remains 16dp. Settings/modal hosts
+    # have their own sibling layout margin and may not alter the dock margin.
+    required_dock_layout = (
+        "const val EDGE_DP = 16",
+        "fun bottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =",
+        "(EDGE_DP * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)",
+        "fun measuredBottomClearancePx(",
+        "rootHeightPx - dockBottomPx - systemBottomInsetPx.coerceAtLeast(0)",
+        "fun pageHostBottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =",
+        "((HEIGHT_DP + EDGE_DP + 8) * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)",
+    )
+    missing_dock_layout = [item for item in required_dock_layout if item not in dock_layout]
+    if missing_dock_layout:
+        fail("fixed-dock geometry/inset policy is incomplete: " + repr(missing_dock_layout))
+
+    required_edge_to_edge = (
+        "View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION",
+        "WindowInsets.Type.systemBars()",
+        "systemBottomInsetPx = bottomInset",
+        "view.setPadding(0, 0, 0, 0)",
+        "BottomDockLayoutPolicy.bottomMarginPx(",
+        "BottomDockLayoutPolicy.pageHostBottomMarginPx(",
+        "BottomDockLayoutPolicy.measuredBottomClearancePx(",
+        '"toolbarBottomPhysicalMarginDp"',
+        "root.addView(dockPageHost, FrameLayout.LayoutParams(-1, -1).apply {",
+        "root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {",
+    )
+    missing_edge_to_edge = [item for item in required_edge_to_edge if item not in source]
+    if missing_edge_to_edge:
+        fail("Activity edge-to-edge dock/inset wiring is incomplete: " + repr(missing_edge_to_edge))
+
+    required_dock_fixtures = (
+        "measuredBottomClearanceSubtractsTheSingleNavigationInsetExactlyOnce",
+        "doubleInsetWouldFailTheApprovedSixteenDpClearance",
+        "dockPageHostClearanceDoesNotMutateTheFixedDockClearance",
+        "measuredClearanceAfterDoubleInset == 40",
+        "acceptsMeasuredBottomClearancePx(measuredClearanceAfterDoubleInset, 1f)",
+    )
+    missing_dock_fixtures = [item for item in required_dock_fixtures if item not in dock_layout_tests]
+    if missing_dock_fixtures:
+        fail("16dp/single-inset/double-inset negative fixtures are incomplete: " + repr(missing_dock_fixtures))
+
+    # Deterministic preflight mirror: a 24dp navigation inset produces a 40dp
+    # physical root gap, which normalizes to 16dp. A duplicate 24dp inset leaves
+    # 40dp of usable clearance and must fail the production 14..18dp contract.
+    edge_dp, inset_dp = 16, 24
+    single_physical = edge_dp + inset_dp
+    single_clearance = single_physical - inset_dp
+    double_physical = edge_dp + inset_dp + inset_dp
+    double_clearance = double_physical - inset_dp
+    if (single_physical, single_clearance) != (40, 16):
+        fail("single-inset fixture did not preserve 16dp usable clearance")
+    if 14 <= double_clearance <= 18:
+        fail("double-inset negative fixture incorrectly passed the 16dp clearance contract")
+
+    print(
+        "[preflight][dock-page-host] PASS passive-host=PASS; child-touch/focus=PASS; "
+        "dock-clearance=16dp; navigation-inset=once; doubled-inset=FAIL; host-margin-independent=PASS",
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

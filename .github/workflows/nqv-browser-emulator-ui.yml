@@ -8,30 +8,104 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: nqv-browser-emulator-ui-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build-and-emulator-ui:
     name: Build, launch emulator, and verify browser features
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 100
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record GitHub runner image
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ImageOS=${ImageOS:-unknown}"
+          echo "ImageVersion=${ImageVersion:-unknown}"
+          cat /etc/os-release
+          uname -a
+
+      - name: Preflight all embedded Python (compile + undefined names)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/nqv-python-preflight"
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" -m pip install --disable-pip-version-check --quiet pyflakes==3.4.0
+          "$RUNNER_TEMP/nqv-python-preflight/bin/python" .github/scripts/preflight_python.py --paths \
+            .github/scripts/verify-emulator-ui.sh \
+            .github/scripts/private_profile_restore.py \
+            .github/scripts/home_input_contract.py \
+            .github/scripts/ui_observation_recovery.py \
+            .github/workflows/android-ci.yml \
+            .github/workflows/nqv-browser-emulator-ui.yml \
+            .github/scripts/preflight_python.py \
+            .github/scripts/emulator_readiness_probe.py \
+            .github/scripts/navigation_cache_contract.py \
+            .github/scripts/navigation_dispatch_preflight.py \
+            .github/scripts/dock_page_host_preflight.py \
+            .github/scripts/animation_scale_restore.py \
+            .github/scripts/acceptance_readiness_marker_preflight.py
+
+      - name: Validate Gradle watchdog Bash syntax
+        shell: bash
+        run: bash -n .github/scripts/run-gradle-with-watchdog.sh
+
+      - name: Execute embedded readiness-marker AtomicFile preflight
+        run: python3 .github/scripts/acceptance_readiness_marker_preflight.py
+
+      - name: Validate cold-start navigation cache contract before device startup
+        run: python3 .github/scripts/navigation_cache_contract.py
+
+      - name: Test navigation dispatch and startup fixtures before emulator boot
+        run: python3 .github/scripts/navigation_dispatch_preflight.py
+
+      - name: Test passive dock page host and child interaction before emulator boot
+        run: python3 .github/scripts/dock_page_host_preflight.py
+
+      - name: Test animation-scale output parsing fixtures
+        run: python3 .github/scripts/animation_scale_restore.py --self-test
+
+      - name: Test Android 15 API-35 readiness output fixtures
+        run: python3 .github/scripts/emulator_readiness_probe.py --self-test
+
+      - name: Test browser input focus/IME contract fixtures
+        run: python3 .github/scripts/home_input_contract.py
+
+      - name: Test private profile restore fixtures
+        run: python3 .github/scripts/private_profile_restore.py
+
+      - name: Test bounded UI observation recovery fixtures
+        run: python3 .github/scripts/ui_observation_recovery.py
 
       - name: Validate live Debug UI snapshot contract
         run: |
           python3 - <<'PY'
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
+          dispatch_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotDispatchGate.kt").read_text(encoding="utf-8")
+          readiness_contract_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
+          focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
+          normal_focus_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContract.kt").read_text(encoding="utf-8")
+          normal_focus_test_source = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotFocusRecoveryContractTest.kt").read_text(encoding="utf-8")
           dollar = chr(36)
           slash = chr(92)
           required = (
+              "UI_TREE_NATIVE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=$nativeNodeCount|source=native",
               "UI_TREE_READY|id=$requestId|file=" + dollar + "{file.name}|nodes=" + dollar + "{nodes.length()}|source=native+webdom",
+              'val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")',
+              "val atomicFile = android.util.AtomicFile(snapshotFile)",
+              'persistSnapshot(snapshot, "activity")',
+              'snapshot.put("homeDom", homeDomSnapshot)',
+              "|nativeNodes=$nativeNodeCount",
+              "|webDomNodes=$webDomNodeCount",
+              "persistSnapshot(source = \"native\", webDomNodeCount = 0)",
+              "android.util.AtomicFile(file)",
               '.put("bounds", "[' + dollar + '{visibleRect.left},' + dollar + '{visibleRect.top}][' + dollar + '{visibleRect.right},' + dollar + '{visibleRect.bottom}]")',
               'homeSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
               'omniboxSuggestionsPopup?.takeIf { it.isShowing }?.contentView?.let(::addNativeNode)',
@@ -45,13 +119,786 @@ jobs:
           )
           missing = [item for item in required if item not in source]
           stale = [item for item in forbidden if item in source]
+          native_publish = source.find('persistSnapshot(source = "native", webDomNodeCount = 0)')
+          dom_evaluation = source.find("web.evaluateJavascript(script)")
+          if native_publish < 0 or dom_evaluation < 0 or native_publish >= dom_evaluation:
+              raise SystemExit("Native View tree is not persisted before the asynchronous WebView DOM callback")
+
+          navigation_native_publish = source.find('persistSnapshot(snapshot, "activity")')
+          navigation_dom_evaluation = source.find("web.evaluateJavascript(homeDomScript)")
+          if navigation_native_publish < 0 or navigation_dom_evaluation < 0 or navigation_native_publish >= navigation_dom_evaluation:
+              raise SystemExit("AtomicFile navigation state must be published before the asynchronous home DOM callback")
           if missing or stale:
               raise SystemExit('Debug UI snapshot contract mismatch: missing=' + repr(missing) + ' stale=' + repr(stale))
-          print('PASS: Debug UI snapshot reports real filename/node count/bounds and includes live PopupWindow rows')
+          private_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          main_receiver = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt").read_text(encoding="utf-8")
+          debug_manifest = Path("app/src/debug/AndroidManifest.xml").read_text(encoding="utf-8")
+          application = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NQVBApplication.kt").read_text(encoding="utf-8")
+          adblock_manager = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NativeAdBlockManager.kt").read_text(encoding="utf-8")
+          media_service = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MediaPlaybackService.kt").read_text(encoding="utf-8")
+          media_service_contract = (
+              "private fun <T> measureServicePhase",
+              "MEDIA_SERVICE_PHASE|phase=onStartCommand",
+              "create-notification-channel",
+              "create-media-session",
+              "register-audio-playback-observer",
+          )
+          snapshot_readiness_contract = (
+              "MAX_CACHE_AGE_MS = 15_000L",
+              'if (state != "ready") failures += "snapshot-not-ready"',
+              'if (cacheRevision <= 0L) failures += "cache-revision-missing"',
+              'if (payloadRevision != cacheRevision) failures += "cache-revision-mismatch"',
+              'if (tabId.isBlank()) failures += "active-tab-missing"',
+              'if (expectedTabId.isBlank() || tabId != expectedTabId) failures += "active-tab-mismatch"',
+              'else if (pageKind != expectedPageKind) failures += "page-kind-mismatch"',
+              'if (modalCount < 0 || modalCount != modalKinds.size) failures += "modal-state-invalid"',
+              'if (uiStateRevision <= 0L) failures += "ui-state-revision-missing"',
+              'if (uiStateRevision != expectedUiStateRevision) failures += "ui-state-revision-mismatch"',
+          )
+          missing_snapshot_readiness = [
+              item for item in snapshot_readiness_contract if item not in readiness_contract_source
+          ]
+          if missing_snapshot_readiness:
+              raise SystemExit("Snapshot readiness must bind process/Activity/tab/page/modal/cache/UI generations to the current focus owner: " + repr(missing_snapshot_readiness))
+          missing_media_service = [item for item in media_service_contract if item not in media_service]
+          if missing_media_service:
+              raise SystemExit("Media foreground-service recovery must expose main-thread phase timings: " + repr(missing_media_service))
+          adblock_contract = (
+              "fun initializeAsync(context: Context",
+              "NQV-Adblock-Init",
+              "INIT_PHASE|phase=",
+              "INITIALIZE_COMPLETE|elapsedMs=",
+              "fun isReady(context: Context): Boolean = ready",
+              "fun ruleCount(context: Context): Int = cachedRuleCount",
+              "if (engine == null || !ready) return null",
+              "fun cosmeticResourcesAsync(",
+              "NQV-Adblock-Cosmetic",
+              "COSMETIC_LOOKUP|elapsedMs=",
+          )
+          missing_adblock = [item for item in adblock_contract if item not in adblock_manager]
+          if missing_adblock:
+              raise SystemExit("Adblock JNI/filter initialization must remain off the UI Looper: " + repr(missing_adblock))
+          if 'android:name=".PrivateNavigationAcceptanceTestReceiver"' in debug_manifest or 'android:name=".NavigationAcceptanceTestReceiver"' in debug_manifest:
+              raise SystemExit("Navigation acceptance receivers must not be statically dispatched on the UI main looper")
+          application_contract = (
+              "registerAcceptanceReceiver(processName, isPrivateProcess)",
+              "HandlerThread(threadName)",
+              "ContextCompat.registerReceiver(",
+              "android.Manifest.permission.DUMP",
+              "ContextCompat.RECEIVER_EXPORTED",
+              "acceptanceReceiverThread = thread",
+              "ACCEPTANCE_RECEIVER_READY",
+              "nqv-acceptance-receiver-ready-main.json",
+              "nqv-acceptance-receiver-ready-private.json",
+              "processInstanceId = UUID.randomUUID().toString()",
+              "Class.forName(receiverClassName)",
+              "NativeAdBlockManager.initializeAsync(this)",
+              "NQV-Adblock-Scheduler",
+              "APPLICATION_PHASE|phase=acceptance-receiver-registration",
+              "APPLICATION_PHASE|phase=onCreate-total",
+              "NQV-Private-Cookie-Init",
+              'HandlerThread("NQV-Private-Cookie-Init")',
+              "startPrivateCookieReset(processName)",
+              "privateCookies.removeAllCookies { removed ->",
+              "privateProfileCookieResetGate.markReady()",
+              "privateProfileCookieResetGate.markFailed(failure)",
+              "fun awaitPrivateProfileCookieReset(",
+              "STARTUP_COOKIE_RESET_STARTED|thread=",
+              "STARTUP_COOKIES_CLEARED=$removed",
+              "NavigationAcceptanceTestReceiver",
+              "PrivateNavigationAcceptanceTestReceiver",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+          )
+          missing_application = [item for item in application_contract if item not in application]
+          if missing_application:
+              raise SystemExit("Application receiver HandlerThread/readiness contract mismatch: " + repr(missing_application))
+          debug_gate = application.find("if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0)")
+          thread_start = application.find("val thread = HandlerThread(threadName)")
+          receiver_class_load = application.find("Class.forName(receiverClassName)")
+          receiver_registration_call = application.find("ContextCompat.registerReceiver(")
+          if not (0 <= debug_gate < thread_start < receiver_class_load < receiver_registration_call):
+              raise SystemExit("Debug receiver must be gated before HandlerThread/class loading/registration")
+          registration_end = application.find("acceptanceReceiverThread = thread", receiver_registration_call)
+          registration_block = application[receiver_registration_call:registration_end]
+          registration_args = (
+              "this",
+              "receiver",
+              "filter",
+              "android.Manifest.permission.DUMP",
+              "handler",
+              "ContextCompat.RECEIVER_EXPORTED",
+          )
+          registration_positions = [registration_block.find(item) for item in registration_args]
+          if any(position < 0 for position in registration_positions) or registration_positions != sorted(registration_positions):
+              raise SystemExit("Debug ADB receiver must use ContextCompat + DUMP sender permission + Handler + EXPORTED flag")
+          if "registerReceiver(receiver, filter, null, handler)" in application or "registerReceiver(receiver, filter, null, handler, Context.RECEIVER_EXPORTED)" in application:
+              raise SystemExit("Unprotected/platform-only dynamic receiver registration must not return")
+          receiver_registration = application.find("registerAcceptanceReceiver(processName, isPrivateProcess)")
+          private_suffix = application.find('WebView.setDataDirectorySuffix("nqv_private")')
+          native_initialization = application.find("NativeAdBlockManager.initializeAsync(this)")
+          private_directory_cleanup = application.find("private-webview-directory-cleanup")
+          private_cookie_start = application.find("startPrivateCookieReset(processName)")
+          private_cookie_thread = application.find('HandlerThread("NQV-Private-Cookie-Init")')
+          cookie_manager = application.find("CookieManager.getInstance()", private_cookie_thread)
+          private_cookie_remove = application.find("privateCookies.removeAllCookies { removed ->")
+          private_cookie_success_log = application.find("STARTUP_COOKIES_CLEARED=$removed")
+          private_cookie_callback_ready = application.find("privateProfileCookieResetGate.markReady()")
+          private_cookie_failure = application.find("privateProfileCookieResetGate.markFailed(failure)")
+          if receiver_registration < 0 or private_suffix < 0 or native_initialization < 0 or not (private_suffix < receiver_registration < private_directory_cleanup < private_cookie_start < native_initialization) or "NativeAdBlockManager.initialize(this)" in application:
+              raise SystemExit("Debug acceptance receiver must register in Application before cookie/ad-block startup, after selecting the private WebView suffix")
+          if not (0 <= private_cookie_thread < cookie_manager < private_cookie_remove < private_cookie_success_log < private_cookie_callback_ready < private_cookie_failure):
+              raise SystemExit("Private CookieManager must use a Looper, log successful callback completion before opening the Activity gate, and preserve callback failure")
+          private_reset_helper_start = application.find("private fun startPrivateCookieReset(processName: String)")
+          private_reset_helper_end = application.find("override fun onCreate()", private_reset_helper_start)
+          if private_reset_helper_start < 0 or private_reset_helper_end <= private_reset_helper_start:
+              raise SystemExit("Dedicated private cookie reset helper boundary is missing")
+          private_reset_helper = application[private_reset_helper_start:private_reset_helper_end]
+          if "Could not clear startup private cookies" in private_reset_helper or "Thread({" in private_reset_helper:
+              raise SystemExit("Private CookieManager reset must not swallow failures or use a plain Thread")
+          private_gate = source.find("awaitPrivateProfileCookieReset()")
+          on_create = source.find("override fun onCreate(savedInstanceState: Bundle?)")
+          initial_private_webview = source.find("createTab(initialUrl = intent?.data?.toString())", on_create)
+          if not (on_create >= 0 and 0 <= private_gate < initial_private_webview):
+              raise SystemExit("PrivateActivity must await the CookieManager callback before first WebView creation/navigation")
+          for required in ('requireMainLooper("MainActivity.onCreate")', 'requireMainLooper("createTab/WebView constructor")', 'requireMainLooper("configureWebView/CookieManager")', 'requireMainLooper("renderer-recovery/WebView constructor")', 'requireMainLooper("downloadFile/CookieManager")', 'requireMainLooper("onDestroy/WebView/CookieManager")', 'HandlerThread("NQV-Cookie-Flush")'):
+              if required not in source:
+                  raise SystemExit("WebView/CookieManager Looper guard missing: " + required)
+          if "Thread {" + chr(10) + "            runCatching { CookieManager.getInstance().flush() }" in source:
+              raise SystemExit("CookieManager.flush must not run on a plain background Thread")
+              raise SystemExit("Debug acceptance receiver must register in Application before cookie/ad-block startup, after selecting the private WebView suffix")
+          if "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_UI_TREE_SNAPSHOT" not in private_receiver or "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT" not in private_receiver:
+              raise SystemExit("Private process must use distinct private-only acceptance actions")
+
+          for receiver_name, receiver_source in (("Main", main_receiver), ("Private", private_receiver)):
+              if "ApplicationInfo.FLAG_DEBUGGABLE" not in receiver_source:
+                  raise SystemExit(receiver_name + " debug receiver lacks its own FLAG_DEBUGGABLE guard")
+              receiver_contract = (
+                  "MainActivity.requestNavigationAcceptanceSnapshot(context, requestId)",
+                  "MainActivity.requestAcceptanceUiTreeSnapshot(context, requestId)",
+                  "val expectedTabId = intent.getStringExtra(EXTRA_INPUT_TAB_ID).orEmpty()",
+                  "MainActivity.requestAcceptanceInput(",
+                  "expectedTabId, value",
+                  'const val EXTRA_INPUT_TAB_ID = "expectedTabId"',
+                  "publishDispatchReceipt(context, requestId, \"navigation\", outcome)",
+                  "publishDispatchReceipt(context, requestId, \"ui-tree\", outcome)",
+                  "if (!beginDispatch(context, requestId, \"navigation\", intent.action.orEmpty())) return",
+                  "if (!beginDispatch(context, requestId, \"ui-tree\", intent.action.orEmpty())) return",
+                  "private fun beginDispatch(context: Context, requestId: String, kind: String, action: String): Boolean",
+                  '.put("action", action)',
+                  '.put("processInstanceId", NQVBApplication.processInstanceId)',
+                  '.put("receiverThread", Thread.currentThread().name)',
+                  'val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind',
+                  '"|processInstanceId=" + NQVBApplication.processInstanceId',
+                  '"|receiverThread=" + Thread.currentThread().name',
+                  '"|receiverInstanceId=" + System.identityHashCode(this)',
+                  'nqv-$kind-ingress-$requestId.json',
+                  '.put("state", "receiver-entered")',
+                  "duplicate-request-incomplete",
+                  "DISPATCH_INGRESS|id=",
+                  "DISPATCH_DUPLICATE_NONCE|id=",
+                  "val outcomeStatus = outcome.substringBefore('|').substringBefore(';')",
+                  'val queued = outcomeStatus == "queued"',
+                  'val published = outcomeStatus == "published"',
+                  'val accepted = queued || published',
+                  '.put("outcome", outcomeStatus)',
+                  '.put("accepted", accepted)',
+                  '.put("queued", queued)',
+                  '.put("published", published)',
+                  "setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)",
+                  "android.util.AtomicFile(file)",
+              )
+              missing_receiver = [item for item in receiver_contract if item not in receiver_source]
+              if missing_receiver:
+                  raise SystemExit(receiver_name + " receiver dispatch/receipt contract mismatch: " + repr(missing_receiver))
+
+          navigation_contract = (
+              "navigationAcceptanceActivityResumed = true",
+              "@Volatile private var navigationAcceptanceActivityResumedAtElapsedRealtimeMs = 0L",
+              "@Volatile private var navigationAcceptanceWindowHasFocus = false",
+              "override fun onWindowFocusChanged(hasFocus: Boolean)",
+              "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=",
+              "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=",
+              "val effectiveWindowFocus = when (focusOwnerKind)",
+              "inputValueExact=$inputValueExact",
+              "currentTabMatches = activeTab === tab && tab.id == expectedTabId",
+              "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText",
+              "acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty()",
+              "acceptanceSnapshotOwnerFailures(it, activity, currentOwner)",
+              "acceptanceSnapshotFocusOwnerChanged(it, currentOwner)",
+              "advanceNavigationAcceptanceUiStateRevision(event: String): Long",
+              "ACCEPTANCE_UI_REVISION_TRANSITION|event=",
+              "ACCEPTANCE_OWNER_TRANSITION|event=",
+              "ACCEPTANCE_FOCUS_TRANSITION|",
+              "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_PAYLOAD_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_READINESS_COMMIT_REJECTED|reason=",
+              "AcceptanceActivityOwnerStateContract.commitFailures(",
+              'expectedTabId = expectedTabId',
+              'expectedPageKind = expectedPageKind',
+              '.put("focusOwnerKind", focusOwnerKind)',
+              '.put("focusOwnerInstanceId", focusOwnerInstanceId)',
+              '.put("modalInstanceIds", JSONArray(modalInstanceIds))',
+              "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED",
+              "@Volatile private var activityInBackground = false",
+              "Looper.myLooper() === Looper.getMainLooper()",
+              "persistAcceptanceActivityLifecycle(activity: MainActivity, state: String)",
+              "ACCEPTANCE_ACTIVITY_STATE|state=",
+              "nqv-acceptance-activity-main.json",
+              "nqv-acceptance-activity-private.json",
+              '.put("processInstanceId", NQVBApplication.processInstanceId)',
+              '.put("applicationToActivityStateMs",',
+              "SNAPSHOT_PROGRESS|kind=",
+              "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=",
+              "dispatchAcceptanceSnapshotToMain(",
+              "AcceptanceSnapshotDispatchGate(",
+              "acceptanceSnapshotWatchdogExecutor",
+              "watchdogThread=NQV-Acceptance-Watchdog",
+              "postAtFrontOfQueue(mainTask)",
+              "mainThreadStack=",
+              "diagnosticDetail = navigationCacheDiagnostic()",
+              "NavigationSnapshotRecoveryPolicy.shouldWaitForResumeCache(",
+              "SNAPSHOT_CACHE_WARMUP_SKIPPED",
+              "publishCachedNavigationSnapshot(",
+              "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
+              "SNAPSHOT_CACHE_PUBLISHED|requestId=",
+              "snapshotCacheRevision",
+              "parsed.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
+              ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
+              "cacheOnly: Boolean = false",
+              "revisionAfter != candidate.revision",
+              "navigationAcceptanceSnapshotCache === candidate.value",
+              "SNAPSHOT_CACHE_REFRESH|reason=",
+              "private fun persistNavigationSnapshotReadiness(",
+              "SNAPSHOT_READINESS_ENQUEUED|state=",
+              "SNAPSHOT_READINESS_WRITE_COMPLETE|state=",
+              "SNAPSHOT_READINESS_WRITE_FAILED|path=",
+              "PRIVATE_FOCUS_EVIDENCE|",
+              "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|",
+              "uiHandler.post(recovery)",
+              "web.requestFocusFromTouch()",
+              "nqv-acceptance-private-focus-recovery.jsonl",
+              "nqv-acceptance-snapshot-ready-main.json",
+              "nqv-acceptance-snapshot-ready-private.json",
+              "private fun scheduleSnapshotReadinessWatchdog(",
+              "SNAPSHOT_READINESS_WATCHDOG|reason=",
+              "mainThreadStack=",
+              '"activity-paused"',
+              '"window-focus-lost"',
+              "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
+              "MAIN_PHASE|phase=",
+              "NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl)",
+              "callbackStartedAtElapsedRealtimeMs",
+              "callbackFinishedAtElapsedRealtimeMs",
+              "SNAPSHOT_CACHE_RESUME_ENTRY|captured=",
+              "navigation-cache-resume-entry",
+              "onResume-foreground-ready",
+              "webview-onResume-",
+              "media-monitor-resume",
+              "ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L",
+              "main-looper-start-deadline-exceeded",
+              "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=",
+              "SNAPSHOT_MAIN_LOOPER_LATE_CALLBACK_IGNORED|kind=",
+              '.put("queuedThread", queuedThread)',
+              '.put("startedThread", startedThread)',
+              '.put("queueWaitMs", queueWaitMs)',
+              "UI_TREE_DISPATCH_EXECUTED|id=",
+              'nqv-$kind-progress-$requestId.json',
+              "activity-reference-missing|process=",
+              "activity-not-resumed|activity=",
+              "SNAPSHOT_DISPATCH_EXECUTED|requestId=",
+              "SNAPSHOT_FILE_WRITTEN|requestId=",
+              "SNAPSHOT_FILE_WRITE_FAILED|requestId=",
+              "UI_TREE_FILE_WRITTEN|id=",
+              "UI_TREE_WRITE_FAILED|id=",
+              'nqv-ui-tree-meta-$requestId.json',
+              '.put("kind", "ui-tree")',
+              '.put("activityResumed", navigationAcceptanceActivityResumed)',
+              '.put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)',
+              '.put("activityInstanceId", System.identityHashCode(this))',
+              '.put("processName", processName)',
+              "metadataAtomic.finishWrite(metadataOutput)",
+          )
+          missing_navigation = [item for item in navigation_contract if item not in source]
+          if missing_navigation:
+              raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
+          owner_state_contract = (
+              "internal object AcceptanceActivityOwnerStateContract",
+              "lifecycleGeneration",
+              "ownerStateSequence",
+              "confirmationFailures(",
+              "focusFailures(",
+              "commitFailures(",
+              "activity-no-longer-foreground",
+              "lifecycle-generation-changed",
+              "focus-owner-kind-changed",
+              "modal-identity-state-changed",
+              "ime-visibility-changed",
+              "owner-state-sequence-changed-before-commit",
+          )
+          missing_owner_state = [item for item in owner_state_contract if item not in owner_state_source]
+          if missing_owner_state:
+              raise SystemExit("Immutable owner/lifecycle/focus contract is incomplete: " + repr(missing_owner_state))
+
+          readiness_start = source.find("private fun persistNavigationSnapshotReadiness(")
+          readiness_end = source.find("private fun installMainLooperDiagnostics()", readiness_start)
+          if readiness_start < 0 or readiness_end <= readiness_start:
+              raise SystemExit("Asynchronous readiness writer boundary is missing")
+          readiness_writer = source[readiness_start:readiness_end]
+          sidecar_start = readiness_writer.find("val readinessWriteTask: () -> Unit = {")
+          # Include all branches through the final AtomicFile write/commit barrier.
+          sidecar_end = readiness_writer.find("val enqueued = runCatching {", sidecar_start)
+          if sidecar_start < 0 or sidecar_end <= sidecar_start:
+              raise SystemExit("Readiness sidecar IO boundary is missing")
+          sidecar_source = readiness_writer[sidecar_start:sidecar_end]
+          forbidden_sidecar_reads = (
+              "activity.activityInBackground",
+              "activity.isFinishing",
+              "activity.isDestroyed",
+              "currentActivity?.activeTab",
+              "currentActivity.activeTab",
+              "navigationAcceptanceActivityResumed",
+          )
+          found_sidecar_reads = [item for item in forbidden_sidecar_reads if item in sidecar_source]
+          if found_sidecar_reads:
+              raise SystemExit("Readiness sidecar must consume immutable owner snapshot, not live Activity state: " + repr(found_sidecar_reads))
+          if "AcceptanceActivityOwnerStateContract.commitFailures(" not in sidecar_source:
+              raise SystemExit("Readiness AtomicFile commit must revalidate the exact owner snapshot before finishWrite")
+          if "atomic.failWrite(output)" not in sidecar_source:
+              raise SystemExit("Stale readiness payload must failWrite and never publish")
+          if sidecar_source.find("AcceptanceActivityOwnerStateContract.commitFailures(") < 0:
+              raise SystemExit("Readiness owner commit barrier must be inside the complete sidecar worker")
+          if sidecar_source.find("AcceptanceActivityOwnerStateContract.commitFailures(") > sidecar_source.find("atomic.finishWrite(output)"):
+              raise SystemExit("Readiness owner commit barrier must execute before AtomicFile finishWrite")
+          focus_owner_contract = (
+              "internal object AcceptanceSnapshotFocusOwnerContract",
+              'if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"',
+              "ownerModalKind != modalKinds.lastOrNull()",
+              "ownerInstanceId != modalInstanceIds.lastOrNull()",
+              'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+              'if (!webViewHasFocus) failures += "webview-not-focused"',
+              'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
+          )
+          missing_focus_owner = [item for item in focus_owner_contract if item not in focus_owner_source]
+          if missing_focus_owner:
+              raise SystemExit("Focus-owner validation must retain exact modal identity and WebView-only focus assertions: " + repr(missing_focus_owner))
+
+          readiness_start = source.find("private fun persistNavigationSnapshotReadiness(")
+          readiness_end = source.find("private fun installMainLooperDiagnostics()", readiness_start)
+          if readiness_start < 0 or readiness_end <= readiness_start:
+              raise SystemExit("Asynchronous readiness writer boundary is missing")
+          readiness_writer = source[readiness_start:readiness_end]
+          readiness_enqueue = readiness_writer.find("navigationAcceptanceEvidenceExecutor.execute {")
+          readiness_atomic_write = readiness_writer.find("atomic.finishWrite(output)")
+          if readiness_enqueue < 0 or readiness_atomic_write <= readiness_enqueue:
+              raise SystemExit("Readiness AtomicFile fsync must run inside the ordered evidence IO executor, not on Main")
+
+          private_focus_contract = (
+              "private fun recordPrivateSnapshotFocusEvidence(",
+              "activityName = this@MainActivity.javaClass.simpleName",
+              '"rootFocusOwnerClass"',
+              '"webViewHasFocus"',
+              '"webViewHasWindowFocus"',
+              '"addressInputHasFocus"',
+              '"imeVisible"',
+              '"modalKinds"',
+              '"activeTabMatches"',
+              '"cacheRevision"',
+              "PRIVATE_FOCUS_EVIDENCE|",
+              "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|",
+              "uiHandler.post(recovery)",
+              "web.requestFocusFromTouch()",
+          )
+          missing_private_focus = [item for item in private_focus_contract if item not in source]
+          if missing_private_focus:
+              raise SystemExit("Private Activity focus recovery/runtime evidence contract mismatch: " + repr(missing_private_focus))
+
+          normal_focus_policy_contract = (
+              "internal object NavigationSnapshotFocusRecoveryContract",
+              "fun isExactNormalOwner(owner: Owner): Boolean",
+              "fun requestRejectionReasons(owner: Owner, state: ViewState): List<String>",
+              'if (state.dockPageVisible) failures += "dock-page-visible"',
+              'if (state.modalCount != 0) failures += "modal-present"',
+              'if (state.addressInputHasFocus) failures += "address-input-focused"',
+              'if (state.suggestionPopupVisible) failures += "suggestion-popup-visible"',
+              'if (state.imeVisible) failures += "ime-visible"',
+              "fun needsTouchFocusFallback(webViewHasFocus: Boolean, webViewHasWindowFocus: Boolean): Boolean",
+          )
+          missing_normal_focus_policy = [
+              item for item in normal_focus_policy_contract if item not in normal_focus_policy_source
+          ]
+          if missing_normal_focus_policy:
+              raise SystemExit("Normal focus-recovery policy contract mismatch: " + repr(missing_normal_focus_policy))
+          normal_focus_test_contract = (
+              "exactResumedMainActivityCanRecoverLostWebViewFocus",
+              "anonymousPrivateOrStaleOwnerCannotUseNormalRecovery",
+              "dockPageModalSuggestionPopupAndVisibleImeKeepTheirFocus",
+              "unattachedHiddenOrInactiveWebViewCannotReceiveFocus",
+              "requestFocusSuccessWithoutWindowFocusStillUsesTouchFallback",
+              "addressFieldRemainsFocusOwnerWhenImeIsHidden",
+          )
+          missing_normal_focus_tests = [
+              item for item in normal_focus_test_contract if item not in normal_focus_test_source
+          ]
+          if missing_normal_focus_tests:
+              raise SystemExit("Normal focus-recovery regression fixtures missing: " + repr(missing_normal_focus_tests))
+
+          normal_focus_contract = (
+              "private fun recordNormalNavigationSnapshotFocusEvidence(",
+              "private fun attemptNormalNavigationSnapshotFocusRecovery(",
+              "NavigationSnapshotFocusRecoveryContract.requestRejectionReasons(owner, state)",
+              "isNormalActivity = !this@MainActivity.privateMode",
+              "this@MainActivity.javaClass.simpleName == \"MainActivity\"",
+              "navigationAcceptanceActivity?.get() === this@MainActivity",
+              "activeTab === tab && tab in tabs && tab.webView === web",
+              "attempt != 0 && attempt % 12 != 0",
+              "web.requestFocus(View.FOCUS_DOWN)",
+              "web.requestFocusFromTouch()",
+              "NORMAL_FOCUS_EVIDENCE|",
+              "NORMAL_SNAPSHOT_FOCUS_RECOVERY|stage=request-result",
+              "NORMAL_FOCUS_EVIDENCE_WRITE_COMPLETE|sequence=",
+              'scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")',
+          )
+          missing_normal_focus = [item for item in normal_focus_contract if item not in source]
+          if missing_normal_focus:
+              raise SystemExit("Normal MainActivity focus recovery contract mismatch: " + repr(missing_normal_focus))
+          normal_refresh_start = source.find("private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(")
+          normal_refresh_end = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(", normal_refresh_start)
+          if normal_refresh_start < 0 or normal_refresh_end <= normal_refresh_start:
+              raise SystemExit("Normal focused-cache refresh boundary is missing")
+          normal_refresh_source = source[normal_refresh_start:normal_refresh_end]
+          normal_focus_attempt = normal_refresh_source.find("attemptNormalNavigationSnapshotFocusRecovery(")
+          normal_focus_gate = normal_refresh_source.find("val focusReady =")
+          if normal_focus_attempt < 0 or normal_focus_gate <= normal_focus_attempt:
+              raise SystemExit("WebView recovery must run before the focus-owner-aware readiness gate")
+          for owner_marker in (
+              "val userOwnedOverlay = modalEntry != null || suggestionsVisible",
+              "AcceptanceSnapshotFocusOwnerContract.validate(",
+              "currentFocusFailures.isEmpty()",
+              "acceptanceSnapshotFocusOwnerFailures(cached).isEmpty()",
+          ):
+              if owner_marker not in normal_refresh_source:
+                  raise SystemExit("Normal cache refresh lost focus-owner state validation: " + owner_marker)
+          focus_recovery_start = source.find("private fun schedulePrivateNavigationSnapshotFocusRecovery(")
+          focus_recovery_end = source.find("private fun updateHeader()", focus_recovery_start)
+          if focus_recovery_start < 0 or focus_recovery_end <= focus_recovery_start:
+              raise SystemExit("Private focus recovery owner-capture boundary is missing")
+          focus_recovery_source = source[focus_recovery_start:focus_recovery_end]
+          if ("activityName = this@MainActivity.javaClass.simpleName" not in focus_recovery_source
+                  or "activityName = javaClass.simpleName" in focus_recovery_source):
+              raise SystemExit("Private recovery must capture the enclosing Activity identity, not the anonymous Runnable class")
+          dispatch_policy_contract = (
+              "class AcceptanceSnapshotDispatchGate(",
+              "scheduler.schedule(",
+              "fun claimStart(): Boolean",
+              "watchdog.cancel(false)",
+              "CACHE_WARMUP_RESUME_WINDOW_MS = 1_500L",
+              "fun shouldWaitForResumeCache(resumedForMillis: Long): Boolean",
+          )
+          missing_dispatch_policy = [
+              item for item in dispatch_policy_contract if item not in dispatch_policy_source
+          ]
+          if missing_dispatch_policy:
+              raise SystemExit(
+                  "Snapshot watchdog must run independently of BroadcastReceiver Looper: " +
+                  repr(missing_dispatch_policy)
+              )
+          dispatch_start = source.find("private fun dispatchAcceptanceSnapshotToMain(")
+          dispatch_end = source.find("private fun publishCachedNavigationSnapshot(", dispatch_start)
+          if dispatch_start < 0 or dispatch_end <= dispatch_start:
+              raise SystemExit("Independent snapshot dispatch gate boundaries are missing")
+          dispatch_source = source[dispatch_start:dispatch_end]
+          if "Handler(receiverLooper)" in dispatch_source or "receiverHandler.postDelayed(watchdog" in dispatch_source:
+              raise SystemExit("Snapshot watchdog still depends on the blocked receiver HandlerThread")
+          if "AcceptanceSnapshotDispatchGate(" not in dispatch_source:
+              raise SystemExit("Snapshot start deadline is not arbitrated by the independent dispatch gate")
+
+          publisher_contract = (
+              "maxAttempts in 1..4",
+              "ConfirmationState.REVISION_CHANGED",
+              "ConfirmationState.OWNER_CHANGED",
+              "atomic-file-write-failed",
+              "cache-revision-unstable",
+              "discardStale(candidate.revision, confirmation.observedRevision",
+          )
+          missing_publisher = [item for item in publisher_contract if item not in publisher_source]
+          if missing_publisher:
+              raise SystemExit("Bounded navigation publisher contract mismatch: " + repr(missing_publisher))
+          for marker in (
+              "navigationAcceptanceSnapshotCacheLock",
+              "synchronized(navigationAcceptanceSnapshotCacheLock)",
+              "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
+              "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
+              "revisionAfter != candidate.revision",
+          ):
+              if marker not in source:
+                  raise SystemExit("Navigation cache revision/diagnostic contract missing: " + marker)
+          for method_name in ("fun requestNavigationAcceptanceSnapshot(", "fun requestAcceptanceUiTreeSnapshot("):
+              method_start = source.find(method_name)
+              execute_start = source.find("fun executeSnapshot", method_start)
+              if method_start < 0 or execute_start <= method_start:
+                  raise SystemExit("Acceptance snapshot method has no main-looper execution boundary: " + method_name)
+              off_main_gate = source[method_start:execute_start]
+              if "activity.isFinishing" in off_main_gate or "activity.isDestroyed" in off_main_gate:
+                  raise SystemExit("Off-main receiver path reads Activity finishing/destroyed state before posting to the UI looper")
+
+          harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+          harness_contract = (
+              "foreground-owner-unavailable",
+              "navigation-dispatch-rejected",
+              "_queued_main_looper_start_deadline_seconds",
+              "_test_navigation_main_looper_watchdog_observation_fixtures",
+              "navigation-main-looper-watchdog-fixtures.txt",
+              "declaredStartDeadlineMs",
+              "navigation-main-looper-start-failed",
+              "watchdog_observation_budget",
+              "_validate_acceptance_readiness",
+              "_validate_dispatch_against_readiness",
+              "_test_cold_start_receiver_readiness_fixtures",
+              "_validate_acceptance_snapshot_readiness",
+              "wait_for_acceptance_snapshot_ready(",
+              "_test_cold_start_snapshot_readiness_fixtures",
+              "cold-start-snapshot-readiness-fixtures.txt",
+              "nqv-acceptance-snapshot-ready-main.json",
+              "nqv-acceptance-snapshot-ready-private.json",
+              "acceptance-snapshot-not-ready",
+              "cold_snapshot_readiness = wait_for_acceptance_snapshot_ready(",
+              "_test_cold_start_navigation_main_looper_contract",
+              "cold-start-navigation-main-looper-fixtures.txt",
+              "immutable-cache-published-while-main-busy",
+              "stale-cache-rejected",
+              "wrong-pid-and-activity-rejected",
+              "revision-change-fail-closed",
+              "max_quiescence_retries=2",
+              "app-snapshot-write-failed",
+              "mainLooperQuiescenceWaitsMs",
+              "freshAppOwnedQuiescenceRetryResult",
+              "app-owned-fresh-nonce-after-quiescence",
+              "bounded-main-looper-quiescence-two-fresh-nonces",
+              "metadata-process-instance-mismatch",
+              "progress-process-instance-mismatch",
+              "poll-clock-not-advancing",
+              "max_iterations=128",
+              "_test_bounded_subprocess_and_watchdog_contract",
+              "_bounded_subprocess_run",
+              "default_timeout=30.0",
+              "subprocess.run = _bounded_subprocess_run",
+              "PYTHONUNBUFFERED",
+              "write_through=True",
+              "_acceptance_watchdog_loop",
+              "heartbeat_seconds = 20.0",
+              "section-deadline-exceeded:",
+              "suite-hard-deadline-exceeded",
+              "faulthandler.dump_traceback(file=stack_file, all_threads=True)",
+              "fixture-section-deadline-exceeded",
+              "acceptance-timeout-evidence.txt",
+              "acceptance-heartbeat.txt",
+              "35s \"$ADB_BIN\" -s \"$ADB_DEVICE\" \"$@\"",
+              # The in-app HTTPS fixture is intercepted locally in Debug; require
+              # the real DownloadManager route and bounded file/payload completion,
+              # not a redundant fetch from raw.githubusercontent.com before launch.
+              'enter_url("https://nqv-fixture.test/download-test.txt")',
+              'download_listing_deadline = time.monotonic() + 90.0',
+              'download_pull_deadline = time.monotonic() + 60.0',
+              'expected_payload = "NQV Browser 1.3.1 DownloadManager acceptance fixture"',
+              'id="download-link"',
+              'href="/download-test.txt"',
+              "readiness-processInstanceId-mismatch",
+              "readiness-receiverPid-mismatch",
+              "readiness-receiverInstanceId-mismatch",
+              "readiness-activityInstanceId-mismatch",
+              "receiver-pid-invalid",
+              "receiver-detail-pid-mismatch",
+              "wait_for_acceptance_channel_ready(",
+              "acceptance-channel-not-ready",
+              "acceptance-ready:",
+              "applicationToReceiverReadyMs=",
+              "DEBUG_PRIVATE_NAVIGATION_SNAPSHOT",
+              "DEBUG_PRIVATE_UI_TREE_SNAPSHOT",
+              "DEBUG_PRIVATE_SET_ACCEPTANCE_INPUT",
+              "_classify_debug_receiver_delivery",
+              "_parse_dispatch_detail",
+              're.split(r"[|;]"',
+              "_validate_dispatch_receipt",
+              "_classify_snapshot_progress",
+              "_classify_request_progress_observation",
+              "stale-progress-nonce",
+              "navigation-progress-stale-nonce-deadline",
+              "navigation-progress-not-terminal",
+              "queued-receipt-old-progress-nonce-then-current-published",
+              "published-receipt-terminal-wrong-nonce-fail-closed",
+              "read_cache_json(",
+              "_validate_published_progress",
+              "_validate_snapshot_progress_owner",
+              "_wait_for_published_snapshot_progress",
+              "_read_app_owned_ui_tree_with_recovery",
+              "_is_uiautomator_dump_timeout",
+              "_capture_ui_tree_recovery_diagnostics",
+              "_test_app_owned_ui_snapshot_recovery_contract",
+              "freshAppOwnedAfterUiautomatorTimeout",
+              "queued-not-started",
+              "started-not-finished",
+              "published-mismatch",
+              "published-late",
+              'progress_path = "cache/nqv-navigation-progress-"',
+              'progress_path = "cache/nqv-ui-tree-progress-"',
+              "snapshot_attempts = 0",
+              "terminal_progress_states =",
+              "progress_state not in terminal_progress_states",
+              "navigation-progress-missing",
+              "progress-missing",
+              "navigation-published-late",
+              "navigation-snapshot-activity-not-ready",
+              "ui_tree_published_receipt",
+              "_validate_ui_tree_metadata",
+              "_test_snapshot_dispatch_receipt_contract",
+              '"wrong-owner"',
+              '"wrong-nonce"',
+              '"not-resumed"',
+              '"wrong-result"',
+              "result_code != 100",
+              "dispatch_validation[\"accepted\"]",
+              "receipt_validation[\"accepted\"]",
+              "navigation-foreground-owner-changed",
+              "visual-ui-tree-metadata-owner-mismatch",
+              'receipt.get("detail", "")',
+              'nqv-ui-tree-meta-',
+              "metadata-activity-not-resumed",
+              "_last_logcat_data_line",
+              "_touch_reveal_transition",
+              "_test_touch_reveal_transition_contract",
+              'baseline_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
+              'final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
+              "boundary-evicted",
+              "waiting-touch-reveal",
+              "waiting-full-bleed-overlay",
+              "waiting-chrome-shown",
+              "FULL_BLEED_OVERLAY chromeVisible=true",
+              "navigation-snapshot-activity-not-ready",
+              "navigation-foreground-owner-changed",
+              "write_error = adb(",
+              "receiver-not-registered",
+              "receiver-did-not-acknowledge",
+              "navigation-activity-instance-mismatch",
+              "navigation-process-mismatch",
+              "navigation-published-mismatch",
+              "missing-file-after-accepted-dispatch",
+              "empty-file-after-accepted-dispatch",
+              "nqv-ui-tree-error-",
+              'failure_kind = "write-failed"',
+              "read-dispatch-receipt",
+              "def _parse_broadcast_result(output):",
+              "def _validate_dispatch_result_data(",
+              "def _validate_dispatch_delivery(",
+              "def _run_navigation_broadcast_once(",
+              "Published-without-sidecar fixture failed",
+              "DuplicateNavigationBroadcastNonce",
+              "_classify_navigation_dispatch_observation",
+              "receiver-not-entered-retryable",
+              "receiver-processing",
+              "snapshot-published-awaiting-receipt",
+              "receiver-process-dead-after-entry",
+              "receiver-not-resumed",
+              "navigation-receiver-processing-timeout",
+              "navigation-receiver-not-entered-after-bounded-retry",
+              "read_navigation_attempt_files",
+              "_navigation_attempt_file_paths",
+              "_navigation_attempt_file_cat_args",
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
+              "_read_navigation_cat_with_retry",
+              "_navigation_cat_next_budget_ms",
+              "_NAVIGATION_CAT_LATENCY_SAMPLES_MS",
+              "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
+              "navigation-progress-read-incomplete",
+              "navigation-progress-missing",
+              "navigation-progress-invalid",
+              "_classify_navigation_progress_read_failure",
+              "published-payload-unobserved",
+              "published-payload-read-incomplete",
+              "queued-receipt-progress-published",
+              "navigation-queued-published-reader-fixtures.txt",
+              "[acceptance][navigation-queued-published-fixtures] PASS",
+              "_run_navigation_attempt_reader_fixture",
+              "_test_navigation_attempt_reader_fixtures",
+              "navigation-dispatch-observation-read-file-error",
+              "return_result=True",
+              "navigation-reader-mksh-preflight",
+              "actual adb shell run-as cat",
+              "ingress-missing",
+              "all-files-missing",
+              "present-empty",
+              "percent/quotes/multiline/delimiter round-trip",
+              "unknown output fail-closed",
+              "direct argv has no shell program",
+              "cat timeout then success",
+              "repeated timeout to deadline",
+              "late progress AtomicFile",
+              "published snapshot/progress-delayed fixture",
+              "navigation-lifecycle-read-process-dead",
+              "navigation-foreground-owner-changed-during-lifecycle-read",
+              "[acceptance][navigation-reader-cat]",
+              "[acceptance][navigation-reader-summary]",
+              "elapsedMs",
+              "budgetMs",
+              "remainingMs",
+              "navigation-dispatch-observation-read-incomplete",
+              "orphanedSnapshotRequests",
+              "[acceptance][navigation-dispatch]",
+              "broadcastElapsedMs",
+              "pidof",
+              "elif result_code != 100",
+              "visual-ui-snapshot-foreground-owner-unavailable",
+              "visual-ui-snapshot-dispatch-failed",
+          )
+          if "_wait_for_published_snapshot_progress(" not in harness or "_test_app_owned_ui_snapshot_recovery_contract()" not in harness:
+              raise SystemExit("App-owned snapshot must poll queued/started and run recovery fixtures")
+          if "freshAppOwnedAfterUiautomatorTimeout" not in harness or "refusing stale/guessed coordinates" not in harness:
+              raise SystemExit("UIAutomator dump timeout must trigger fresh app-owned nonce and fail closed")
+          missing_harness = [item for item in harness_contract if item not in harness]
+          if missing_harness:
+              raise SystemExit("Snapshot harness does not classify Activity/dispatch/file failures: " + repr(missing_harness))
+          if harness.count("wait_for_acceptance_channel_ready(") < 5:
+              raise SystemExit("Every navigation, input, and app-owned UI-tree broadcast must wait for the live receiver/Activity readiness handshake")
+          if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:
+              raise SystemExit("Harness still targets manifest-static navigation receivers instead of process-scoped dynamic actions")
+          reader_start = harness.find("def _navigation_attempt_file_cat_args(")
+          reader_end = harness.find("def request_app_navigation_snapshot(", reader_start)
+          if reader_start < 0 or reader_end <= reader_start:
+              raise SystemExit("Standalone argv-only navigation reader helpers are missing")
+          reader_source = harness[reader_start:reader_end]
+          forbidden_reader_shell = ("_build_navigation_attempt_reader_command", '"sh", "-c"', '("shell", "run-as", package, "sh"', "printf '%s", "base64 ")
+          stale_reader_shell = [item for item in forbidden_reader_shell if item in reader_source]
+          if stale_reader_shell:
+              raise SystemExit("Navigation lifecycle reader must not generate shell source: " + repr(stale_reader_shell))
+          for contract in (
+              'return bounded_adb_command(',
+              "return_result=True",
+              '("shell", "run-as", package, "cat", path)',
+              "_classify_navigation_attempt_cat_result",
+              "_parse_navigation_attempt_file_results",
+              "navigation-reader-mksh-preflight",
+          ):
+              if contract not in harness:
+                  raise SystemExit("Standalone navigation cat reader contract mismatch: " + contract)
+          if "min(0.35, remaining, cap)" in harness:
+              raise SystemExit("Navigation lifecycle reader still has a fatal fixed 350ms single-attempt cap")
+          if "_read_navigation_cat_with_retry(" not in reader_source or "max_attempts=4" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat retries are not bounded and deadline-aware")
+          if "reader_deadline = min(limits)" not in harness or "remainingMs" not in reader_source:
+              raise SystemExit("Navigation lifecycle cat reader lost the shared monotonic deadline")
+          if "read_snapshot_file(" in harness:
+              raise SystemExit("Harness still references a removed read_snapshot_file helper")
+          print('PASS: separate receiver-ready and revisioned focused snapshot-ready contracts, strict Activity/process/tab/modal validation, and cold-start fixtures; app-owned snapshots remain UI-looper-safe')
           PY
 
       - name: Validate translation WebView JavaScript
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
 
@@ -68,7 +915,7 @@ jobs:
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
           lines = source.splitlines()
-          starts = [i for i, line in enumerate(lines) if line.strip() == "python3 - <<'PY'"]
+          starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
           if len(starts) != 1:
               raise SystemExit(f"Expected exactly one Python heredoc opener, found {len(starts)}")
           start = starts[0]
@@ -87,6 +934,9 @@ jobs:
               for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
               for alias in node.names
           )
+          if "PYTHONUNBUFFERED=1 python3 -u - <<'PY'" not in source:
+              raise SystemExit("Acceptance harness must launch Python unbuffered so section progress is visible")
+
           if "sys" not in imported:
               raise SystemExit("Embedded acceptance harness uses sys but does not import it")
 
@@ -118,43 +968,98 @@ jobs:
                   "YouTube HTTP 403 parser rejected a query-bearing IFrame API request: "
                   + repr(youtube_pattern_source)
               )
-          print("PASS: shell syntax, embedded Python AST, imports, and executable YouTube 403 regex regression test")
+
+          bounded_tail_contract = 'return ["logcat", "-d", "-b", "main", "-t", str(max_lines), "-v", "time", "-s", *tags]'
+          if bounded_tail_contract not in source:
+              raise SystemExit("Bounded logcat must pin the main buffer and cap returned lines")
+          for function_name in ("request_app_navigation_snapshot", "visual_application_ui_tree_snapshot"):
+              functions = [
+                  node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == function_name
+              ]
+              if len(functions) != 1:
+                  raise SystemExit("Expected exactly one " + function_name + " definition")
+              logcat_tokens = [
+                  node for node in ast.walk(functions[0])
+                  if isinstance(node, ast.Constant) and node.value == "logcat"
+              ]
+              if logcat_tokens:
+                  raise SystemExit(function_name + " must read its nonce-bound app-owned cache file, not execute logcat")
+          if "[acceptance][logcat-read]" not in source or "lines={result_lines} bytes={result_bytes}" not in source:
+              raise SystemExit("Bounded logcat retries must emit per-attempt timing and output-size evidence")
+          for contract in (
+              'section("video-toolbar-collapse-restore-autohide-cinema", timeout=180.0)',
+              'section_done("video-toolbar-collapse-restore-autohide-cinema")',
+              'section("video-toolbar-master-off-persistence", timeout=360.0)',
+              'section_done("video-toolbar-master-off-persistence")',
+              'active_section in ("youtube-embed-and-helper", "video-toolbar-master-off-persistence")',
+              '[acceptance][watchdog][stack-begin]',
+              '[acceptance][watchdog][stack-end]',
+          ):
+              if contract not in source:
+                  raise SystemExit("Measured video phase / Home DOM / watchdog-stack contract missing: " + contract)
+          print("PASS: shell syntax, embedded Python AST, imports, executable YouTube 403 regex, measured video phases and cold-restart Home DOM contracts")
           PY
 
+      - name: Verify official Gradle 9.5.0 wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check gradle/wrapper/gradle-wrapper.jar.sha256
+
       - name: Set up Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '21'
           cache: gradle
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
         with:
+          cmdline-tools-version: 15859902
           packages: platform-tools
 
       - name: Install Android API 37 preview and Build Tools 36
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
+          set +e
+          yes | sdkmanager --licenses > "$RUNNER_TEMP/android-sdk-licenses.log" 2>&1
+          license_status=( "${PIPESTATUS[@]}" )
+          set -e
+          cat "$RUNNER_TEMP/android-sdk-licenses.log"
+          printf 'license feeder rc=%s; sdkmanager rc=%s\\n' "${license_status[0]}" "${license_status[1]}"
+          if (( license_status[1] != 0 )); then
+            exit "${license_status[1]}"
+          fi
           sdkmanager --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
           sdkmanager --list --channel=3 | grep -F "platforms;android-37.0"
 
-      - name: Set up Gradle 9.5.0
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '9.5.0'
+      - name: Set up Gradle from the checked-in wrapper
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
 
       - name: Install Android API 37 and Build Tools 36
         run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
 
-      - name: Build and run unit tests
+      - name: Build Debug APK and run unit tests (bounded Gradle)
+        id: gradle_build
+        timeout-minutes: 8
+        shell: bash
         run: |
-          gradle --version
-          gradle --no-daemon clean testDebugUnitTest lintDebug assembleDebug
+          set -euo pipefail
+          bash .github/scripts/run-gradle-with-watchdog.sh build 360 clean testDebugUnitTest assembleDebug
+
+      - name: Run mandatory Android Lint (bounded Gradle)
+        id: gradle_lint
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/scripts/run-gradle-with-watchdog.sh lint 240 lintDebug
 
       - name: Enable KVM hardware acceleration
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euxo pipefail
@@ -170,14 +1075,16 @@ jobs:
           fi
 
       - name: Launch app on Android emulator and verify UI, tabs, playback and YouTube helper
-        # The last complete attempt reached this final section at 39m41s and
-        # exhausted the former 40-minute suite budget before it could run. Keep all
-        # assertions intact; allow 58m for the bounded acceptance suite, 60m for
-        # this emulator step, and 70m for build + artifact export and cleanup.
-        timeout-minutes: 60
-        uses: reactivecircus/android-emulator-runner@v2
+        # Emulator #725 measured the 16-screen Light matrix at about six minutes;
+        # the combined 420s Light+Dark budget then expired while switching into Dark.
+        # Keep every assertion and give each theme an independent 390s phase budget;
+        # the 66m suite budget includes both measured passes plus a bounded margin.
+        timeout-minutes: 70
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 35
+          system-image-api-level: 35
+          emulator-build: '16970787'
           target: google_apis
           arch: x86_64
           profile: pixel_2
@@ -190,16 +1097,60 @@ jobs:
           heap-size: 512M
           disk-size: 6G
           emulator-boot-timeout: 900
+          force-avd-creation: true
           disable-linux-hw-accel: false
-          disable-animations: true
+          # The harness controls scales at 0/0/1, verifies them, then restores originals.
+          disable-animations: false
           # Let the runner choose the best supported renderer (hardware when
           # available, software fallback otherwise). Force Vulkan off because
           # Chrome/WebView previously destabilized the QEMU process with Vulkan.
           # Record the selected EGL/OpenGL ES renderer in the acceptance artifact.
           emulator-options: -no-window -no-snapshot -gpu auto -feature -Vulkan -no-boot-anim -camera-back none -camera-front none
           pre-emulator-launch-script: |
+            # This action runs the block through /usr/bin/sh -c; use POSIX sh.
+            set -eu
             test -c /dev/kvm
-            "$ANDROID_HOME/emulator/emulator" -accel-check
+            mkdir -p screenshots
+            system_image_properties="$ANDROID_HOME/system-images/android-35/google_apis/x86_64/source.properties"
+            test -s "$system_image_properties"
+            {
+              echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              echo "runner_uname=$(uname -a)"
+              echo "avd_policy=force-avd-creation:true"
+              echo "snapshot_policy=-no-snapshot (no restore/save)"
+              echo "emulator_options=-gpu auto -feature -Vulkan -no-boot-anim"
+              echo "resource_configuration=cores:2 ram:2048M heap:512M disk:6G"
+              echo "app_data_reset_between_sections=false"
+              echo "cookie_reset_between_sections=false"
+              echo "===== host memory ====="
+              cat /proc/meminfo
+              echo "===== host load ====="
+              cat /proc/loadavg
+              echo "===== cgroup and pressure ====="
+              for file in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events /proc/pressure/cpu /proc/pressure/memory; do
+                if [ -r "$file" ]; then
+                  echo "--- $file"
+                  cat "$file"
+                fi
+              done
+              echo "===== KVM device ====="
+              ls -l /dev/kvm
+              echo "===== Android system image ====="
+              grep -E '^(Pkg.Path|Pkg.Revision|AndroidVersion.ApiLevel|SystemImage.Abi|SystemImage.TagId)=' "$system_image_properties"
+              echo "===== Available AVD profiles ====="
+              "$ANDROID_HOME/emulator/emulator" -list-avds
+              echo "===== Emulator binary ====="
+              "$ANDROID_HOME/emulator/emulator" -version
+            } > screenshots/emulator-host-manifest.txt
+            if accel_output="$(timeout --signal=TERM --kill-after=2s 20s "$ANDROID_HOME/emulator/emulator" -accel-check 2>&1)"; then
+              printf '%s\n' "$accel_output" | tee -a screenshots/emulator-host-manifest.txt
+              echo "kvm_accel_check_exit=0" | tee -a screenshots/emulator-host-manifest.txt
+            else
+              accel_status=$?
+              printf '%s\n' "$accel_output" | tee -a screenshots/emulator-host-manifest.txt
+              echo "kvm_accel_check_exit=$accel_status" | tee -a screenshots/emulator-host-manifest.txt
+              exit "$accel_status"
+            fi
           script: bash .github/scripts/verify-emulator-ui.sh
       - name: Export emulator acceptance failure state
         if: always()
@@ -211,28 +1162,379 @@ jobs:
           else
             echo "last-section.txt was not created by the Python acceptance harness."
           fi
-          echo "===== acceptance failure summary ====="
-          if [ -f screenshots/acceptance-failure-summary.txt ]; then
-            cat screenshots/acceptance-failure-summary.txt
+          for evidence_file in \
+            screenshots/acceptance-failure-summary.txt \
+            screenshots/acceptance-timeout-evidence.txt \
+            screenshots/acceptance-python-stack-trace.txt \
+            screenshots/acceptance-evidence-index.txt \
+            screenshots/gradle-build.log \
+            screenshots/gradle-build-watchdog.txt \
+            screenshots/gradle-build-failure-evidence.txt \
+            screenshots/gradle-build-thread-dump.txt \
+            screenshots/gradle-lint.log \
+            screenshots/gradle-lint-watchdog.txt \
+            screenshots/gradle-lint-failure-evidence.txt \
+            screenshots/gradle-lint-thread-dump.txt; do
+            echo "===== $evidence_file ====="
+            if [ -f "$evidence_file" ]; then cat "$evidence_file"; fi
+          done
+          if [[ "${{ steps.gradle_build.outcome }}" == "failure" ]] && [[ ! -s screenshots/gradle-build-failure-evidence.txt ]]; then
+            {
+              echo "classification=GRADLE_BUILD_STEP_FAILED_WITHOUT_WATCHDOG_EVIDENCE"
+              echo "stepOutcome=${{ steps.gradle_build.outcome }}"
+              echo "reason=Hard step timeout, runner termination, or wrapper failure before its normal evidence write."
+              echo "log=screenshots/gradle-build.log"
+              echo "heartbeat=screenshots/gradle-build-watchdog.txt"
+              if [ -f screenshots/gradle-build.log ]; then tail -n 100 screenshots/gradle-build.log; fi
+              if [ -f screenshots/gradle-build-watchdog.txt ]; then tail -n 80 screenshots/gradle-build-watchdog.txt; fi
+            } > screenshots/gradle-build-failure-evidence.txt
           fi
-          echo "===== newest screenshots and evidence ====="
-          ls -lt screenshots/ 2>&1 | head -100 || true
+          if [[ "${{ steps.gradle_lint.outcome }}" == "failure" ]] && [[ ! -s screenshots/gradle-lint-failure-evidence.txt ]]; then
+            {
+              echo "classification=GRADLE_LINT_STEP_FAILED_WITHOUT_WATCHDOG_EVIDENCE"
+              echo "stepOutcome=${{ steps.gradle_lint.outcome }}"
+              echo "reason=Hard step timeout, runner termination, or wrapper failure before its normal evidence write."
+              echo "log=screenshots/gradle-lint.log"
+              echo "heartbeat=screenshots/gradle-lint-watchdog.txt"
+              if [ -f screenshots/gradle-lint.log ]; then tail -n 100 screenshots/gradle-lint.log; fi
+              if [ -f screenshots/gradle-lint-watchdog.txt ]; then tail -n 80 screenshots/gradle-lint-watchdog.txt; fi
+            } > screenshots/gradle-lint-failure-evidence.txt
+          fi
+          echo "===== newest screenshot and failure evidence inventory ====="
+          python3 - <<'PY'
+          from pathlib import Path
+          folder = Path("screenshots")
+          if not folder.is_dir():
+              print("screenshots/: missing")
+          else:
+              entries = sorted(folder.rglob("*"), key=lambda item: item.stat().st_mtime_ns if item.exists() else 0, reverse=True)
+              for item in entries[:160]:
+                  if item.is_file():
+                      try:
+                          print(f"{item.stat().st_mtime_ns} {item.stat().st_size:>12} {item}")
+                      except OSError as error:
+                          print(f"STAT-ERROR {item}: {error}")
+          PY
 
-      - name: Prepare APK artifact
+      - name: Prepare compact emulator failure evidence
         if: always()
+        shell: bash
         run: |
-          mkdir -p release
-          if [ -f app/build/outputs/apk/debug/app-debug.apk ]; then
-            cp app/build/outputs/apk/debug/app-debug.apk release/NQV-Browser-2.0.3-debug.apk
+          set -euo pipefail
+          mkdir -p failure-evidence
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+
+          source = Path("screenshots")
+          target = Path("failure-evidence")
+          target.mkdir(parents=True, exist_ok=True)
+          critical_names = {
+              "last-section.txt",
+              "acceptance-failure-summary.txt",
+              "acceptance-timeout-evidence.txt",
+              "acceptance-python-stack-trace.txt",
+              "acceptance-evidence-index.txt",
+          }
+          text_suffixes = {".txt", ".log", ".json"}
+          candidates = []
+          if source.is_dir():
+              for path in source.rglob("*"):
+                  if not path.is_file():
+                      continue
+                  name = path.name.casefold()
+                  suffix = path.suffix.casefold()
+                  critical = path.name in critical_names
+                  diagnostic = (
+                      any(token in name for token in
+                          ("checkpoint", "logcat", "hierarchy", "traceback", "stack",
+                           "failure", "timeout", "last-section", "anr", "dispatch", "progress",
+                           "gradle"))
+                      and suffix in text_suffixes | {".xml"}
+                  )
+                  hierarchy = suffix == ".xml" and any(
+                      token in name for token in ("hierarchy", "ui-tree", "window", "dump")
+                  )
+                  if critical or diagnostic or hierarchy:
+                      candidates.append((0 if critical else 1, path.stat().st_mtime_ns, path))
+          candidates.sort(key=lambda item: (item[0], -item[1], str(item[2])))
+          copied = []
+          copied_bytes = 0
+          budget = 24 * 1024 * 1024
+          for priority, _, path in candidates:
+              size = path.stat().st_size
+              if priority and copied_bytes + size > budget:
+                  continue
+              relative = path.relative_to(source)
+              destination = target / relative
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, destination)
+              copied.append((str(relative), size))
+              copied_bytes += size
+
+          screenshots = []
+          if source.is_dir():
+              screenshots = sorted(
+                  (p for p in source.rglob("*.png") if p.is_file()),
+                  key=lambda p: p.stat().st_mtime_ns,
+                  reverse=True,
+              )[:8]
+          screenshot_budget = 12 * 1024 * 1024
+          screenshot_bytes = 0
+          for path in screenshots:
+              size = path.stat().st_size
+              if size > 4 * 1024 * 1024 or screenshot_bytes + size > screenshot_budget:
+                  continue
+              relative = path.relative_to(source)
+              destination = target / "recent-screenshots" / relative.name
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(path, destination)
+              copied.append((str(relative), size))
+              copied_bytes += size
+              screenshot_bytes += size
+
+          lines = [
+              "NQV Browser 2.0.3 — compact emulator failure evidence",
+              "This diagnostic artifact is separate from the full APK/screenshots artifact.",
+              "Critical failure summary, traceback, timeout, last-section, checkpoint/logcat/UI hierarchy files are retained when present.",
+              "Up to eight newest PNG screenshots are copied; the full screenshots tree is uploaded separately.",
+              f"Copied files: {len(copied)}",
+              f"Copied bytes: {copied_bytes}",
+              "",
+          ]
+          lines.extend(f"{size:>12}  {name}" for name, size in copied)
+          (target / "manifest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+          du -sh failure-evidence
+          find failure-evidence -type f -printf 'FAILURE_EVIDENCE_FILE %s %p\n' | sort -k2
+
+      - name: Upload compact emulator failure evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: NQV-Emulator-Failure-Evidence
+          path: failure-evidence/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 30
+
+      # Publish the small PNG-only gallery before uploading the large APK/screenshots artifact.
+      # A failed/early run still publishes a truthful NOT PASSED manifest (including 0/32).
+      - name: Publish validated Light/Dark visual gallery before bulk artifact
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          pr_number="$(python3 -c 'import json,os; print(json.load(open(os.environ["GITHUB_EVENT_PATH"]))["number"])')"
+          evidence_branch="visual-evidence-pr-$pr_number-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          evidence_tmp="$RUNNER_TEMP/nqv-visual-evidence"
+          mkdir -p "$evidence_tmp/visual-matrix"
+          if [ -d screenshots/visual-matrix ]; then
+            find screenshots/visual-matrix -maxdepth 1 -type f -name '*.png' -exec cp {} "$evidence_tmp/visual-matrix/" \;
+          fi
+          python3 - "$evidence_tmp/visual-matrix" "$GITHUB_SHA" <<'PY'
+          from pathlib import Path
+          import struct
+          import sys
+
+          folder = Path(sys.argv[1])
+          sha = sys.argv[2]
+          screens = (
+              "settings-theme", "home", "web-full-bleed-dock", "shield",
+              "menu", "settings-main", "settings-footer", "about",
+              "licenses", "tabs", "history", "bookmarks",
+              "downloads", "private-home", "private-tabs", "video-toolbar",
+          )
+          expected = {f"{screen}-{theme}.png" for theme in ("light", "dark") for screen in screens}
+          actual_paths = sorted(folder.glob("*.png"))
+          actual = {path.name for path in actual_paths}
+          missing = sorted(expected - actual)
+          unexpected = sorted(actual - expected)
+          invalid = []
+          image_bytes = 0
+          def validate_png(data):
+              if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
+                  raise ValueError("invalid-png-signature-or-truncated")
+              offset = 8
+              width = height = 0
+              saw_ihdr = False
+              saw_iend = False
+              import zlib
+              while offset + 12 <= len(data):
+                  chunk_length = struct.unpack(">I", data[offset:offset + 4])[0]
+                  chunk_type = data[offset + 4:offset + 8]
+                  chunk_end = offset + 12 + chunk_length
+                  if chunk_end > len(data):
+                      raise ValueError("truncated-png-chunk")
+                  chunk_data = data[offset + 8:offset + 8 + chunk_length]
+                  expected_crc = struct.unpack(">I", data[offset + 8 + chunk_length:chunk_end])[0]
+                  actual_crc = zlib.crc32(chunk_type + chunk_data) & 0xffffffff
+                  if actual_crc != expected_crc:
+                      raise ValueError("png-chunk-crc-mismatch:" + chunk_type.decode("ascii", "replace"))
+                  if not saw_ihdr:
+                      if chunk_type != b"IHDR" or chunk_length != 13:
+                          raise ValueError("png-ihdr-invalid")
+                      width, height = struct.unpack(">II", chunk_data[:8])
+                      saw_ihdr = True
+                  if chunk_type == b"IEND":
+                      if chunk_length != 0 or chunk_end != len(data):
+                          raise ValueError("png-iend-invalid-or-trailing-bytes")
+                      saw_iend = True
+                      break
+                  offset = chunk_end
+              if not saw_ihdr or not saw_iend:
+                  raise ValueError("png-ihdr-or-iend-missing")
+              if width <= 0 or height <= 0 or width > 4096 or height > 4096:
+                  raise ValueError("invalid-dimensions-%dx%d" % (width, height))
+              return width, height
+
+          for path in actual_paths:
+              try:
+                  data = path.read_bytes()
+                  image_bytes += len(data)
+                  if len(data) > 20 * 1024 * 1024:
+                      invalid.append(f"{path.name}:over-20MiB")
+                      continue
+                  width, height = validate_png(data)
+              except (OSError, ValueError) as error:
+                  invalid.append(f"{path.name}:{error}")
+
+          counts = {
+              theme: sum(1 for name in actual if name.endswith(f"-{theme}.png"))
+              for theme in ("light", "dark")
+          }
+          passed = len(actual) == 32 and actual == expected and not missing and not unexpected and not invalid
+          status = "PASSED 32/32 (16 Light + 16 Dark)" if passed else "NOT PASSED"
+          lines = [
+              "# NQV Browser 2.0.3 — Light/Dark visual evidence",
+              "",
+              f"- Status: **{status}**",
+              f"- Source SHA: {sha}",
+              f"- Total PNGs: {len(actual)}/32",
+              f"- Light: {counts['light']}/16",
+              f"- Dark: {counts['dark']}/16",
+              f"- PNG bytes: {image_bytes}",
+              f"- Missing required names: {len(missing)}",
+              f"- Unexpected names: {len(unexpected)}",
+              f"- Invalid content/size/dimensions: {len(invalid)}",
+              "- Only PNG screenshots are published in this branch. APKs, logs, XML and device data are excluded.",
+              "",
+          ]
+          for title, values in (("Missing", missing), ("Unexpected", unexpected), ("Invalid", invalid)):
+              if values:
+                  lines.extend([f"## {title}", ""])
+                  lines.extend(f"- {value}" for value in values)
+                  lines.append("")
+          for theme in ("light", "dark"):
+              lines.extend([f"## {theme.title()} screenshots", ""])
+              for name in sorted(n for n in actual if n.endswith(f"-{theme}.png")):
+                  lines.extend([f"### {name}", "", f"![{name}](./{name})", ""])
+          (folder / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          (folder / "gallery-status.txt").write_text(
+              f"{status}\nTotal={len(actual)}/32\nLight={counts['light']}/16\nDark={counts['dark']}/16\n"
+              f"Missing={len(missing)} Unexpected={len(unexpected)} Invalid={len(invalid)}\n",
+              encoding="utf-8",
+          )
+          print("\n".join(lines[:16]))
+          print("GALLERY_COUNTS total=%d light=%d dark=%d pngBytes=%d passed=%s" %
+                (len(actual), counts["light"], counts["dark"], image_bytes, passed))
+          if not passed:
+              print("GALLERY_NOT_PASSED missing=%r unexpected=%r invalid=%r" %
+                    (missing, unexpected, invalid))
+          (folder / "validation-result.txt").write_text(
+              "passed=" + str(passed) + "\n" + "\n".join(missing + unexpected + invalid),
+              encoding="utf-8",
+          )
+          PY
+          gallery_status="$(sed -n '1p' "$evidence_tmp/visual-matrix/gallery-status.txt")"
+          gallery_repo="$RUNNER_TEMP/nqv-gallery-repo"
+          git worktree add --detach "$gallery_repo" "$GITHUB_SHA"
+          cd "$gallery_repo"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan "$evidence_branch"
+          git ls-files -z | xargs -0 -r git rm --cached --force --
+          git clean -fdx -q
+          mkdir -p visual-matrix
+          cp -a "$evidence_tmp/visual-matrix/." visual-matrix/
+          cat > README.md <<'EOF'
+          # NQV Browser 2.0.3 — Direct visual evidence
+
+          The visual-matrix directory is a PNG-only Light/Dark evidence gallery.
+          Its README and gallery-status.txt report whether the strict 32-image matrix passed.
+          APKs, logs, XML dumps and device data are deliberately excluded.
+          EOF
+          git add README.md visual-matrix
+          git commit -m "docs: publish validated emulator visual evidence [skip ci]"
+          git push origin "HEAD:refs/heads/$evidence_branch"
+          gallery_url="https://github.com/$GITHUB_REPOSITORY/tree/$evidence_branch"
+          {
+            echo "### Visual evidence gallery"
+            echo "- $gallery_status"
+            echo "- $gallery_url"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Visual evidence gallery::$gallery_url"
+          if [[ "$gallery_status" != "PASSED 32/32 (16 Light + 16 Dark)" ]]; then
+            echo "::error::Visual gallery is incomplete; it was published with a NOT PASSED manifest."
+            exit 1
           fi
 
-      - name: Upload APK and emulator screenshots
+      - name: Prepare APK artifact and evidence inventory
         if: always()
-        uses: actions/upload-artifact@v4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          apk="app/build/outputs/apk/debug/app-debug.apk"
+          if [ -f "$apk" ]; then
+            cp "$apk" release/NQV-Browser-2.0.3-debug.apk
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+
+          root = Path(".")
+          apk_dir = root / "release"
+          screenshots = root / "screenshots"
+          groups = {
+              "APK": list(apk_dir.glob("*.apk")),
+              "PNG_SCREENSHOTS": list(screenshots.rglob("*.png")) if screenshots.is_dir() else [],
+              "XML_HIERARCHY": [p for p in screenshots.rglob("*.xml")] if screenshots.is_dir() else [],
+              "LOGS_AND_TEXT": [
+                  p for p in screenshots.rglob("*")
+                  if p.is_file() and p.suffix.casefold() in {".txt", ".log"}
+              ] if screenshots.is_dir() else [],
+              "JSON_CHECKPOINTS": [
+                  p for p in screenshots.rglob("*.json")
+                  if p.is_file()
+              ] if screenshots.is_dir() else [],
+          }
+          total_count = 0
+          total_bytes = 0
+          for label, paths in groups.items():
+              size = sum(p.stat().st_size for p in paths)
+              total_count += len(paths)
+              total_bytes += size
+              print(f"ARTIFACT_INVENTORY {label} files={len(paths)} bytes={size}")
+              for path in paths:
+                  print(f"ARTIFACT_FILE {path.stat().st_size} {path}")
+          print(f"ARTIFACT_INVENTORY TOTAL files={total_count} bytes={total_bytes}")
+          PY
+          du -sh release
+          if [ -d screenshots ]; then
+            du -sh screenshots
+          else
+            echo "screenshots/: absent"
+          fi
+
+      - name: Upload APK and full emulator screenshots/evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: NQV-Browser-2.0.3-APK-and-Emulator-Screenshots
           path: |
             release/NQV-Browser-2.0.3-debug.apk
             screenshots/
           if-no-files-found: warn
+          compression-level: 6
           retention-days: 14

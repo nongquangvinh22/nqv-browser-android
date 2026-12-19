@@ -73,6 +73,1013 @@ open class MainActivity : android.app.Activity() {
     companion object {
         @Volatile private var recoveryProbeSuppressMediaBridge = false
         @Volatile private var navigationAcceptanceActivity: WeakReference<MainActivity>? = null
+        @Volatile private var navigationAcceptanceActivityResumed = false
+        @Volatile private var navigationAcceptanceOwnerState: AcceptanceActivityOwnerStateContract.Snapshot? = null
+        @Volatile private var navigationAcceptanceOwnerStateSequence = 0L
+        @Volatile private var navigationAcceptanceActivityResumedAtElapsedRealtimeMs = 0L
+        @Volatile private var navigationAcceptanceWindowHasFocus = false
+        @Volatile private var navigationAcceptanceSnapshotCache: String? = null
+        @Volatile private var navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = 0L
+        @Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L
+        @Volatile private var navigationAcceptanceUiStateRevision = 0L
+        // Cache text, revision and capture time are one logical publication.
+        private val navigationAcceptanceSnapshotCacheLock = Any()
+        @Volatile private var mainLooperDiagnosticsInstalled = false
+        private const val NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L
+        private const val NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID = "nqv-live-navigation-cache"
+        private const val MAIN_LOOPER_SLOW_DISPATCH_THRESHOLD_MS = 180L
+
+        private fun acceptanceSnapshotFocusOwnerFailures(snapshot: JSONObject): List<String> {
+            val modalJson = snapshot.optJSONArray("modalKinds") ?: JSONArray()
+            val modalKinds = (0 until modalJson.length()).map { modalJson.optString(it) }
+            val instanceJson = snapshot.optJSONArray("modalInstanceIds") ?: JSONArray()
+            val modalInstanceIds = (0 until instanceJson.length()).map { instanceJson.optLong(it) }
+            return AcceptanceSnapshotFocusOwnerContract.validate(
+                effectiveWindowHasFocus = snapshot.optBoolean("windowHasFocus", false),
+                activityWindowHasFocus = snapshot.optBoolean("activityWindowHasFocus", false),
+                modalWindowHasFocus = snapshot.optBoolean("modalWindowHasFocus", false),
+                ownerKind = snapshot.optString("focusOwnerKind"),
+                ownerInstanceId = snapshot.optLong("focusOwnerInstanceId", 0L),
+                ownerHasFocus = snapshot.optBoolean("focusOwnerHasFocus", false),
+                ownerHasWindowFocus = snapshot.optBoolean("focusOwnerHasWindowFocus", false),
+                ownerModalKind = snapshot.optString("focusOwnerModalKind"),
+                modalKinds = modalKinds,
+                modalInstanceIds = modalInstanceIds,
+                webViewHasFocus = snapshot.optBoolean("webViewHasFocus", false),
+                webViewHasWindowFocus = snapshot.optBoolean("webViewHasWindowFocus", false),
+                addressInputHasFocus = snapshot.optBoolean("addressInputHasFocus", false),
+                imeVisible = snapshot.optBoolean("imeVisible", false),
+                suggestionPopupVisible = snapshot.optBoolean("suggestionPopupVisible", false),
+                dockPageVisible = snapshot.optBoolean("dockPageVisible", false),
+                dockPageHostInstanceId = snapshot.optLong("dockPageHostInstanceId", 0L),
+                dockPageFocusedDescendantInstanceId = snapshot.optLong("dockPageFocusedDescendantInstanceId", 0L),
+                dockPageFocusedDescendantHasFocus = snapshot.optBoolean("dockPageFocusedDescendantHasFocus", false)
+            )
+        }
+
+        private fun acceptanceOwnerSnapshotFromJson(snapshot: JSONObject): AcceptanceActivityOwnerStateContract.Snapshot {
+            val modalJson = snapshot.optJSONArray("modalKinds") ?: JSONArray()
+            val modalIdsJson = snapshot.optJSONArray("modalInstanceIds") ?: JSONArray()
+            return AcceptanceActivityOwnerStateContract.Snapshot(
+                activityInstanceId = snapshot.optInt("activityInstanceId", 0),
+                activityName = snapshot.optString("activity"),
+                processId = snapshot.optInt("processId", 0),
+                processName = snapshot.optString("processName"),
+                processInstanceId = snapshot.optString("processInstanceId"),
+                lifecycleGeneration = snapshot.optLong("activityLifecycleGeneration", -1L),
+                ownerStateSequence = snapshot.optLong("activityOwnerStateSequence", 0L),
+                uiStateRevision = snapshot.optLong("uiStateRevision", -1L),
+                activityResumed = snapshot.optBoolean("activityResumed", false),
+                activityInBackground = snapshot.optBoolean("activityInBackground", true),
+                activityFinishing = snapshot.optBoolean("activityFinishing", false),
+                activityDestroyed = snapshot.optBoolean("activityDestroyed", false),
+                activityWindowHasFocus = snapshot.optBoolean("activityWindowHasFocus", false),
+                activeTabId = snapshot.optString("tabId"),
+                pageKind = snapshot.optString("pageKind"),
+                pageUrl = snapshot.optString("webViewUrl"),
+                pageTitle = snapshot.optString("webViewTitle"),
+                webViewInstanceId = snapshot.optInt("webViewInstanceId", 0),
+                focusOwnerKind = snapshot.optString("focusOwnerKind"),
+                focusOwnerInstanceId = snapshot.optLong("focusOwnerInstanceId", 0L),
+                focusOwnerHasFocus = snapshot.optBoolean("focusOwnerHasFocus", false),
+                focusOwnerHasWindowFocus = snapshot.optBoolean("focusOwnerHasWindowFocus", false),
+                modalKinds = (0 until modalJson.length()).map { modalJson.optString(it) },
+                modalInstanceIds = (0 until modalIdsJson.length()).map { modalIdsJson.optLong(it) },
+                imeVisible = snapshot.optBoolean("imeVisible", false),
+                addressInputHasFocus = snapshot.optBoolean("addressInputHasFocus", false),
+                suggestionPopupVisible = snapshot.optBoolean("suggestionPopupVisible", false),
+                dockPageVisible = snapshot.optBoolean("dockPageVisible", false),
+                observedAtElapsedRealtimeMs = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L),
+                activeTabNavigationGeneration = snapshot.optLong("activeTabNavigationGeneration", -1L)
+            )
+        }
+
+        private fun acceptanceSnapshotOwnerFailures(
+            snapshot: JSONObject,
+            activity: MainActivity,
+            currentOwner: AcceptanceActivityOwnerStateContract.Snapshot?
+        ): List<String> = AcceptanceActivityOwnerStateContract.confirmationFailures(
+            captured = acceptanceOwnerSnapshotFromJson(snapshot),
+            current = currentOwner,
+            weakReferenceMatches = navigationAcceptanceActivity?.get() === activity,
+            currentUiStateRevision = currentOwner?.uiStateRevision ?: -1L
+        )
+
+        private fun acceptanceSnapshotFocusOwnerChanged(
+            snapshot: JSONObject,
+            currentOwner: AcceptanceActivityOwnerStateContract.Snapshot?
+        ): List<String> {
+            val captured = acceptanceOwnerSnapshotFromJson(snapshot)
+            val referencedActivity = navigationAcceptanceActivity?.get()
+            val weakReferenceMatches = referencedActivity != null &&
+                System.identityHashCode(referencedActivity) == captured.activityInstanceId &&
+                referencedActivity.javaClass.simpleName == captured.activityName
+            val rebased = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                captured = captured,
+                current = currentOwner,
+                weakReferenceMatches = weakReferenceMatches
+            ) ?: return listOf("activity-lifecycle-rebase-rejected")
+            return AcceptanceActivityOwnerStateContract.focusFailures(
+                captured = rebased,
+                current = currentOwner
+            )
+        }
+
+        private fun acceptanceCurrentOwnerFailures(
+            activity: MainActivity,
+            processName: String,
+            pid: Int
+        ): List<String> {
+            val state = navigationAcceptanceOwnerState
+            return AcceptanceActivityOwnerStateContract.currentOwnerFailures(
+                state = state,
+                expectedActivityInstanceId = System.identityHashCode(activity),
+                expectedActivityName = activity.javaClass.simpleName,
+                expectedProcessId = pid,
+                expectedProcessName = processName,
+                expectedProcessInstanceId = NQVBApplication.processInstanceId,
+                expectedLifecycleGeneration = state?.lifecycleGeneration ?: -1L,
+                expectedUiStateRevision = state?.uiStateRevision ?: -1L,
+                expectedActiveTabId = state?.activeTabId.orEmpty(),
+                weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+            )
+        }
+        private val navigationAcceptanceEvidenceExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "NQV-Acceptance-Evidence-IO").apply { isDaemon = true }
+            }
+        }
+        private val navigationAcceptanceReadinessWriteQueue =
+            AcceptanceSnapshotReadinessWriteQueue<() -> Unit>()
+        private val navigationAcceptanceDiagnosticsExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+                java.util.concurrent.ArrayBlockingQueue<Runnable>(128),
+                java.util.concurrent.ThreadFactory { runnable ->
+                    Thread(runnable, "NQV-Acceptance-Diagnostics").apply { isDaemon = true }
+                },
+                java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+            )
+        }
+        private val navigationAcceptanceEvidenceSequence = java.util.concurrent.atomic.AtomicLong(0L)
+        private val navigationAcceptanceFreshnessScheduler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "NQV-Acceptance-Freshness").apply { isDaemon = true }
+            }
+        }
+
+        /**
+         * A ready sidecar has the same lifetime as the immutable cache it certifies.
+         * Expiry is evaluated off-main and rechecked against the current cache + owner
+         * immediately before the AtomicFile replacement, so an old timer cannot revoke
+         * a newer Activity, UI revision, tab, or cache publication.
+         */
+        private fun acceptanceReadinessMarkerFromJson(
+            value: JSONObject?
+        ): AcceptanceSnapshotReadinessWriteContract.Marker? {
+            val marker = value ?: return null
+            return AcceptanceSnapshotReadinessWriteContract.Marker(
+                state = marker.optString("state"),
+                processName = marker.optString("processName"),
+                processInstanceId = marker.optString("processInstanceId"),
+                pid = marker.optInt("pid", 0),
+                activityName = marker.optString("activity"),
+                activityInstanceId = marker.optInt("activityInstanceId", 0),
+                tabId = marker.optString("tabId"),
+                expectedTabId = marker.optString("expectedTabId"),
+                pageKind = marker.optString("pageKind"),
+                expectedPageKind = marker.optString("expectedPageKind"),
+                uiStateRevision = marker.optLong("uiStateRevision", -1L),
+                cacheRequestId = marker.optString("cacheRequestId"),
+                lifecycleGeneration = marker.optLong("activityLifecycleGeneration", 0L),
+                ownerStateSequence = marker.optLong("activityOwnerStateSequence", 0L),
+                cacheCapturedAtElapsedRealtimeMs = marker.optLong("cacheCapturedAtElapsedRealtimeMs", 0L),
+                cacheRevision = marker.optLong("cacheRevision", 0L),
+                payloadRevision = marker.optLong("payloadRevision", -1L),
+                writeSequence = marker.optLong("writeSequence", 0L),
+                writeEnqueuedAtElapsedRealtimeMs = marker.optLong("writeEnqueuedAtElapsedRealtimeMs", 0L),
+                focusOwnerKind = marker.optString("focusOwnerKind"),
+                focusOwnerInstanceId = marker.optLong("focusOwnerInstanceId", 0L),
+                focusOwnerHasFocus = marker.optBoolean("focusOwnerHasFocus", false),
+                focusOwnerHasWindowFocus = marker.optBoolean("focusOwnerHasWindowFocus", false),
+            )
+        }
+
+        private fun scheduleAcceptanceSnapshotReadinessExpiry(
+            activity: MainActivity,
+            snapshot: JSONObject,
+            markerFile: java.io.File,
+            readyWriteSequence: Long
+        ) {
+            val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+            val cacheRevision = snapshot.optLong("snapshotCacheRevision", 0L)
+            val uiRevision = snapshot.optLong("uiStateRevision", -1L)
+            if (capturedAt <= 0L || cacheRevision <= 0L || readyWriteSequence <= 0L) return
+            val ageAtSchedule = (android.os.SystemClock.elapsedRealtime() - capturedAt).coerceAtLeast(0L)
+            val delayMs = NavigationSnapshotFreshnessContract.expiryDelayMs(
+                ageAtSchedule, NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS
+            )
+            fun ownerMatchesCache(
+                cache: JSONObject,
+                owner: AcceptanceActivityOwnerStateContract.Snapshot?,
+                weakReferenceMatches: Boolean
+            ): Boolean {
+                if (owner == null || !weakReferenceMatches) return false
+                val capturedOwner = acceptanceOwnerSnapshotFromJson(cache)
+                val normalizedOwner = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                    captured = capturedOwner,
+                    current = owner,
+                    weakReferenceMatches = weakReferenceMatches
+                ) ?: return false
+                return owner.activityInstanceId == cache.optInt("activityInstanceId", 0) &&
+                    owner.activityInstanceId == System.identityHashCode(activity) &&
+                    owner.activityName == cache.optString("activity") &&
+                    owner.processName == cache.optString("processName") &&
+                    owner.processInstanceId == cache.optString("processInstanceId") &&
+                    owner.processInstanceId == NQVBApplication.processInstanceId &&
+                    owner.processId == cache.optInt("processId", 0) &&
+                    owner.processId == android.os.Process.myPid() &&
+                    owner.lifecycleGeneration == normalizedOwner.lifecycleGeneration &&
+                    owner.ownerStateSequence == normalizedOwner.ownerStateSequence &&
+                    owner.uiStateRevision == cache.optLong("uiStateRevision", -1L) &&
+                    owner.activeTabId == cache.optString("tabId") &&
+                    owner.activeTabNavigationGeneration ==
+                        cache.optLong("activeTabNavigationGeneration", -1L) &&
+                    owner.pageKind == cache.optString("pageKind") &&
+                    owner.activityResumed == cache.optBoolean("activityResumed", false) &&
+                    owner.activityForeground == cache.optBoolean("activityForeground", false) &&
+                    owner.activityResumed && owner.activityForeground &&
+                    cache.optBoolean("ready", false)
+            }
+            navigationAcceptanceFreshnessScheduler.schedule({
+                runCatching {
+                    navigationAcceptanceEvidenceExecutor.execute {
+                        val cacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                            navigationAcceptanceSnapshotCache?.let {
+                                navigationAcceptanceSnapshotCacheRevision to it
+                            }
+                        } ?: return@execute
+                        if (cacheState.first != cacheRevision) return@execute
+                        val currentCache = runCatching { JSONObject(cacheState.second) }.getOrNull()
+                            ?: return@execute
+                        if (currentCache.optLong("snapshotCacheRevision", -1L) != cacheRevision ||
+                            currentCache.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) != capturedAt
+                        ) return@execute
+
+                        val currentOwnerState = navigationAcceptanceOwnerState
+                        val currentWeakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                        val ownerMatches = ownerMatchesCache(
+                            currentCache, currentOwnerState, currentWeakReferenceMatches
+                        )
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val freshness = NavigationSnapshotFreshnessContract.evaluate(
+                            capturedAtElapsedRealtimeMs = capturedAt,
+                            nowElapsedRealtimeMs = now,
+                            uiStateRevision = currentCache.optLong("uiStateRevision", -1L),
+                            expectedUiStateRevision = navigationAcceptanceUiStateRevision,
+                            cacheRevision = cacheRevision,
+                            payloadRevision = currentCache.optLong("snapshotCacheRevision", -1L),
+                            ownerMatches = ownerMatches
+                        )
+                        if (freshness == NavigationSnapshotFreshnessContract.Status.FRESH) {
+                            scheduleAcceptanceSnapshotReadinessExpiry(
+                                activity, currentCache, markerFile, readyWriteSequence
+                            )
+                            return@execute
+                        }
+
+                        // Readiness publication and expiry share the same marker lock. A
+                        // timer that checked an older marker must never overwrite a newer
+                        // ready marker between mayExpire() and AtomicFile.finishWrite().
+                        val lockFile = java.io.File(markerFile.parentFile, markerFile.name + ".lock")
+                        var refreshAfterLock: JSONObject? = null
+                        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->
+                            lockHandle.channel.lock().use {
+                                val lockedCacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                                    navigationAcceptanceSnapshotCache?.let {
+                                        navigationAcceptanceSnapshotCacheRevision to it
+                                    }
+                                }
+                                if (lockedCacheState != null && lockedCacheState.first == cacheRevision) {
+                                    val lockedCache = runCatching {
+                                        JSONObject(lockedCacheState.second)
+                                    }.getOrNull()
+                                    if (lockedCache != null &&
+                                        lockedCache.optLong("snapshotCacheRevision", -1L) == cacheRevision &&
+                                        lockedCache.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) == capturedAt
+                                    ) {
+                                        val lockedOwnerState = navigationAcceptanceOwnerState
+                                        val lockedWeakReferenceMatches =
+                                            navigationAcceptanceActivity?.get() === activity
+                                        val lockedOwnerMatches = ownerMatchesCache(
+                                            lockedCache, lockedOwnerState, lockedWeakReferenceMatches
+                                        )
+                                        val lockedNow = android.os.SystemClock.elapsedRealtime()
+                                        val lockedFreshness = NavigationSnapshotFreshnessContract.evaluate(
+                                            capturedAtElapsedRealtimeMs = capturedAt,
+                                            nowElapsedRealtimeMs = lockedNow,
+                                            uiStateRevision = lockedCache.optLong("uiStateRevision", -1L),
+                                            expectedUiStateRevision = navigationAcceptanceUiStateRevision,
+                                            cacheRevision = cacheRevision,
+                                            payloadRevision = lockedCache.optLong("snapshotCacheRevision", -1L),
+                                            ownerMatches = lockedOwnerMatches
+                                        )
+                                        if (lockedOwnerMatches && lockedFreshness ==
+                                            NavigationSnapshotFreshnessContract.Status.FRESH
+                                        ) {
+                                            refreshAfterLock = lockedCache
+                                        } else if (lockedOwnerMatches && lockedOwnerState != null &&
+                                            lockedFreshness != NavigationSnapshotFreshnessContract.Status.FRESH
+                                        ) {
+                                            // Marker re-read and every identity comparison happen
+                                            // after acquiring the same lock as the readiness writer.
+                                            val existing = if (markerFile.isFile) {
+                                                runCatching {
+                                                    JSONObject(markerFile.readText(Charsets.UTF_8))
+                                                }.getOrNull()
+                                            } else null
+                                            val existingMarker = acceptanceReadinessMarkerFromJson(existing)
+                                            val mayExpire = AcceptanceSnapshotReadinessWriteContract.mayExpire(
+                                                existing = existingMarker,
+                                                expectedProcessName = lockedOwnerState.processName,
+                                                expectedProcessInstanceId = lockedOwnerState.processInstanceId,
+                                                expectedPid = lockedOwnerState.processId,
+                                                expectedActivityName = lockedOwnerState.activityName,
+                                                expectedActivityInstanceId = lockedOwnerState.activityInstanceId,
+                                                expectedWriteSequence = readyWriteSequence,
+                                                expectedCacheRevision = cacheRevision,
+                                                expectedCapturedAtElapsedRealtimeMs = capturedAt,
+                                                expectedUiStateRevision = uiRevision,
+                                                expectedLifecycleGeneration = lockedOwnerState.lifecycleGeneration,
+                                                expectedOwnerStateSequence = lockedOwnerState.ownerStateSequence
+                                            )
+                                            if (mayExpire && existing != null && existingMarker != null) {
+                                                // Advance beyond the exact persisted marker while the lock is held.
+                                                val invalidationSequence =
+                                                    navigationAcceptanceEvidenceSequence.updateAndGet { currentSequence ->
+                                                        val floor = maxOf(
+                                                            currentSequence,
+                                                            existingMarker.writeSequence.coerceAtLeast(0L)
+                                                        )
+                                                        check(floor < Long.MAX_VALUE) {
+                                                            "readiness invalidation sequence exhausted"
+                                                        }
+                                                        floor + 1L
+                                                    }
+                                                val failures = ArrayList<String>()
+                                                val oldFailures = existing.optJSONArray("validationFailures") ?: JSONArray()
+                                                for (index in 0 until oldFailures.length()) failures += oldFailures.optString(index)
+                                                val (reason, validationFailure) = when (lockedFreshness) {
+                                                    NavigationSnapshotFreshnessContract.Status.CACHE_EXPIRED -> "cache-expired" to "cache-stale"
+                                                    NavigationSnapshotFreshnessContract.Status.UI_STATE_CHANGED -> "cache-ui-state-changed" to "ui-state-revision-mismatch"
+                                                    NavigationSnapshotFreshnessContract.Status.CACHE_REVISION_MISMATCH -> "cache-revision-invalid" to "cache-revision-mismatch"
+                                                    NavigationSnapshotFreshnessContract.Status.CAPTURE_TIME_INVALID -> "cache-capture-time-invalid" to "cache-capture-time-invalid"
+                                                    NavigationSnapshotFreshnessContract.Status.OWNER_CHANGED -> "cache-owner-changed" to "activity-not-foreground"
+                                                    NavigationSnapshotFreshnessContract.Status.FRESH -> "cache-still-fresh" to "cache-still-fresh"
+                                                }
+                                                if (validationFailure !in failures) failures += validationFailure
+                                                val invalidated = JSONObject(existing.toString())
+                                                    .put("state", "not-ready")
+                                                    .put("reason", reason)
+                                                    .put("validationFailures", JSONArray(failures))
+                                                    .put("observedAtElapsedRealtimeMs", lockedNow)
+                                                    .put("writeSequence", invalidationSequence)
+                                                    .put("writeEnqueuedAtElapsedRealtimeMs", lockedNow)
+                                                val atomic = android.util.AtomicFile(markerFile)
+                                                val output = atomic.startWrite()
+                                                try {
+                                                    output.write(invalidated.toString().toByteArray(Charsets.UTF_8))
+                                                    val commitOwnerFailures =
+                                                        AcceptanceActivityOwnerStateContract.commitFailures(
+                                                            captured = lockedOwnerState,
+                                                            current = navigationAcceptanceOwnerState,
+                                                            weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                                        )
+                                                    val cacheAtCommit = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                                                        navigationAcceptanceSnapshotCacheRevision to navigationAcceptanceSnapshotCache
+                                                    }
+                                                    val cacheStillCurrent =
+                                                        cacheAtCommit.first == lockedCacheState.first &&
+                                                            cacheAtCommit.second === lockedCacheState.second
+                                                    if (commitOwnerFailures.isNotEmpty() || !cacheStillCurrent) {
+                                                        atomic.failWrite(output)
+                                                        android.util.Log.w(
+                                                            "NQV-NavigationState",
+                                                            "SNAPSHOT_READINESS_EXPIRY_COMMIT_REJECTED|reason=" +
+                                                                (if (commitOwnerFailures.isNotEmpty()) {
+                                                                    commitOwnerFailures.joinToString(",")
+                                                                } else "cache-revision-changed-before-commit") +
+                                                                "|sequence=" + invalidationSequence +
+                                                                "|path=" + markerFile.name
+                                                        )
+                                                    } else {
+                                                        atomic.finishWrite(output)
+                                                        android.util.Log.i(
+                                                            "NQV-NavigationState",
+                                                            "SNAPSHOT_READINESS_EXPIRED|reason=" + reason +
+                                                                "|cacheRevision=" + cacheRevision +
+                                                                "|uiStateRevision=" + uiRevision +
+                                                                "|sequence=" + invalidationSequence +
+                                                                "|previousReadySequence=" + readyWriteSequence +
+                                                                "|ageMs=" + (lockedNow - capturedAt).coerceAtLeast(0L) +
+                                                                "|path=" + markerFile.name
+                                                        )
+                                                    }
+                                                } catch (error: Throwable) {
+                                                    atomic.failWrite(output)
+                                                    throw error
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        refreshAfterLock?.let { latestCache ->
+                            scheduleAcceptanceSnapshotReadinessExpiry(
+                                activity, latestCache, markerFile, readyWriteSequence
+                            )
+                        }
+                    }
+                }.onFailure { error ->
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_READINESS_EXPIRY_ENQUEUE_FAILED|path=" + markerFile.name,
+                        error
+                    )
+                }
+            }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        private fun persistNavigationSnapshotReadiness(
+            activity: MainActivity,
+            snapshot: JSONObject?,
+            reason: String,
+            readinessRequested: Boolean
+        ): Boolean {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
+            activity.publishNavigationAcceptanceOwnerState("readiness-enqueued:$reason")
+            val now = android.os.SystemClock.elapsedRealtime()
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val expectedActivity = if (activity.privateMode) "PrivateActivity" else "MainActivity"
+            val currentTab = activity.activeTab
+            val expectedTabId = currentTab?.id.orEmpty()
+            val currentPageUrl = currentTab?.webView?.url?.takeIf { it.isNotBlank() }
+                ?: currentTab?.url.orEmpty()
+            val expectedPageKind = when {
+                currentTab != null && (
+                    activity.isInternalStart(currentPageUrl) ||
+                        (activity.isInternalStart(currentTab.url) && !currentTab.startPageHtml.isNullOrBlank())
+                ) -> "home"
+                currentPageUrl.startsWith("https://", ignoreCase = true) ||
+                    currentPageUrl.startsWith("http://", ignoreCase = true) -> "website"
+                else -> "other"
+            }
+            val cacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                navigationAcceptanceSnapshotCacheRevision to navigationAcceptanceSnapshotCache
+            }
+            val priorCache = if (snapshot == null) runCatching {
+                cacheState.second?.let { JSONObject(it) }
+            }.getOrNull() else null
+            val cacheForMarker = snapshot ?: priorCache
+            val capturedAt = cacheForMarker?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+            val cacheRevision = snapshot?.optLong("snapshotCacheRevision", 0L) ?: cacheState.first
+            val payloadRevision = cacheForMarker?.optLong("snapshotCacheRevision", -1L) ?: -1L
+            val cacheRequestId = cacheForMarker?.optString("requestId").orEmpty()
+            val cacheAgeMs = if (capturedAt > 0L) (now - capturedAt).coerceAtLeast(0L) else -1L
+            val cacheStateLabel = when {
+                snapshot != null -> "captured-candidate"
+                priorCache != null -> "refresh-pending-prior-cache"
+                else -> "refresh-pending-no-cache"
+            }
+
+            val liveModalEntries = activity.acceptanceModalDialogs.entries.filter { it.key.isShowing }
+            val liveModalKinds = liveModalEntries.map { it.value }
+            val liveModalInstanceIds = liveModalEntries.map {
+                (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            }
+            val liveActiveModal = liveModalEntries.lastOrNull()
+            val liveModalWindowHasFocus = liveActiveModal?.key?.window?.decorView?.hasWindowFocus() == true
+            val liveActivityWindowHasFocus = activity.window.decorView.hasWindowFocus()
+            val liveWebView = currentTab?.webView
+            val liveAddressInput = if (activity::addressInput.isInitialized) activity.addressInput else null
+            val liveAddressInputHasFocus = liveAddressInput?.hasFocus() == true
+            val liveImeVisible = liveAddressInput != null && activity.isAddressEditorImeVisible()
+            val liveSuggestionPopup = activity.omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+                ?: activity.homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            val livePopupContent = liveSuggestionPopup?.contentView
+            val liveSuggestionPopupVisible = liveSuggestionPopup != null
+            val liveDockPageVisible = activity::dockPageHost.isInitialized &&
+                activity.dockPageHost.visibility == View.VISIBLE && activity.dockPageHost.isShown
+            val liveDockPageFocusedDescendant = if (liveDockPageVisible) {
+                activity.dockPageFocusedDescendant()
+            } else null
+            val liveDockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendant?.isFocused == true
+            val liveFocusedView = livePopupContent?.findFocus()
+                ?: activity.window.decorView.findFocus()
+                ?: if (activity::root.isInitialized) activity.root.findFocus() else null
+            val liveFocusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+                modalVisible = liveActiveModal != null,
+                suggestionPopupVisible = liveSuggestionPopupVisible,
+                addressInputHasFocus = liveAddressInputHasFocus,
+                imeVisible = liveImeVisible,
+                dockPageVisible = liveDockPageVisible,
+                dockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendantHasFocus
+            )
+            fun identityOf(value: Any?): Long =
+                value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
+            val liveFocusOwnerInstanceId = when (liveFocusOwnerKind) {
+                "modal" -> identityOf(liveActiveModal?.key)
+                "ime" -> identityOf(liveAddressInput)
+                "dock-page-content" -> identityOf(liveDockPageFocusedDescendant)
+                "suggestion" -> identityOf(liveSuggestionPopup)
+                "address" -> identityOf(liveAddressInput)
+                else -> identityOf(liveWebView)
+            }
+            val liveFocusOwnerHasWindowFocus = when (liveFocusOwnerKind) {
+                "modal" -> liveModalWindowHasFocus
+                "ime" -> liveAddressInput?.hasWindowFocus() == true && liveActivityWindowHasFocus
+                "dock-page-content" -> liveDockPageFocusedDescendant?.hasWindowFocus() == true
+                "suggestion" -> livePopupContent?.hasWindowFocus() == true
+                "address" -> liveAddressInput?.hasWindowFocus() == true
+                else -> liveWebView?.hasWindowFocus() == true
+            }
+            val liveFocusOwnerHasFocus = when (liveFocusOwnerKind) {
+                // The Dialog Window itself owns interaction; exact kind/instance and its
+                // window focus are verified independently in AcceptanceSnapshotFocusOwnerContract.
+                "modal" -> liveModalWindowHasFocus
+                "ime" -> liveAddressInputHasFocus && liveImeVisible
+                "dock-page-content" -> liveDockPageFocusedDescendantHasFocus
+                "suggestion" -> livePopupContent?.hasWindowFocus() == true
+                "address" -> liveAddressInputHasFocus
+                else -> liveWebView?.hasFocus() == true
+            }
+            val liveEffectiveWindowHasFocus = when (liveFocusOwnerKind) {
+                "modal" -> liveModalWindowHasFocus
+                "suggestion" -> liveFocusOwnerHasWindowFocus
+                else -> liveActivityWindowHasFocus && liveFocusOwnerHasWindowFocus
+            }
+            val liveIdentity = AcceptanceSnapshotReadinessMarkerContract.Identity(
+                tabId = expectedTabId,
+                pageKind = expectedPageKind,
+                webViewUrl = currentPageUrl,
+                webViewTitle = currentTab?.title.orEmpty(),
+                effectiveWindowHasFocus = liveEffectiveWindowHasFocus,
+                activityWindowHasFocus = liveActivityWindowHasFocus,
+                modalWindowHasFocus = liveModalWindowHasFocus,
+                focusOwnerKind = liveFocusOwnerKind,
+                focusOwnerInstanceId = liveFocusOwnerInstanceId,
+                focusOwnerHasFocus = liveFocusOwnerHasFocus,
+                focusOwnerHasWindowFocus = liveFocusOwnerHasWindowFocus,
+                focusOwnerModalKind = liveActiveModal?.value.orEmpty(),
+                modalKinds = liveModalKinds,
+                modalInstanceIds = liveModalInstanceIds,
+                addressInputHasFocus = liveAddressInputHasFocus,
+                imeVisible = liveImeVisible,
+                suggestionPopupVisible = liveSuggestionPopupVisible,
+                dockPageVisible = liveDockPageVisible,
+                webViewHasFocus = liveWebView?.hasFocus() == true,
+                webViewHasWindowFocus = liveWebView?.hasWindowFocus() == true
+            )
+            val snapshotIdentity = snapshot?.let { captured ->
+                val kinds = captured.optJSONArray("modalKinds") ?: JSONArray()
+                val ids = captured.optJSONArray("modalInstanceIds") ?: JSONArray()
+                AcceptanceSnapshotReadinessMarkerContract.Identity(
+                    tabId = captured.optString("tabId"),
+                    pageKind = captured.optString("pageKind"),
+                    webViewUrl = captured.optString("webViewUrl"),
+                    webViewTitle = captured.optString("webViewTitle"),
+                    effectiveWindowHasFocus = captured.optBoolean("windowHasFocus", false),
+                    activityWindowHasFocus = captured.optBoolean("activityWindowHasFocus", false),
+                    modalWindowHasFocus = captured.optBoolean("modalWindowHasFocus", false),
+                    focusOwnerKind = captured.optString("focusOwnerKind"),
+                    focusOwnerInstanceId = captured.optLong("focusOwnerInstanceId", 0L),
+                    focusOwnerHasFocus = captured.optBoolean("focusOwnerHasFocus", false),
+                    focusOwnerHasWindowFocus = captured.optBoolean("focusOwnerHasWindowFocus", false),
+                    focusOwnerModalKind = captured.optString("focusOwnerModalKind"),
+                    modalKinds = (0 until kinds.length()).map { kinds.optString(it) },
+                    modalInstanceIds = (0 until ids.length()).map { ids.optLong(it) },
+                    addressInputHasFocus = captured.optBoolean("addressInputHasFocus", false),
+                    imeVisible = captured.optBoolean("imeVisible", false),
+                    suggestionPopupVisible = captured.optBoolean("suggestionPopupVisible", false),
+                    dockPageVisible = captured.optBoolean("dockPageVisible", false),
+                    webViewHasFocus = captured.optBoolean("webViewHasFocus", false),
+                    webViewHasWindowFocus = captured.optBoolean("webViewHasWindowFocus", false)
+                )
+            }
+            val contractFailures = if (snapshot == null) {
+                listOf(if (priorCache == null) "snapshot-refresh-pending-no-cache" else "snapshot-refresh-pending")
+            } else {
+                AcceptanceSnapshotReadinessContract.validate(
+                    state = "ready",
+                    processName = processName,
+                    expectedProcessName = if (activity.privateMode) activity.packageName + ":private" else activity.packageName,
+                    processInstanceId = snapshot.optString("processInstanceId"),
+                    expectedProcessInstanceId = NQVBApplication.processInstanceId,
+                    pid = snapshot.optInt("processId", 0),
+                    expectedPid = android.os.Process.myPid(),
+                    activityName = snapshot.optString("activity"),
+                    expectedActivityName = expectedActivity,
+                    activityInstanceId = snapshot.optInt("activityInstanceId", 0),
+                    expectedActivityInstanceId = System.identityHashCode(activity),
+                    activityResumed = snapshot.optBoolean("activityResumed", false),
+                    activityForeground = snapshot.optBoolean("activityForeground", false),
+                    windowHasFocus = snapshot.optBoolean("windowHasFocus", false),
+                    webViewHasFocus = snapshot.optBoolean("webViewHasFocus", false),
+                    webViewHasWindowFocus = snapshot.optBoolean("webViewHasWindowFocus", false),
+                    cacheRequestId = snapshot.optString("requestId"),
+                    expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID,
+                    cacheRevision = cacheRevision,
+                    payloadRevision = payloadRevision,
+                    capturedAtElapsedRealtimeMs = capturedAt,
+                    nowElapsedRealtimeMs = now,
+                    tabId = snapshot.optString("tabId"),
+                    pageKind = snapshot.optString("pageKind"),
+                    expectedTabId = expectedTabId,
+                    expectedPageKind = expectedPageKind,
+                    modalCount = snapshot.optInt("modalCount", -1),
+                    modalKinds = (snapshot.optJSONArray("modalKinds")?.let { kinds ->
+                        (0 until kinds.length()).map { kinds.optString(it) }
+                    } ?: emptyList()),
+                    uiStateRevision = snapshot.optLong("uiStateRevision", -1L),
+                    expectedUiStateRevision = navigationAcceptanceUiStateRevision
+                ) + acceptanceSnapshotFocusOwnerFailures(snapshot)
+            }
+            val ready = readinessRequested && contractFailures.isEmpty()
+            val markerIdentity = AcceptanceSnapshotReadinessMarkerContract.resolve(
+                snapshot = snapshotIdentity, live = liveIdentity, snapshotValidatedReady = ready
+            )
+            val modalKinds = JSONArray().apply { markerIdentity.modalKinds.forEach { put(it) } }
+            val modalInstanceIds = JSONArray().apply { markerIdentity.modalInstanceIds.forEach { put(it) } }
+            val fileName = PrivateNavigationSnapshotFocusRecoveryContract.readinessMarkerFileName(
+                activity.privateMode
+            )
+            val file = java.io.File(activity.cacheDir, fileName)
+            val payload = JSONObject()
+                .put("state", if (ready) "ready" else "not-ready")
+                .put("reason", reason.replace('|', '/').replace('\n', ' ').take(240))
+                .put("processName", processName)
+                .put("pid", android.os.Process.myPid())
+                .put("processInstanceId", NQVBApplication.processInstanceId)
+                .put("activity", expectedActivity)
+                .put("activityInstanceId", System.identityHashCode(activity))
+                .put("activityResumed", navigationAcceptanceOwnerState?.activityResumed == true)
+                .put("activityForeground", navigationAcceptanceOwnerState?.activityForeground == true)
+                .put("activityInBackground", navigationAcceptanceOwnerState?.activityInBackground ?: true)
+                .put("activityFinishing", navigationAcceptanceOwnerState?.activityFinishing == true)
+                .put("activityDestroyed", navigationAcceptanceOwnerState?.activityDestroyed == true)
+                .put("activityLifecycleGeneration", navigationAcceptanceOwnerState?.lifecycleGeneration ?: 0L)
+                .put("activityOwnerStateSequence", navigationAcceptanceOwnerState?.ownerStateSequence ?: 0L)
+                .put("activityWindowHasFocus", navigationAcceptanceOwnerState?.activityWindowHasFocus == true)
+                .put("windowHasFocus", markerIdentity.effectiveWindowHasFocus)
+                .put("activityWindowHasFocus", markerIdentity.activityWindowHasFocus)
+                .put("modalWindowHasFocus", markerIdentity.modalWindowHasFocus)
+                .put("focusOwnerKind", markerIdentity.focusOwnerKind)
+                .put("focusOwnerInstanceId", markerIdentity.focusOwnerInstanceId)
+                .put("focusOwnerHasFocus", markerIdentity.focusOwnerHasFocus)
+                .put("focusOwnerHasWindowFocus", markerIdentity.focusOwnerHasWindowFocus)
+                .put("focusOwnerModalKind", markerIdentity.focusOwnerModalKind)
+                .put("modalInstanceIds", modalInstanceIds)
+                .put("addressInputHasFocus", markerIdentity.addressInputHasFocus)
+                .put("imeVisible", markerIdentity.imeVisible)
+                .put("suggestionPopupVisible", markerIdentity.suggestionPopupVisible)
+                .put("dockPageVisible", markerIdentity.dockPageVisible)
+                .put("uiStateRevision", if (ready) {
+                    snapshot?.optLong("uiStateRevision", navigationAcceptanceUiStateRevision)
+                        ?: navigationAcceptanceUiStateRevision
+                } else navigationAcceptanceUiStateRevision)
+                .put("observedAtElapsedRealtimeMs", now)
+                .put("cacheRequestId", cacheRequestId)
+                .put("cacheState", cacheStateLabel)
+                .put("cacheCapturedAtElapsedRealtimeMs", capturedAt)
+                .put("cacheRevision", cacheRevision)
+                .put("payloadRevision", payloadRevision)
+                .put("cacheAgeMs", if (cacheAgeMs >= 0L) cacheAgeMs else JSONObject.NULL)
+                .put("tabId", markerIdentity.tabId)
+                .put("expectedTabId", expectedTabId)
+                .put("pageKind", markerIdentity.pageKind)
+                .put("expectedPageKind", expectedPageKind)
+                .put("webViewUrl", markerIdentity.webViewUrl)
+                .put("webViewTitle", markerIdentity.webViewTitle)
+                .put("modalCount", modalKinds.length())
+                .put("modalKinds", modalKinds)
+                .put("webViewHasFocus", markerIdentity.webViewHasFocus)
+                .put("webViewHasWindowFocus", markerIdentity.webViewHasWindowFocus)
+                .put("validationFailures", JSONArray(contractFailures))
+            payload.put("writeEnqueuedAtElapsedRealtimeMs", now)
+            fun scheduleRefreshAfterSkippedWrite(skipReason: String) {
+                if (!AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(skipReason)) return
+                val activityInstanceId = System.identityHashCode(activity)
+                activity.uiHandler.post {
+                    if (navigationAcceptanceActivity?.get() !== activity ||
+                        System.identityHashCode(activity) != activityInstanceId ||
+                        !navigationAcceptanceActivityResumed || activity.activityInBackground ||
+                        activity.isFinishing || activity.isDestroyed || !activity::root.isInitialized
+                    ) return@post
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_READINESS_LIVE_REBASE_REQUESTED|reason=" + skipReason +
+                            "|activity=" + expectedActivity +
+                            "|instance=" + activityInstanceId +
+                            "|tabId=" + activity.activeTab?.id.orEmpty() +
+                            "|uiStateRevision=" + navigationAcceptanceUiStateRevision
+                    )
+                    if (activity.privateMode) {
+                        activity.schedulePrivateNavigationSnapshotFocusRecovery(
+                            "readiness-marker-rebase:" + skipReason,
+                            activity.activityResumeGeneration
+                        )
+                    } else {
+                        activity.scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                            "readiness-marker-rebase:" + skipReason,
+                            activity.activityResumeGeneration,
+                            advanceUiStateRevision = false,
+                            publishPendingReadiness = false
+                        )
+                    }
+                }
+            }
+            fun scheduleReadinessWriteDrain() {
+                try {
+                    navigationAcceptanceEvidenceExecutor.execute {
+                        while (true) {
+                            val latestWrite = navigationAcceptanceReadinessWriteQueue.poll() ?: break
+                            runCatching { latestWrite.invoke() }.onFailure { failure ->
+                                android.util.Log.e(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_READINESS_DRAIN_TASK_FAILED",
+                                    failure
+                                )
+                            }
+                        }
+                    }
+                } catch (error: Throwable) {
+                    navigationAcceptanceReadinessWriteQueue.onDrainSchedulingFailed()
+                    throw error
+                }
+            }
+
+            val readinessWriteTask: () -> Unit = {
+                    val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+                    var writeSequence = 0L
+                    var scheduleExpiryAfterWrite = false
+                    var skippedReason = ""
+                    val written = runCatching {
+                        // Serialize sidecar read/decision/write and compare the queued marker
+                        // against the live process, Activity, tab, UI revision and cache while
+                        // holding the file lock. Historical process markers may be replaced;
+                        // stale owners and out-of-order same-process writes may not.
+                        val lockFile = java.io.File(file.parentFile, file.name + ".lock")
+                        var didWrite = false
+                        java.io.RandomAccessFile(lockFile, "rw").use { lockHandle ->
+                            lockHandle.channel.lock().use {
+                                // The marker is re-read only after the inter-process lock is held.
+                                val existing = if (file.isFile) {
+                                    runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+                                } else null
+                                val existingMarker = acceptanceReadinessMarkerFromJson(existing)
+                                val cacheState = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                                    navigationAcceptanceSnapshotCacheRevision to navigationAcceptanceSnapshotCache
+                                }
+                                val currentCache = runCatching {
+                                    cacheState.second?.let { JSONObject(it) }
+                                }.getOrNull()
+                                val currentOwnerState = navigationAcceptanceOwnerState
+                                val currentWeakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                val liveOwner = AcceptanceSnapshotReadinessWriteContract.LiveOwner(
+                                    processName = currentOwnerState?.processName.orEmpty(),
+                                    processInstanceId = currentOwnerState?.processInstanceId.orEmpty(),
+                                    pid = currentOwnerState?.processId ?: 0,
+                                    activityName = currentOwnerState?.activityName.orEmpty(),
+                                    activityInstanceId = currentOwnerState?.activityInstanceId
+                                        ?.takeIf { currentWeakReferenceMatches },
+                                    activityResumed = currentOwnerState?.activityResumed == true &&
+                                        currentWeakReferenceMatches,
+                                    activityForeground = currentOwnerState?.activityForeground == true &&
+                                        currentWeakReferenceMatches,
+                                    uiStateRevision = currentOwnerState?.uiStateRevision ?: -1L,
+                                    activeTabId = currentOwnerState?.activeTabId.orEmpty(),
+                                    cacheRequestId = currentCache?.optString("requestId").orEmpty(),
+                                    cacheCapturedAtElapsedRealtimeMs =
+                                        currentCache?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L,
+                                    cacheRevision = cacheState.first,
+                                    cachePayloadRevision = currentCache?.optLong("snapshotCacheRevision", -1L) ?: -1L,
+                                    cacheProcessName = currentCache?.optString("processName").orEmpty(),
+                                    cacheProcessInstanceId = currentCache?.optString("processInstanceId").orEmpty(),
+                                    cachePid = currentCache?.optInt("processId", 0) ?: 0,
+                                    cacheActivityName = currentCache?.optString("activity").orEmpty(),
+                                    cacheActivityInstanceId = currentCache?.optInt("activityInstanceId", 0) ?: 0,
+                                    cacheUiStateRevision = currentCache?.optLong("uiStateRevision", -1L) ?: -1L,
+                                    cacheTabId = currentCache?.optString("tabId").orEmpty(),
+                                    cachePageKind = currentCache?.optString("pageKind").orEmpty(),
+                                    cacheReady = currentCache?.optBoolean("ready", false) == true,
+                                    cacheFocusOwnerKind = currentCache?.optString("focusOwnerKind").orEmpty(),
+                                    cacheFocusOwnerInstanceId = currentCache?.optLong("focusOwnerInstanceId", 0L) ?: 0L,
+                                    cacheFocusOwnerHasFocus = currentCache?.optBoolean("focusOwnerHasFocus", false) == true,
+                                    cacheFocusOwnerHasWindowFocus = currentCache?.optBoolean("focusOwnerHasWindowFocus", false) == true,
+                                    lifecycleGeneration = currentOwnerState?.lifecycleGeneration ?: 0L,
+                                    cacheLifecycleGeneration = currentCache?.optLong("activityLifecycleGeneration", 0L) ?: 0L,
+                                    ownerStateSequence = currentOwnerState?.ownerStateSequence ?: 0L,
+                                    cacheOwnerStateSequence = currentCache?.optLong("activityOwnerStateSequence", 0L) ?: 0L
+                                )
+                                val candidateMarker = acceptanceReadinessMarkerFromJson(payload)
+                                val ownerDecision = if (candidateMarker != null) {
+                                    AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+                                        candidate = candidateMarker,
+                                        liveOwner = liveOwner
+                                    )
+                                } else {
+                                    AcceptanceSnapshotReadinessWriteContract.Decision(
+                                        false, "candidate-marker-invalid"
+                                    )
+                                }
+                                if (!ownerDecision.allowed || candidateMarker == null) {
+                                    skippedReason = ownerDecision.reason
+                                    if (candidateMarker != null) scheduleRefreshAfterSkippedWrite(ownerDecision.reason)
+                                    android.util.Log.w(
+                                        "NQV-NavigationState",
+                                        "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=" + ownerDecision.reason +
+                                            "|sequence=not-assigned" +
+                                            "|existingSequence=" + (existingMarker?.writeSequence ?: 0L) +
+                                            "|candidateActivity=" + (candidateMarker?.activityInstanceId ?: 0) +
+                                            "|currentActivity=" + (liveOwner.activityInstanceId ?: 0) +
+                                            "|candidateTab=" + (candidateMarker?.expectedTabId.orEmpty()) +
+                                            "|currentTab=" + liveOwner.activeTabId +
+                                            "|candidateUiRevision=" + (candidateMarker?.uiStateRevision ?: -1L) +
+                                            "|currentUiRevision=" + liveOwner.uiStateRevision +
+                                            "|pid=" + liveOwner.pid
+                                    )
+                                } else {
+                                    // Assign at the publication boundary, after live identity is proven.
+                                    // updateAndGet also respects a persisted same-generation sequence.
+                                    val assignedWriteSequence = navigationAcceptanceEvidenceSequence.updateAndGet {
+                                        currentSequence ->
+                                        AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(
+                                            currentSequence, existingMarker, candidateMarker
+                                        )
+                                    }
+                                    writeSequence = assignedWriteSequence
+                                    payload.put("writeSequence", assignedWriteSequence)
+                                    val sequencedCandidateMarker = acceptanceReadinessMarkerFromJson(payload)
+                                    val writeDecision = if (sequencedCandidateMarker != null) {
+                                        AcceptanceSnapshotReadinessWriteContract.evaluate(
+                                            candidate = sequencedCandidateMarker,
+                                            existing = existingMarker,
+                                            liveOwner = liveOwner
+                                        )
+                                    } else {
+                                        AcceptanceSnapshotReadinessWriteContract.Decision(
+                                            false, "candidate-marker-invalid-after-sequence"
+                                        )
+                                    }
+                                    if (!writeDecision.allowed) {
+                                        skippedReason = writeDecision.reason
+                                        scheduleRefreshAfterSkippedWrite(writeDecision.reason)
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_READINESS_OLDER_WRITE_SKIPPED|reason=" + writeDecision.reason +
+                                                "|sequence=" + writeSequence +
+                                                "|existingSequence=" + (existingMarker?.writeSequence ?: 0L) +
+                                                "|candidateActivity=" + (sequencedCandidateMarker?.activityInstanceId ?: 0) +
+                                                "|currentActivity=" + (liveOwner.activityInstanceId ?: 0) +
+                                                "|candidateTab=" + (sequencedCandidateMarker?.expectedTabId.orEmpty()) +
+                                                "|currentTab=" + liveOwner.activeTabId +
+                                                "|candidateUiRevision=" + (sequencedCandidateMarker?.uiStateRevision ?: -1L) +
+                                                "|currentUiRevision=" + liveOwner.uiStateRevision +
+                                                "|pid=" + liveOwner.pid
+                                        )
+                                    } else {
+                                        val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+                                        val atomic = android.util.AtomicFile(file)
+                                        val output = atomic.startWrite()
+                                        try {
+                                            output.write(payloadBytes)
+                                            val commitOwnerFailures =
+                                                AcceptanceActivityOwnerStateContract.commitFailures(
+                                                    captured = currentOwnerState,
+                                                    current = navigationAcceptanceOwnerState,
+                                                    weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                                )
+                                            if (commitOwnerFailures.isNotEmpty()) {
+                                                atomic.failWrite(output)
+                                                skippedReason = "owner-state-changed-during-readiness-write:" +
+                                                    commitOwnerFailures.joinToString(",")
+                                                android.util.Log.w(
+                                                    "NQV-NavigationState",
+                                                    "SNAPSHOT_READINESS_COMMIT_REJECTED|reason=" + skippedReason +
+                                                        "|capturedLifecycleGeneration=" + (currentOwnerState?.lifecycleGeneration ?: -1L) +
+                                                        "|observedLifecycleGeneration=" + (navigationAcceptanceOwnerState?.lifecycleGeneration ?: -1L) +
+                                                        "|capturedOwnerStateSequence=" + (currentOwnerState?.ownerStateSequence ?: -1L) +
+                                                        "|observedOwnerStateSequence=" + (navigationAcceptanceOwnerState?.ownerStateSequence ?: -1L) +
+                                                        "|weakReferenceMatches=" + (navigationAcceptanceActivity?.get() === activity)
+                                                )
+                                            } else {
+                                                atomic.finishWrite(output)
+                                                didWrite = file.isFile && file.length() > 0L
+                                                scheduleExpiryAfterWrite = didWrite && ready && snapshot != null
+                                            }
+                                        } catch (error: Throwable) {
+                                            atomic.failWrite(output)
+                                            throw error
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        didWrite
+                    }.getOrElse { error ->
+                        android.util.Log.e(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_READINESS_WRITE_FAILED|path=" + file.name +
+                                "|sequence=" + writeSequence,
+                            error
+                        )
+                        false
+                    }
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_READINESS_WRITE_COMPLETE|state=" + (if (ready && written) "ready" else "not-ready") +
+                            "|sequence=" + writeSequence +
+                            "|path=" + file.name +
+                            "|written=" + written +
+                            "|skipReason=" + skippedReason +
+                            "|queueDelayMs=" + (writeStartedAt - now).coerceAtLeast(0L) +
+                            "|writeElapsedMs=" + (android.os.SystemClock.elapsedRealtime() - writeStartedAt).coerceAtLeast(0L) +
+                            "|pid=" + android.os.Process.myPid() +
+                            "|activity=" + expectedActivity +
+                            "|instance=" + System.identityHashCode(activity)
+                    )
+                    if (scheduleExpiryAfterWrite && snapshot != null && writeSequence > 0L) {
+                        scheduleAcceptanceSnapshotReadinessExpiry(
+                            activity, snapshot, file, writeSequence
+                        )
+                    }
+            }
+            val enqueued = runCatching {
+                val scheduleDrain = navigationAcceptanceReadinessWriteQueue.offer(readinessWriteTask)
+                if (scheduleDrain) scheduleReadinessWriteDrain()
+                true
+            }.getOrElse { error ->
+                android.util.Log.e(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_READINESS_ENQUEUE_FAILED|path=" + file.name +
+                        "|sequence=not-assigned",
+                    error
+                )
+                false
+            }
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_READINESS_ENQUEUED|state=" + (if (ready && enqueued) "ready" else "not-ready") +
+                    "|reason=" + reason +
+                    "|path=" + file.name +
+                    "|sequence=assigned-after-live-owner-validation-under-file-lock" +
+                    "|revision=" + cacheRevision +
+                    "|payloadRevision=" + payloadRevision +
+                    "|cacheAgeMs=" + (if (cacheAgeMs >= 0L) cacheAgeMs.toString() else "unknown") +
+                    "|cacheState=" + cacheStateLabel +
+                    "|tabId=" + markerIdentity.tabId +
+                    "|pageKind=" + markerIdentity.pageKind +
+                    "|focusOwner=" + markerIdentity.focusOwnerKind +
+                    "|focusOwnerInstanceId=" + markerIdentity.focusOwnerInstanceId +
+                    "|modalCount=" + modalKinds.length() +
+                    "|modalKinds=" + markerIdentity.modalKinds.joinToString(",") +
+                    "|activity=" + expectedActivity +
+                    "|instance=" + System.identityHashCode(activity) +
+                    "|pid=" + android.os.Process.myPid() +
+                    "|processInstance=" + NQVBApplication.processInstanceId +
+                    "|failures=" + contractFailures.joinToString(",")
+            )
+            return ready && enqueued
+        }
+
+        private fun installMainLooperDiagnostics() {
+            if (mainLooperDiagnosticsInstalled) return
+            synchronized(MainActivity::class.java) {
+                if (mainLooperDiagnosticsInstalled) return
+                var dispatchStartedAt = 0L
+                var dispatchLabel = ""
+                Looper.getMainLooper().setMessageLogging(android.util.Printer { message ->
+                    when {
+                        message.startsWith(">>>>> Dispatching to") -> {
+                            dispatchStartedAt = android.os.SystemClock.elapsedRealtime()
+                            dispatchLabel = message.take(280)
+                        }
+                        message.startsWith("<<<<< Finished to") -> {
+                            val elapsed = (android.os.SystemClock.elapsedRealtime() - dispatchStartedAt).coerceAtLeast(0L)
+                            if (dispatchStartedAt > 0L && elapsed >= MAIN_LOOPER_SLOW_DISPATCH_THRESHOLD_MS) {
+                                android.util.Log.w("NQV-StartupTiming", "MAIN_LOOPER_SLOW_DISPATCH|durationMs=" + elapsed + "|message=" + dispatchLabel)
+                            }
+                            dispatchStartedAt = 0L
+                            dispatchLabel = ""
+                        }
+                    }
+                })
+                mainLooperDiagnosticsInstalled = true
+                android.util.Log.i("NQV-StartupTiming", "MAIN_LOOPER_DIAGNOSTICS_INSTALLED thresholdMs=" + MAIN_LOOPER_SLOW_DISPATCH_THRESHOLD_MS)
+            }
+        }
 
         /**
          * Debug-only acceptance control. It suppresses only the JS-to-native
@@ -93,29 +1100,1376 @@ open class MainActivity : android.app.Activity() {
         }
 
         /**
+         * Persist per-request lifecycle evidence independently from the payload
+         * AtomicFile. This differentiates a queued callback that never starts from
+         * a writer that started, failed, or finished.
+         */
+        private fun writeAcceptanceSnapshotProgress(
+            activity: MainActivity,
+            kind: String,
+            requestId: String,
+            state: String,
+            detail: String = ""
+        ): Boolean {
+            val progressFile = java.io.File(
+                activity.cacheDir,
+                "nqv-$kind-progress-$requestId.json"
+            )
+            val now = android.os.SystemClock.elapsedRealtime()
+            val previous = runCatching {
+                if (progressFile.isFile) JSONObject(progressFile.readText(Charsets.UTF_8)) else JSONObject()
+            }.getOrDefault(JSONObject())
+            val queuedAt = if (state == "queued") {
+                previous.optLong("queuedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
+            } else previous.optLong("queuedAtElapsedRealtimeMs")
+            val startedAt = if (state == "started") {
+                previous.optLong("startedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
+            } else previous.optLong("startedAtElapsedRealtimeMs")
+            val queuedThread = if (state == "queued") {
+                Thread.currentThread().name
+            } else previous.optString("queuedThread")
+            val startedThread = if (state == "started") {
+                Thread.currentThread().name
+            } else previous.optString("startedThread")
+            val queueWaitMs = if (state == "started" ||
+                (state in setOf("published", "write-failed", "activity-instance-changed") &&
+                    startedAt <= 0L && queuedAt > 0L)
+            ) {
+                (now - queuedAt).coerceAtLeast(0L)
+            } else previous.optLong("queueWaitMs")
+            val finishedAt = if (state in setOf("published", "write-failed", "activity-instance-changed")) {
+                now
+            } else previous.optLong("finishedAtElapsedRealtimeMs")
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val ownerState = navigationAcceptanceOwnerState
+            val payload = JSONObject()
+                .put("requestId", requestId)
+                .put("kind", kind)
+                .put("state", state)
+                .put("detail", detail)
+                .put("activity", ownerState?.activityName ?: activity.javaClass.simpleName)
+                .put("activityInstanceId", ownerState?.activityInstanceId ?: System.identityHashCode(activity))
+                .put("activityResumed", ownerState?.activityResumed == true)
+                .put("activityForeground", ownerState?.activityForeground == true)
+                .put("activityInBackground", ownerState?.activityInBackground ?: true)
+                .put("activityFinishing", ownerState?.activityFinishing == true)
+                .put("activityDestroyed", ownerState?.activityDestroyed == true)
+                .put("activityLifecycleGeneration", ownerState?.lifecycleGeneration ?: 0L)
+                .put("activityOwnerStateSequence", ownerState?.ownerStateSequence ?: 0L)
+                .put("uiStateRevision", ownerState?.uiStateRevision ?: -1L)
+                .put("activeTabId", ownerState?.activeTabId.orEmpty())
+                .put("pageKind", ownerState?.pageKind.orEmpty())
+                .put("processId", ownerState?.processId ?: android.os.Process.myPid())
+                .put("processName", ownerState?.processName ?: processName)
+                .put("processInstanceId", ownerState?.processInstanceId ?: NQVBApplication.processInstanceId)
+                .put("cachePath", progressFile.name)
+                .put("queuedAtElapsedRealtimeMs", queuedAt)
+                .put("startedAtElapsedRealtimeMs", startedAt)
+                .put("finishedAtElapsedRealtimeMs", finishedAt)
+                .put("callbackStartedAtElapsedRealtimeMs", if (startedAt > 0L) startedAt else JSONObject.NULL)
+                .put("callbackFinishedAtElapsedRealtimeMs", if (startedAt > 0L && finishedAt > 0L) finishedAt else JSONObject.NULL)
+                .put("updatedAtElapsedRealtimeMs", now)
+                .put("queuedThread", queuedThread)
+                .put("startedThread", startedThread)
+                .put("queueWaitMs", queueWaitMs)
+                .put("writerThread", Thread.currentThread().name)
+            return runCatching {
+                val atomicFile = android.util.AtomicFile(progressFile)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(payload.toString().toByteArray(Charsets.UTF_8))
+                    atomicFile.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+                android.util.Log.i(
+                    if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot",
+                    "SNAPSHOT_PROGRESS|kind=$kind|requestId=$requestId|state=$state|" +
+                        "path=" + progressFile.name + "|bytes=" + progressFile.length() +
+                        "|pid=" + android.os.Process.myPid() +
+                        "|activity=" + activity.javaClass.simpleName +
+                        "|instance=" + System.identityHashCode(activity) +
+                        "|thread=" + Thread.currentThread().name +
+                        "|queueWaitMs=$queueWaitMs|detail=$detail"
+                )
+                progressFile.isFile && progressFile.length() > 0L
+            }.getOrElse { error ->
+                android.util.Log.e(
+                    if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot",
+                    "SNAPSHOT_PROGRESS_WRITE_FAILED|kind=$kind|requestId=$requestId|state=$state",
+                    error
+                )
+                false
+            }
+        }
+
+        private const val ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS = 2_200L
+        // Only a newly resumed Activity needs a short first-focused-frame cache warmup.
+        private const val ACCEPTANCE_CACHE_WARMUP_WAIT_MS = 900L
+        private val acceptanceSnapshotWatchdogExecutor by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "NQV-Acceptance-Watchdog").apply { isDaemon = true }
+            }
+        }
+
+        private fun scheduleSnapshotReadinessWatchdog(activity: MainActivity, reason: String) {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+            val identity = System.identityHashCode(activity)
+            val pid = android.os.Process.myPid()
+            val processInstance = NQVBApplication.processInstanceId
+            acceptanceSnapshotWatchdogExecutor.schedule({
+                val fileName = if (activity.privateMode) {
+                    "nqv-acceptance-snapshot-ready-private.json"
+                } else {
+                    "nqv-acceptance-snapshot-ready-main.json"
+                }
+                val markerFile = java.io.File(activity.cacheDir, fileName)
+                val marker = runCatching {
+                    if (markerFile.isFile) JSONObject(markerFile.readText(Charsets.UTF_8)) else null
+                }.getOrNull()
+                val readyForThisOwner = marker?.optString("state") == "ready" &&
+                    marker.optInt("activityInstanceId", 0) == identity &&
+                    marker.optInt("pid", 0) == pid &&
+                    marker.optString("processInstanceId") == processInstance &&
+                    marker.optLong("cacheRevision", 0L) > 0L
+                if (readyForThisOwner) return@schedule
+
+                val mainThread = Looper.getMainLooper().thread
+                val mainThreadStack = mainThread.stackTrace.take(40).joinToString(" <- ") {
+                    it.className + "." + it.methodName + ":" + it.lineNumber
+                }.replace('|', '/')
+                val evidenceName = if (activity.privateMode) {
+                    "nqv-acceptance-snapshot-readiness-watchdog-private.json"
+                } else {
+                    "nqv-acceptance-snapshot-readiness-watchdog-main.json"
+                }
+                runCatching {
+                    val evidence = java.io.File(activity.cacheDir, evidenceName)
+                    val atomic = android.util.AtomicFile(evidence)
+                    val output = atomic.startWrite()
+                    try {
+                        output.write(
+                            JSONObject()
+                                .put("state", "snapshot-not-ready")
+                                .put("reason", reason)
+                                .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
+                                .put("mainThreadState", mainThread.state.name)
+                                .put("mainThreadStack", mainThreadStack)
+                                .put("marker", marker ?: JSONObject.NULL)
+                                .put("activity", activity.javaClass.simpleName)
+                                .put("activityInstanceId", identity)
+                                .put("pid", pid)
+                                .put("processInstanceId", processInstance)
+                                .toString().toByteArray(Charsets.UTF_8)
+                        )
+                        atomic.finishWrite(output)
+                    } catch (error: Throwable) {
+                        atomic.failWrite(output)
+                        throw error
+                    }
+                }.onFailure {
+                    android.util.Log.e("NQV-NavigationState", "SNAPSHOT_READINESS_WATCHDOG_EVIDENCE_FAILED", it)
+                }
+                android.util.Log.w(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_READINESS_WATCHDOG|reason=$reason|timeoutMs=$ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS" +
+                        "|mainThreadState=" + mainThread.state.name +
+                        "|mainThreadStack=" + mainThreadStack +
+                        "|markerState=" + (marker?.optString("state") ?: "missing") +
+                        "|cacheRevision=" + (marker?.optLong("cacheRevision", 0L) ?: 0L) +
+                        "|activity=" + activity.javaClass.simpleName +
+                        "|instance=$identity|pid=$pid|processInstance=$processInstance"
+                )
+            }, ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+
+        /**
+         * Dispatch a Debug-only View/WebView snapshot to the UI thread with priority.
+         *
+         * The receiver intentionally remains on its process-local HandlerThread so
+         * receipt/ingress stays responsive during cold start. A normal Handler.post()
+         * puts the actual View read behind all already queued UI work; after force-stop
+         * this was observed to stay queued for the full 3s navigation budget. Put the
+         * one-shot capture at the front of the UI queue, and use the independent
+         * receiver Looper for a bounded terminal watchdog. The AtomicBoolean arbitrates
+         * the watchdog vs a late UI callback so a timed-out request can never publish
+         * afterwards under the same nonce.
+         */
+        private fun dispatchAcceptanceSnapshotToMain(
+            activity: MainActivity,
+            kind: String,
+            requestId: String,
+            identity: Int,
+            pid: Int,
+            processName: String,
+            ownerDetail: (String) -> String,
+            diagnosticDetail: String = "",
+            executeSnapshot: () -> String
+        ): String {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                return executeSnapshot()
+            }
+
+            val tag = if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot"
+            val queuedAt = android.os.SystemClock.elapsedRealtime()
+            val safeDiagnostic = diagnosticDetail
+                .replace('|', '/')
+                .replace('\n', ' ')
+                .replace('\r', ' ')
+                .take(1_200)
+            val queueDetail = "queued-for-main-looper; dispatch=postAtFrontOfQueue; " +
+                "receiverThread=" + Thread.currentThread().name +
+                "; startDeadlineMs=$ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS" +
+                if (safeDiagnostic.isNotBlank()) "; cacheDiagnostic=$safeDiagnostic" else ""
+            writeAcceptanceSnapshotProgress(
+                activity, kind, requestId, "queued", queueDetail
+            )
+
+            // Do not schedule this deadline on Looper.myLooper(): that is the same
+            // HandlerThread executing BroadcastReceiver.onReceive. If onReceive is
+            // delayed by cache/receipt I/O, a receiver-Looper watchdog cannot run.
+            val dispatchGate = AcceptanceSnapshotDispatchGate(
+                scheduler = acceptanceSnapshotWatchdogExecutor,
+                timeoutMillis = ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS,
+                onStartDeadline = {
+                    val currentActivity = navigationAcceptanceActivity?.get()
+                    val instanceChanged = currentActivity !== activity
+                    val terminalState = if (instanceChanged) "activity-instance-changed" else "write-failed"
+                    val elapsed = (android.os.SystemClock.elapsedRealtime() - queuedAt).coerceAtLeast(0L)
+                    val mainThread = Looper.getMainLooper().thread
+                    val mainThreadState = mainThread.state.name
+                    val mainThreadStack = mainThread.stackTrace.take(32).joinToString(" <- ") {
+                        it.className + "." + it.methodName + ":" + it.lineNumber
+                    }.replace('|', '/')
+                    val detail = if (instanceChanged) {
+                        "Activity instance changed before priority-posted main-Looper callback started; " +
+                            "oldInstance=" + identity + "; currentInstance=" +
+                            (currentActivity?.let { System.identityHashCode(it) } ?: 0)
+                    } else {
+                        "main-looper-start-deadline-exceeded; timeoutMs=" +
+                            ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS + "; queuedForMs=" + elapsed +
+                            "; activityResumed=" + navigationAcceptanceActivityResumed +
+                            "; mainThreadState=" + mainThreadState +
+                            "; mainThreadStack=" + mainThreadStack +
+                            if (safeDiagnostic.isNotBlank()) "; cacheDiagnostic=$safeDiagnostic" else ""
+                    }
+                    writeAcceptanceSnapshotProgress(
+                        activity, kind, requestId, terminalState, detail
+                    )
+                    android.util.Log.e(
+                        tag,
+                        "SNAPSHOT_MAIN_LOOPER_START_TIMEOUT|kind=" + kind + "|requestId=" + requestId +
+                            "|state=" + terminalState + "|queuedForMs=" + elapsed +
+                            "|timeoutMs=" + ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS +
+                            "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|process=" + processName +
+                            "|watchdogThread=" + Thread.currentThread().name +
+                            "|mainThreadState=" + mainThread.state.name +
+                            "|detail=" + detail
+                    )
+                }
+            )
+
+            val mainTask = Runnable {
+                if (!dispatchGate.claimStart()) {
+                    android.util.Log.w(
+                        tag,
+                        "SNAPSHOT_MAIN_LOOPER_LATE_CALLBACK_IGNORED|kind=" + kind +
+                            "|requestId=" + requestId + "|pid=" + pid +
+                            "|activity=" + activity.javaClass.simpleName + "|instance=" + identity
+                    )
+                    return@Runnable
+                }
+                val result = executeSnapshot()
+                android.util.Log.i(
+                    tag,
+                    "SNAPSHOT_ASYNC_COMPLETED|kind=" + kind + "|requestId=" + requestId +
+                        "|result=" + result + "|uiThread=" + Thread.currentThread().name
+                )
+            }
+            val posted = activity.uiHandler.postAtFrontOfQueue(mainTask)
+            if (posted) {
+                android.util.Log.i(
+                    tag,
+                    "SNAPSHOT_MAIN_LOOPER_PRIORITY_POST|kind=" + kind + "|requestId=" + requestId +
+                        "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
+                        "|instance=" + identity + "|receiverThread=" + Thread.currentThread().name +
+                        "|watchdogThread=NQV-Acceptance-Watchdog" +
+                        "|timeoutMs=" + ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS
+                )
+                return ownerDetail("queued")
+            }
+
+            dispatchGate.cancel()
+            writeAcceptanceSnapshotProgress(
+                activity, kind, requestId, "write-failed",
+                "Activity main Handler rejected priority-posted snapshot Runnable; " +
+                    "cacheDiagnostic=" + safeDiagnostic
+            )
+            return ownerDetail("handler-rejected")
+        }
+
+        /**
+         * Publish an immutable snapshot captured on the main thread. No View or
+         * WebView object is read from the receiver HandlerThread.
+         */
+        private fun publishCachedNavigationSnapshot(
+            activity: MainActivity,
+            requestId: String,
+            identity: Int,
+            pid: Int,
+            processName: String,
+            ownerDetail: (String) -> String
+        ): String? {
+            val snapshotFile = java.io.File(activity.cacheDir, "nqv-navigation-$requestId.json")
+            val maxAttempts = 3
+            var lifecycleStarted = false
+            var cacheAgeForPublication = -1L
+            var publishedUrl = ""
+            var publishedTitle = ""
+            var ownerChangeDiagnostic = ""
+            var cacheOwnerRebased = false
+            var cacheUiRevisionBefore = -1L
+            var cacheOwnerSequenceBefore = -1L
+
+            val result = NavigationSnapshotRevisionPublisher.publishStable(
+                maxAttempts = maxAttempts,
+                readLatest = {
+                    synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        val cachedText = navigationAcceptanceSnapshotCache
+                            ?: return@synchronized null
+                        val currentOwner = navigationAcceptanceOwnerState
+                            ?: return@synchronized null
+                        val revision = navigationAcceptanceSnapshotCacheRevision
+                        val cachedJson = runCatching { JSONObject(cachedText) }.getOrNull()
+                            ?: return@synchronized null
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val cacheOwner = acceptanceOwnerSnapshotFromJson(cachedJson)
+                        val ownerDecision = NavigationSnapshotCacheOwnerRebaseContract.evaluate(
+                            cachedRequestId = cachedJson.optString("requestId"),
+                            expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID,
+                            cacheReady = cachedJson.optBoolean("ready", false),
+                            cacheRevision = revision,
+                            payloadRevision = cachedJson.optLong("snapshotCacheRevision", -1L),
+                            capturedAtElapsedRealtimeMs =
+                                cachedJson.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L),
+                            cachedOwner = cacheOwner,
+                            currentOwner = currentOwner,
+                            nowElapsedRealtimeMs = now,
+                            maxCacheAgeMs = NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS
+                        )
+                        if (!ownerDecision.allowed) {
+                            android.util.Log.w(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_CACHE_OWNER_REBASE_REJECTED|requestId=" + requestId +
+                                    "|reason=" + ownerDecision.reason +
+                                    "|cacheRevision=" + revision +
+                                    "|cacheAgeMs=" +
+                                        (now - cachedJson.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)) +
+                                    "|cacheUiRevision=" + cacheOwner.uiStateRevision +
+                                    "|currentUiRevision=" + currentOwner.uiStateRevision +
+                                    "|cacheOwnerSequence=" + cacheOwner.ownerStateSequence +
+                                    "|currentOwnerSequence=" + currentOwner.ownerStateSequence +
+                                    "|tabId=" + currentOwner.activeTabId +
+                                    "|pageUrl=" + currentOwner.pageUrl
+                            )
+                            return@synchronized null
+                        }
+                        cacheOwnerRebased =
+                            ownerDecision.reason == "same-page-owner-metadata-rebased"
+                        cacheUiRevisionBefore = cacheOwner.uiStateRevision
+                        cacheOwnerSequenceBefore = cacheOwner.ownerStateSequence
+                        val normalizedOwner = ownerDecision.normalizedOwner
+                            ?: return@synchronized null
+                        val candidateText = if (cacheOwnerRebased) {
+                            JSONObject(cachedJson.toString())
+                                .put("uiStateRevision", normalizedOwner.uiStateRevision)
+                                .put("activityOwnerStateSequence", normalizedOwner.ownerStateSequence)
+                                .put("activityOwnerStateObservedAtElapsedRealtimeMs",
+                                    normalizedOwner.observedAtElapsedRealtimeMs)
+                                .put("snapshotOwnerStateRebased", true)
+                                .put("snapshotOwnerStateSourceUiRevision", cacheOwner.uiStateRevision)
+                                .put("snapshotOwnerStateSourceSequence", cacheOwner.ownerStateSequence)
+                                .toString()
+                        } else cachedText
+                        NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+                            revision, cachedText, candidateText
+                        )
+                    }
+                },
+                isUsable = { candidate ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val parsed = runCatching { JSONObject(candidate.publicationValue) }.getOrNull()
+                    val capturedAt = parsed?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+                    val cacheAgeMs = now - capturedAt
+                    val currentOwnerState = navigationAcceptanceOwnerState
+                    val valid = parsed != null &&
+                        capturedAt > 0L &&
+                        cacheAgeMs in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
+                        parsed.optString("requestId") == NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID &&
+                        parsed.optBoolean("ready", false) &&
+                        parsed.optInt("activityInstanceId", 0) == identity &&
+                        parsed.optInt("processId", 0) == pid &&
+                        parsed.optString("processName") == processName &&
+                        parsed.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        parsed.optBoolean("activityResumed", false) &&
+                        parsed.optBoolean("activityForeground", false) &&
+                        parsed.optLong("uiStateRevision", -1L) > 0L &&
+                        parsed.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                        acceptanceSnapshotOwnerFailures(parsed, activity, currentOwnerState).isEmpty() &&
+                        acceptanceSnapshotFocusOwnerFailures(parsed).isEmpty() &&
+                        acceptanceSnapshotFocusOwnerChanged(parsed, currentOwnerState).isEmpty() &&
+                        parsed.has("webViewUrl") &&
+                        parsed.has("webViewTitle")
+                    if (valid && parsed != null) {
+                        cacheAgeForPublication = cacheAgeMs
+                        publishedUrl = parsed.optString("webViewUrl")
+                        publishedTitle = parsed.optString("webViewTitle")
+                        if (!lifecycleStarted) {
+                            writeAcceptanceSnapshotProgress(
+                                activity, "navigation", requestId, "queued",
+                                "source=immutable-main-thread-cache; receiverThread=" +
+                                    Thread.currentThread().name +
+                                    "; cacheRevision=" + candidate.revision +
+                                    "; retryBudget=" + maxAttempts
+                            )
+                            writeAcceptanceSnapshotProgress(
+                                activity, "navigation", requestId, "started",
+                                "source=immutable-main-thread-cache; publishThread=" +
+                                    Thread.currentThread().name +
+                                    "; attempt=1; cacheRevision=" + candidate.revision
+                            )
+                            lifecycleStarted = true
+                        }
+                    } else {
+                        android.util.Log.w(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_REJECTED|requestId=" + requestId +
+                                "|reason=candidate-not-usable|revision=" + candidate.revision +
+                                "|capturedAt=" + capturedAt + "|ageMs=" + cacheAgeMs +
+                                "|owner=" + activity.javaClass.simpleName +
+                                "|instance=" + identity + "|pid=" + pid +
+                                "|process=" + processName +
+                                "|ready=" + (parsed?.optBoolean("ready", false) ?: false) +
+                                "|windowFocus=" + (parsed?.optBoolean("windowHasFocus", false) ?: false) +
+                                "|webFocus=" + (parsed?.optBoolean("webViewHasFocus", false) ?: false) +
+                                "|webWindowFocus=" + (parsed?.optBoolean("webViewHasWindowFocus", false) ?: false)
+                        )
+                    }
+                    valid
+                },
+                write = { candidate, attempt ->
+                    val snapshot = JSONObject(candidate.publicationValue)
+                        .put("requestId", requestId)
+                        .put("snapshotSource", "immutable-main-thread-cache")
+                        .put("snapshotCacheRevision", candidate.revision)
+                        .put("snapshotCacheAgeMs", cacheAgeForPublication)
+                    val payload = snapshot.toString().toByteArray(Charsets.UTF_8)
+                    val atomicFile = android.util.AtomicFile(snapshotFile)
+                    var output: java.io.FileOutputStream? = null
+                    try {
+                        output = atomicFile.startWrite()
+                        output.write(payload)
+                        atomicFile.finishWrite(output)
+                    } catch (error: Throwable) {
+                        if (output != null) {
+                            try {
+                                atomicFile.failWrite(output)
+                            } catch (cleanupError: Throwable) {
+                                error.addSuppressed(cleanupError)
+                            }
+                        }
+                        throw java.io.IOException(
+                            "AtomicFile publish failed; path=" + snapshotFile.absolutePath +
+                                "; attempt=" + attempt +
+                                "; parentExists=" + (snapshotFile.parentFile?.isDirectory == true) +
+                                "; parentWritable=" + (snapshotFile.parentFile?.canWrite() == true) +
+                                "; targetExists=" + snapshotFile.exists() +
+                                "; bakExists=" + java.io.File(snapshotFile.path + ".bak").exists() +
+                                "; freeBytes=" + (snapshotFile.parentFile?.usableSpace ?: -1L),
+                            error
+                        )
+                    }
+                    if (!snapshotFile.isFile || snapshotFile.length() <= 0L) {
+                        throw java.io.IOException(
+                            "AtomicFile finishWrite returned without a readable payload; path=" +
+                                snapshotFile.absolutePath + "; attempt=" + attempt +
+                                "; exists=" + snapshotFile.exists() +
+                                "; bakExists=" + java.io.File(snapshotFile.path + ".bak").exists()
+                        )
+                    }
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=" + requestId +
+                            "|attempt=" + attempt + "|revision=" + candidate.revision +
+                            "|path=" + snapshotFile.absolutePath +
+                            "|bytes=" + snapshotFile.length() +
+                            "|activity=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
+                },
+                confirm = { candidate, attempt ->
+                    synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        val revisionAfter = navigationAcceptanceSnapshotCacheRevision
+                        val cacheTextStillMatches =
+                            navigationAcceptanceSnapshotCache === candidate.value
+                        if (revisionAfter != candidate.revision || !cacheTextStillMatches) {
+                            NavigationSnapshotRevisionPublisher.Confirmation(
+                                NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
+                                revisionAfter
+                            )
+                        } else {
+                            val latest = runCatching { JSONObject(candidate.publicationValue) }.getOrNull()
+                            val currentOwner = navigationAcceptanceOwnerState
+                            val ownerFailures = latest?.let {
+                                acceptanceSnapshotOwnerFailures(it, activity, currentOwner)
+                            } ?: listOf("snapshot-json-missing")
+                            val focusFailuresAtConfirm = latest?.let {
+                                acceptanceSnapshotFocusOwnerFailures(it) +
+                                    acceptanceSnapshotFocusOwnerChanged(it, currentOwner)
+                            } ?: listOf("snapshot-json-missing")
+                            fun observed(value: Any?): String = value?.toString() ?: "missing"
+                            val ownerFailureDiagnostic =
+                                "weakReferenceMatches=" + (navigationAcceptanceActivity?.get() === activity) +
+                                    "|ownerFailures=" + ownerFailures.joinToString(",") +
+                                    "|focusFailures=" + focusFailuresAtConfirm.joinToString(",") +
+                                    "|expectedActivity=" + latest?.optString("activity") +
+                                    "|observedActivity=" + observed(currentOwner?.activityName) +
+                                    "|expectedActivityInstanceId=" + latest?.optInt("activityInstanceId", 0) +
+                                    "|observedActivityInstanceId=" + observed(currentOwner?.activityInstanceId) +
+                                    "|expectedPid=" + latest?.optInt("processId", 0) +
+                                    "|observedPid=" + observed(currentOwner?.processId) +
+                                    "|expectedProcessName=" + latest?.optString("processName") +
+                                    "|observedProcessName=" + observed(currentOwner?.processName) +
+                                    "|expectedProcessInstanceId=" + latest?.optString("processInstanceId") +
+                                    "|observedProcessInstanceId=" + observed(currentOwner?.processInstanceId) +
+                                    "|expectedResumed=" + latest?.optBoolean("activityResumed", false) +
+                                    "|observedResumed=" + observed(currentOwner?.activityResumed) +
+                                    "|expectedBackground=" + latest?.optBoolean("activityInBackground", true) +
+                                    "|observedBackground=" + observed(currentOwner?.activityInBackground) +
+                                    "|expectedFinishing=" + latest?.optBoolean("activityFinishing", false) +
+                                    "|observedFinishing=" + observed(currentOwner?.activityFinishing) +
+                                    "|expectedDestroyed=" + latest?.optBoolean("activityDestroyed", false) +
+                                    "|observedDestroyed=" + observed(currentOwner?.activityDestroyed) +
+                                    "|expectedLifecycleGeneration=" + latest?.optLong("activityLifecycleGeneration", -1L) +
+                                    "|observedLifecycleGeneration=" + observed(currentOwner?.lifecycleGeneration) +
+                                    "|expectedOwnerStateSequence=" + latest?.optLong("activityOwnerStateSequence", -1L) +
+                                    "|observedOwnerStateSequence=" + observed(currentOwner?.ownerStateSequence) +
+                                    "|expectedUiStateRevision=" + latest?.optLong("uiStateRevision", -1L) +
+                                    "|observedUiStateRevision=" + observed(currentOwner?.uiStateRevision) +
+                                    "|expectedTabId=" + latest?.optString("tabId") +
+                                    "|observedTabId=" + observed(currentOwner?.activeTabId) +
+                                    "|expectedActiveTabNavigationGeneration=" +
+                                        latest?.optLong("activeTabNavigationGeneration", -1L) +
+                                    "|observedActiveTabNavigationGeneration=" +
+                                        observed(currentOwner?.activeTabNavigationGeneration) +
+                                    "|expectedPageKind=" + latest?.optString("pageKind") +
+                                    "|observedPageKind=" + observed(currentOwner?.pageKind) +
+                                    "|expectedPageUrl=" + latest?.optString("webViewUrl") +
+                                    "|observedPageUrl=" + observed(currentOwner?.pageUrl) +
+                                    "|expectedPageTitle=" + latest?.optString("webViewTitle") +
+                                    "|observedPageTitle=" + observed(currentOwner?.pageTitle) +
+                                    "|expectedWebViewInstance=" + latest?.optInt("webViewInstanceId", 0) +
+                                    "|observedWebViewInstance=" + observed(currentOwner?.webViewInstanceId) +
+                                    "|expectedActivityWindowFocus=" + latest?.optBoolean("activityWindowHasFocus", false) +
+                                    "|observedActivityWindowFocus=" + observed(currentOwner?.activityWindowHasFocus) +
+                                    "|expectedFocusOwner=" + latest?.optString("focusOwnerKind") +
+                                    "|observedFocusOwner=" + observed(currentOwner?.focusOwnerKind) +
+                                    "|expectedFocusOwnerInstance=" + latest?.optLong("focusOwnerInstanceId", 0L) +
+                                    "|observedFocusOwnerInstance=" + observed(currentOwner?.focusOwnerInstanceId) +
+                                    "|expectedModalKinds=" + latest?.optJSONArray("modalKinds") +
+                                    "|observedModalKinds=" + observed(currentOwner?.modalKinds) +
+                                    "|expectedModalInstances=" + latest?.optJSONArray("modalInstanceIds") +
+                                    "|observedModalInstances=" + observed(currentOwner?.modalInstanceIds) +
+                                    "|expectedIme=" + latest?.optBoolean("imeVisible", false) +
+                                    "|observedIme=" + observed(currentOwner?.imeVisible)
+                            val ownerStillMatches = ownerFailures.isEmpty()
+                            val payloadStillValid = latest != null &&
+                                latest.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
+                                latest.optInt("activityInstanceId", 0) == identity &&
+                                latest.optInt("processId", 0) == pid &&
+                                latest.optString("processName") == processName &&
+                                latest.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                                latest.optBoolean("activityResumed", false) &&
+                                latest.optBoolean("activityForeground", false) &&
+                                latest.optBoolean("windowHasFocus", false) &&
+                                acceptanceSnapshotFocusOwnerFailures(latest).isEmpty() &&
+                                acceptanceSnapshotFocusOwnerChanged(latest, currentOwner).isEmpty() &&
+                                latest.has("webViewUrl") && latest.has("webViewTitle") &&
+                                latest.optString("webViewUrl") == publishedUrl &&
+                                latest.optString("webViewTitle") == publishedTitle
+                            if (!ownerStillMatches) {
+                                ownerChangeDiagnostic = ownerFailureDiagnostic
+                                android.util.Log.w(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                        "|attempt=" + attempt + "|" + ownerFailureDiagnostic
+                                )
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                    revisionAfter
+                                )
+                            } else if (!payloadStillValid) {
+                                android.util.Log.w(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_PAYLOAD_CONFIRM_REJECTED|requestId=" + requestId +
+                                        "|attempt=" + attempt + "|" + ownerFailureDiagnostic
+                                )
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                    revisionAfter
+                                )
+                            } else {
+                                val ownerNow = currentOwner
+                                    ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                val publishedSnapshot = latest
+                                    ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                        revisionAfter
+                                    )
+                                val snapshotLifecycleGeneration =
+                                    publishedSnapshot.optLong("activityLifecycleGeneration", -1L)
+                                val snapshotOwnerSequence =
+                                    publishedSnapshot.optLong("activityOwnerStateSequence", -1L)
+                                val capturedOwner = acceptanceOwnerSnapshotFromJson(publishedSnapshot)
+                                val normalizedOwner =
+                                    AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                                        captured = capturedOwner,
+                                        current = ownerNow,
+                                        weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                    ) ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                val needsOwnerStateRebase =
+                                    snapshotLifecycleGeneration != normalizedOwner.lifecycleGeneration ||
+                                        snapshotOwnerSequence != normalizedOwner.ownerStateSequence ||
+                                        publishedSnapshot.optLong("uiStateRevision", -1L) != normalizedOwner.uiStateRevision ||
+                                        publishedSnapshot.optString("focusOwnerKind") != normalizedOwner.focusOwnerKind ||
+                                        publishedSnapshot.optLong("focusOwnerInstanceId", 0L) != normalizedOwner.focusOwnerInstanceId ||
+                                        publishedSnapshot.optBoolean("focusOwnerHasFocus", false) != normalizedOwner.focusOwnerHasFocus ||
+                                        publishedSnapshot.optBoolean("focusOwnerHasWindowFocus", false) != normalizedOwner.focusOwnerHasWindowFocus ||
+                                        publishedSnapshot.optBoolean("activityWindowHasFocus", false) != normalizedOwner.activityWindowHasFocus ||
+                                        publishedSnapshot.optBoolean("imeVisible", false) != normalizedOwner.imeVisible ||
+                                        publishedSnapshot.optBoolean("addressInputHasFocus", false) != normalizedOwner.addressInputHasFocus
+
+                                fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {
+                                    val effectiveFocus = when (owner.focusOwnerKind) {
+                                        "modal", "suggestion" -> owner.focusOwnerHasWindowFocus
+                                        else -> owner.activityWindowHasFocus && owner.focusOwnerHasWindowFocus
+                                    }
+                                    return JSONObject(publishedSnapshot.toString())
+                                        .put("requestId", requestId)
+                                        .put("snapshotSource", "immutable-main-thread-cache")
+                                        .put("snapshotCacheRevision", candidate.revision)
+                                        .put("snapshotCacheAgeMs", cacheAgeForPublication)
+                                        .put("activity", owner.activityName)
+                                        .put("activityInstanceId", owner.activityInstanceId)
+                                        .put("processId", owner.processId)
+                                        .put("processName", owner.processName)
+                                        .put("processInstanceId", owner.processInstanceId)
+                                        .put("activityLifecycleGeneration", owner.lifecycleGeneration)
+                                        .put("activityOwnerStateSequence", owner.ownerStateSequence)
+                                        .put("activityOwnerStateObservedAtElapsedRealtimeMs", owner.observedAtElapsedRealtimeMs)
+                                        .put("uiStateRevision", owner.uiStateRevision)
+                                        .put("activityResumed", owner.activityResumed)
+                                        .put("activityInBackground", owner.activityInBackground)
+                                        .put("activityFinishing", owner.activityFinishing)
+                                        .put("activityDestroyed", owner.activityDestroyed)
+                                        .put("activityForeground", owner.activityForeground)
+                                        .put("activityWindowHasFocus", owner.activityWindowHasFocus)
+                                        .put("windowHasFocus", effectiveFocus)
+                                        .put("focusOwnerKind", owner.focusOwnerKind)
+                                        .put("focusOwnerInstanceId", owner.focusOwnerInstanceId)
+                                        .put("focusOwnerHasFocus", owner.focusOwnerHasFocus)
+                                        .put("focusOwnerHasWindowFocus", owner.focusOwnerHasWindowFocus)
+                                        .put("focusOwnerModalKind", owner.modalKinds.lastOrNull().orEmpty())
+                                        .put(
+                                            "modalWindowHasFocus",
+                                            owner.focusOwnerKind == "modal" && owner.focusOwnerHasWindowFocus
+                                        )
+                                        .put("modalKinds", JSONArray(owner.modalKinds))
+                                        .put("modalInstanceIds", JSONArray(owner.modalInstanceIds))
+                                        .put("imeVisible", owner.imeVisible)
+                                        .put("addressInputHasFocus", owner.addressInputHasFocus)
+                                        .put("suggestionPopupVisible", owner.suggestionPopupVisible)
+                                        .put("dockPageVisible", owner.dockPageVisible)
+                                        .put("homeSuggestionsPopupShowing", owner.suggestionPopupVisible)
+                                        .put("homeSuggestionsPopupFocusable", owner.suggestionPopupVisible)
+                                        .put(
+                                            "webViewHasFocus",
+                                            owner.focusOwnerKind == "webview" && owner.focusOwnerHasFocus
+                                        )
+                                        .put(
+                                            "webViewHasWindowFocus",
+                                            owner.focusOwnerKind == "webview" && owner.focusOwnerHasWindowFocus
+                                        )
+                                        .put("tabId", owner.activeTabId)
+                                        .put("pageKind", owner.pageKind)
+                                        .put("webViewUrl", owner.pageUrl)
+                                        .put("webViewTitle", owner.pageTitle)
+                                        .put("webViewInstanceId", owner.webViewInstanceId)
+                                        .put("activeTabNavigationGeneration", owner.activeTabNavigationGeneration)
+                                }
+
+                                fun writeAndReadOwnerRebase(
+                                    owner: AcceptanceActivityOwnerStateContract.Snapshot
+                                ): JSONObject? {
+                                    val atomicRebase = android.util.AtomicFile(snapshotFile)
+                                    var rebaseOutput: java.io.FileOutputStream? = null
+                                    try {
+                                        rebaseOutput = atomicRebase.startWrite()
+                                        rebaseOutput.write(
+                                            ownerRebasedPayload(owner).toString().toByteArray(Charsets.UTF_8)
+                                        )
+                                        atomicRebase.finishWrite(rebaseOutput)
+                                    } catch (error: Throwable) {
+                                        if (rebaseOutput != null) {
+                                            runCatching { atomicRebase.failWrite(rebaseOutput) }
+                                                .exceptionOrNull()?.let(error::addSuppressed)
+                                        }
+                                        android.util.Log.e(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_STATE_REBASE_WRITE_FAILED|requestId=" +
+                                                requestId + "|path=" + snapshotFile.absolutePath,
+                                            error
+                                        )
+                                        return null
+                                    }
+                                    return if (snapshotFile.isFile && snapshotFile.length() > 0L) {
+                                        runCatching {
+                                            JSONObject(snapshotFile.readText(Charsets.UTF_8))
+                                        }.getOrNull()
+                                    } else null
+                                }
+
+                                fun persistedOwnerMatches(
+                                    persisted: JSONObject?,
+                                    owner: AcceptanceActivityOwnerStateContract.Snapshot
+                                ): Boolean {
+                                    if (persisted == null) return false
+                                    val effectiveFocus = when (owner.focusOwnerKind) {
+                                        "modal", "suggestion" -> owner.focusOwnerHasWindowFocus
+                                        else -> owner.activityWindowHasFocus && owner.focusOwnerHasWindowFocus
+                                    }
+                                    return persisted.optString("activity") == owner.activityName &&
+                                        persisted.optInt("activityInstanceId", 0) == owner.activityInstanceId &&
+                                        persisted.optInt("processId", 0) == owner.processId &&
+                                        persisted.optString("processName") == owner.processName &&
+                                        persisted.optString("processInstanceId") == owner.processInstanceId &&
+                                        persisted.optLong("activityLifecycleGeneration", -1L) == owner.lifecycleGeneration &&
+                                        persisted.optLong("activityOwnerStateSequence", -1L) == owner.ownerStateSequence &&
+                                        persisted.optLong("uiStateRevision", -1L) == owner.uiStateRevision &&
+                                        persisted.optBoolean("activityResumed", false) == owner.activityResumed &&
+                                        persisted.optBoolean("activityInBackground", true) == owner.activityInBackground &&
+                                        persisted.optBoolean("activityFinishing", false) == owner.activityFinishing &&
+                                        persisted.optBoolean("activityDestroyed", false) == owner.activityDestroyed &&
+                                        persisted.optBoolean("activityForeground", false) == owner.activityForeground &&
+                                        persisted.optBoolean("activityWindowHasFocus", false) == owner.activityWindowHasFocus &&
+                                        persisted.optBoolean("windowHasFocus", false) == effectiveFocus &&
+                                        persisted.optLong("activeTabNavigationGeneration", -1L) ==
+                                            owner.activeTabNavigationGeneration &&
+                                        persisted.optString("tabId") == owner.activeTabId &&
+                                        persisted.optString("pageKind") == owner.pageKind &&
+                                        persisted.optString("webViewUrl") == owner.pageUrl &&
+                                        persisted.optString("webViewTitle") == owner.pageTitle &&
+                                        persisted.optInt("webViewInstanceId", 0) == owner.webViewInstanceId &&
+                                        persisted.optString("focusOwnerKind") == owner.focusOwnerKind &&
+                                        persisted.optLong("focusOwnerInstanceId", 0L) == owner.focusOwnerInstanceId &&
+                                        persisted.optBoolean("focusOwnerHasFocus", false) == owner.focusOwnerHasFocus &&
+                                        persisted.optBoolean("focusOwnerHasWindowFocus", false) ==
+                                            owner.focusOwnerHasWindowFocus &&
+                                        persisted.optString("focusOwnerModalKind") == owner.modalKinds.lastOrNull().orEmpty() &&
+                                        persisted.optBoolean("modalWindowHasFocus", false) ==
+                                            (owner.focusOwnerKind == "modal" && owner.focusOwnerHasWindowFocus) &&
+                                        persisted.optJSONArray("modalKinds")?.toString() ==
+                                            JSONArray(owner.modalKinds).toString() &&
+                                        persisted.optJSONArray("modalInstanceIds")?.toString() ==
+                                            JSONArray(owner.modalInstanceIds).toString() &&
+                                        persisted.optBoolean("imeVisible", false) == owner.imeVisible &&
+                                        persisted.optBoolean("addressInputHasFocus", false) == owner.addressInputHasFocus &&
+                                        persisted.optBoolean("suggestionPopupVisible", false) == owner.suggestionPopupVisible &&
+                                        persisted.optBoolean("dockPageVisible", false) == owner.dockPageVisible &&
+                                        persisted.optBoolean("webViewHasFocus", false) ==
+                                            (owner.focusOwnerKind == "webview" && owner.focusOwnerHasFocus) &&
+                                        persisted.optBoolean("webViewHasWindowFocus", false) ==
+                                            (owner.focusOwnerKind == "webview" && owner.focusOwnerHasWindowFocus)
+                                }
+
+                                var persistedOwnerSnapshot: JSONObject? = latest
+                                if (needsOwnerStateRebase) {
+                                    persistedOwnerSnapshot = writeAndReadOwnerRebase(normalizedOwner)
+                                    if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedOwner)) {
+                                        ownerChangeDiagnostic =
+                                            "atomic-owner-rebase-readback-mismatch" +
+                                                "|activityInstanceId=" + normalizedOwner.activityInstanceId +
+                                                "|pid=" + normalizedOwner.processId +
+                                                "|lifecycleGeneration=" + normalizedOwner.lifecycleGeneration +
+                                                "|ownerStateSequence=" + normalizedOwner.ownerStateSequence
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                requestId + "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                            revisionAfter
+                                        )
+                                    }
+                                    android.util.Log.i(
+                                        "NQV-NavigationState",
+                                        "SNAPSHOT_OWNER_STATE_REBASED|requestId=" + requestId +
+                                            "|fromGeneration=" + snapshotLifecycleGeneration +
+                                            "|toGeneration=" + normalizedOwner.lifecycleGeneration +
+                                            "|fromSequence=" + snapshotOwnerSequence +
+                                            "|toSequence=" + normalizedOwner.ownerStateSequence +
+                                            "|activeTabNavigationGeneration=" +
+                                                normalizedOwner.activeTabNavigationGeneration +
+                                            "|revision=" + revisionAfter
+                                    )
+                                }
+
+                                // Reconcile a bounded sequence of same-owner input-focus transitions.
+                                // Each pass captures one immutable current owner, validates the strict
+                                // Activity/process/tab/page/revision/modal contract, and preserves
+                                // focusFailures through prepareForAtomicPublication. No dispatch is replayed.
+                                var ownerToReconcile = normalizedOwner
+                                var finalOwner = normalizedOwner
+                                var finalChangedFields: List<String> = emptyList()
+                                var repairWrites = 0
+                                var confirmationPasses = 0
+                                var ownerConfirmed = false
+                                while (!ownerConfirmed) {
+                                    if (
+                                        confirmationPasses >=
+                                        AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES + 1
+                                    ) {
+                                        ownerChangeDiagnostic =
+                                            "owner-state-did-not-stabilize-within-bounded-rebase" +
+                                                "|confirmationPasses=" + confirmationPasses +
+                                                "|repairWrites=" + repairWrites +
+                                                "|maximumRepairWrites=" +
+                                                    AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES +
+                                                "|ownerStateSequence=" + finalOwner.ownerStateSequence
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                            revisionAfter
+                                        )
+                                    }
+                                    confirmationPasses += 1
+
+                                    val ownerAtConfirm = navigationAcceptanceOwnerState
+                                    val ownerDecision =
+                                        AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                                            captured = ownerToReconcile,
+                                            current = ownerAtConfirm,
+                                            weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                        )
+                                    if (!ownerDecision.allowed) {
+                                        val focusFailure = ownerDecision.failures.any { failure ->
+                                            failure.startsWith("focus-") ||
+                                                failure.contains("modal") ||
+                                                failure.contains("ime") ||
+                                                failure.contains("suggestion") ||
+                                                failure.contains("dock-page") ||
+                                                failure.contains("activity-window")
+                                        }
+                                        ownerChangeDiagnostic =
+                                            "owner-rebase-rejected-before-stable-return" +
+                                                "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                "|failures=" + ownerDecision.failures.joinToString(",") +
+                                                "|expectedOwnerStateSequence=" + ownerToReconcile.ownerStateSequence +
+                                                "|observedOwnerStateSequence=" +
+                                                    (ownerAtConfirm?.ownerStateSequence ?: -1L)
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            if (focusFailure) {
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID
+                                            } else {
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED
+                                            },
+                                            revisionAfter
+                                        )
+                                    }
+
+                                    val normalizedAtConfirm = ownerDecision.normalized ?: run {
+                                        ownerChangeDiagnostic =
+                                            "owner-normalization-missing-during-bounded-rebase" +
+                                                "|failures=" + ownerDecision.failures.joinToString(",")
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                            revisionAfter
+                                        )
+                                    }
+                                    finalChangedFields = ownerDecision.changedFields
+
+                                    if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedAtConfirm)) {
+                                        if (
+                                            repairWrites >=
+                                            AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES
+                                        ) {
+                                            ownerChangeDiagnostic =
+                                                "owner-state-did-not-stabilize-within-bounded-rebase" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|expectedOwnerStateSequence=" + normalizedAtConfirm.ownerStateSequence +
+                                                    "|persistedOwnerStateSequence=" +
+                                                        (persistedOwnerSnapshot?.optLong("activityOwnerStateSequence", -1L) ?: -1L) +
+                                                    "|repairWrites=" + repairWrites +
+                                                    "|maximumRepairWrites=" +
+                                                        AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                    "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                                revisionAfter
+                                            )
+                                        }
+
+                                        val sequenceBeforeRepair = ownerToReconcile.ownerStateSequence
+                                        val repairedSnapshot = writeAndReadOwnerRebase(normalizedAtConfirm)
+                                        val verifiedRepairSnapshot = repairedSnapshot ?: run {
+                                            ownerChangeDiagnostic =
+                                                "atomic-owner-sequence-rebase-readback-missing" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|ownerStateSequence=" + normalizedAtConfirm.ownerStateSequence
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                    requestId + "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                                revisionAfter
+                                            )
+                                        }
+                                        if (!persistedOwnerMatches(verifiedRepairSnapshot, normalizedAtConfirm)) {
+                                            ownerChangeDiagnostic =
+                                                "atomic-owner-sequence-rebase-readback-failed" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|ownerStateSequence=" + normalizedAtConfirm.ownerStateSequence
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                    requestId + "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                                revisionAfter
+                                            )
+                                        }
+
+                                        persistedOwnerSnapshot = verifiedRepairSnapshot
+                                        finalOwner = normalizedAtConfirm
+                                        ownerToReconcile = normalizedAtConfirm
+                                        repairWrites += 1
+                                        android.util.Log.i(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED|requestId=" + requestId +
+                                                "|fromSequence=" + sequenceBeforeRepair +
+                                                "|toSequence=" + finalOwner.ownerStateSequence +
+                                                "|repairWrite=" + repairWrites +
+                                                "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                "|revision=" + revisionAfter
+                                        )
+                                        // Re-read the current owner after every bounded AtomicFile repair.
+                                        continue
+                                    }
+
+                                    // Close the owner-reference race even when read-back already matches.
+                                    if (navigationAcceptanceOwnerState !== ownerAtConfirm) {
+                                        finalOwner = normalizedAtConfirm
+                                        ownerToReconcile = normalizedAtConfirm
+                                        continue
+                                    }
+
+                                    finalOwner = normalizedAtConfirm
+                                    ownerConfirmed = true
+                                }
+
+                                if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
+                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                        revisionAfter
+                                    )
+                                }
+
+                                // This is the publication linearization point. A later owner
+                                // event is a subsequent UI state, not a retroactive write race.
+                                android.util.Log.i(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_OWNER_CONFIRM_LINEARIZED|requestId=" + requestId +
+                                        "|activityInstanceId=" + finalOwner.activityInstanceId +
+                                        "|pid=" + finalOwner.processId +
+                                        "|lifecycleGeneration=" + finalOwner.lifecycleGeneration +
+                                        "|ownerStateSequence=" + finalOwner.ownerStateSequence +
+                                        "|tabId=" + finalOwner.activeTabId +
+                                        "|changedFields=" + finalChangedFields.joinToString(",") +
+                                        "|revision=" + revisionAfter
+                                )
+
+                                writeAcceptanceSnapshotProgress(
+                                    activity, "navigation", requestId, "published",
+                                    "source=immutable-main-thread-cache; path=cache/" +
+                                        snapshotFile.name +
+                                        "; bytes=" + snapshotFile.length() +
+                                        "; revisionBefore=" + candidate.revision +
+                                        "; revisionAfter=" + revisionAfter +
+                                        "; activityLifecycleGeneration=" + finalOwner.lifecycleGeneration +
+                                        "; ownerStateSequence=" + finalOwner.ownerStateSequence +
+                                        "; activeTabNavigationGeneration=" +
+                                            finalOwner.activeTabNavigationGeneration +
+                                        "; attempts=" + attempt +
+                                        "; url=" + publishedUrl +
+                                        "; title=" + publishedTitle +
+                                        "; owner=" + activity.javaClass.simpleName +
+                                        "; instance=" + identity + "; pid=" + pid
+                                )
+                                NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE,
+                                    revisionAfter
+                                )
+                            }
+                        }
+                    }
+                },
+                discardStale = { revisionBefore, revisionAfter, reason ->
+                    // AtomicFile.delete() removes the base file and its .bak sidecar.
+                    android.util.AtomicFile(snapshotFile).delete()
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=" + requestId +
+                            "|path=" + snapshotFile.absolutePath +
+                            "|revisionBefore=" + revisionBefore +
+                            "|revisionAfter=" + revisionAfter +
+                            "|reason=" + reason +
+                            "|owner=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
+                }
+            )
+
+            if (result.reason == "candidate-not-usable") return null
+            if (!result.published) {
+                val failure = result.failure
+                fun safe(value: String): String = value
+                    .replace('|', '/')
+                    .replace('\n', ' ')
+                    .replace('\r', ' ')
+                val causeChain = generateSequence(failure) { it.cause }
+                    .joinToString(" > ") {
+                        it.javaClass.name + ":" + safe(it.message.orEmpty())
+                    }
+                val detail = when (result.reason) {
+                    "atomic-file-write-failed" ->
+                        "atomic-file-write-failed|path=" + snapshotFile.absolutePath +
+                            "|exception=" + (failure?.javaClass?.name ?: "unknown") +
+                            "|message=" + safe(failure?.message.orEmpty()) +
+                            "|causeChain=" + safe(causeChain) +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown")
+                    "cache-revision-unstable" ->
+                        "cache-revision-unstable|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|reason=cache-mutated-during-every-bounded-publish-attempt"
+                    "owner-changed-during-publish" ->
+                        "owner-changed-during-publish|revisionBefore=" +
+                            (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|ownerConfirmation=see-SNAPSHOT_OWNER_CONFIRM_REJECTED" +
+                            (ownerChangeDiagnostic.takeIf { it.isNotBlank() }?.let { "|" + it } ?: "")
+                    else ->
+                        result.reason + "|revisionBefore=" +
+                            (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|path=" + snapshotFile.absolutePath
+                }
+                writeAcceptanceSnapshotProgress(
+                    activity, "navigation", requestId, "write-failed",
+                    detail + "|attempts=" + result.attempts +
+                        "|owner=" + activity.javaClass.simpleName +
+                        "|instance=" + identity + "|pid=" + pid +
+                        "|process=" + processName
+                )
+                if (failure != null) {
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_PUBLICATION_FAILED|requestId=" + requestId +
+                            "|reason=" + result.reason + "|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown"),
+                        failure
+                    )
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_PUBLICATION_FAILED|requestId=" + requestId +
+                            "|reason=" + result.reason + "|path=" + snapshotFile.absolutePath +
+                            "|attempts=" + result.attempts +
+                            "|revisionBefore=" + (result.revisionBefore?.toString() ?: "unknown") +
+                            "|revisionAfter=" + (result.revisionAfter?.toString() ?: "unknown") +
+                            "|owner=" + activity.javaClass.simpleName +
+                            "|instance=" + identity + "|pid=" + pid
+                    )
+                }
+                return ownerDetail(result.reason) +
+                    "|path=cache/" + snapshotFile.name + "|" + detail +
+                    "|owner=" + activity.javaClass.simpleName +
+                    "|instance=" + identity + "|pid=" + pid + "|process=" + processName
+            }
+
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_CACHE_PUBLISHED|requestId=" + requestId +
+                    "|path=" + snapshotFile.absolutePath +
+                    "|bytes=" + snapshotFile.length() +
+                    "|cacheAgeMs=" + cacheAgeForPublication +
+                    "|revision=" + (result.snapshot?.revision ?: -1L) +
+                    "|attempts=" + result.attempts +
+                    "|ownerStateRebased=" + cacheOwnerRebased +
+                    "|sourceUiRevision=" + cacheUiRevisionBefore +
+                    "|sourceOwnerSequence=" + cacheOwnerSequenceBefore +
+                    "|url=" + publishedUrl + "|title=" + publishedTitle +
+                    "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
+                    "|instance=" + identity + "|thread=" + Thread.currentThread().name
+            )
+            return ownerDetail("published") + "|path=cache/" + snapshotFile.name +
+                "|cacheAgeMs=" + cacheAgeForPublication +
+                "|revision=" + (result.snapshot?.revision ?: -1L) +
+                "|attempts=" + result.attempts
+        }
+        /**
          * Ask the currently resumed browser Activity to report its live navigation
          * state. This is a Debug-only command channel: the acceptance runner never
          * reconstructs active-tab identity from old PAGE_STARTED/logcat entries.
          */
         @JvmStatic
-        fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): Boolean {
-            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
-                requestId.isBlank() || requestId.length > 80
+        fun requestNavigationAcceptanceSnapshot(context: Context, requestId: String): String {
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else context.packageName
+            val pid = android.os.Process.myPid()
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return "release-build|process=$processName|pid=$pid"
+            }
+            if (requestId.isBlank() || requestId.length > 80 ||
+                requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
             ) {
-                return false
+                return "invalid-request-id|process=$processName|pid=$pid"
             }
-            val activity = navigationAcceptanceActivity?.get() ?: return false
-            activity.uiHandler.post {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.emitNavigationAcceptanceSnapshot(requestId)
-                } else {
-                    android.util.Log.w(
-                        "NQV-NavigationState",
-                        "SNAPSHOT_ACTIVITY_NOT_READY|requestId=" + requestId
-                    )
+            val activity = navigationAcceptanceActivity?.get()
+                ?: return "activity-reference-missing|process=$processName|pid=$pid"
+            val identity = System.identityHashCode(activity)
+            // Receiver reads one immutable owner record, not independent Activity flags.
+            val ownerFailures = acceptanceCurrentOwnerFailures(activity, processName, pid)
+            if (ownerFailures.isNotEmpty()) {
+                android.util.Log.w(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_REQUEST_OWNER_REJECTED|requestId=$requestId|failures=" +
+                        ownerFailures.joinToString(",") +
+                        "|ownerState=" + navigationAcceptanceOwnerState
+                )
+                return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|failures=" +
+                    ownerFailures.joinToString(",")
+            }
+
+            fun ownerDetail(status: String) =
+                "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            fun navigationCacheDiagnostic(): String =
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val cachedText = navigationAcceptanceSnapshotCache
+                        ?: return@synchronized "cache=missing|revision=$navigationAcceptanceSnapshotCacheRevision"
+                    val snapshot = runCatching { JSONObject(cachedText) }.getOrNull()
+                        ?: return@synchronized "cache=invalid-json|revision=$navigationAcceptanceSnapshotCacheRevision"
+                    fun clean(value: String): String =
+                        value.replace('|', '/').replace('\n', ' ').replace('\r', ' ').take(180)
+                    val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+                    val age = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    "cacheAgeMs=" + age +
+                        "|revision=" + navigationAcceptanceSnapshotCacheRevision +
+                        "|payloadRevision=" + snapshot.optLong("snapshotCacheRevision", -1L) +
+                        "|capturedAt=" + capturedAt +
+                        "|ready=" + snapshot.optBoolean("ready", false) +
+                        "|activityInstanceId=" + snapshot.optInt("activityInstanceId", 0) +
+                        "|processId=" + snapshot.optInt("processId", 0) +
+                        "|processName=" + clean(snapshot.optString("processName")) +
+                        "|processInstanceId=" + clean(snapshot.optString("processInstanceId")) +
+                        "|activityResumed=" + snapshot.optBoolean("activityResumed", false) +
+                        "|activityForeground=" + snapshot.optBoolean("activityForeground", false) +
+                        "|windowFocus=" + snapshot.optBoolean("windowHasFocus", false) +
+                        "|webViewFocus=" + snapshot.optBoolean("webViewHasFocus", false) +
+                        "|webViewWindowFocus=" + snapshot.optBoolean("webViewHasWindowFocus", false) +
+                        "|url=" + clean(snapshot.optString("webViewUrl")) +
+                        "|title=" + clean(snapshot.optString("webViewTitle"))
                 }
+
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_CACHE_REQUEST_DIAGNOSTIC|requestId=" + requestId +
+                    "|" + navigationCacheDiagnostic()
+            )
+
+            fun cachedNavigationCandidateHasCurrentFocus(): Boolean =
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val cachedText = navigationAcceptanceSnapshotCache ?: return@synchronized false
+                    val snapshot = runCatching { JSONObject(cachedText) }.getOrNull()
+                        ?: return@synchronized false
+                    val capturedAt = snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)
+                    val age = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    val currentOwnerState = navigationAcceptanceOwnerState
+                    capturedAt > 0L &&
+                        age in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        snapshot.optLong("snapshotCacheRevision", -1L) == navigationAcceptanceSnapshotCacheRevision &&
+                        snapshot.optInt("activityInstanceId", 0) == identity &&
+                        snapshot.optInt("processId", 0) == pid &&
+                        snapshot.optString("processName") == processName &&
+                        snapshot.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        snapshot.optBoolean("ready", false) &&
+                        snapshot.optBoolean("activityResumed", false) &&
+                        snapshot.optBoolean("activityForeground", false) &&
+                        snapshot.optBoolean("windowHasFocus", false) &&
+                        acceptanceSnapshotFocusOwnerFailures(snapshot).isEmpty() &&
+                        acceptanceSnapshotOwnerFailures(snapshot, activity, currentOwnerState).isEmpty() &&
+                        acceptanceSnapshotFocusOwnerChanged(snapshot, currentOwnerState).isEmpty() &&
+                        snapshot.has("webViewUrl") && snapshot.has("webViewTitle")
+                }
+
+            val cachedResult = publishCachedNavigationSnapshot(
+                activity, requestId, identity, pid, processName, ::ownerDetail
+            )
+            if (cachedResult != null) return cachedResult
+
+            // Activity RESUMED may precede the first focused WebView frame. Retry only
+            // the immutable cache on this process-local receiver thread before falling
+            // back to a live View read queued on the Main Looper.
+            val resumedForMillis = (
+                android.os.SystemClock.elapsedRealtime() -
+                    navigationAcceptanceActivityResumedAtElapsedRealtimeMs
+                ).coerceAtLeast(0L)
+            val shouldWarmAfterResume = NavigationSnapshotRecoveryPolicy.shouldWaitForResumeCache(
+                resumedForMillis
+            )
+            if (Looper.myLooper() !== Looper.getMainLooper() && shouldWarmAfterResume) {
+                val warmupStartedAt = android.os.SystemClock.elapsedRealtime()
+                val warmupDeadline = warmupStartedAt + ACCEPTANCE_CACHE_WARMUP_WAIT_MS
+                var warmupAttempts = 0
+                while (android.os.SystemClock.elapsedRealtime() < warmupDeadline) {
+                    // Off-main receiver threads may consult only the published volatile lifecycle flags.
+                    // Finishing/destroyed state is checked by executeSnapshot on the UI looper.
+                    if (acceptanceCurrentOwnerFailures(activity, processName, pid).isNotEmpty()) break
+                    if (cachedNavigationCandidateHasCurrentFocus()) {
+                        val warmed = publishCachedNavigationSnapshot(
+                            activity, requestId, identity, pid, processName, ::ownerDetail
+                        )
+                        if (warmed != null) {
+                            android.util.Log.i(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_CACHE_COLD_START_WARMUP_PUBLISHED|requestId=" + requestId +
+                                    "|attempts=" + warmupAttempts +
+                                    "|waitMs=" + (android.os.SystemClock.elapsedRealtime() - warmupStartedAt) +
+                                    "|pid=" + pid + "|instance=" + identity
+                            )
+                            return warmed
+                        }
+                    }
+                    warmupAttempts += 1
+                    try {
+                        Thread.sleep(35L)
+                    } catch (interrupted: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+                android.util.Log.w(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_CACHE_COLD_START_WARMUP_EXHAUSTED|requestId=" + requestId +
+                        "|attempts=" + warmupAttempts +
+                        "|waitMs=" + (android.os.SystemClock.elapsedRealtime() - warmupStartedAt) +
+                        "|cacheReady=" + cachedNavigationCandidateHasCurrentFocus() +
+                        "|cacheDiagnostic=" + navigationCacheDiagnostic() +
+                        "|fallback=priority-post-main-looper"
+                )
             }
-            return true
+            if (Looper.myLooper() !== Looper.getMainLooper() && !shouldWarmAfterResume) {
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_CACHE_WARMUP_SKIPPED|requestId=" + requestId +
+                        "|reason=activity-already-resumed|resumedForMs=" + resumedForMillis +
+                        "|cacheDiagnostic=" + navigationCacheDiagnostic()
+                )
+            }
+
+            fun executeSnapshot(): String {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== activity
+                ) {
+                    writeAcceptanceSnapshotProgress(
+                        activity, "navigation", requestId, "activity-instance-changed",
+                        "Activity reference changed before snapshot generation"
+                    )
+                    return ownerDetail("activity-instance-changed")
+                }
+                writeAcceptanceSnapshotProgress(activity, "navigation", requestId, "started")
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val written = runCatching {
+                    activity.scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "on-demand-navigation-snapshot",
+                        activity.activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                    activity.emitNavigationAcceptanceSnapshot(requestId)
+                }.getOrElse { error ->
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_GENERATION_FAILED|requestId=$requestId|instance=$identity|pid=$pid",
+                        error
+                    )
+                    false
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                val state = if (written) "published" else "write-failed"
+                writeAcceptanceSnapshotProgress(
+                    activity, "navigation", requestId, state,
+                    "snapshot=nqv-navigation-$requestId.json; elapsedMs=$elapsed"
+                )
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_DISPATCH_EXECUTED|requestId=$requestId|state=$state|written=$written|" +
+                        "elapsedMs=$elapsed|activity=${activity.javaClass.simpleName}|" +
+                        "instance=$identity|pid=$pid|process=$processName"
+                )
+                return ownerDetail(state) + "|path=cache/nqv-navigation-$requestId.json|elapsedMs=$elapsed"
+            }
+
+            return dispatchAcceptanceSnapshotToMain(
+                activity, "navigation", requestId, identity, pid, processName, ::ownerDetail,
+                diagnosticDetail = navigationCacheDiagnostic()
+            ) {
+                executeSnapshot()
+            }
         }
 
         /**
@@ -128,18 +2482,20 @@ open class MainActivity : android.app.Activity() {
             context: Context,
             requestId: String,
             target: String,
+            expectedTabId: String,
             value: String
         ): Boolean {
             if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
                 requestId.isBlank() || requestId.length > 80 ||
                 target !in setOf("home", "omnibox") ||
+                expectedTabId.isBlank() || expectedTabId.length > 80 ||
                 value.isBlank() || value.length > 2048 ||
                 value.contains('\n') || value.contains('\r')
             ) return false
             val activity = navigationAcceptanceActivity?.get() ?: return false
             activity.uiHandler.post {
                 if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.applyAcceptanceInput(requestId, target, value)
+                    activity.applyAcceptanceInput(requestId, target, expectedTabId, value)
                 } else {
                     android.util.Log.w(
                         "NQV-AcceptanceInput",
@@ -150,20 +2506,209 @@ open class MainActivity : android.app.Activity() {
             return true
         }
         @JvmStatic
-        fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): Boolean {
-            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
-                requestId.isBlank() || requestId.length > 80 ||
-                requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
-            ) return false
-            val activity = navigationAcceptanceActivity?.get() ?: return false
-            activity.uiHandler.post {
-                if (!activity.isFinishing && !activity.isDestroyed) {
-                    activity.emitAcceptanceUiTreeSnapshot(requestId)
-                } else {
-                    android.util.Log.w("NQV-ViewSnapshot", "UI_TREE_REJECTED|id=$requestId|reason=activity-not-resumed")
-                }
+        fun requestAcceptanceUiTreeSnapshot(context: Context, requestId: String): String {
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else context.packageName
+            val pid = android.os.Process.myPid()
+            if ((context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+                return "release-build|process=$processName|pid=$pid"
             }
-            return true
+            if (requestId.isBlank() || requestId.length > 80 ||
+                requestId.any { !it.isLetterOrDigit() && it != '-' && it != '_' }
+            ) return "invalid-request-id|process=$processName|pid=$pid"
+            val activity = navigationAcceptanceActivity?.get()
+                ?: return "activity-reference-missing|process=$processName|pid=$pid"
+            val identity = System.identityHashCode(activity)
+            val ownerFailures = acceptanceCurrentOwnerFailures(activity, processName, pid)
+            if (ownerFailures.isNotEmpty()) {
+                android.util.Log.w(
+                    "NQV-ViewSnapshot",
+                    "UI_TREE_REQUEST_OWNER_REJECTED|requestId=$requestId|failures=" +
+                        ownerFailures.joinToString(",") +
+                        "|ownerState=" + navigationAcceptanceOwnerState
+                )
+                return "activity-not-resumed|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|failures=" +
+                    ownerFailures.joinToString(",")
+            }
+
+            fun ownerDetail(status: String) =
+                "$status|activity=${activity.javaClass.simpleName}|instance=$identity|pid=$pid|process=$processName"
+
+            fun executeSnapshot(): String {
+                if (activity.isFinishing || activity.isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== activity
+                ) {
+                    writeAcceptanceSnapshotProgress(
+                        activity, "ui-tree", requestId, "activity-instance-changed",
+                        "Activity reference changed before UI-tree generation"
+                    )
+                    return ownerDetail("activity-instance-changed")
+                }
+                writeAcceptanceSnapshotProgress(activity, "ui-tree", requestId, "started")
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val written = runCatching {
+                    activity.emitAcceptanceUiTreeSnapshot(requestId)
+                    val treeFile = java.io.File(activity.cacheDir, "nqv-ui-tree-$requestId.json")
+                    val metadataFile = java.io.File(activity.cacheDir, "nqv-ui-tree-meta-$requestId.json")
+                    val metadata = runCatching {
+                        if (metadataFile.isFile) JSONObject(metadataFile.readText(Charsets.UTF_8)) else null
+                    }.getOrNull()
+                    treeFile.isFile && treeFile.length() > 0L &&
+                        metadata?.optString("requestId") == requestId &&
+                        metadata.optString("kind") == "ui-tree" &&
+                        metadata.optString("treeFileName") == treeFile.name &&
+                        metadata.optString("activity") == activity.javaClass.simpleName &&
+                        metadata.optInt("activityInstanceId") == identity &&
+                        metadata.optInt("processId") == pid &&
+                        metadata.optString("processInstanceId") == NQVBApplication.processInstanceId
+                }.getOrElse { error ->
+                    android.util.Log.e(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_GENERATION_FAILED|id=$requestId|instance=$identity|pid=$pid",
+                        error
+                    )
+                    false
+                }
+                val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                val state = if (written) "published" else "write-failed"
+                writeAcceptanceSnapshotProgress(
+                    activity, "ui-tree", requestId, state,
+                    "tree=nqv-ui-tree-$requestId.json; metadata=nqv-ui-tree-meta-$requestId.json; elapsedMs=$elapsed"
+                )
+                android.util.Log.i(
+                    "NQV-ViewSnapshot",
+                    "UI_TREE_DISPATCH_EXECUTED|id=$requestId|state=$state|written=$written|" +
+                        "elapsedMs=$elapsed|activity=${activity.javaClass.simpleName}|" +
+                        "instance=$identity|pid=$pid|process=$processName"
+                )
+                return ownerDetail(state) + "|path=cache/nqv-ui-tree-$requestId.json|" +
+                    "metadata=cache/nqv-ui-tree-meta-$requestId.json|elapsedMs=$elapsed"
+            }
+
+            return dispatchAcceptanceSnapshotToMain(
+                activity, "ui-tree", requestId, identity, pid, processName, ::ownerDetail
+            ) {
+                executeSnapshot()
+            }
+        }
+
+
+        @JvmStatic
+        fun persistAcceptanceActivityLifecycle(activity: MainActivity, state: String) {
+            if ((activity.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+            val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else activity.packageName
+            val now = android.os.SystemClock.elapsedRealtime()
+            val applicationStartedAt = NQVBApplication.applicationOnCreateElapsedRealtimeMs
+            val privateProcess = processName.endsWith(":private")
+            val fileName = if (privateProcess) {
+                "nqv-acceptance-activity-private.json"
+            } else {
+                "nqv-acceptance-activity-main.json"
+            }
+            val payload = JSONObject()
+                .put("state", state)
+                .put("activity", activity.javaClass.simpleName)
+                .put("activityInstanceId", System.identityHashCode(activity))
+                .put("activityResumed", navigationAcceptanceActivityResumed)
+                .put("activityForeground", !activity.activityInBackground && !activity.isFinishing && !activity.isDestroyed)
+                .put("processName", processName)
+                .put("pid", android.os.Process.myPid())
+                .put("processInstanceId", NQVBApplication.processInstanceId)
+                .put("applicationOnCreateElapsedRealtimeMs", applicationStartedAt)
+                .put("activityLifecycleElapsedRealtimeMs", now)
+                .put("applicationToActivityStateMs", (now - applicationStartedAt).coerceAtLeast(0L))
+            val file = java.io.File(activity.cacheDir, fileName)
+            val writeSequence = navigationAcceptanceEvidenceSequence.incrementAndGet()
+            payload.put("writeSequence", writeSequence)
+                .put("writeEnqueuedAtElapsedRealtimeMs", now)
+            val payloadBytes = payload.toString().toByteArray(Charsets.UTF_8)
+            val enqueued = runCatching {
+                navigationAcceptanceDiagnosticsExecutor.execute {
+                    val writeStartedAt = android.os.SystemClock.elapsedRealtime()
+                    val written = runCatching {
+                        val existing = if (file.isFile) {
+                            runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
+                        } else null
+                        val currentOwnerInstanceId = navigationAcceptanceActivity?.get()
+                            ?.let { System.identityHashCode(it) }
+                        val mayWrite = AcceptanceActivityLifecycleWriteContract.mayPublish(
+                            candidateSequence = writeSequence,
+                            existingSequence = existing?.optLong("writeSequence", 0L) ?: 0L,
+                            candidateProcessInstanceId = NQVBApplication.processInstanceId,
+                            existingProcessInstanceId = existing?.optString("processInstanceId").orEmpty(),
+                            candidatePid = android.os.Process.myPid(),
+                            existingPid = existing?.optInt("pid", 0) ?: 0,
+                            candidateActivityInstanceId = System.identityHashCode(activity),
+                            currentActivityInstanceId = currentOwnerInstanceId
+                        )
+                        if (!mayWrite) {
+                            android.util.Log.w(
+                                "NQV-Acceptance",
+                                "ACCEPTANCE_ACTIVITY_LIFECYCLE_OLDER_WRITE_SKIPPED|state=" + state +
+                                    "|sequence=" + writeSequence +
+                                    "|existingSequence=" + (existing?.optLong("writeSequence", 0L) ?: 0L) +
+                                    "|currentActivityInstance=" + (currentOwnerInstanceId ?: 0)
+                            )
+                            return@runCatching false
+                        }
+                        val atomic = android.util.AtomicFile(file)
+                        val output = atomic.startWrite()
+                        try {
+                            output.write(payloadBytes)
+                            atomic.finishWrite(output)
+                        } catch (error: Throwable) {
+                            atomic.failWrite(output)
+                            throw error
+                        }
+                        file.isFile && file.length() > 0L
+                    }.getOrElse { error ->
+                        android.util.Log.e(
+                            "NQV-Acceptance",
+                            "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_FAILED|state=" + state +
+                                "|sequence=" + writeSequence,
+                            error
+                        )
+                        false
+                    }
+                    android.util.Log.i(
+                        "NQV-Acceptance",
+                        "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_COMPLETE|state=" + state +
+                            "|sequence=" + writeSequence +
+                            "|written=" + written +
+                            "|queueDelayMs=" + (writeStartedAt - now).coerceAtLeast(0L) +
+                            "|writeElapsedMs=" + (android.os.SystemClock.elapsedRealtime() - writeStartedAt).coerceAtLeast(0L) +
+                            "|path=" + file.name
+                    )
+                }
+                true
+            }.getOrElse { error ->
+                android.util.Log.e(
+                    "NQV-Acceptance",
+                    "ACCEPTANCE_ACTIVITY_LIFECYCLE_ENQUEUE_FAILED|state=" + state +
+                        "|sequence=" + writeSequence,
+                    error
+                )
+                false
+            }
+            android.util.Log.i(
+                "NQV-Acceptance",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE_WRITE_ENQUEUED|state=" + state +
+                    "|sequence=" + writeSequence +
+                    "|enqueued=" + enqueued +
+                    "|activity=" + activity.javaClass.simpleName +
+                    "|instance=" + System.identityHashCode(activity) +
+                    "|pid=" + android.os.Process.myPid() +
+                    "|processInstance=" + NQVBApplication.processInstanceId
+            )
+            android.util.Log.i(
+                "NQV-Acceptance",
+                "ACCEPTANCE_ACTIVITY_STATE|state=$state|activity=${activity.javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(activity)}|pid=${android.os.Process.myPid()}|" +
+                    "processInstance=${NQVBApplication.processInstanceId}|applicationToStateMs=${(now - applicationStartedAt).coerceAtLeast(0L)}"
+            )
         }
 
     }
@@ -192,13 +2737,22 @@ open class MainActivity : android.app.Activity() {
         java.util.WeakHashMap<android.app.Dialog, DialogAccessibilitySnapshot>()
     private val counterUpdatePending = AtomicBoolean(false)
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var navigationAcceptanceCacheRefreshRunnable: Runnable? = null
+    private var navigationAcceptanceFocusRefreshRunnable: Runnable? = null
+    private var navigationAcceptanceFocusRefreshIdentity: NavigationSnapshotRefreshCoalescingContract.Identity? = null
+    private var navigationAcceptanceFreshnessHeartbeatRunnable: Runnable? = null
+    private var privateNavigationSnapshotFocusRecoveryRunnable: Runnable? = null
+    private var privateNavigationSnapshotFocusRecoverySequence = 0L
+    private var normalNavigationSnapshotFocusRecoverySequence = 0L
+    private var navigationAcceptanceCacheRefreshAttempts = 0
+    private var activityResumeGeneration = 0L
     private val mediaHandler = Handler(Looper.getMainLooper())
     private var mediaMonitor: Runnable? = null
     @Volatile private var mediaServiceActive = false
     private var mediaNoPlaybackChecks = 0
     private val mediaRecoveryGate = MediaRecoveryAttemptGate(maxAttempts = 2)
     @Volatile private var mediaPlaybackTab: BrowserTab? = null
-    private var activityInBackground = false
+    @Volatile private var activityInBackground = false
     private var isWebFullscreen = false
     private var fullscreenCustomView: View? = null
     private var fullscreenCustomViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -429,16 +2983,397 @@ open class MainActivity : android.app.Activity() {
         return handled
     }
 
+    private fun requireMainLooper(operation: String) {
+        check(Looper.myLooper() === Looper.getMainLooper()) {
+            "$operation must access Android UI/WebView/CookieManager APIs on the main Looper"
+        }
+    }
+
+    private fun <T> measureMainThreadPhase(phase: String, block: () -> T): T {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        return try {
+            block()
+        } finally {
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                val elapsed = (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
+                android.util.Log.i("NQV-StartupTiming", "MAIN_PHASE|phase=" + phase + "|elapsedMs=" + elapsed +
+                    "|thread=" + Thread.currentThread().name + "|pid=" + android.os.Process.myPid() +
+                    "|activity=" + javaClass.simpleName)
+            }
+        }
+    }
+
+    /**
+     * Main-thread-only immutable owner publication. Lifecycle, active-tab/page identity
+     * and native focus/modal signals are sampled here, never by receiver/evidence-IO threads.
+     */
+    private fun publishNavigationAcceptanceOwnerState(
+        event: String,
+        activityWindowHasFocusOverride: Boolean? = null,
+        finishingOverride: Boolean = isFinishing,
+        destroyedOverride: Boolean = isDestroyed
+    ) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        check(Looper.myLooper() === Looper.getMainLooper()) {
+            "Acceptance owner snapshot must be published on the Main Looper"
+        }
+        val weakReferenceMatches = navigationAcceptanceActivity?.get() === this
+        if (!weakReferenceMatches) {
+            android.util.Log.w(
+                "NQV-NavigationState",
+                "ACCEPTANCE_OWNER_STALE_ACTIVITY_PUBLISH_REJECTED|event=" + event +
+                    "|activityInstanceId=" + System.identityHashCode(this) +
+                    "|currentOwnerInstanceId=" + (navigationAcceptanceActivity?.get()?.let { System.identityHashCode(it) } ?: 0)
+            )
+            return
+        }
+        val tab = activeTab
+        val web = tab?.webView
+        val webUrl = web?.url?.takeIf { it.isNotBlank() } ?: tab?.url.orEmpty()
+        val pageKind = when {
+            tab != null && (isInternalStart(webUrl) ||
+                (isInternalStart(tab.url) && !tab.startPageHtml.isNullOrBlank())) -> "home"
+            webUrl.startsWith("https://", true) || webUrl.startsWith("http://", true) -> "website"
+            else -> "other"
+        }
+        val modalEntries = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+        val activeModal = modalEntries.lastOrNull()
+        val modalKinds = modalEntries.map { it.value }
+        val modalIds = modalEntries.map {
+            (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+        }
+        val addressFocused = ::addressInput.isInitialized && addressInput.hasFocus()
+        val imeVisible = ::addressInput.isInitialized && isAddressEditorImeVisible()
+        val suggestion = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+        val popupContent = suggestion?.contentView
+        val dockVisible = ::dockPageHost.isInitialized &&
+            dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
+        val dockPageFocusedDescendant = if (dockVisible) dockPageFocusedDescendant() else null
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
+        val activityWindowFocus = activityWindowHasFocusOverride
+            ?: if (!navigationAcceptanceActivityResumed || activityInBackground || finishingOverride || destroyedOverride) {
+                false
+            } else {
+                runCatching { window.decorView.hasWindowFocus() }.getOrDefault(false)
+            }
+        val modalWindowFocus = activeModal?.key?.window?.decorView?.hasWindowFocus() == true
+        val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = activeModal != null,
+            suggestionPopupVisible = suggestion != null,
+            addressInputHasFocus = addressFocused,
+            imeVisible = imeVisible,
+            dockPageVisible = dockVisible,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
+        )
+        val focusOwnerInstanceId = when (focusOwnerKind) {
+            "modal" -> activeModal?.key?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+            "ime", "address" -> if (::addressInput.isInitialized) {
+                (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } else 0L
+            "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+            "suggestion" -> suggestion?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+            else -> web?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+        }
+        val focusOwnerHasWindowFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowFocus
+            "ime" -> ::addressInput.isInitialized && addressInput.hasWindowFocus() && activityWindowFocus
+            "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> ::addressInput.isInitialized && addressInput.hasWindowFocus()
+            else -> web?.hasWindowFocus() == true
+        }
+        val focusOwnerHasFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowFocus
+            "ime" -> addressFocused && imeVisible
+            "dock-page-content" -> dockPageFocusedDescendantHasFocus
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> addressFocused
+            else -> web?.hasFocus() == true
+        }
+        val currentOwnerState = navigationAcceptanceOwnerState
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else packageName
+        val state = AcceptanceActivityOwnerStateContract.Snapshot(
+            activityInstanceId = System.identityHashCode(this),
+            activityName = javaClass.simpleName,
+            processId = android.os.Process.myPid(),
+            processName = processName,
+            processInstanceId = NQVBApplication.processInstanceId,
+            lifecycleGeneration = activityResumeGeneration,
+            ownerStateSequence = currentOwnerState?.ownerStateSequence ?: 1L,
+            uiStateRevision = navigationAcceptanceUiStateRevision,
+            activityResumed = navigationAcceptanceActivityResumed && weakReferenceMatches,
+            activityInBackground = activityInBackground,
+            activityFinishing = finishingOverride,
+            activityDestroyed = destroyedOverride,
+            activityWindowHasFocus = activityWindowFocus,
+            activeTabId = tab?.id.orEmpty(),
+            activeTabNavigationGeneration = tab?.navigationGeneration ?: -1L,
+            pageKind = pageKind,
+            pageUrl = webUrl,
+            pageTitle = tab?.title.orEmpty(),
+            webViewInstanceId = web?.let { System.identityHashCode(it) } ?: 0,
+            focusOwnerKind = focusOwnerKind,
+            focusOwnerInstanceId = focusOwnerInstanceId,
+            focusOwnerHasFocus = focusOwnerHasFocus,
+            focusOwnerHasWindowFocus = focusOwnerHasWindowFocus,
+            modalKinds = modalKinds,
+            modalInstanceIds = modalIds,
+            imeVisible = imeVisible,
+            addressInputHasFocus = addressFocused,
+            suggestionPopupVisible = suggestion != null,
+            dockPageVisible = dockVisible,
+            observedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+        )
+        if (currentOwnerState != null &&
+            currentOwnerState.copy(observedAtElapsedRealtimeMs = state.observedAtElapsedRealtimeMs) == state
+        ) return
+        val nextSequence = navigationAcceptanceOwnerStateSequence + 1L
+        val publishedState = state.copy(ownerStateSequence = nextSequence)
+        navigationAcceptanceOwnerStateSequence = nextSequence
+        navigationAcceptanceOwnerState = publishedState
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_OWNER_STATE|event=" + event +
+                "|activity=" + publishedState.activityName +
+                "|instance=" + publishedState.activityInstanceId +
+                "|pid=" + publishedState.processId +
+                "|process=" + publishedState.processName +
+                "|processInstanceId=" + publishedState.processInstanceId +
+                "|lifecycleGeneration=" + publishedState.lifecycleGeneration +
+                "|ownerStateSequence=" + publishedState.ownerStateSequence +
+                "|weakReferenceMatches=" + weakReferenceMatches +
+                "|resumed=" + publishedState.activityResumed +
+                "|background=" + publishedState.activityInBackground +
+                "|finishing=" + publishedState.activityFinishing +
+                "|destroyed=" + publishedState.activityDestroyed +
+                "|windowFocus=" + publishedState.activityWindowHasFocus +
+                "|uiStateRevision=" + publishedState.uiStateRevision +
+                "|tabId=" + publishedState.activeTabId +
+                "|activeTabNavigationGeneration=" + publishedState.activeTabNavigationGeneration +
+                "|pageKind=" + publishedState.pageKind +
+                "|focusOwner=" + publishedState.focusOwnerKind +
+                "|focusOwnerInstanceId=" + publishedState.focusOwnerInstanceId +
+                "|modalKinds=" + publishedState.modalKinds.joinToString(",") +
+                "|modalInstanceIds=" + publishedState.modalInstanceIds.joinToString(",") +
+                "|imeVisible=" + publishedState.imeVisible +
+                "|observedAtElapsedRealtimeMs=" + publishedState.observedAtElapsedRealtimeMs
+        )
+    }
+
+    /**
+     * Atomically publishes a native focus transition without reading Views from
+     * receiver threads. A focus-only transition remains SNAPSHOT_INVALID, not OWNER_CHANGED.
+     */
+    private fun publishNavigationAcceptanceWindowFocusBarrier(hasFocus: Boolean) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        check(Looper.myLooper() === Looper.getMainLooper()) {
+            "Acceptance focus barrier must be published on the Main Looper"
+        }
+        val prior = navigationAcceptanceOwnerState ?: return
+        if (prior.activityInstanceId != System.identityHashCode(this) ||
+            prior.activityWindowHasFocus == hasFocus
+        ) return
+        val nextSequence = maxOf(navigationAcceptanceOwnerStateSequence, prior.ownerStateSequence) + 1L
+        val updated = prior.copy(
+            ownerStateSequence = nextSequence,
+            activityWindowHasFocus = hasFocus,
+            observedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+        )
+        navigationAcceptanceOwnerStateSequence = nextSequence
+        navigationAcceptanceOwnerState = updated
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_FOCUS_TRANSITION|activityInstanceId=" + updated.activityInstanceId +
+                "|lifecycleGeneration=" + updated.lifecycleGeneration +
+                "|ownerStateSequence=" + updated.ownerStateSequence +
+                "|activityWindowHasFocus=" + updated.activityWindowHasFocus +
+                "|focusOwnerKind=" + updated.focusOwnerKind +
+                "|focusOwnerInstanceId=" + updated.focusOwnerInstanceId
+        )
+    }
+
+    /**
+     * Publish a UI revision barrier before scheduling cache refresh or disk work.
+     * The revision and immutable owner sequence move together in one reference swap.
+     */
+    private fun advanceNavigationAcceptanceUiStateRevision(event: String): Long {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            check(Looper.myLooper() === Looper.getMainLooper()) {
+                "Acceptance UI revision must advance on the Main Looper"
+            }
+        }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            navigationAcceptanceActivity?.get() !== this
+        ) {
+            android.util.Log.w(
+                "NQV-NavigationState",
+                "ACCEPTANCE_UI_REVISION_STALE_ACTIVITY_IGNORED|activityInstanceId=" +
+                    System.identityHashCode(this)
+            )
+            return navigationAcceptanceUiStateRevision
+        }
+        val nextRevision = navigationAcceptanceUiStateRevision + 1L
+        val prior = navigationAcceptanceOwnerState
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            prior != null
+        ) {
+            val nextSequence = maxOf(navigationAcceptanceOwnerStateSequence, prior.ownerStateSequence) + 1L
+            val updated = prior.copy(
+                ownerStateSequence = nextSequence,
+                uiStateRevision = nextRevision,
+                observedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            )
+            navigationAcceptanceOwnerStateSequence = nextSequence
+            navigationAcceptanceOwnerState = updated
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_UI_REVISION_TRANSITION|event=" + event +
+                    "|activityInstanceId=" + updated.activityInstanceId +
+                    "|lifecycleGeneration=" + updated.lifecycleGeneration +
+                    "|ownerStateSequence=" + updated.ownerStateSequence +
+                    "|uiStateRevision=" + updated.uiStateRevision +
+                    "|tabId=" + updated.activeTabId
+            )
+        }
+        navigationAcceptanceUiStateRevision = nextRevision
+        return nextRevision
+    }
+
+    /**
+     * Publish a lifecycle barrier as one immutable owner-reference swap before
+     * onPause/onDestroy tear down work or finish() returns. Receiver threads can
+     * therefore reject the old generation without sampling Activity flags.
+     */
+    private fun publishNavigationAcceptanceLifecycleBarrier(
+        event: String,
+        resumed: Boolean,
+        background: Boolean,
+        finishing: Boolean = isFinishing,
+        destroyed: Boolean = isDestroyed
+    ) {
+        val debugBuild = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (debugBuild) {
+            check(Looper.myLooper() === Looper.getMainLooper()) {
+                "Acceptance lifecycle barrier must be published on the Main Looper"
+            }
+        }
+        val nextGeneration = activityResumeGeneration + 1L
+        val isCurrentOwner = debugBuild && navigationAcceptanceActivity?.get() === this
+        val prior = if (isCurrentOwner) navigationAcceptanceOwnerState else null
+
+        // Update the mutable lifecycle inputs before publishing the immutable owner
+        // reference. Receiver threads use that single reference as the linearization
+        // point and must never observe a new owner generation with old RESUMED flags.
+        activityResumeGeneration = nextGeneration
+        activityInBackground = background
+        if (isCurrentOwner) {
+            navigationAcceptanceActivityResumed = resumed
+            navigationAcceptanceWindowHasFocus = false
+        }
+
+        if (prior != null && prior.activityInstanceId == System.identityHashCode(this)) {
+            val nextSequence = maxOf(navigationAcceptanceOwnerStateSequence, prior.ownerStateSequence) + 1L
+            val transitioned = prior.copy(
+                lifecycleGeneration = nextGeneration,
+                ownerStateSequence = nextSequence,
+                activityResumed = resumed,
+                activityInBackground = background,
+                activityFinishing = finishing,
+                activityDestroyed = destroyed,
+                activityWindowHasFocus = false,
+                observedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            )
+            // Single volatile reference swap: generation, foreground flags and the
+            // corresponding immutable owner state become visible as one transition.
+            navigationAcceptanceOwnerStateSequence = nextSequence
+            navigationAcceptanceOwnerState = transitioned
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_OWNER_TRANSITION|event=" + event +
+                    "|activityInstanceId=" + transitioned.activityInstanceId +
+                    "|pid=" + transitioned.processId +
+                    "|processInstanceId=" + transitioned.processInstanceId +
+                    "|lifecycleGenerationBefore=" + prior.lifecycleGeneration +
+                    "|lifecycleGenerationAfter=" + transitioned.lifecycleGeneration +
+                    "|ownerStateSequenceBefore=" + prior.ownerStateSequence +
+                    "|ownerStateSequenceAfter=" + transitioned.ownerStateSequence +
+                    "|activeTabNavigationGeneration=" + transitioned.activeTabNavigationGeneration +
+                    "|resumedBefore=" + prior.activityResumed +
+                    "|resumedAfter=" + transitioned.activityResumed +
+                    "|backgroundBefore=" + prior.activityInBackground +
+                    "|backgroundAfter=" + transitioned.activityInBackground +
+                    "|finishing=" + transitioned.activityFinishing +
+                    "|destroyed=" + transitioned.activityDestroyed
+            )
+        }
+        if (isCurrentOwner &&
+            (prior == null || prior.activityInstanceId != System.identityHashCode(this))
+        ) {
+            publishNavigationAcceptanceOwnerState(
+                event,
+                activityWindowHasFocusOverride = false,
+                finishingOverride = finishing,
+                destroyedOverride = destroyed
+            )
+        }
+    }
+
+    override fun finish() {
+        if (!isFinishing &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            navigationAcceptanceActivity?.get() === this
+        ) {
+            publishNavigationAcceptanceLifecycleBarrier(
+                event = "finish-requested",
+                resumed = navigationAcceptanceActivityResumed,
+                background = activityInBackground,
+                finishing = true
+            )
+        }
+        super.finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        val createStartedAt = android.os.SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
+        requireMainLooper("MainActivity.onCreate")
+        if (privateMode) {
+            measureMainThreadPhase("private-cookie-reset-gate") {
+                val privateApplication = application as? NQVBApplication
+                    ?: throw IllegalStateException("Private profile Application gate is unavailable")
+                privateApplication.awaitPrivateProfileCookieReset()
+            }
+        }
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
+            navigationAcceptanceActivityResumed = false
+            navigationAcceptanceWindowHasFocus = false
+            publishNavigationAcceptanceOwnerState("created")
+            installMainLooperDiagnostics()
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=create|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
+            persistAcceptanceActivityLifecycle(this, "created")
         }
         window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.WHITE
+        window.navigationBarColor = Color.TRANSPARENT
         window.decorView.systemUiVisibility =
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
@@ -450,14 +3385,79 @@ open class MainActivity : android.app.Activity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
-        NativeAdBlockManager.initialize(this)
-        migratePreferenceDefaults()
-        buildInterface()
-        createTab(initialUrl = intent?.data?.toString())
-        updateHeader()
+        measureMainThreadPhase("adblock-init-async-schedule") {
+            NativeAdBlockManager.initializeAsync(applicationContext) {
+                if (!isFinishing && !isDestroyed) {
+                    activeTab?.takeIf { !isInternalStart(it.url) }?.let {
+                        injectNativeCosmeticRules(it.webView, it.url)
+                    }
+                    updateHeader()
+                }
+            }
+        }
+        measureMainThreadPhase("preferences-migration") { migratePreferenceDefaults() }
+        measureMainThreadPhase("build-interface") { buildInterface() }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(view: View) {
+                    if (privateMode) {
+                        schedulePrivateNavigationSnapshotFocusRecovery(
+                            "root-attached", activityResumeGeneration
+                        )
+                    }
+                }
+                override fun onViewDetachedFromWindow(view: View) {
+                    if (privateMode) {
+                        recordPrivateSnapshotFocusEvidence(
+                            "root-detached", "root-attach-state", "root detached from window"
+                        )
+                    }
+                }
+            })
+            root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                val inputOwnsFocus = ::addressInput.isInitialized &&
+                    (addressInput.hasFocus() || isAddressEditorImeVisible())
+                if (inputOwnsFocus) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "root-layout-input-focus", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                } else {
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("root-layout")
+                }
+                if (privateMode) {
+                    schedulePrivateNavigationSnapshotFocusRecovery(
+                        "root-layout", activityResumeGeneration
+                    )
+                }
+            }
+            root.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ ->
+                if (!isFinishing && !isDestroyed) {
+                    // Input focus belongs to the focus-owner clock, not browser content.
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "focus-owner-changed", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                }
+            }
+        }
+        measureMainThreadPhase("create-initial-tab-and-webview") {
+            createTab(initialUrl = intent?.data?.toString())
+        }
+        measureMainThreadPhase("initial-header") { updateHeader() }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("activity-created")
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.i("NQV-StartupTiming", "MAIN_PHASE|phase=onCreate-total|elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - createStartedAt).coerceAtLeast(0L) +
+                "|thread=" + Thread.currentThread().name + "|pid=" + android.os.Process.myPid() +
+                "|activity=" + javaClass.simpleName)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
+        requireMainLooper("onNewIntent/WebView navigation")
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.toString()?.let { navigate(it) }
@@ -526,26 +3526,98 @@ open class MainActivity : android.app.Activity() {
         val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (shouldTrack) acceptanceModalDialogs[dialog] = kind
         suspendUnderlyingWebViewAccessibility(dialog)
-        // Apply the same touch language to dialogs after their native controls exist.
-        dialog.window?.decorView?.post {
-            dialog.window?.decorView?.let {
-                NqvLiquidTouchStyler.install(it, nativeSurfaceLimit = 3)
+
+        val dialogDecor = dialog.window?.decorView
+        var focusObserver: android.view.ViewTreeObserver? = null
+        val dialogFocusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            val activeKind = if (shouldTrack) acceptanceModalDialogs[dialog] else kind
+            if (shouldTrack && dialog.isShowing && activeKind != null) {
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_MODAL_WINDOW_FOCUS|kind=" + activeKind +
+                        "|hasFocus=" + hasFocus +
+                        "|instance=" + System.identityHashCode(dialog) +
+                        "|activityWindowFocus=" + window.decorView.hasWindowFocus()
+                )
+                if (hasFocus && navigationAcceptanceActivity?.get() === this &&
+                    navigationAcceptanceActivityResumed && !activityInBackground &&
+                    !isFinishing && !isDestroyed && ::root.isInitialized
+                ) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "dialog-window-focus-" + activeKind,
+                        activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                }
             }
         }
-        // Install one dismiss listener that composes acceptance bookkeeping with
-        // the dialog owner's callback. A tracker must never silently replace an
-        // app callback supplied by the caller.
+        fun installDialogFocusListener() {
+            val observer = dialogDecor?.viewTreeObserver ?: return
+            if (!observer.isAlive || observer === focusObserver) return
+            focusObserver?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(dialogFocusListener)
+            observer.addOnWindowFocusChangeListener(dialogFocusListener)
+            focusObserver = observer
+        }
+        installDialogFocusListener()
+
+        dialog.setOnShowListener {
+            installDialogFocusListener()
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_MODAL_SHOWN|kind=" + (if (shouldTrack) acceptanceModalDialogs[dialog] else kind) +
+                    "|instance=" + System.identityHashCode(dialog) +
+                    "|activityWindowFocus=" + window.decorView.hasWindowFocus() +
+                    "|modalWindowFocus=" + (dialog.window?.decorView?.hasWindowFocus() == true)
+            )
+        }
+        dialogDecor?.post {
+            installDialogFocusListener()
+            NqvLiquidTouchStyler.install(dialogDecor, nativeSurfaceLimit = 8)
+            val activeKind = if (shouldTrack) acceptanceModalDialogs[dialog] ?: kind else kind
+            if (dialog.isShowing) scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-shown-" + activeKind)
+        }
+
         dialog.setOnDismissListener {
+            val dismissedKind = if (shouldTrack) acceptanceModalDialogs[dialog] ?: kind else kind
+            focusObserver?.takeIf { it.isAlive }?.removeOnWindowFocusChangeListener(dialogFocusListener)
+            focusObserver = null
             restoreUnderlyingWebViewAccessibility(dialog)
             if (shouldTrack) acceptanceModalDialogs.remove(dialog)
             runCatching { onDismiss?.invoke() }.onFailure { error ->
-                android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$kind", error)
+                android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$dismissedKind", error)
+            }
+            scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + kind)
+            val dismissedResumeGeneration = activityResumeGeneration
+            uiHandler.post {
+                if (dismissedResumeGeneration == activityResumeGeneration &&
+                    navigationAcceptanceActivity?.get() === this &&
+                    navigationAcceptanceActivityResumed && !activityInBackground &&
+                    !isFinishing && !isDestroyed && ::root.isInitialized
+                ) {
+                    root.postOnAnimation {
+                        if (dismissedResumeGeneration == activityResumeGeneration &&
+                            navigationAcceptanceActivity?.get() === this &&
+                            navigationAcceptanceActivityResumed && !activityInBackground &&
+                            !isFinishing && !isDestroyed
+                        ) {
+                            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                                "dialog-dismissed-focus-restore-" + kind,
+                                dismissedResumeGeneration,
+                                advanceUiStateRevision = false,
+                                publishPendingReadiness = false
+                            )
+                        }
+                    }
+                }
             }
         }
         if (shouldTrack) {
             dialog.setOnCancelListener {
+                val cancelledKind = acceptanceModalDialogs[dialog] ?: kind
                 restoreUnderlyingWebViewAccessibility(dialog)
                 acceptanceModalDialogs.remove(dialog)
+                scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-cancelled-" + cancelledKind)
             }
         }
     }
@@ -568,40 +3640,118 @@ open class MainActivity : android.app.Activity() {
      * Set the selected real browser input and prove its exact value in the same
      * focused native EditText or WebView DOM input before Enter submits it.
      */
-    private fun applyAcceptanceInput(requestId: String, target: String, expectedValue: String) {
+    private fun applyAcceptanceInput(
+        requestId: String,
+        target: String,
+        expectedTabId: String,
+        expectedValue: String
+    ) {
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
         val tab = activeTab
         if (tab == null) {
-            android.util.Log.w("NQV-AcceptanceInput",
-                "INPUT_SET|id=$requestId|target=$target|success=false|reason=no-active-tab")
+            android.util.Log.w(
+                "NQV-AcceptanceInput",
+                "INPUT_SET|id=$requestId|target=$target|success=false|focused=false|reason=no-active-tab"
+            )
             return
         }
-        fun report(success: Boolean, focused: Boolean, actualValue: String, reason: String) {
+
+        fun report(
+            bridgeSuccess: Boolean,
+            inputFocused: Boolean,
+            documentHasFocus: Boolean,
+            actualValue: String,
+            visibilityState: String,
+            addressInputShown: Boolean = false,
+            addressInputEnabled: Boolean = false,
+            reason: String
+        ) {
+            val currentTabMatches = activeTab === tab && tab.id == expectedTabId
+            val activityForeground = navigationAcceptanceActivity?.get() === this &&
+                navigationAcceptanceActivityResumed && !activityInBackground && !isFinishing && !isDestroyed
+            val windowHasFocus = window.decorView.hasWindowFocus()
+            val webViewHasFocus = tab.webView.hasFocus()
+            val webViewHasWindowFocus = tab.webView.hasWindowFocus()
+            val homeTarget = target == "home"
+            val targetFocused = if (homeTarget) {
+                inputFocused && documentHasFocus && webViewHasFocus && webViewHasWindowFocus
+            } else {
+                inputFocused && addressInput.hasFocus() && addressInput.isShown && addressInput.isEnabled
+            }
+            val inputValueExact = actualValue == expectedValue
+            val valueLength = actualValue.length
+            val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+            val imeAcceptingText = (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                ?.isAcceptingText == true
+            val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
+            val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
+            acceptanceModalDialogs.entries.removeAll { !it.key.isShowing }
+            val modalCount = acceptanceModalDialogs.size
+            val privateMode = this.privateMode
+            val success = bridgeSuccess && currentTabMatches && activityForeground &&
+                windowHasFocus && targetFocused && inputValueExact &&
+                valueLength == expectedValue.length && visibilityState == "visible" &&
+                modalCount == 0 &&
+                (!homeTarget || !suggestionsPopupShowing || !suggestionsPopupFocusable)
             val encoded = android.util.Base64.encodeToString(
                 actualValue.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP
             )
             android.util.Log.i(
                 "NQV-AcceptanceInput",
-                "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$focused|" +
-                    "length=${actualValue.length}|valueB64=$encoded|reason=$reason"
+                "INPUT_SET|id=$requestId|target=$target|success=$success|focused=$targetFocused|" +
+                    "length=$valueLength|valueB64=$encoded|reason=$reason|" +
+                    "activity=${javaClass.simpleName}|privateMode=$privateMode|tabId=${tab.id}|" +
+                    "currentTabMatches=$currentTabMatches|activityForeground=$activityForeground|" +
+                    "windowHasFocus=$windowHasFocus|webViewHasFocus=$webViewHasFocus|" +
+                    "webViewHasWindowFocus=$webViewHasWindowFocus|documentHasFocus=$documentHasFocus|" +
+                    "inputFocused=$inputFocused|inputValueExact=$inputValueExact|" +
+                    "visibilityState=$visibilityState|addressInputShown=$addressInputShown|" +
+                    "addressInputEnabled=$addressInputEnabled|modalCount=$modalCount|" +
+                    "homeSuggestionsPopupShowing=$suggestionsPopupShowing|" +
+                    "homeSuggestionsPopupFocusable=$suggestionsPopupFocusable|" +
+                    "imeVisible=$imeVisible|imeAcceptingText=$imeAcceptingText|" +
+                    "windowCurrentFocusClass=${window.currentFocus?.javaClass?.name.orEmpty()}"
             )
         }
+
+        if (tab.id != expectedTabId || activeTab !== tab) {
+            report(
+                false, false, false, "", "hidden",
+                reason="active-tab-id-mismatch expected=$expectedTabId actual=${tab.id}"
+            )
+            return
+        }
+
         when (target) {
             "omnibox" -> {
                 val focused = addressInput.hasFocus() && addressInput.isShown && addressInput.isEnabled
                 if (!focused) {
-                    report(false, false, addressInput.text?.toString().orEmpty(), "omnibox-not-focused")
+                    report(
+                        false, false, false, addressInput.text?.toString().orEmpty(), "visible",
+                        addressInputShown=addressInput.isShown,
+                        addressInputEnabled=addressInput.isEnabled,
+                        reason="omnibox-not-focused"
+                    )
                     return
                 }
                 addressInput.setText(expectedValue)
                 addressInput.setSelection(addressInput.text?.length ?: 0)
                 val actual = addressInput.text?.toString().orEmpty()
-                report(actual == expectedValue, addressInput.hasFocus(), actual,
-                    if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch")
+                report(
+                    actual == expectedValue,
+                    addressInput.hasFocus(),
+                    false,
+                    actual,
+                    if (addressInput.isShown) "visible" else "hidden",
+                    addressInputShown=addressInput.isShown,
+                    addressInputEnabled=addressInput.isEnabled,
+                    reason=if (actual == expectedValue) "exact-native-edittext-readback" else "native-edittext-mismatch"
+                )
             }
             "home" -> {
                 if (!isHomeSearchTab(tab)) {
-                    report(false, false, "", "active-tab-is-not-home")
+                    report(false, false, false, "", "hidden", reason="active-tab-is-not-home")
                     return
                 }
                 val expectedJson = JSONObject.quote(expectedValue)
@@ -609,16 +3759,19 @@ open class MainActivity : android.app.Activity() {
                     (function(){
                       try {
                         var input=document.getElementById('q');
-                        if(!input) return JSON.stringify({ok:false,focused:false,value:'',reason:'home-input-not-found'});
+                        if(!input) return JSON.stringify({ok:false,focused:false,documentHasFocus:false,value:'',length:0,visibilityState:'hidden',reason:'home-input-not-found'});
                         var focusedBefore=document.activeElement===input;
                         var alreadyExact=input.value===$expectedJson;
                         if(!alreadyExact){
                           var descriptor=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');
                           if(descriptor && descriptor.set) descriptor.set.call(input,$expectedJson);
                           else input.value=$expectedJson;
+                          // The home page consumes the input event for Google Suggest.
+                          // A synthetic change event is unnecessary and could notify
+                          // unrelated native/DOM observers before the immediate Enter.
                           input.dispatchEvent(new Event('input',{bubbles:true}));
-                          input.dispatchEvent(new Event('change',{bubbles:true}));
                         }
+                        var style=window.getComputedStyle(input);
                         return JSON.stringify({
                           ok:input.value===$expectedJson,
                           focused:focusedBefore && document.activeElement===input,
@@ -627,16 +3780,18 @@ open class MainActivity : android.app.Activity() {
                           alreadyExact:alreadyExact,
                           value:input.value,
                           length:input.value.length,
+                          visibilityState:(input.getBoundingClientRect().width>0 && input.getBoundingClientRect().height>0 &&
+                            style.display!=='none' && style.visibility!=='hidden')?'visible':'hidden',
                           reason:focusedBefore?(alreadyExact?'exact-dom-readback-unchanged':'exact-dom-value-readback'):'home-input-not-focused'
                         });
                       } catch(e) {
-                        return JSON.stringify({ok:false,focused:false,value:'',reason:String(e)});
+                        return JSON.stringify({ok:false,focused:false,documentHasFocus:false,value:'',length:0,visibilityState:'hidden',reason:String(e)});
                       }
                     })()
                 """.trimIndent()
                 tab.webView.evaluateJavascript(script) { rawResult ->
-                    if (activeTab !== tab || isFinishing || isDestroyed) {
-                        report(false, false, "", "active-tab-changed-before-readback")
+                    if (activeTab !== tab || tab.id != expectedTabId || isFinishing || isDestroyed) {
+                        report(false, false, false, "", "hidden", reason="active-tab-changed-before-readback")
                         return@evaluateJavascript
                     }
                     val result = runCatching {
@@ -649,12 +3804,20 @@ open class MainActivity : android.app.Activity() {
                     }.getOrDefault(JSONObject())
                     val actual = result.optString("value", "")
                     val focused = result.optBoolean("focused", false)
-                    val success = result.optBoolean("ok", false) && focused && actual == expectedValue
+                    val documentHasFocus = result.optBoolean("documentHasFocus", false)
+                    val domInputFocused = result.optBoolean("inputFocused", false)
+                    val exactLength = result.optInt("length", -1) == expectedValue.length &&
+                        actual.length == expectedValue.length
+                    val bridgeSuccess = result.optBoolean("ok", false) &&
+                        focused && documentHasFocus && domInputFocused &&
+                        actual == expectedValue && exactLength
                     report(
-                        success,
-                        focused,
+                        bridgeSuccess,
+                        domInputFocused,
+                        documentHasFocus,
                         actual,
-                        result.optString("reason", if (success) "exact-dom-value-readback" else "dom-value-mismatch")
+                        result.optString("visibilityState", "hidden"),
+                        reason=result.optString("reason", if (bridgeSuccess) "exact-dom-value-and-focus-readback" else "dom-value-focus-or-length-mismatch")
                     )
                 }
             }
@@ -666,16 +3829,105 @@ open class MainActivity : android.app.Activity() {
      * receiver triggers this on demand after any logcat clear, tab switch,
      * modal dismissal, browser relaunch, or native-download panel transition.
      */
-    private fun emitNavigationAcceptanceSnapshot(requestId: String) {
-        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+    private fun homeDomFingerprint(snapshot: JSONObject): String {
+        val fields = listOf(
+            "ready", "reason", "documentUrl", "inputValue", "inputFocused",
+            "documentHasFocus", "visibilityState", "left", "top", "width", "height",
+            "viewportWidth", "viewportHeight", "visualViewportHeight", "dpr",
+            "scrollX", "scrollY", "visible", "labelOk", "placeholder", "ariaLabel", "role"
+        )
+        return fields.joinToString(separator = "\u001f") { key ->
+            val raw = snapshot.opt(key)
+            val value = if (raw == null || raw === JSONObject.NULL) "" else raw.toString()
+            key.length.toString() + ":" + key + ":" + value.length + ":" + value
+        }
+    }
+
+    private fun emitNavigationAcceptanceSnapshot(requestId: String, cacheOnly: Boolean = false): Boolean {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
+
+        // Navigation state is structured acceptance evidence. Publish it to a
+        // request-scoped AtomicFile; the receiver separately reports whether an
+        // active Activity accepted the dispatch before this file is read.
+        val snapshotFile = java.io.File(cacheDir, "nqv-navigation-$requestId.json")
+        val errorFile = java.io.File(cacheDir, "nqv-navigation-error-$requestId.json")
+        fun persistSnapshot(value: JSONObject, stage: String): Boolean {
+            return runCatching {
+                val payload = value.toString().toByteArray(Charsets.UTF_8)
+                val atomicFile = android.util.AtomicFile(snapshotFile)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(payload)
+                    atomicFile.finishWrite(output)
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_FILE_WRITTEN|requestId=$requestId|stage=$stage|bytes=${snapshotFile.length()}|" +
+                        "pid=${android.os.Process.myPid()}|activity=${javaClass.simpleName}|" +
+                        "instance=${System.identityHashCode(this)}"
+                )
+                snapshotFile.isFile && snapshotFile.length() > 0L
+            }.getOrElse { error ->
+                val diagnostic = JSONObject()
+                    .put("requestId", requestId)
+                    .put("kind", "write-failed")
+                    .put("stage", stage)
+                    .put("errorClass", error.javaClass.name)
+                    .put("error", error.message ?: "")
+                    .put("pid", android.os.Process.myPid())
+                    .put("activity", javaClass.simpleName)
+                    .put("activityInstanceId", System.identityHashCode(this))
+                runCatching {
+                    val diagnosticAtomic = android.util.AtomicFile(errorFile)
+                    val diagnosticOutput = diagnosticAtomic.startWrite()
+                    try {
+                        diagnosticOutput.write(diagnostic.toString().toByteArray(Charsets.UTF_8))
+                        diagnosticAtomic.finishWrite(diagnosticOutput)
+                    } catch (writeError: Throwable) {
+                        diagnosticAtomic.failWrite(diagnosticOutput)
+                        throw writeError
+                    }
+                }
+                android.util.Log.e(
+                    "NQV-NavigationState",
+                    "SNAPSHOT_FILE_WRITE_FAILED|requestId=$requestId|stage=$stage",
+                    error
+                )
+                false
+            }
+        }
+
         val tab = activeTab
         if (tab == null || !::toolbarRoot.isInitialized || !::webContainer.isInitialized) {
+            val unavailable = JSONObject()
+                .put("requestId", requestId)
+                .put("ready", false)
+                .put("reason", "activity-not-initialized")
+            unavailable.put("activity", javaClass.simpleName)
+                .put("activityInstanceId", System.identityHashCode(this))
+                .put("processId", android.os.Process.myPid())
+            val written = if (cacheOnly) {
+                val capturedAt = android.os.SystemClock.elapsedRealtime()
+                synchronized(navigationAcceptanceSnapshotCacheLock) {
+                    val revision = navigationAcceptanceSnapshotCacheRevision + 1L
+                    navigationAcceptanceSnapshotCacheRevision = revision
+                    unavailable.put("snapshotCapturedAtElapsedRealtimeMs", capturedAt)
+                        .put("snapshotCacheRevision", revision)
+                    navigationAcceptanceSnapshotCache = unavailable.toString()
+                    navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = capturedAt
+                }
+                true
+            } else {
+                persistSnapshot(unavailable, "activity-not-ready")
+            }
             android.util.Log.w(
                 "NQV-NavigationState",
-                "SNAPSHOT|requestId=" + requestId + "|" +
-                    JSONObject().put("ready", false).put("reason", "activity-not-initialized")
+                "SNAPSHOT|requestId=" + requestId + "|" + unavailable
             )
-            return
+            return written
         }
 
         acceptanceModalDialogs.entries.removeAll { !it.key.isShowing }
@@ -712,18 +3964,190 @@ open class MainActivity : android.app.Activity() {
         val decorView = window.decorView
         val inputMethodManager = getSystemService(Context.INPUT_METHOD_SERVICE)
             as? InputMethodManager
-        val imeVisible = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+        val imeVisible = isAddressEditorImeVisible()
         val imeAcceptingText = inputMethodManager?.isAcceptingText == true
-        val focusedViewName = window.currentFocus?.javaClass?.name.orEmpty()
         val suggestionsPopupShowing = homeSuggestionsPopup?.isShowing == true
         val suggestionsPopupFocusable = homeSuggestionsPopup?.isFocusable == true
+        val suggestionPopup = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+        val suggestionPopupVisible = suggestionPopup != null
+        val activityWindowHasFocus = decorView.hasWindowFocus()
+        val activeModalEntry = acceptanceModalDialogs.entries.lastOrNull { it.key.isShowing }
+        val activeModalDecor = activeModalEntry?.key?.window?.decorView
+        val modalWindowHasFocus = activeModalDecor?.hasWindowFocus() == true
+        val popupContent = suggestionPopup?.contentView
+        val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
+        val focusedViewName = focusedView?.javaClass?.name.orEmpty()
+        val addressInputHasFocus = addressInput.hasFocus()
+        val dockPageVisible = ::dockPageHost.isInitialized &&
+            dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
+        val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
+        val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = activeModalEntry != null,
+            suggestionPopupVisible = suggestionPopupVisible,
+            addressInputHasFocus = addressInputHasFocus,
+            imeVisible = imeVisible,
+            dockPageVisible = dockPageVisible,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
+        )
+        val focusOwnerInstanceId = when (focusOwnerKind) {
+            "modal" -> (System.identityHashCode(activeModalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+            "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            else -> (System.identityHashCode(web).toLong() and 0xffffffffL).coerceAtLeast(1L)
+        }
+        val focusOwnerHasFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowHasFocus
+            "ime" -> addressInputHasFocus && imeVisible
+            "dock-page-content" -> dockPageFocusedDescendantHasFocus
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> addressInputHasFocus
+            else -> web.hasFocus()
+        }
+        val focusOwnerHasWindowFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowHasFocus
+            "ime" -> addressInput.hasWindowFocus() && activityWindowHasFocus
+            "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
+            "suggestion" -> popupContent?.hasWindowFocus() == true
+            "address" -> addressInput.hasWindowFocus()
+            else -> web.hasWindowFocus()
+        }
+        val effectiveWindowHasFocus = when (focusOwnerKind) {
+            "modal" -> modalWindowHasFocus
+            "suggestion" -> focusOwnerHasWindowFocus
+            else -> activityWindowHasFocus && focusOwnerHasWindowFocus
+        }
+        val focusOwnerModalKind = activeModalEntry?.value.orEmpty()
+        val modalInstanceIds = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+            .map { (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L) }
+        val uiStateRevision = navigationAcceptanceUiStateRevision
+        publishNavigationAcceptanceOwnerState(
+            "snapshot-capture",
+            activityWindowHasFocusOverride = activityWindowHasFocus
+        )
+        val ownerStateAtCapture = navigationAcceptanceOwnerState
+        val ownerStateCaptureFailures = AcceptanceActivityOwnerStateContract.currentOwnerFailures(
+            state = ownerStateAtCapture,
+            expectedActivityInstanceId = System.identityHashCode(this),
+            expectedActivityName = javaClass.simpleName,
+            expectedProcessId = android.os.Process.myPid(),
+            expectedProcessName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else packageName,
+            expectedProcessInstanceId = NQVBApplication.processInstanceId,
+            expectedLifecycleGeneration = activityResumeGeneration,
+            expectedUiStateRevision = uiStateRevision,
+            expectedActiveTabId = tab.id,
+            weakReferenceMatches = navigationAcceptanceActivity?.get() === this
+        ).toMutableList()
+        if (ownerStateAtCapture?.activeTabNavigationGeneration != tab.navigationGeneration) {
+            ownerStateCaptureFailures += "active-tab-navigation-generation-capture-mismatch"
+        }
+        if (ownerStateAtCapture?.pageKind != pageKind) ownerStateCaptureFailures += "page-kind-capture-mismatch"
+        if (ownerStateAtCapture?.pageUrl != webUrl) ownerStateCaptureFailures += "page-url-capture-mismatch"
+        if (ownerStateAtCapture?.pageTitle != tab.title) ownerStateCaptureFailures += "page-title-capture-mismatch"
+        if (ownerStateAtCapture?.webViewInstanceId != System.identityHashCode(web)) {
+            ownerStateCaptureFailures += "webview-instance-capture-mismatch"
+        }
+        val ownerFocusCaptureFailures = ArrayList<String>()
+        if (ownerStateAtCapture?.activityWindowHasFocus != activityWindowHasFocus) {
+            ownerFocusCaptureFailures += "activity-window-focus-capture-mismatch"
+        }
+        if (ownerStateAtCapture?.focusOwnerKind != focusOwnerKind) ownerFocusCaptureFailures += "focus-owner-kind-capture-mismatch"
+        if (ownerStateAtCapture?.focusOwnerInstanceId != focusOwnerInstanceId) ownerFocusCaptureFailures += "focus-owner-instance-capture-mismatch"
+        if (ownerStateAtCapture?.focusOwnerHasFocus != focusOwnerHasFocus) ownerFocusCaptureFailures += "focus-owner-focus-capture-mismatch"
+        if (ownerStateAtCapture?.focusOwnerHasWindowFocus != focusOwnerHasWindowFocus) {
+            ownerFocusCaptureFailures += "focus-owner-window-capture-mismatch"
+        }
+        if (ownerStateAtCapture?.modalKinds != activeModalKinds) ownerFocusCaptureFailures += "modal-kinds-capture-mismatch"
+        if (ownerStateAtCapture?.modalInstanceIds != modalInstanceIds) ownerFocusCaptureFailures += "modal-instances-capture-mismatch"
+        if (ownerStateAtCapture?.imeVisible != imeVisible) ownerFocusCaptureFailures += "ime-capture-mismatch"
+        if (ownerStateAtCapture?.addressInputHasFocus != addressInputHasFocus) ownerFocusCaptureFailures += "address-focus-capture-mismatch"
+        if (ownerStateAtCapture?.suggestionPopupVisible != suggestionPopupVisible) {
+            ownerFocusCaptureFailures += "suggestion-popup-capture-mismatch"
+        }
+        if (ownerStateAtCapture?.dockPageVisible != dockPageVisible) ownerFocusCaptureFailures += "dock-page-capture-mismatch"
+        val focusOwnerCaptureFailures = AcceptanceSnapshotFocusOwnerContract.validate(
+            effectiveWindowHasFocus = effectiveWindowHasFocus,
+            activityWindowHasFocus = activityWindowHasFocus,
+            modalWindowHasFocus = modalWindowHasFocus,
+            ownerKind = focusOwnerKind,
+            ownerInstanceId = focusOwnerInstanceId,
+            ownerHasFocus = focusOwnerHasFocus,
+            ownerHasWindowFocus = focusOwnerHasWindowFocus,
+            ownerModalKind = focusOwnerModalKind,
+            modalKinds = activeModalKinds,
+            modalInstanceIds = modalInstanceIds,
+            webViewHasFocus = web.hasFocus(),
+            webViewHasWindowFocus = web.hasWindowFocus(),
+            addressInputHasFocus = addressInputHasFocus,
+            imeVisible = imeVisible,
+            suggestionPopupVisible = suggestionPopupVisible,
+            dockPageVisible = dockPageVisible,
+            dockPageHostInstanceId = if (::dockPageHost.isInitialized) {
+                (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } else 0L,
+            dockPageFocusedDescendantInstanceId = dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
+        )
+        val snapshotCapturedAt = android.os.SystemClock.elapsedRealtime()
+        // Only the live readiness cache owns a cache revision. Request-scoped
+        // snapshots are written to their nonce AtomicFile and must never advance or
+        // replace the shared immutable cache generation.
+        val snapshotCacheRevision = if (cacheOnly) {
+            synchronized(navigationAcceptanceSnapshotCacheLock) {
+                navigationAcceptanceSnapshotCacheRevision + 1L
+            }
+        } else {
+            0L
+        }
         val snapshot = JSONObject()
             .put("requestId", requestId)
-            .put("ready", true)
-            .put("activity", javaClass.simpleName)
-            .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
-            .put("windowHasFocus", decorView.hasWindowFocus())
+            .put("snapshotCapturedAtElapsedRealtimeMs", snapshotCapturedAt)
+            .put("snapshotCacheRevision", snapshotCacheRevision)
+            .put("snapshotCacheOnly", cacheOnly)
+            .put("snapshotSource", if (cacheOnly) "live-cache" else "request-scoped")
+            .put("ready", false)
+            .put("activity", ownerStateAtCapture?.activityName.orEmpty())
+            .put("activityInstanceId", ownerStateAtCapture?.activityInstanceId ?: 0)
+            .put("activityResumed", ownerStateAtCapture?.activityResumed == true)
+            .put("activityInBackground", ownerStateAtCapture?.activityInBackground ?: true)
+            .put("activityFinishing", ownerStateAtCapture?.activityFinishing == true)
+            .put("activityDestroyed", ownerStateAtCapture?.activityDestroyed == true)
+            .put("activityLifecycleGeneration", ownerStateAtCapture?.lifecycleGeneration ?: 0L)
+            .put("activityOwnerStateSequence", ownerStateAtCapture?.ownerStateSequence ?: 0L)
+            .put("activityOwnerStateObservedAtElapsedRealtimeMs", ownerStateAtCapture?.observedAtElapsedRealtimeMs ?: 0L)
+            .put("processId", ownerStateAtCapture?.processId ?: 0)
+            .put("processName", ownerStateAtCapture?.processName.orEmpty())
+            .put("processInstanceId", ownerStateAtCapture?.processInstanceId.orEmpty())
+            .put("activityForeground", ownerStateAtCapture?.activityForeground == true)
+            .put("windowHasFocus", effectiveWindowHasFocus)
+            .put("activityWindowHasFocus", ownerStateAtCapture?.activityWindowHasFocus == true)
+            .put("modalWindowHasFocus", modalWindowHasFocus)
+            .put("focusOwnerKind", focusOwnerKind)
+            .put("focusOwnerInstanceId", focusOwnerInstanceId)
+            .put("focusOwnerHasFocus", focusOwnerHasFocus)
+            .put("focusOwnerHasWindowFocus", focusOwnerHasWindowFocus)
+            .put("focusOwnerModalKind", focusOwnerModalKind)
+            .put("modalInstanceIds", JSONArray(modalInstanceIds))
+            .put("uiStateRevision", uiStateRevision)
+            .put("addressInputHasFocus", addressInputHasFocus)
+            .put("suggestionPopupVisible", suggestionPopupVisible)
+            .put("dockPageVisible", dockPageVisible)
+            .put("dockPageHostInstanceId", if (::dockPageHost.isInitialized) {
+                (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } else 0L)
+            .put("dockPageFocusedDescendantInstanceId", dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L)
+            .put("dockPageFocusedDescendantHasFocus", dockPageFocusedDescendantHasFocus)
             .put("webViewHasFocus", web.hasFocus())
             .put("webViewHasWindowFocus", web.hasWindowFocus())
             .put("windowCurrentFocusClass", focusedViewName)
@@ -733,10 +4157,12 @@ open class MainActivity : android.app.Activity() {
             .put("homeSuggestionsPopupFocusable", suggestionsPopupFocusable)
             .put("privateMode", privateMode)
             .put("tabId", tab.id)
+            .put("activeTabNavigationGeneration", tab.navigationGeneration)
             .put("tabCount", tabs.size)
             .put("pageKind", pageKind)
             .put("tabUrl", tab.url)
             .put("webViewUrl", webUrl)
+            .put("webViewInstanceId", System.identityHashCode(web))
             .put("webViewTitle", tab.title)
             .put("webViewProgress", web.progress)
             .put("webViewVisible", web.isShown && web.visibility == View.VISIBLE)
@@ -759,7 +4185,16 @@ open class MainActivity : android.app.Activity() {
             .put("webViewportBottomMarginPx", viewportParams?.bottomMargin ?: 0)
             .put("webViewportBottomMarginDp", ((viewportParams?.bottomMargin ?: 0) / density).toInt())
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
-            .put("toolbarBottomMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
+            .put("systemBottomInsetPx", systemBottomInsetPx)
+            .put("systemBottomInsetDp", (systemBottomInsetPx / density).toInt())
+            // Expose the 16dp clearance above the navigation area separately from
+            // the physical root-edge gap (clearance + the single system inset).
+            .put("toolbarBottomMarginDp", (
+                BottomDockLayoutPolicy.measuredBottomClearancePx(
+                    root.height, toolbarRoot.bottom, systemBottomInsetPx
+                ) / density
+            ).toInt())
+            .put("toolbarBottomPhysicalMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
             .put("toolbarLeftMarginDp", (toolbarRoot.left / density).toInt())
             .put("toolbarRightMarginDp", ((root.width - toolbarRoot.right) / density).toInt())
             .put("dockBackButtonBounds", rectSnapshot(backButton))
@@ -783,11 +4218,75 @@ open class MainActivity : android.app.Activity() {
             .put("dockPageBounds", if (::dockPageHost.isInitialized) rectSnapshot(dockPageHost) else JSONObject())
             .put("dockPageHostClickable", ::dockPageHost.isInitialized && dockPageHost.isClickable)
             .put("dockPageHostFocusable", ::dockPageHost.isInitialized && dockPageHost.isFocusable)
+            .put("dockPageHostHasFocus", ::dockPageHost.isInitialized && dockPageHost.hasFocus())
+            .put("dockPageHostOwnsFocus", ::dockPageHost.isInitialized && dockPageHost.isFocused)
+            .put(
+                "dockPageHostFocusedDescendantClass",
+                if (::dockPageHost.isInitialized) {
+                    dockPageHost.findFocus()?.takeIf { it !== dockPageHost }?.javaClass?.name.orEmpty()
+                } else ""
+            )
+            .put(
+                "dockPageHostDescendantFocusabilityAfterDescendants",
+                ::dockPageHost.isInitialized &&
+                    dockPageHost.descendantFocusability == ViewGroup.FOCUS_AFTER_DESCENDANTS
+            )
             .put("dockPageHostParentIsRoot", ::dockPageHost.isInitialized && dockPageHost.parent === root)
             .put("dockPageHostParentClass", if (::dockPageHost.isInitialized) dockPageHost.parent?.javaClass?.simpleName.orEmpty() else "")
             .put("modalKinds", JSONArray(activeModalKinds))
             .put("modalCount", activeModalKinds.size)
-        android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
+            .put("readyFailures", JSONArray(ownerStateCaptureFailures + ownerFocusCaptureFailures + focusOwnerCaptureFailures))
+        val ownerStateStableAtCaptureEnd =
+            navigationAcceptanceOwnerState === ownerStateAtCapture &&
+                navigationAcceptanceUiStateRevision == uiStateRevision &&
+                navigationAcceptanceActivity?.get() === this
+        val finalReadinessFailures = ownerStateCaptureFailures + ownerFocusCaptureFailures +
+            focusOwnerCaptureFailures +
+            if (!ownerStateStableAtCaptureEnd) listOf("owner-state-changed-during-capture") else emptyList()
+        snapshot.put("ready", finalReadinessFailures.isEmpty())
+            .put("readyFailures", JSONArray(finalReadinessFailures))
+        if (cacheOnly) {
+            synchronized(navigationAcceptanceSnapshotCacheLock) {
+                val previousCache = runCatching {
+                    navigationAcceptanceSnapshotCache?.let { JSONObject(it) }
+                }.getOrNull()
+                val previousHomeDom = previousCache?.takeIf { previous ->
+                    pageKind == "home" &&
+                        previous.optString("pageKind") == "home" &&
+                        previous.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        previous.optInt("activityInstanceId", 0) == System.identityHashCode(this) &&
+                        previous.optString("tabId") == tab.id &&
+                        previous.optInt("webViewInstanceId", 0) == System.identityHashCode(web) &&
+                        previous.optString("webViewUrl") == webUrl
+                }?.optJSONObject("homeDom")
+                if (previousHomeDom != null) snapshot.put("homeDom", JSONObject(previousHomeDom.toString()))
+                if (snapshot.optBoolean("ready", false) &&
+                    navigationAcceptanceOwnerState === ownerStateAtCapture &&
+                    navigationAcceptanceActivity?.get() === this &&
+                    navigationAcceptanceUiStateRevision == uiStateRevision
+                ) {
+                    navigationAcceptanceSnapshotCacheRevision = snapshotCacheRevision
+                    navigationAcceptanceSnapshotCache = snapshot.toString()
+                    navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_CAPTURE_NOT_PUBLISHED|reason=owner-or-ui-revision-changed" +
+                            "|requestId=" + requestId +
+                            "|revision=" + snapshotCacheRevision +
+                            "|uiStateRevision=" + uiStateRevision +
+                            "|currentUiStateRevision=" + navigationAcceptanceUiStateRevision +
+                            "|activityInstance=" + System.identityHashCode(this)
+                    )
+                }
+            }
+        }
+        val snapshotWritten = if (cacheOnly) true else persistSnapshot(snapshot, "activity")
+        // Keep the readable log breadcrumb for manual diagnostics; acceptance
+        // consumes the complete AtomicFile payload above, never this log line.
+        if (!cacheOnly) {
+            android.util.Log.i("NQV-NavigationState", "SNAPSHOT|" + requestId + "|" + snapshot)
+        }
 
         if (pageKind == "home") {
             val homeDomScript = """
@@ -825,7 +4324,7 @@ open class MainActivity : android.app.Activity() {
                 })()
             """.trimIndent()
             web.evaluateJavascript(homeDomScript) { rawResult ->
-                if (activeTab !== tab || isFinishing || isDestroyed) {
+                if (activeTab !== tab || tab.webView !== web || web.url != webUrl || isFinishing || isDestroyed) {
                     android.util.Log.w(
                         "NQV-NavigationState",
                         "HOME_DOM_STALE|requestId=" + requestId
@@ -835,6 +4334,102 @@ open class MainActivity : android.app.Activity() {
                         val value = org.json.JSONTokener(rawResult ?: "null").nextValue()
                         if (value is String) value else value.toString()
                     }.getOrDefault(rawResult ?: "null")
+                    val homeDomSnapshot = runCatching { JSONObject(jsonText) }
+                        .getOrElse {
+                            JSONObject().put("ready", false).put("reason", "invalid-home-dom-json")
+                        }
+                    val previousHomeDomFingerprint = snapshot.optJSONObject("homeDom")?.let(::homeDomFingerprint)
+                    val nextHomeDomFingerprint = homeDomFingerprint(homeDomSnapshot)
+                    snapshot.put("homeDom", homeDomSnapshot)
+                    var cacheRefinementUnchanged = false
+                    val cacheRefinementPublished = if (cacheOnly) {
+                        synchronized(navigationAcceptanceSnapshotCacheLock) {
+                            val liveOwnerMatches = navigationAcceptanceActivity?.get() === this &&
+                                navigationAcceptanceActivityResumed &&
+                                !activityInBackground && !isFinishing && !isDestroyed
+                            val liveTabMatches = activeTab === tab && tab in tabs
+                            val liveWebViewMatches = tab.webView === web
+                            val liveUrlMatches = web.url == webUrl
+                            val sameCaptureStillOwnsCache =
+                                snapshotCacheRevision > 0L &&
+                                    navigationAcceptanceSnapshotCacheRevision == snapshotCacheRevision &&
+                                    uiStateRevision > 0L &&
+                                    navigationAcceptanceUiStateRevision == uiStateRevision &&
+                                    liveOwnerMatches && liveTabMatches && liveWebViewMatches && liveUrlMatches &&
+                                    !activityInBackground && !isFinishing && !isDestroyed
+                            cacheRefinementUnchanged = sameCaptureStillOwnsCache &&
+                                previousHomeDomFingerprint != null &&
+                                previousHomeDomFingerprint == nextHomeDomFingerprint
+                            val publishRefinement =
+                                NavigationSnapshotHomeDomRefinementContract.mayPublishSharedCacheRefinement(
+                                    cacheOnly = true,
+                                    expectedCacheRevision = snapshotCacheRevision,
+                                    currentCacheRevision = navigationAcceptanceSnapshotCacheRevision,
+                                    expectedUiStateRevision = uiStateRevision,
+                                    currentUiStateRevision = navigationAcceptanceUiStateRevision,
+                                    ownerMatches = liveOwnerMatches,
+                                    activeTabMatches = liveTabMatches,
+                                    webViewMatches = liveWebViewMatches,
+                                    pageUrlMatches = liveUrlMatches,
+                                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed,
+                                    previousHomeDomFingerprint = previousHomeDomFingerprint,
+                                    nextHomeDomFingerprint = nextHomeDomFingerprint
+                                )
+                            if (publishRefinement) {
+                                val refinedRevision =
+                                    NavigationSnapshotHomeDomRefinementContract.nextCacheRevision(
+                                        navigationAcceptanceSnapshotCacheRevision,
+                                        previousHomeDomFingerprint,
+                                        nextHomeDomFingerprint
+                                    )
+                                snapshot.put("snapshotCacheRevision", refinedRevision)
+                                navigationAcceptanceSnapshotCacheRevision = refinedRevision
+                                navigationAcceptanceSnapshotCache = snapshot.toString()
+                                navigationAcceptanceSnapshotCacheCapturedAtElapsedRealtimeMs = snapshotCapturedAt
+                            }
+                            publishRefinement
+                        }
+                    } else {
+                        false
+                    }
+                    if (cacheOnly && cacheRefinementPublished) {
+                        val readinessRepublished = persistNavigationSnapshotReadiness(
+                            this,
+                            snapshot,
+                            "focused-cache:home-dom-refined",
+                            true
+                        )
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_READINESS|published=" + readinessRepublished +
+                                "|revision=" + snapshot.optLong("snapshotCacheRevision", -1L) +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|tabId=" + tab.id +
+                                "|activityInstance=" + System.identityHashCode(this)
+                        )
+                    } else if (cacheOnly && cacheRefinementUnchanged) {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_UNCHANGED|revision=" + snapshotCacheRevision +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|tabId=" + tab.id +
+                                "|fingerprint=" + nextHomeDomFingerprint.hashCode()
+                        )
+                    } else if (cacheOnly) {
+                        android.util.Log.w(
+                            "NQV-NavigationState",
+                            "HOME_DOM_CACHE_REFINEMENT_SKIPPED|reason=cache-owner-tab-url-or-ui-revision-changed" +
+                                "|revision=" + snapshotCacheRevision +
+                                "|uiStateRevision=" + uiStateRevision +
+                                "|currentUiStateRevision=" + navigationAcceptanceUiStateRevision +
+                                "|tabId=" + tab.id
+                        )
+                    } else {
+                        // Request-scoped DOM enrichment updates only that request's
+                        // AtomicFile. It never mutates the shared readiness cache.
+                        persistSnapshot(snapshot, "home-dom")
+                    }
+                    // Keep a concise breadcrumb for manual diagnostics only.
                     android.util.Log.i(
                         "NQV-NavigationState",
                         "HOME_DOM|" + requestId + "|" + jsonText
@@ -842,6 +4437,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        return snapshotWritten
     }
 
     /**
@@ -922,53 +4518,110 @@ open class MainActivity : android.app.Activity() {
             .mapNotNull { it.window?.decorView }
             .forEach(::addNativeNode)
 
-        val web = activeTab?.webView
-        val finishSnapshot: (JSONArray?) -> Unit = { domNodes ->
-            if (domNodes != null && web != null && activeTab?.webView === web) {
-                val location = IntArray(2)
-                web.getLocationOnScreen(location)
-                val scale = web.scale.coerceAtLeast(0.1f)
-                for (index in 0 until domNodes.length()) {
-                    val item = domNodes.optJSONObject(index) ?: continue
-                    val rect = item.optJSONObject("bounds") ?: continue
-                    val left = location[0] + (rect.optDouble("left") * scale).toInt()
-                    val top = location[1] + (rect.optDouble("top") * scale).toInt()
-                    val right = location[0] + (rect.optDouble("right") * scale).toInt()
-                    val bottom = location[1] + (rect.optDouble("bottom") * scale).toInt()
-                    if (right <= left || bottom <= top) continue
-                    nodes.put(JSONObject()
-                        .put("source", "web-dom")
-                        .put("class", "android.webkit.WebView." + item.optString("tag", "node"))
-                        .put("text", item.optString("text"))
-                        .put("contentDescription", item.optString("description"))
-                        .put("clickable", item.optBoolean("clickable"))
-                        .put("enabled", item.optBoolean("enabled", true))
-                        .put("focusable", item.optBoolean("focusable"))
-                        .put("checkable", item.optBoolean("checkable"))
-                        .put("checked", item.optBoolean("checked"))
-                        .put("selected", item.optBoolean("selected"))
-                        .put("scrollable", item.optBoolean("scrollable"))
-                        .put("importantForAccessibility", View.IMPORTANT_FOR_ACCESSIBILITY_YES)
-                        .put("resourceId", item.optString("resourceId"))
-                        .put("role", item.optString("role"))
-                        .put("bounds", "[$left,$top][$right,$bottom]")
+        // Capture the tab identity once so a delayed WebView DOM callback
+        // cannot append nodes from a later tab into this request's native snapshot.
+        val tab = activeTab
+        val web = tab?.webView
+        val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
+        val nativeNodeCount = nodes.length()
+
+        fun persistSnapshot(source: String, webDomNodeCount: Int) {
+            runCatching {
+                // Publish a complete native View tree immediately. A slow WebView
+                // evaluateJavascript callback must never suppress the real dock,
+                // dialogs, menu rows or other native controls already collected.
+                val atomicFile = android.util.AtomicFile(file)
+                val output = atomicFile.startWrite()
+                try {
+                    output.write(nodes.toString().toByteArray(Charsets.UTF_8))
+                    atomicFile.finishWrite(output)
+
+                    // The UI-tree data remains a JSON array for existing visual
+                    // consumers. A nonce-bound metadata sidecar binds that array to
+                    // the exact resumed Activity/process that generated it.
+                    val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        android.app.Application.getProcessName()
+                    } else packageName
+                    val metadata = JSONObject()
+                        .put("requestId", requestId)
+                        .put("kind", "ui-tree")
+                        .put("treeFileName", file.name)
+                        .put("activity", javaClass.simpleName)
+                        .put("activityInstanceId", System.identityHashCode(this))
+                        .put("activityResumed", navigationAcceptanceActivityResumed)
+                        .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+                        .put("processId", android.os.Process.myPid())
+                        .put("processName", processName)
+                        .put("processInstanceId", NQVBApplication.processInstanceId)
+                        .put("nativeNodes", nativeNodeCount)
+                        .put("webDomNodes", webDomNodeCount)
+                        .put("nodeCount", nodes.length())
+                        .put("source", source)
+                    val metadataFile = java.io.File(cacheDir, "nqv-ui-tree-meta-$requestId.json")
+                    val metadataAtomic = android.util.AtomicFile(metadataFile)
+                    val metadataOutput = metadataAtomic.startWrite()
+                    try {
+                        metadataOutput.write(metadata.toString().toByteArray(Charsets.UTF_8))
+                        metadataAtomic.finishWrite(metadataOutput)
+                    } catch (metadataError: Throwable) {
+                        metadataAtomic.failWrite(metadataOutput)
+                        throw metadataError
+                    }
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_FILE_WRITTEN|id=$requestId|path=${file.name}|bytes=${file.length()}|" +
+                            "metadata=${metadataFile.name}|metadataBytes=${metadataFile.length()}|" +
+                            "nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount|" +
+                            "pid=${android.os.Process.myPid()}|activity=${javaClass.simpleName}|" +
+                            "instance=${System.identityHashCode(this)}|stage=$source"
+                    )
+                } catch (error: Throwable) {
+                    atomicFile.failWrite(output)
+                    throw error
+                }
+                if (source == "native+webdom") {
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom|nativeNodes=$nativeNodeCount|webDomNodes=$webDomNodeCount"
+                    )
+                } else {
+                    android.util.Log.i(
+                        "NQV-ViewSnapshot",
+                        "UI_TREE_NATIVE_READY|id=$requestId|file=${file.name}|nodes=$nativeNodeCount|source=native"
                     )
                 }
-            }
-            runCatching {
-                val file = java.io.File(cacheDir, "nqv-ui-tree-$requestId.json")
-                file.writeText(nodes.toString(), Charsets.UTF_8)
-                android.util.Log.i(
-                    "NQV-ViewSnapshot",
-                    "UI_TREE_READY|id=$requestId|file=${file.name}|nodes=${nodes.length()}|source=native+webdom"
-                )
-            }.onFailure {
-                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId", it)
+            }.onFailure { error ->
+                val diagnostic = JSONObject()
+                    .put("requestId", requestId)
+                    .put("kind", "write-failed")
+                    .put("stage", source)
+                    .put("errorClass", error.javaClass.name)
+                    .put("error", error.message ?: "")
+                    .put("nativeNodes", nativeNodeCount)
+                    .put("pid", android.os.Process.myPid())
+                    .put("activity", javaClass.simpleName)
+                    .put("activityInstanceId", System.identityHashCode(this))
+                runCatching {
+                    val errorFile = java.io.File(cacheDir, "nqv-ui-tree-error-$requestId.json")
+                    val errorAtomic = android.util.AtomicFile(errorFile)
+                    val errorOutput = errorAtomic.startWrite()
+                    try {
+                        errorOutput.write(diagnostic.toString().toByteArray(Charsets.UTF_8))
+                        errorAtomic.finishWrite(errorOutput)
+                    } catch (writeError: Throwable) {
+                        errorAtomic.failWrite(errorOutput)
+                        throw writeError
+                    }
+                }
+                android.util.Log.e("NQV-ViewSnapshot", "UI_TREE_WRITE_FAILED|id=$requestId|source=$source", error)
             }
         }
 
+        // The native tree is authoritative and available synchronously on this
+        // Activity's UI thread. The WebView DOM is an enrichment, never a gate.
+        persistSnapshot(source = "native", webDomNodeCount = 0)
+
         if (web == null) {
-            finishSnapshot(null)
             return
         }
         val script = """
@@ -1012,10 +4665,55 @@ open class MainActivity : android.app.Activity() {
             }.getOrNull()
             val parsed = runCatching { JSONArray(decoded ?: "[]") }.getOrNull()
             if (parsed == null) {
-                android.util.Log.w("NQV-ViewSnapshot", "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|raw=${raw.orEmpty().take(400)}")
-                finishSnapshot(null)
+                android.util.Log.w(
+                    "NQV-ViewSnapshot",
+                    "WEB_DOM_SNAPSHOT_INVALID|id=$requestId|nativeNodes=$nativeNodeCount|raw=${raw.orEmpty().take(400)}"
+                )
+            } else if (activeTab !== tab || activeTab?.webView !== web || isFinishing || isDestroyed) {
+                android.util.Log.w(
+                    "NQV-ViewSnapshot",
+                    "WEB_DOM_SNAPSHOT_STALE|id=$requestId|nativeNodes=$nativeNodeCount|domNodes=${parsed.length()}"
+                )
             } else {
-                finishSnapshot(parsed)
+                val location = IntArray(2)
+                web.getLocationOnScreen(location)
+                val scale = web.scale.coerceAtLeast(0.1f)
+                var appendedDomNodes = 0
+                for (index in 0 until parsed.length()) {
+                    val item = parsed.optJSONObject(index) ?: continue
+                    val rect = item.optJSONObject("bounds") ?: continue
+                    val left = location[0] + (rect.optDouble("left") * scale).toInt()
+                    val top = location[1] + (rect.optDouble("top") * scale).toInt()
+                    val right = location[0] + (rect.optDouble("right") * scale).toInt()
+                    val bottom = location[1] + (rect.optDouble("bottom") * scale).toInt()
+                    if (right <= left || bottom <= top) continue
+                    nodes.put(JSONObject()
+                        .put("source", "web-dom")
+                        .put("class", "android.webkit.WebView." + item.optString("tag", "node"))
+                        .put("text", item.optString("text"))
+                        .put("contentDescription", item.optString("description"))
+                        .put("clickable", item.optBoolean("clickable"))
+                        .put("enabled", item.optBoolean("enabled", true))
+                        .put("focusable", item.optBoolean("focusable"))
+                        .put("checkable", item.optBoolean("checkable"))
+                        .put("checked", item.optBoolean("checked"))
+                        .put("selected", item.optBoolean("selected"))
+                        .put("scrollable", item.optBoolean("scrollable"))
+                        .put("importantForAccessibility", View.IMPORTANT_FOR_ACCESSIBILITY_YES)
+                        .put("resourceId", item.optString("resourceId"))
+                        .put("role", item.optString("role"))
+                        .put("bounds", "[$left,$top][$right,$bottom]")
+                    )
+                    appendedDomNodes++
+                }
+                if (appendedDomNodes > 0) {
+                    persistSnapshot(source = "native+webdom", webDomNodeCount = appendedDomNodes)
+                } else {
+                    android.util.Log.w(
+                        "NQV-ViewSnapshot",
+                        "WEB_DOM_SNAPSHOT_EMPTY|id=$requestId|nativeNodes=$nativeNodeCount"
+                    )
+                }
             }
         }
     }
@@ -1047,7 +4745,14 @@ open class MainActivity : android.app.Activity() {
                 // The browser page is edge-to-edge. System insets are applied
                 // to floating chrome, never as padding on the WebView's parent.
                 view.setPadding(0, 0, 0, 0)
-                view.post { applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0) }
+                view.post {
+                    applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0)
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "window-insets-focus-owner", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                }
                 insets
             }
         } else {
@@ -1082,13 +4787,14 @@ open class MainActivity : android.app.Activity() {
         // Real browser pages sit between WebView content and the always-visible dock.
         dockPageHost = FrameLayout(this).apply {
             visibility = View.GONE
-            // Dynamic page host, not a standalone button. The root LiquidTouchStyler
-            // is installed while this frame is empty; marking it clickable at that
-            // moment wraps it as an atomic touch target. That wrapper intercepts
-            // subsequent ScrollView gestures and child taps after Settings/About
-            // content is attached. Keep touch ownership with the real child views.
-            isClickable = false
-            isFocusable = false
+            // Dynamic page host is a passive Activity-root container, never a
+            // clickable/focusable target. Real content descendants own touch and focus.
+            // LiquidTouchStyler is installed while this frame is empty; keeping the
+            // container passive also prevents it becoming an atomic glass click target.
+            isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE
+            isFocusable = DockPageHostInteractionPolicy.HOST_FOCUSABLE
+            isFocusableInTouchMode = DockPageHostInteractionPolicy.HOST_FOCUSABLE_IN_TOUCH_MODE
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             clipChildren = false
             clipToPadding = false
@@ -1097,7 +4803,9 @@ open class MainActivity : android.app.Activity() {
             background = NqvMeshBackdropDrawable(darkGlassEnabled)
         }
         root.addView(dockPageHost, FrameLayout.LayoutParams(-1, -1).apply {
-            bottomMargin = dp(BottomDockLayoutPolicy.HEIGHT_DP + BottomDockLayoutPolicy.EDGE_DP + 8)
+            bottomMargin = BottomDockLayoutPolicy.pageHostBottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
         })
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -1187,6 +4895,9 @@ open class MainActivity : android.app.Activity() {
         }
 
         fun dockButtonLayoutParams() = LinearLayout.LayoutParams(dp(48), dp(48))
+        backButton.tag = BottomDockLayoutPolicy.SLOT_BACK
+        forwardButton.tag = BottomDockLayoutPolicy.SLOT_FORWARD
+        addressShield.tag = BottomDockLayoutPolicy.SLOT_SHIELD
         toolbarRoot.addView(backButton, dockButtonLayoutParams())
         toolbarRoot.addView(forwardButton, dockButtonLayoutParams())
         toolbarRoot.addView(addressShield, dockButtonLayoutParams())
@@ -1262,10 +4973,12 @@ open class MainActivity : android.app.Activity() {
         }
         addressCard.background = glassBackground(21f, true)
         addressCard.addView(addressOverlay, LinearLayout.LayoutParams(-1, dp(44)))
+        addressCard.tag = BottomDockLayoutPolicy.SLOT_ADDRESS
         toolbarRoot.addView(addressCard, LinearLayout.LayoutParams(0, dp(44), 1f))
         reloadButton = makeDockButton(R.drawable.ic_menu_refresh, "Tải lại trang") {
             activeTab?.webView?.reload()
         }
+        reloadButton.tag = BottomDockLayoutPolicy.SLOT_RELOAD
         toolbarRoot.addView(reloadButton, dockButtonLayoutParams())
 
         tabsButton = FrameLayout(this).apply {
@@ -1300,18 +5013,29 @@ open class MainActivity : android.app.Activity() {
             })
             setOnClickListener { showTabsDialog() }
         }
+        tabsButton.tag = BottomDockLayoutPolicy.SLOT_TABS
         toolbarRoot.addView(tabsButton, dockButtonLayoutParams())
         menuButton = makeDockButton(R.drawable.nqv_nav_menu, "Menu NQV Browser") {
             showMoreMenu(toolbarRoot)
         }
+        menuButton.tag = BottomDockLayoutPolicy.SLOT_MENU
         toolbarRoot.addView(menuButton, dockButtonLayoutParams())
+        val actualDockOrder = (0 until toolbarRoot.childCount).mapNotNull { index ->
+            toolbarRoot.getChildAt(index).tag as? String
+        }
+        check(BottomDockLayoutPolicy.hasApprovedSlotOrder(actualDockOrder)) {
+            "Bottom dock slot order changed: " + actualDockOrder
+        }
+        android.util.Log.i("NQV-Dock", "DOCK_SLOT_ORDER|slots=" + actualDockOrder.joinToString(","))
 
         // The WebView remains edge-to-edge behind the fixed 64dp capsule.
         // Page content receives an end-of-document inset; the app viewport stays full bleed.
         root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {
             leftMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
             rightMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
-            bottomMargin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            bottomMargin = BottomDockLayoutPolicy.bottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
         })
 
         protectionPill = LinearLayout(this).apply {
@@ -1389,7 +5113,7 @@ open class MainActivity : android.app.Activity() {
         root.post {
             if (!isFinishing && !isDestroyed && root.isAttachedToWindow) {
                 installDockGlassLens()
-                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 4)
+                NqvLiquidTouchStyler.install(root, nativeSurfaceLimit = 10)
             }
         }
     }
@@ -1459,8 +5183,41 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun createTab(initialUrl: String? = null) {
+        requireMainLooper("createTab/WebView constructor")
         val continueTab = activeTab?.takeIf { !privateMode && !it.privateMode && it.url.startsWith("http", true) && !isInternalStart(it.url) }
-        val webView = NqvMediaWebView(this)
+        val webView = NqvMediaWebView(this).apply {
+            // A reordered PrivateActivity may resume without Android restoring
+            // descendant focus. Keep the active browser surface focusable.
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+        if (privateMode && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            webView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(view: View) {
+                    schedulePrivateNavigationSnapshotFocusRecovery(
+                        "active-webview-attached", activityResumeGeneration
+                    )
+                }
+                override fun onViewDetachedFromWindow(view: View) {
+                    recordPrivateSnapshotFocusEvidence(
+                        "active-webview-detached", "webview-attach-state",
+                        "tabViewIdentity=" + System.identityHashCode(view)
+                    )
+                }
+            })
+            webView.setOnFocusChangeListener { view, hasFocus ->
+                recordPrivateSnapshotFocusEvidence(
+                    if (hasFocus) "webview-focus-gained" else "webview-focus-lost",
+                    "webview-focus-change",
+                    "hasFocus=" + hasFocus + ";hasWindowFocus=" + view.hasWindowFocus()
+                )
+                if (hasFocus && navigationAcceptanceWindowHasFocus) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "private-webview-focus-change", activityResumeGeneration
+                    )
+                }
+            }
+        }
         if (dockGlassLens != null) webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
         val tab = BrowserTab(UUID.randomUUID().toString(), webView, privateMode)
         // Register before the first navigation: Android injects JavaScript interfaces
@@ -1592,6 +5349,7 @@ open class MainActivity : android.app.Activity() {
 
     @Suppress("SetJavaScriptEnabled")
     private fun configureWebView(tab: BrowserTab) {
+        requireMainLooper("configureWebView/CookieManager")
         val web = tab.webView
         web.setBackgroundColor(Color.WHITE)
         web.isVerticalScrollBarEnabled = false
@@ -1835,6 +5593,7 @@ open class MainActivity : android.app.Activity() {
                 videoSurfaceBoundsByTab.remove(tab)
                 tab.url = url
                 tab.thumbnailDirty = true
+                if (activeTab === tab) scheduleNavigationAcceptanceSnapshotCacheRefresh("page-started")
                 if (prefs.getBoolean("adblock_enabled", true) && !isInternalStart(url)) {
                     injectNativeCosmeticRules(view, url)
                 }
@@ -1873,6 +5632,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() } ?: safeHost(url)
+                if (activeTab === tab) scheduleNavigationAcceptanceSnapshotCacheRefresh("page-finished")
                 normalizeYoutubeDesktopViewport(view, url)
                 if (!isInternalStart(url)) installBottomDockSafePadding(view)
                 installMediaPlaybackHooks(view)
@@ -2036,6 +5796,7 @@ open class MainActivity : android.app.Activity() {
 
                 if (isFinishing || isDestroyed || tab !in tabs) return true
 
+                requireMainLooper("renderer-recovery/WebView constructor")
                 val replacement = NqvMediaWebView(this@MainActivity)
                 tab.webView = replacement
                 val safeParams = oldParams ?: FrameLayout.LayoutParams(
@@ -2166,7 +5927,10 @@ open class MainActivity : android.app.Activity() {
                         )
                     }
                     tab.title = title
-                    if (activeTab === tab) updateHeader()
+                    if (activeTab === tab) {
+                        updateHeader()
+                        scheduleNavigationAcceptanceSnapshotCacheRefresh("page-title-received")
+                    }
                 }
             }
         }
@@ -2594,18 +6358,26 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun injectNativeCosmeticRules(web: WebView, pageUrl: String) {
-        val resources = NativeAdBlockManager.cosmeticResources(this, pageUrl) ?: return
-        val css = resources.css()
-        if (css.isNotBlank()) {
-            val quotedCss = JSONObject.quote(css)
-            web.evaluateJavascript(
-                "(function(){try{var id='__nqv_adblock_rust_css';var s=document.getElementById(id);" +
-                    "if(!s){s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}" +
-                    "s.textContent=$quotedCss;}catch(e){}})()",
-                null
-            )
+        val tab = tabs.firstOrNull { it.webView === web } ?: return
+        NativeAdBlockManager.cosmeticResourcesAsync(this, pageUrl) { resources ->
+            if (resources == null || isFinishing || isDestroyed || tab !in tabs ||
+                tab.webView !== web || tab.url != pageUrl || (web.url != null && web.url != pageUrl)
+            ) {
+                android.util.Log.d("NQV-AdblockRust", "COSMETIC_RESULT_STALE|tab=" + tab.id + "|url=" + pageUrl)
+                return@cosmeticResourcesAsync
+            }
+            val css = resources.css()
+            if (css.isNotBlank()) {
+                val quotedCss = JSONObject.quote(css)
+                web.evaluateJavascript(
+                    "(function(){try{var id='__nqv_adblock_rust_css';var s=document.getElementById(id);" +
+                        "if(!s){s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}" +
+                        "s.textContent=$quotedCss;}catch(e){}})()",
+                    null
+                )
+            }
+            if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
         }
-        if (resources.js.isNotBlank()) web.evaluateJavascript(resources.js, null)
     }
 
     private fun applyDesktopSiteForUrl(web: WebView, pageUrl: String) {
@@ -3586,6 +7358,40 @@ open class MainActivity : android.app.Activity() {
         }
     }
 
+    private fun disableVideoToolbar(web: WebView) {
+        web.evaluateJavascript(
+            """
+            (function(){
+              window.__nqvVideoToolsSettingEnabled=false;
+              var controller=window.__nqvVideoToolsController;
+              if(controller&&typeof controller.disable==='function'){
+                controller.disable();
+                return 'disabled-controller';
+              }
+              if(window.__nqvVideoToolsObserver){
+                try{window.__nqvVideoToolsObserver.disconnect();}catch(ignore){}
+                window.__nqvVideoToolsObserver=null;
+              }
+              if(window.__nqvVideoToolsInterval){
+                clearInterval(window.__nqvVideoToolsInterval);
+                window.__nqvVideoToolsInterval=null;
+              }
+              if(window.__nqvVideoToolsPosition){
+                window.removeEventListener('scroll',window.__nqvVideoToolsPosition);
+                window.removeEventListener('resize',window.__nqvVideoToolsPosition);
+              }
+              var bar=document.getElementById('__nqv_video_tools');
+              if(bar&&bar.parentNode)bar.parentNode.removeChild(bar);
+              var style=document.getElementById('__nqv_video_tools_css');
+              if(style&&style.parentNode)style.parentNode.removeChild(style);
+              console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|controllerMissing=true');
+              return 'disabled-without-controller';
+            })()
+            """.trimIndent(),
+            null
+        )
+    }
+
     private fun injectVideoToolbar(web: WebView) {
         val currentUri = Uri.parse(web.url.orEmpty())
         val ownerTab = tabs.firstOrNull { it.webView === web }
@@ -3620,15 +7426,20 @@ open class MainActivity : android.app.Activity() {
         }
         val nativeHiddenAtInjection = if (ownerTab != null && nativePreferenceKey != null)
             prefs.getBoolean(nativePreferenceKey, false) else false
-        if (!prefs.getBoolean("video_toolbar_enabled", true)) {
+        if (!prefs.getBoolean(
+                VideoToolbarPreferencePolicy.PREFERENCE_KEY,
+                VideoToolbarPreferencePolicy.DEFAULT_ENABLED
+            )
+        ) {
             android.util.Log.i("NQV-VideoTools", "TOOLBAR_DISABLED_BY_SETTINGS")
-            web.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+            disableVideoToolbar(web)
             return
         }
         val script = """
             (function(){
               try{
                 if(!document.body)return;
+                window.__nqvVideoToolsSettingEnabled=true;
                 // One controller owns the toolbar state, timer and observers for
                 // this document. Repeated native injections only refresh it.
                 if(window.__nqvVideoToolsController){
@@ -3647,13 +7458,13 @@ open class MainActivity : android.app.Activity() {
                   style.textContent=
                     '#__nqv_video_tools{position:fixed;z-index:2147483646;display:flex;gap:3px;' +
                     'box-sizing:border-box;align-items:center;padding:3px;border-radius:26px;height:52px;gap:4px;' +
-                    'background:rgba(28,28,35,.60);border:1px solid rgba(255,255,255,.30);' +
+                    'background:rgba(25,34,52,.48);border:1px solid rgba(255,255,255,.34);' +
                     'border-top-color:rgba(255,255,255,.80);' +
                     'box-shadow:0 20px 40px -10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.30);' +
                     'backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8);' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
                     '#__nqv_video_tools button{position:relative;overflow:hidden;isolation:isolate;' +
-                    'border:1px solid rgba(255,255,255,.10);border-radius:18px;background:rgba(255,255,255,.13);' +
+                    'border:1px solid rgba(255,255,255,.18);border-radius:18px;background:rgba(255,255,255,.16);' +
                     'color:#fff;font:650 10px Roboto,Arial,sans-serif;min-height:44px;min-width:44px;padding:0 7px;' +
                     'white-space:nowrap;touch-action:manipulation;transform:translateZ(0);' +
                     'transition:transform .4s cubic-bezier(.34,1.56,.64,1),background .18s ease,box-shadow .22s ease;}' +
@@ -3689,6 +7500,35 @@ open class MainActivity : android.app.Activity() {
                 var positionRunning=false;
                 var nativeBoundsKey='';
                 var nativeToolbarBoundsKey='';
+                // Keep every video/surface/document reveal listener reversible while
+                // the single Settings master switch is OFF. Re-enable rebinds them.
+                var videoToolsTouchBindings=[];
+                var videoToolsTouchBoundNodes=[];
+                function trackVideoToolsTouchListener(target,type,handler,options){
+                  if(!target)return;
+                  var listenerOptions=options===undefined?false:options;
+                  var capture=typeof listenerOptions==='boolean'
+                    ?listenerOptions:!!(listenerOptions&&listenerOptions.capture);
+                  target.addEventListener(type,handler,listenerOptions);
+                  videoToolsTouchBindings.push({target:target,type:type,handler:handler,capture:capture});
+                  if(videoToolsTouchBoundNodes.indexOf(target)<0)videoToolsTouchBoundNodes.push(target);
+                }
+                function removeVideoToolsTouchListeners(){
+                  var removed=videoToolsTouchBindings.length;
+                  videoToolsTouchBindings.forEach(function(binding){
+                    try{binding.target.removeEventListener(binding.type,binding.handler,binding.capture);}catch(ignore){}
+                  });
+                  videoToolsTouchBoundNodes.forEach(function(node){
+                    try{
+                      node.__nqvToolsTapBound=false;
+                      node.__nqvToolsVideoTapBound=false;
+                    }catch(ignore){}
+                  });
+                  videoToolsTouchBindings=[];
+                  videoToolsTouchBoundNodes=[];
+                  window.__nqvVideoToolsDocumentRevealBound=false;
+                  return removed;
+                }
                 function clearNativeVideoToolbarBounds(){
                   if(nativeToolbarBoundsKey!=='clear'){
                     nativeToolbarBoundsKey='clear';
@@ -3806,7 +7646,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function attachTools(){
-                  if(!bar)return;
+                  if(!window.__nqvVideoToolsSettingEnabled||!bar)return;
                   bar.setAttribute('role','toolbar');
                   bar.setAttribute('aria-label','Công cụ video NQV Browser');
                   Array.from(bar.querySelectorAll('button')).forEach(function(b){
@@ -3826,7 +7666,7 @@ open class MainActivity : android.app.Activity() {
                   bar.style.display='flex';
                 }
                 function positionToolsOnVideo(){
-                  if(!bar)return;
+                  if(!window.__nqvVideoToolsSettingEnabled||!bar)return;
                   var video=findVideo();
                   if(!video)return;
                   var rect=video.getBoundingClientRect();
@@ -3841,6 +7681,7 @@ open class MainActivity : android.app.Activity() {
                   reportNativeVideoToolbarBounds();
                 }
                 function scheduleAutoHide(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   if(hideTimer)clearTimeout(hideTimer);
                   hideTimer=setTimeout(function(){
                     hideTimer=null;
@@ -3849,6 +7690,7 @@ open class MainActivity : android.app.Activity() {
                   },videoToolsAutoHideDelayMs);
                 }
                 function showTools(source,explicit){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   if(userHidden && explicit!==true)return;
                   userHidden=false;autoHidden=false;deferInitialAutoHide=false;
                   persistVideoToolsHiddenPreference(false);
@@ -3893,6 +7735,7 @@ open class MainActivity : android.app.Activity() {
                   }
                 }
                 function hideTools(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
                   userHidden=true;autoHidden=false;
                   persistVideoToolsHiddenPreference(true);
                   if(hideTimer)clearTimeout(hideTimer);
@@ -3977,6 +7820,11 @@ open class MainActivity : android.app.Activity() {
                   })||null;
                 }
                 function position(){
+                  if(!window.__nqvVideoToolsSettingEnabled){
+                    clearNativeVideoBounds();
+                    clearNativeVideoToolbarBounds();
+                    return;
+                  }
                   if(positionRunning)return;
                   positionRunning=true;
                   try{
@@ -3994,7 +7842,7 @@ open class MainActivity : android.app.Activity() {
                   if(tapTarget && !tapTarget.__nqvToolsTapBound){
                     tapTarget.__nqvToolsTapBound=true;
                     ['pointerdown','pointerup','click','touchstart','touchend'].forEach(function(type){
-                      tapTarget.addEventListener(type,function(){showTools('surface-'+type,true);},{capture:true,passive:true});
+                      trackVideoToolsTouchListener(tapTarget,type,function(){showTools('surface-'+type,true);},{capture:true,passive:true});
                     });
                   }
                   // Native media controls can consume/retarget pointer events, so
@@ -4004,7 +7852,7 @@ open class MainActivity : android.app.Activity() {
                   if(v && !v.__nqvToolsVideoTapBound){
                     v.__nqvToolsVideoTapBound=true;
                     ['pointerdown','pointerup','touchstart','touchend','click'].forEach(function(type){
-                      v.addEventListener(type,function(){showTools('video-'+type,true);},{capture:true,passive:true});
+                      trackVideoToolsTouchListener(v,type,function(){showTools('video-'+type,true);},{capture:true,passive:true});
                     });
                   }
                   // WebView media controls may retarget events through the
@@ -4022,8 +7870,9 @@ open class MainActivity : android.app.Activity() {
                       if(hit)showTools('document-'+e.type,true);
                     }
                     ['pointerdown','touchstart','click'].forEach(function(type){
-                      document.addEventListener(type,revealFromDocumentEvent,true);
+                      trackVideoToolsTouchListener(document,type,revealFromDocumentEvent,true);
                     });
+                    console.log('NQV_VIDEO_TOOLS_REVEAL_LISTENERS_ATTACHED|count='+videoToolsTouchBindings.length);
                   }
                   if(!initSent){
                     initSent=true;
@@ -4046,8 +7895,57 @@ open class MainActivity : android.app.Activity() {
                   if(!readySent){readySent=true;console.log('NQV_VIDEO_TOOLS_READY|nonce='+acceptanceNonce);}
                   }finally{positionRunning=false;}
                 }
+                function installPositionObservers(){
+                  if(!window.__nqvVideoToolsSettingEnabled)return;
+                  if(!window.__nqvVideoToolsObserver){
+                    window.__nqvVideoToolsObserver=new MutationObserver(position);
+                    window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
+                  }
+                  if(!window.__nqvVideoToolsInterval){
+                    window.__nqvVideoToolsInterval=setInterval(position,1000);
+                  }
+                  window.__nqvVideoToolsPosition=position;
+                  window.addEventListener('scroll',position,{passive:true});
+                  window.addEventListener('resize',position,{passive:true});
+                }
+                function disableBySettings(){
+                  window.__nqvVideoToolsSettingEnabled=false;
+                  if(hideTimer){clearTimeout(hideTimer);hideTimer=null;}
+                  if(window.__nqvVideoToolsObserver){
+                    window.__nqvVideoToolsObserver.disconnect();
+                    window.__nqvVideoToolsObserver=null;
+                  }
+                  if(window.__nqvVideoToolsInterval){
+                    clearInterval(window.__nqvVideoToolsInterval);
+                    window.__nqvVideoToolsInterval=null;
+                  }
+                  window.removeEventListener('scroll',position);
+                  window.removeEventListener('resize',position);
+                  var removedTouchListeners=removeVideoToolsTouchListeners();
+                  if(bar){
+                    bar.setAttribute('aria-hidden','true');
+                    bar.setAttribute('inert','');
+                    bar.style.display='none';
+                    bar.removeAttribute('aria-label');
+                    bar.removeAttribute('role');
+                    Array.from(bar.querySelectorAll('button')).forEach(function(button){
+                      button.disabled=true;
+                      button.removeAttribute('aria-label');
+                      button.textContent='';
+                    });
+                    if(bar.parentNode)bar.parentNode.removeChild(bar);
+                  }
+                  clearNativeVideoBounds();
+                  clearNativeVideoToolbarBounds();
+                  console.log('NQV_VIDEO_TOOLS_MASTER_DISABLED|userHiddenPreserved='+userHidden+
+                    '|removedTouchListeners='+removedTouchListeners+
+                    '|documentRevealBound='+!!window.__nqvVideoToolsDocumentRevealBound+
+                    '|trackedRemaining='+videoToolsTouchBindings.length);
+                }
                 window.__nqvVideoToolsController={
                   refresh:function(config){
+                    window.__nqvVideoToolsSettingEnabled=true;
+                    installPositionObservers();
                     config=config||{};
                     if(Object.prototype.hasOwnProperty.call(config,'acceptanceMode'))videoToolsAcceptanceMode=!!config.acceptanceMode;
                     if(Object.prototype.hasOwnProperty.call(config,'nonce'))acceptanceNonce=String(config.nonce||'');
@@ -4060,15 +7958,10 @@ open class MainActivity : android.app.Activity() {
                     position();
                   },
                   show:showTools,
-                  hide:hideTools
+                  hide:hideTools,
+                  disable:disableBySettings
                 };
-                if(!window.__nqvVideoToolsObserver){
-                  window.__nqvVideoToolsObserver=new MutationObserver(position);
-                  window.__nqvVideoToolsObserver.observe(document.documentElement,{childList:true,subtree:true});
-                  window.addEventListener('scroll',position,{passive:true});
-                  window.addEventListener('resize',position,{passive:true});
-                  setInterval(position,1000);
-                }
+                installPositionObservers();
                 position();
               }catch(e){console.warn('NQV_VIDEO_TOOLS_ERROR '+String(e));}
             })();
@@ -4540,6 +8433,12 @@ open class MainActivity : android.app.Activity() {
         setBrowserFullscreen(false)
         startMediaMonitor(tab)
         updateHeader()
+        if (privateMode) {
+            schedulePrivateNavigationSnapshotFocusRecovery(
+                "active-tab-selected", activityResumeGeneration
+            )
+        }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("active-tab-selected")
     }
 
 
@@ -5013,6 +8912,7 @@ open class MainActivity : android.app.Activity() {
         suggestionRunnable = null
         omniboxSuggestionsPopup?.dismiss()
         omniboxSuggestionsPopup = null
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-dismissed")
     }
 
     private fun scheduleGoogleSuggestions(rawQuery: String) {
@@ -5090,9 +8990,13 @@ open class MainActivity : android.app.Activity() {
             elevation = dp(12).toFloat()
             isOutsideTouchable = true
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-            setOnDismissListener { if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null }
+            setOnDismissListener {
+                if (omniboxSuggestionsPopup === this) omniboxSuggestionsPopup = null
+                scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-window-dismissed")
+            }
             showAsDropDown(addressCard, 0, dp(4))
         }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("omnibox-suggestions-shown")
         android.util.Log.i("NQV-SearchSuggest", "GOOGLE_SUGGESTIONS_SHOWN queryLength=${query.length} count=${suggestions.size}")
     }
 
@@ -5110,6 +9014,7 @@ open class MainActivity : android.app.Activity() {
         homeSuggestionsPopup = null
         popup?.setOnDismissListener(null)
         popup?.dismiss()
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-dismissed")
     }
 
     private fun showHomeSuggestionPopup(
@@ -5286,6 +9191,7 @@ open class MainActivity : android.app.Activity() {
                 inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
                 setOnDismissListener {
                     if (homeSuggestionsPopup === this) homeSuggestionsPopup = null
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-window-dismissed")
                 }
             }
             dismissHomeSuggestionsPopup(invalidateGeneration = false)
@@ -5306,6 +9212,7 @@ open class MainActivity : android.app.Activity() {
                 return@evaluateJavascript
             }
 
+            scheduleNavigationAcceptanceSnapshotCacheRefresh("home-suggestions-shown")
             android.util.Log.i(
                 "NQV-SearchSuggest",
                 "HOME_SUGGESTIONS_NATIVE_SHOWN queryLength=${query.length} count=${suggestions.take(7).size} " +
@@ -5399,6 +9306,7 @@ open class MainActivity : android.app.Activity() {
             tab.blockedCount = 0
             tab.blockedRequests.clear()
         }
+        tab.url = target
         updateHeader()
         tab.navigationGeneration += 1L
         tab.lastExplicitNavigationUrl = target
@@ -5419,6 +9327,1210 @@ open class MainActivity : android.app.Activity() {
         return searchBaseUrl() + URLEncoder.encode(value, "UTF-8")
     }
 
+
+    private fun scheduleNavigationAcceptanceSnapshotCacheRefresh(reason: String) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+        advanceNavigationAcceptanceUiStateRevision("cache-refresh-pending:$reason")
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
+        persistNavigationSnapshotReadiness(this, null, "cache-refresh-pending:$reason", false)
+        navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
+        val refresh = Runnable {
+            navigationAcceptanceCacheRefreshRunnable = null
+            if (!isFinishing && !isDestroyed && ::root.isInitialized) {
+                val capture = Runnable {
+                    if (!isFinishing && !isDestroyed && ::root.isInitialized) {
+                        if (root.width <= 0 || root.height <= 0) {
+                            navigationAcceptanceCacheRefreshAttempts += 1
+                            if (navigationAcceptanceCacheRefreshAttempts <= 5) {
+                                scheduleNavigationAcceptanceSnapshotCacheRefresh(reason + "-layout-retry")
+                            } else {
+                                android.util.Log.w(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_CACHE_NOT_READY|reason=" + reason +
+                                        "|width=" + root.width + "|height=" + root.height +
+                                        "|attempts=" + navigationAcceptanceCacheRefreshAttempts
+                                )
+                            }
+                        } else {
+                            navigationAcceptanceCacheRefreshAttempts = 0
+                            // Never replace a valid foreground cache with an unfocused
+                            // WebView sample. Wait for the exact Activity and WebView focus.
+                            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                                reason, activityResumeGeneration,
+                                advanceUiStateRevision = false,
+                                publishPendingReadiness = false
+                            )
+                        }
+                    }
+                }
+                root.postOnAnimation(capture)
+            }
+        }
+        navigationAcceptanceCacheRefreshRunnable = refresh
+        uiHandler.postDelayed(refresh, 140L)
+    }
+
+    /**
+     * Maintain a receiver-publishable immutable snapshot before later UI work can occupy
+     * the Main Looper. Focus/geometry settling is asynchronous; no cache write occurs
+     * until the Activity window and the active WebView all report real focus.
+     */
+    /**
+     * Record normal-profile focus state and focus-request outcomes without performing
+     * AtomicFile I/O on the Main Looper. This is diagnostic evidence only; the existing
+     * focused cache validator remains the sole authority for navigation readiness.
+     */
+    private fun recordNormalNavigationSnapshotFocusEvidence(
+        stage: String,
+        reason: String,
+        detail: String,
+        tab: BrowserTab?,
+        web: WebView?,
+        extra: JSONObject = JSONObject()
+    ) {
+        if (privateMode ||
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+        ) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else packageName
+        val focusedView = if (::root.isInitialized) root.findFocus() else null
+        val decorFocusedView = window.decorView.findFocus()
+        val cacheText = synchronized(navigationAcceptanceSnapshotCacheLock) {
+            navigationAcceptanceSnapshotCache
+        }
+        val cache = runCatching { cacheText?.let { JSONObject(it) } }.getOrNull()
+        val modalKinds = JSONArray().apply {
+            acceptanceModalDialogs.entries.filter { it.key.isShowing }.forEach { put(it.value) }
+        }
+        val payload = JSONObject()
+            .put("sequence", ++normalNavigationSnapshotFocusRecoverySequence)
+            .put("stage", stage)
+            .put("reason", reason.take(180))
+            .put("detail", detail.take(900))
+            .put("elapsedRealtimeMs", now)
+            .put("processName", processName)
+            .put("pid", android.os.Process.myPid())
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("activity", this@MainActivity.javaClass.simpleName)
+            .put("activityInstanceId", System.identityHashCode(this))
+            .put("resumeGeneration", activityResumeGeneration)
+            .put("navigationOwnerIsThis", navigationAcceptanceActivity?.get() === this)
+            .put("activityResumed", navigationAcceptanceActivityResumed)
+            .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+            .put("navigationWindowHasFocus", navigationAcceptanceWindowHasFocus)
+            .put("decorWindowHasFocus", window.decorView.hasWindowFocus())
+            .put("rootAttached", ::root.isInitialized && root.isAttachedToWindow)
+            .put("rootLaidOut", ::root.isInitialized && root.isLaidOut)
+            .put("rootWidth", if (::root.isInitialized) root.width else 0)
+            .put("rootHeight", if (::root.isInitialized) root.height else 0)
+            .put("rootHasFocus", ::root.isInitialized && root.hasFocus())
+            .put("rootFocusable", ::root.isInitialized && root.isFocusable)
+            .put("rootFocusableInTouchMode", ::root.isInitialized && root.isFocusableInTouchMode)
+            .put("rootFocusOwnerClass", focusedView?.javaClass?.name.orEmpty())
+            .put("rootFocusOwnerDescription", focusedView?.contentDescription?.toString().orEmpty())
+            .put("decorFocusOwnerClass", decorFocusedView?.javaClass?.name.orEmpty())
+            .put("webContainerAttached", ::webContainer.isInitialized && webContainer.isAttachedToWindow)
+            .put("webContainerWidth", if (::webContainer.isInitialized) webContainer.width else 0)
+            .put("webContainerHeight", if (::webContainer.isInitialized) webContainer.height else 0)
+            .put("activeTabId", tab?.id.orEmpty())
+            .put("activeTabMatches", tab != null && activeTab === tab && tab in tabs)
+            .put("tabCount", tabs.size)
+            .put("webViewClass", web?.javaClass?.name.orEmpty())
+            .put("webViewIdentity", web?.let { System.identityHashCode(it) } ?: 0)
+            .put("webViewParentClass", web?.parent?.javaClass?.name.orEmpty())
+            .put("webViewParentIsWebContainer", web?.parent === webContainer)
+            .put("webViewAttached", web?.isAttachedToWindow == true)
+            .put("webViewVisibility", web?.visibility ?: View.GONE)
+            .put("webViewShown", web?.isShown == true)
+            .put("webViewWidth", web?.width ?: 0)
+            .put("webViewHeight", web?.height ?: 0)
+            .put("webViewFocusable", web?.isFocusable == true)
+            .put("webViewFocusableInTouchMode", web?.isFocusableInTouchMode == true)
+            .put("webViewInTouchMode", web?.isInTouchMode == true)
+            .put("webViewHasFocus", web?.hasFocus() == true)
+            .put("webViewHasWindowFocus", web?.hasWindowFocus() == true)
+            .put("addressInputHasFocus", ::addressInput.isInitialized && addressInput.hasFocus())
+            .put("addressInputShown", ::addressInput.isInitialized && addressInput.isShown)
+            .put("imeVisible", isAddressEditorImeVisible())
+            .put("modalCount", modalKinds.length())
+            .put("modalKinds", modalKinds)
+            .put("homeSuggestionsPopupShowing", homeSuggestionsPopup?.isShowing == true)
+            .put("omniboxSuggestionsPopupShowing", omniboxSuggestionsPopup?.isShowing == true)
+            .put("dockPageVisible", dockPageIsVisible())
+            .put("fullscreenCustomViewShowing", fullscreenCustomView != null)
+            .put("miniPlayerShowing", miniPlayer != null)
+            .put("cacheRevision", navigationAcceptanceSnapshotCacheRevision)
+            .put("cacheCapturedAtElapsedRealtimeMs", cache?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L)
+            .put("cachePayloadRevision", cache?.optLong("snapshotCacheRevision", -1L) ?: -1L)
+            .put("cacheTabId", cache?.optString("tabId").orEmpty())
+            .put("cachePageKind", cache?.optString("pageKind").orEmpty())
+            .put("cacheWebViewUrl", cache?.optString("webViewUrl").orEmpty())
+            .put("cacheWebViewTitle", cache?.optString("webViewTitle").orEmpty())
+        extra.keys().forEach { key ->
+            runCatching { payload.put(key, extra.get(key)) }
+        }
+        android.util.Log.i("NQV-NavigationState", "NORMAL_FOCUS_EVIDENCE|" + payload)
+
+        val evidenceFile = java.io.File(cacheDir, "nqv-acceptance-normal-focus-recovery.jsonl")
+        val evidenceLine = payload.toString()
+        val sequence = payload.optLong("sequence")
+        val enqueuedAt = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "NORMAL_FOCUS_EVIDENCE_ENQUEUED|sequence=" + sequence + "|path=" + evidenceFile.name
+        )
+        runCatching {
+            navigationAcceptanceDiagnosticsExecutor.execute {
+                val writeStarted = android.os.SystemClock.elapsedRealtime()
+                val queueDelayMs = (writeStarted - enqueuedAt).coerceAtLeast(0L)
+                runCatching {
+                    val priorLines = if (evidenceFile.isFile) {
+                        evidenceFile.readLines(Charsets.UTF_8).takeLast(79)
+                    } else emptyList()
+                    val atomic = android.util.AtomicFile(evidenceFile)
+                    val output = atomic.startWrite()
+                    try {
+                        output.write(
+                            (priorLines + evidenceLine).joinToString("\n", postfix = "\n")
+                                .toByteArray(Charsets.UTF_8)
+                        )
+                        atomic.finishWrite(output)
+                    } catch (error: Throwable) {
+                        atomic.failWrite(output)
+                        throw error
+                    }
+                }.onSuccess {
+                    val writeElapsedMs = (android.os.SystemClock.elapsedRealtime() - writeStarted).coerceAtLeast(0L)
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "NORMAL_FOCUS_EVIDENCE_WRITE_COMPLETE|sequence=" + sequence +
+                            "|queueDelayMs=" + queueDelayMs +
+                            "|writeElapsedMs=" + writeElapsedMs +
+                            "|bytes=" + evidenceFile.length() +
+                            "|written=true"
+                    )
+                }.onFailure { error ->
+                    android.util.Log.e(
+                        "NQV-NavigationState",
+                        "NORMAL_FOCUS_EVIDENCE_WRITE_FAILED|sequence=" + sequence +
+                            "|queueDelayMs=" + queueDelayMs,
+                        error
+                    )
+                }
+            }
+        }.onFailure { error ->
+            android.util.Log.e(
+                "NQV-NavigationState",
+                "NORMAL_FOCUS_EVIDENCE_ENQUEUE_FAILED|sequence=" + sequence,
+                error
+            )
+        }
+    }
+
+    /**
+     * Recover only a lost descendant focus on the exact visible normal-profile WebView.
+     * The request is rejected for stale owners, native dock pages, dialogs, suggestion
+     * popups, address IME, fullscreen video, or any inactive/detached WebView.
+     */
+    private fun attemptNormalNavigationSnapshotFocusRecovery(
+        reason: String,
+        attempt: Int,
+        tab: BrowserTab?,
+        web: WebView?,
+        activityWindowFocus: Boolean,
+        geometryReady: Boolean
+    ) {
+        if (privateMode ||
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || !::webContainer.isInitialized || tab == null || web == null
+        ) return
+        if (attempt != 0 && attempt % 12 != 0) return
+
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else packageName
+        val activityInstanceId = System.identityHashCode(this@MainActivity)
+        val processId = android.os.Process.myPid()
+        val owner = NavigationSnapshotFocusRecoveryContract.Owner(
+            isNormalActivity = !this@MainActivity.privateMode &&
+                this@MainActivity.javaClass.simpleName == "MainActivity" &&
+                this@MainActivity !is PrivateActivity,
+            isCurrentActivity = navigationAcceptanceActivity?.get() === this@MainActivity,
+            processName = processName,
+            expectedProcessName = packageName,
+            processInstanceId = NQVBApplication.processInstanceId,
+            expectedProcessInstanceId = NQVBApplication.processInstanceId,
+            pid = processId,
+            expectedPid = processId,
+            activityName = this@MainActivity.javaClass.simpleName,
+            expectedActivityName = "MainActivity",
+            activityInstanceId = activityInstanceId,
+            expectedActivityInstanceId = activityInstanceId
+        )
+        val modalCount = acceptanceModalDialogs.entries.count { it.key.isShowing }
+        val imeVisible = isAddressEditorImeVisible()
+        val state = NavigationSnapshotFocusRecoveryContract.ViewState(
+            activityResumed = navigationAcceptanceActivityResumed,
+            activityForeground = !activityInBackground && !isFinishing && !isDestroyed,
+            windowHasFocus = navigationAcceptanceWindowHasFocus && activityWindowFocus,
+            rootAttached = root.isAttachedToWindow,
+            rootLaidOut = geometryReady && root.isLaidOut,
+            dockPageVisible = dockPageIsVisible(),
+            modalCount = modalCount,
+            suggestionPopupVisible =
+                homeSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true ||
+                omniboxSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true,
+            activeTabMatches = activeTab === tab && tab in tabs && tab.webView === web &&
+                web.parent === webContainer,
+            webViewAttached = web.isAttachedToWindow && webContainer.isAttachedToWindow,
+            webViewVisible = web.visibility == View.VISIBLE && web.isShown &&
+                web.width > 0 && web.height > 0,
+            webViewFocusable = web.isFocusable,
+            webViewFocusableInTouchMode = web.isFocusableInTouchMode,
+            webViewHasFocus = web.hasFocus(),
+            webViewHasWindowFocus = web.hasWindowFocus(),
+            addressInputHasFocus = ::addressInput.isInitialized && addressInput.hasFocus(),
+            imeVisible = imeVisible,
+            fullscreenActive = fullscreenCustomView != null || miniPlayer != null
+        )
+        val rejectionReasons = NavigationSnapshotFocusRecoveryContract.requestRejectionReasons(owner, state)
+        if (rejectionReasons.isNotEmpty()) {
+            val detail = rejectionReasons.joinToString(",")
+            val extra = JSONObject()
+                .put("rejectionReasons", JSONArray(rejectionReasons))
+                .put("requestAttempt", attempt)
+                .put("geometryReady", geometryReady)
+                .put("activityWindowFocus", activityWindowFocus)
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "NORMAL_SNAPSHOT_FOCUS_RECOVERY|stage=gated|reason=" + reason +
+                    "|attempt=" + attempt + "|rejections=" + detail
+            )
+            recordNormalNavigationSnapshotFocusEvidence(
+                "gated", reason, detail, tab, web, extra
+            )
+            return
+        }
+
+        val clearedAddressFocus = NavigationSnapshotFocusRecoveryContract.shouldClearAddressInputFocus(
+            state.addressInputHasFocus,
+            state.imeVisible
+        )
+        if (clearedAddressFocus) addressInput.clearFocus()
+
+        val requestFocusReturned = web.requestFocus(View.FOCUS_DOWN)
+        val immediateHasFocus = web.hasFocus()
+        val immediateHasWindowFocus = web.hasWindowFocus()
+        val requestTouchFallback = NavigationSnapshotFocusRecoveryContract.needsTouchFocusFallback(
+            immediateHasFocus, immediateHasWindowFocus
+        )
+        val requestFocusFromTouchReturned = if (requestTouchFallback && web.isAttachedToWindow) {
+            web.requestFocusFromTouch()
+        } else null
+        val finalHasFocus = web.hasFocus()
+        val finalHasWindowFocus = web.hasWindowFocus()
+        val fullyFocused = finalHasFocus && finalHasWindowFocus
+        val detail = "requestFocusReturned=" + requestFocusReturned +
+            ";immediateHasFocus=" + immediateHasFocus +
+            ";immediateHasWindowFocus=" + immediateHasWindowFocus +
+            ";requestFocusFromTouchCalled=" + (requestTouchFallback && web.isAttachedToWindow) +
+            ";requestFocusFromTouchReturned=" + (requestFocusFromTouchReturned?.toString() ?: "not-called") +
+            ";finalHasFocus=" + finalHasFocus +
+            ";finalHasWindowFocus=" + finalHasWindowFocus
+        val extra = JSONObject()
+            .put("requestAttempt", attempt)
+            .put("clearedAddressInputFocus", clearedAddressFocus)
+            .put("requestFocusReturned", requestFocusReturned)
+            .put("immediateHasFocus", immediateHasFocus)
+            .put("immediateHasWindowFocus", immediateHasWindowFocus)
+            .put("requestFocusFromTouchCalled", requestTouchFallback && web.isAttachedToWindow)
+            .put("requestFocusFromTouchReturned", requestFocusFromTouchReturned ?: JSONObject.NULL)
+            .put("finalHasFocus", finalHasFocus)
+            .put("finalHasWindowFocus", finalHasWindowFocus)
+            .put("rootFocusOwnerClass", root.findFocus()?.javaClass?.name.orEmpty())
+            .put("decorFocusOwnerClass", window.decorView.findFocus()?.javaClass?.name.orEmpty())
+            .put("webViewAttached", web.isAttachedToWindow)
+            .put("webViewShown", web.isShown)
+            .put("webViewFocusable", web.isFocusable)
+            .put("webViewFocusableInTouchMode", web.isFocusableInTouchMode)
+            .put("activeTabMatches", state.activeTabMatches)
+            .put("dockPageVisible", state.dockPageVisible)
+            .put("modalCount", state.modalCount)
+            .put("modalKinds", JSONArray().apply {
+                acceptanceModalDialogs.entries.filter { it.key.isShowing }.forEach { put(it.value) }
+            })
+            .put("imeVisible", state.imeVisible)
+            .put("geometryReady", geometryReady)
+            .put("activityWindowFocus", activityWindowFocus)
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "NORMAL_SNAPSHOT_FOCUS_RECOVERY|stage=request-result|reason=" + reason +
+                "|attempt=" + attempt + "|" + detail
+        )
+        recordNormalNavigationSnapshotFocusEvidence(
+            if (fullyFocused) "focus-restored" else "focus-request-result",
+            reason,
+            detail,
+            tab,
+            web,
+            extra
+        )
+    }
+
+    private fun scheduleNavigationAcceptanceFreshnessHeartbeat(
+        resumeGeneration: Long = activityResumeGeneration
+    ) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed || activityInBackground ||
+            navigationAcceptanceActivity?.get() !== this || !navigationAcceptanceActivityResumed
+        ) return
+
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        val heartbeat = object : Runnable {
+            override fun run() {
+                if (this@MainActivity.navigationAcceptanceFreshnessHeartbeatRunnable !== this) return
+                this@MainActivity.navigationAcceptanceFreshnessHeartbeatRunnable = null
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed
+                ) return
+
+                // Re-sample live Activity/View state on Main. This keeps an unchanged
+                // idle home page inside the freshness window and rechecks the exact
+                // process/Activity/tab/page/modal/focus-owner contract every 5 seconds.
+                scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                    "foreground-freshness-heartbeat",
+                    resumeGeneration,
+                    advanceUiStateRevision = false,
+                    publishPendingReadiness = false
+                )
+            }
+        }
+        navigationAcceptanceFreshnessHeartbeatRunnable = heartbeat
+        uiHandler.postDelayed(heartbeat, NavigationSnapshotFreshnessContract.HEARTBEAT_INTERVAL_MS)
+    }
+
+    private fun scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+        reason: String,
+        resumeGeneration: Long = activityResumeGeneration,
+        advanceUiStateRevision: Boolean = true,
+        publishPendingReadiness: Boolean = true
+    ) {
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+
+        val identityTab = activeTab
+        val identityWeb = identityTab?.webView
+        val identityModals = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+        val identityModal = identityModals.lastOrNull()
+        val identityWindowFocus = window.decorView.hasWindowFocus()
+        val identityAddressFocus = ::addressInput.isInitialized && addressInput.hasFocus()
+        val identityIme = isAddressEditorImeVisible()
+        val identitySuggestion = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+            ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+        val identityDock = dockPageIsVisible()
+        val identityDockFocusedDescendant = if (identityDock) dockPageFocusedDescendant() else null
+        val identityDockFocusedDescendantHasFocus = identityDockFocusedDescendant?.isFocused == true
+        val identityOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+            modalVisible = identityModal != null,
+            suggestionPopupVisible = identitySuggestion != null,
+            addressInputHasFocus = identityAddressFocus,
+            imeVisible = identityIme,
+            dockPageVisible = identityDock,
+            dockPageFocusedDescendantHasFocus = identityDockFocusedDescendantHasFocus
+        )
+        fun identityOf(value: Any?): Long =
+            value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
+        val identityFocused = identitySuggestion?.contentView?.findFocus()
+            ?: window.decorView.findFocus()
+            ?: root.findFocus()
+        val identityOwnerId = when (identityOwnerKind) {
+            "modal" -> identityOf(identityModal?.key)
+            "suggestion" -> identityOf(identitySuggestion)
+            "ime" -> identityOf(addressInput)
+            "dock-page-content" -> identityOf(identityDockFocusedDescendant)
+            "address" -> if (::addressInput.isInitialized) identityOf(addressInput) else 0L
+            else -> identityOf(identityWeb)
+        }
+        val requestedRefreshIdentity = NavigationSnapshotRefreshCoalescingContract.Identity(
+            processInstanceId = NQVBApplication.processInstanceId,
+            processId = android.os.Process.myPid(),
+            activityInstanceId = System.identityHashCode(this),
+            resumeGeneration = resumeGeneration,
+            tabId = identityTab?.id.orEmpty(),
+            webViewInstanceId = identityWeb?.let { System.identityHashCode(it) } ?: 0,
+            pageUrl = identityWeb?.url?.takeIf { it.isNotBlank() } ?: identityTab?.url.orEmpty(),
+            pageTitle = identityTab?.title.orEmpty(),
+            webViewProgress = identityWeb?.progress ?: -1,
+            uiStateRevision = navigationAcceptanceUiStateRevision,
+            focusOwnerKind = identityOwnerKind,
+            focusOwnerInstanceId = identityOwnerId,
+            focusOwnerHasFocus = when (identityOwnerKind) {
+                "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
+                "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
+                "ime" -> identityAddressFocus && identityIme
+                "dock-page-content" -> identityDockFocusedDescendantHasFocus
+                "address" -> identityAddressFocus
+                else -> identityWeb?.hasFocus() == true
+            },
+            focusOwnerHasWindowFocus = when (identityOwnerKind) {
+                "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
+                "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
+                "ime" -> ::addressInput.isInitialized && addressInput.hasWindowFocus() && identityWindowFocus
+                "dock-page-content" -> identityDockFocusedDescendant?.hasWindowFocus() == true
+                "address" -> ::addressInput.isInitialized && addressInput.hasWindowFocus()
+                else -> identityWeb?.hasWindowFocus() == true
+            },
+            activityWindowHasFocus = identityWindowFocus,
+            modalKinds = identityModals.map { it.value },
+            modalInstanceIds = identityModals.map { identityOf(it.key) },
+            addressInputHasFocus = identityAddressFocus,
+            imeVisible = identityIme,
+            suggestionPopupVisible = identitySuggestion != null,
+            dockPageVisible = identityDock,
+            rootWidth = root.width,
+            rootHeight = root.height,
+            webViewWidth = identityWeb?.width ?: 0,
+            webViewHeight = identityWeb?.height ?: 0,
+            toolbarVisible = ::toolbarRoot.isInitialized && toolbarRoot.visibility == View.VISIBLE &&
+                toolbarRoot.isShown && toolbarRoot.alpha >= 0.78f
+        )
+        if (NavigationSnapshotRefreshCoalescingContract.shouldCoalesce(
+                navigationAcceptanceFocusRefreshIdentity,
+                requestedRefreshIdentity,
+                navigationAcceptanceFocusRefreshRunnable != null
+            )
+        ) {
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "SNAPSHOT_CACHE_REFRESH_COALESCED|activity=" + System.identityHashCode(this) +
+                    "|tabId=" + identityTab?.id.orEmpty() +
+                    "|webView=" + (identityWeb?.let { System.identityHashCode(it) } ?: 0) +
+                    "|focusOwner=" + identityOwnerKind
+            )
+            return
+        }
+
+        if (advanceUiStateRevision) {
+            advanceNavigationAcceptanceUiStateRevision("focus-refresh:$reason")
+            navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+            navigationAcceptanceFreshnessHeartbeatRunnable = null
+        }
+        if (publishPendingReadiness) {
+            persistNavigationSnapshotReadiness(this, null, "focus-refresh-pending:$reason", false)
+        }
+        navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFocusRefreshRunnable = null
+        navigationAcceptanceFocusRefreshIdentity = null
+        val refreshStartedAt = android.os.SystemClock.elapsedRealtime()
+        val refresh = object : Runnable {
+            private var attempts = 0
+
+            override fun run() {
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed ||
+                    navigationAcceptanceActivity?.get() !== this@MainActivity ||
+                    !navigationAcceptanceActivityResumed
+                ) {
+                    if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                        this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                        this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
+                    }
+                    return
+                }
+
+                val tab = activeTab
+                val web = tab?.webView
+                val decorView = window.decorView
+                val activityWindowFocus = decorView.hasWindowFocus()
+                val modalEntry = acceptanceModalDialogs.entries.lastOrNull { it.key.isShowing }
+                val modalWindowFocus = modalEntry?.key?.window?.decorView?.hasWindowFocus() == true
+                val addressFocused = ::addressInput.isInitialized && addressInput.hasFocus()
+                val imeVisible = isAddressEditorImeVisible()
+                val suggestionPopup = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+                    ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
+                val suggestionsVisible = suggestionPopup != null
+                val dockPageVisible = dockPageIsVisible()
+                var webViewFocus = web?.hasFocus() == true
+                var webViewWindowFocus = web?.hasWindowFocus() == true
+                val geometryReady = root.width > 0 && root.height > 0
+                val userOwnedOverlay = modalEntry != null || suggestionsVisible ||
+                    addressFocused || imeVisible || dockPageVisible
+                if (!privateMode && geometryReady && !userOwnedOverlay &&
+                    (attempts == 0 || attempts % 12 == 0)
+                ) {
+                    attemptNormalNavigationSnapshotFocusRecovery(
+                        reason, attempts, tab, web, activityWindowFocus, geometryReady
+                    )
+                    webViewFocus = web?.hasFocus() == true
+                    webViewWindowFocus = web?.hasWindowFocus() == true
+                }
+                val popupContent = suggestionPopup?.contentView
+                val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
+                val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
+                val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
+                val popupWindowFocus = popupContent?.hasWindowFocus() == true
+                val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
+                    modalVisible = modalEntry != null,
+                    suggestionPopupVisible = suggestionsVisible,
+                    addressInputHasFocus = addressFocused,
+                    imeVisible = imeVisible,
+                    dockPageVisible = dockPageVisible,
+                    dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
+                )
+                val focusOwnerInstanceId = when (focusOwnerKind) {
+                    "modal" -> (System.identityHashCode(modalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+                    "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    else -> (System.identityHashCode(web!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                }
+                val focusOwnerHasFocus = when (focusOwnerKind) {
+                    "modal" -> modalWindowFocus
+                    "ime" -> addressFocused && imeVisible
+                    "dock-page-content" -> dockPageFocusedDescendantHasFocus
+                    // PopupWindow's own focused window proves it owns interaction even
+                    // when Android has not assigned descendant focus to a suggestion row.
+                    "suggestion" -> popupWindowFocus
+                    "address" -> addressFocused
+                    else -> webViewFocus
+                }
+                val focusOwnerHasWindowFocus = when (focusOwnerKind) {
+                    "modal" -> modalWindowFocus
+                    "ime" -> addressInput.hasWindowFocus() && activityWindowFocus
+                    "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
+                    "suggestion" -> popupWindowFocus
+                    "address" -> addressInput.hasWindowFocus()
+                    else -> webViewWindowFocus
+                }
+                val effectiveWindowFocus = when (focusOwnerKind) {
+                    "modal" -> modalWindowFocus
+                    "suggestion" -> focusOwnerHasWindowFocus
+                    else -> activityWindowFocus && focusOwnerHasWindowFocus
+                }
+                val showingModalEntries = acceptanceModalDialogs.entries.filter { it.key.isShowing }
+                val currentModalKinds = showingModalEntries.map { it.value }
+                val currentModalIds = showingModalEntries
+                    .map { (System.identityHashCode(it.key).toLong() and 0xffffffffL).coerceAtLeast(1L) }
+                val currentFocusFailures = if (tab != null && web != null) {
+                    AcceptanceSnapshotFocusOwnerContract.validate(
+                        effectiveWindowHasFocus = effectiveWindowFocus,
+                        activityWindowHasFocus = activityWindowFocus,
+                        modalWindowHasFocus = modalWindowFocus,
+                        ownerKind = focusOwnerKind,
+                        ownerInstanceId = focusOwnerInstanceId,
+                        ownerHasFocus = focusOwnerHasFocus,
+                        ownerHasWindowFocus = focusOwnerHasWindowFocus,
+                        ownerModalKind = modalEntry?.value.orEmpty(),
+                        modalKinds = currentModalKinds,
+                        modalInstanceIds = currentModalIds,
+                        webViewHasFocus = webViewFocus,
+                        webViewHasWindowFocus = webViewWindowFocus,
+                        addressInputHasFocus = addressFocused,
+                        imeVisible = imeVisible,
+                        suggestionPopupVisible = suggestionsVisible,
+                        dockPageVisible = dockPageVisible,
+                        dockPageHostInstanceId = if (::dockPageHost.isInitialized) {
+                            (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                        } else 0L,
+                        dockPageFocusedDescendantInstanceId = dockPageFocusedDescendant?.let {
+                            (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                        } ?: 0L,
+                        dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
+                    )
+                } else listOf("active-tab-missing")
+                val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()
+                if (modalEntry != null && (attempts == 0 || attempts % 12 == 0)) {
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_MODAL_FOCUS_STATE|reason=" + reason +
+                            "|attempt=" + attempts +
+                            "|kind=" + modalEntry.value +
+                            "|instance=" + System.identityHashCode(modalEntry.key) +
+                            "|showing=" + modalEntry.key.isShowing +
+                            "|modalWindowFocus=" + modalWindowFocus +
+                            "|ownerFocus=" + focusOwnerHasFocus +
+                            "|ownerWindowFocus=" + focusOwnerHasWindowFocus +
+                            "|effectiveWindowFocus=" + effectiveWindowFocus +
+                            "|activityWindowFocus=" + activityWindowFocus +
+                            "|tabId=" + tab?.id.orEmpty() +
+                            "|focusFailures=" + currentFocusFailures.joinToString(",")
+                    )
+                }
+
+                if (geometryReady && focusReady) {
+                    val captured = runCatching {
+                        emitNavigationAcceptanceSnapshot(
+                            NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID, cacheOnly = true
+                        )
+                    }.getOrElse { failure ->
+                        android.util.Log.e(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_FOCUS_CAPTURE_FAILED|reason=" + reason,
+                            failure
+                        )
+                        false
+                    }
+
+                    val cachedText = synchronized(navigationAcceptanceSnapshotCacheLock) {
+                        navigationAcceptanceSnapshotCache
+                    }
+                    val cached = runCatching {
+                        cachedText?.let { org.json.JSONObject(it) }
+                    }.getOrNull()
+                    val capturedAt = cached?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
+                    val cacheAgeMs = android.os.SystemClock.elapsedRealtime() - capturedAt
+                    val revision = navigationAcceptanceSnapshotCacheRevision
+                    val payloadRevision = cached?.optLong("snapshotCacheRevision", -1L) ?: -1L
+                    val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        android.app.Application.getProcessName()
+                    } else packageName
+                    val expectedUrl = web?.url?.takeIf { it.isNotBlank() } ?: tab?.url.orEmpty()
+                    val expectedTitle = tab?.title.orEmpty()
+                    val expectedPageKind = when {
+                        tab != null && (
+                            isInternalStart(expectedUrl) ||
+                                (isInternalStart(tab.url) && !tab.startPageHtml.isNullOrBlank())
+                        ) -> "home"
+                        expectedUrl.startsWith("https://", ignoreCase = true) ||
+                            expectedUrl.startsWith("http://", ignoreCase = true) -> "website"
+                        else -> "other"
+                    }
+                    val cacheReady = captured && cached != null &&
+                        capturedAt > 0L && cacheAgeMs in 0L..NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS &&
+                        payloadRevision == revision &&
+                        cached.optBoolean("ready", false) &&
+                        cached.optInt("activityInstanceId", 0) == System.identityHashCode(this@MainActivity) &&
+                        cached.optInt("processId", 0) == android.os.Process.myPid() &&
+                        cached.optString("processName") == processName &&
+                        cached.optString("processInstanceId") == NQVBApplication.processInstanceId &&
+                        cached.optBoolean("activityResumed", false) &&
+                        cached.optBoolean("activityForeground", false) &&
+                        cached.optBoolean("windowHasFocus", false) &&
+                        cached.optLong("uiStateRevision", -1L) == navigationAcceptanceUiStateRevision &&
+                        acceptanceSnapshotFocusOwnerFailures(cached).isEmpty() &&
+                        cached.optString("tabId") == tab?.id &&
+                        cached.optString("pageKind") == expectedPageKind &&
+                        cached.optString("webViewUrl") == expectedUrl &&
+                        expectedTitle.isNotBlank() &&
+                        cached.optString("webViewTitle") == expectedTitle
+                    val readinessPublished = persistNavigationSnapshotReadiness(
+                        this@MainActivity,
+                        cached,
+                        "focused-cache:$reason",
+                        cacheReady
+                    )
+
+                    fun clean(value: String): String =
+                        value.replace('|', '/').replace('\n', ' ').replace('\r', ' ').take(180)
+
+                    val detail =
+                        "reason=" + reason +
+                        "|focusOwner=" + focusOwnerKind +
+                        "|focusOwnerInstanceId=" + focusOwnerInstanceId +
+                        "|uiStateRevision=" + navigationAcceptanceUiStateRevision +
+                        "|attempts=" + attempts +
+                        "|elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - refreshStartedAt).coerceAtLeast(0L) +
+                        "|cacheAgeMs=" + cacheAgeMs +
+                        "|revision=" + revision +
+                        "|payloadRevision=" + payloadRevision +
+                        "|windowFocus=" + effectiveWindowFocus +
+                        "|focusOwner=" + focusOwnerKind +
+                        "|focusOwnerWindow=" + focusOwnerHasWindowFocus +
+                        "|uiStateRevision=" + navigationAcceptanceUiStateRevision +
+                        "|webViewFocus=" + webViewFocus +
+                        "|webViewWindowFocus=" + webViewWindowFocus +
+                        "|urlMatches=" + (cached?.optString("webViewUrl") == expectedUrl) +
+                        "|titleMatches=" + (cached?.optString("webViewTitle") == expectedTitle) +
+                        "|url=" + clean(expectedUrl) +
+                        "|title=" + clean(expectedTitle) +
+                        "|instance=" + System.identityHashCode(this@MainActivity) +
+                        "|pid=" + android.os.Process.myPid()
+
+                    if (reason.startsWith("activity-resumed")) {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_RESUME_ENTRY|captured=" + cacheReady + "|" + detail
+                        )
+                    }
+                    if (reason == "window-focus") {
+                        android.util.Log.i(
+                            "NQV-NavigationState",
+                            "SNAPSHOT_CACHE_WINDOW_FOCUS|captured=" + cacheReady + "|" + detail
+                        )
+                    }
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_REFRESH|reason=" + reason +
+                            "|captured=" + cacheReady + "|" + detail
+                    )
+                    if (cacheReady && readinessPublished) {
+                        if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                            this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                            this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
+                        }
+                        scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
+                        return
+                    }
+                }
+
+                attempts += 1
+                if (attempts < 60) {
+                    uiHandler.postDelayed(this, 50L)
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_FOCUS_WAIT_EXHAUSTED|reason=" + reason +
+                            "|attempts=" + attempts +
+                            "|elapsedMs=" + (android.os.SystemClock.elapsedRealtime() - refreshStartedAt).coerceAtLeast(0L) +
+                            "|geometryReady=" + geometryReady +
+                            "|windowFocus=" + activityWindowFocus +
+                            "|webViewFocus=" + webViewFocus +
+                            "|webViewWindowFocus=" + webViewWindowFocus +
+                            "|focusOwnerKind=" + focusOwnerKind +
+                            "|focusOwnerInstanceId=" + focusOwnerInstanceId +
+                            "|focusOwnerHasFocus=" + focusOwnerHasFocus +
+                            "|focusOwnerHasWindowFocus=" + focusOwnerHasWindowFocus +
+                            "|modalCount=" + currentModalKinds.size +
+                            "|modalKinds=" + currentModalKinds.joinToString(",") +
+                            "|modalWindowFocus=" + modalWindowFocus +
+                            "|focusFailures=" + currentFocusFailures.joinToString(",") +
+                            "|revision=" + navigationAcceptanceSnapshotCacheRevision +
+                            "|instance=" + System.identityHashCode(this@MainActivity)
+                    )
+                    if (this@MainActivity.navigationAcceptanceFocusRefreshRunnable === this) {
+                        this@MainActivity.navigationAcceptanceFocusRefreshRunnable = null
+                        this@MainActivity.navigationAcceptanceFocusRefreshIdentity = null
+                    }
+                    scheduleNavigationAcceptanceFreshnessHeartbeat(resumeGeneration)
+                }
+            }
+        }
+        navigationAcceptanceFocusRefreshIdentity = requestedRefreshIdentity.copy(
+            uiStateRevision = navigationAcceptanceUiStateRevision
+        )
+        navigationAcceptanceFocusRefreshRunnable = refresh
+        // Attempt immediately, before the rest of the resumed Activity work.
+        refresh.run()
+    }
+
+    /**
+     * PrivateActivity is reused with FLAG_ACTIVITY_REORDER_TO_FRONT. WebView.onResume()
+     * resumes Chromium but does not guarantee Android restores descendant focus.
+     * Re-establish focus only for this exact foreground private owner, then delegate
+     * immutable cache publication to the unchanged focused-cache validator.
+     */
+    private fun isAddressEditorImeVisible(): Boolean {
+        // WindowInsets may retain the IME-visible bit after the editor loses focus.
+        // Only classify the IME as this browser's address-editor owner while the
+        // actual EditText still owns focus.
+        if (!::root.isInitialized || !::addressInput.isInitialized || !addressInput.hasFocus()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.rootWindowInsets?.let { return it.isVisible(WindowInsets.Type.ime()) }
+        }
+        val visibleFrame = android.graphics.Rect()
+        root.getWindowVisibleDisplayFrame(visibleFrame)
+        return root.rootView.height - visibleFrame.bottom > dp(160)
+    }
+
+    private fun isFocusWithin(container: View?, focused: View?): Boolean {
+        if (container == null) return false
+        var current = focused
+        while (current != null) {
+            if (current === container) return true
+            current = current.parent as? View
+        }
+        return container.hasFocus()
+    }
+
+    /**
+     * Capture the private Activity's real focus owner and lifecycle before changing focus.
+     * The file is appended by the evidence IO executor so diagnostics never fsync on Main.
+     */
+    private fun recordPrivateSnapshotFocusEvidence(
+        stage: String,
+        reason: String,
+        detail: String = "",
+        tab: BrowserTab? = activeTab,
+        web: WebView? = tab?.webView,
+        extra: JSONObject = JSONObject()
+    ) {
+        if (!privateMode ||
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0
+        ) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            android.app.Application.getProcessName()
+        } else packageName
+        val focusedView = if (::root.isInitialized) root.findFocus() else null
+        val decorFocusedView = window.decorView.findFocus()
+        val cacheText = synchronized(navigationAcceptanceSnapshotCacheLock) {
+            navigationAcceptanceSnapshotCache
+        }
+        val cache = runCatching { cacheText?.let { JSONObject(it) } }.getOrNull()
+        val currentModalKinds = JSONArray().apply {
+            acceptanceModalDialogs.entries
+                .filter { it.key.isShowing }
+                .forEach { put(it.value) }
+        }
+        val parent = web?.parent
+        val payload = JSONObject()
+            .put("sequence", ++privateNavigationSnapshotFocusRecoverySequence)
+            .put("stage", stage)
+            .put("reason", reason.take(180))
+            .put("detail", detail.take(600))
+            .put("elapsedRealtimeMs", now)
+            .put("processName", processName)
+            .put("pid", android.os.Process.myPid())
+            .put("processInstanceId", NQVBApplication.processInstanceId)
+            .put("activity", javaClass.simpleName)
+            .put("activityInstanceId", System.identityHashCode(this))
+            .put("resumeGeneration", activityResumeGeneration)
+            .put("navigationOwnerIsThis", navigationAcceptanceActivity?.get() === this)
+            .put("activityResumed", navigationAcceptanceActivityResumed)
+            .put("activityForeground", !activityInBackground && !isFinishing && !isDestroyed)
+            .put("navigationWindowHasFocus", navigationAcceptanceWindowHasFocus)
+            .put("decorWindowHasFocus", window.decorView.hasWindowFocus())
+            .put("rootInitialized", ::root.isInitialized)
+            .put("rootAttached", ::root.isInitialized && root.isAttachedToWindow)
+            .put("rootWidth", if (::root.isInitialized) root.width else 0)
+            .put("rootHeight", if (::root.isInitialized) root.height else 0)
+            .put("rootHasFocus", ::root.isInitialized && root.hasFocus())
+            .put("rootFocusable", ::root.isInitialized && root.isFocusable)
+            .put("rootFocusableInTouchMode", ::root.isInitialized && root.isFocusableInTouchMode)
+            .put("rootFocusOwnerClass", focusedView?.javaClass?.name.orEmpty())
+            .put("rootFocusOwnerDescription", focusedView?.contentDescription?.toString().orEmpty())
+            .put("decorFocusOwnerClass", decorFocusedView?.javaClass?.name.orEmpty())
+            .put("webContainerAttached", ::webContainer.isInitialized && webContainer.isAttachedToWindow)
+            .put("webContainerWidth", if (::webContainer.isInitialized) webContainer.width else 0)
+            .put("webContainerHeight", if (::webContainer.isInitialized) webContainer.height else 0)
+            .put("activeTabId", tab?.id.orEmpty())
+            .put("activeTabMatches", tab != null && activeTab === tab && tab in tabs)
+            .put("tabCount", tabs.size)
+            .put("webViewClass", web?.javaClass?.name.orEmpty())
+            .put("webViewIdentity", web?.let { System.identityHashCode(it) } ?: 0)
+            .put("webViewParentClass", parent?.javaClass?.name.orEmpty())
+            .put("webViewParentIsWebContainer", parent === webContainer)
+            .put("webViewAttached", web?.isAttachedToWindow == true)
+            .put("webViewVisibility", web?.visibility ?: View.GONE)
+            .put("webViewShown", web?.isShown == true)
+            .put("webViewWidth", web?.width ?: 0)
+            .put("webViewHeight", web?.height ?: 0)
+            .put("webViewFocusable", web?.isFocusable == true)
+            .put("webViewFocusableInTouchMode", web?.isFocusableInTouchMode == true)
+            .put("webViewInTouchMode", web?.isInTouchMode == true)
+            .put("webViewHasFocus", web?.hasFocus() == true)
+            .put("webViewHasWindowFocus", web?.hasWindowFocus() == true)
+            .put("addressInputHasFocus", ::addressInput.isInitialized && addressInput.hasFocus())
+            .put("addressInputShown", ::addressInput.isInitialized && addressInput.isShown)
+            .put("imeVisible", isAddressEditorImeVisible())
+            .put("modalCount", currentModalKinds.length())
+            .put("modalKinds", currentModalKinds)
+            .put("homeSuggestionsPopupShowing", homeSuggestionsPopup?.isShowing == true)
+            .put("omniboxSuggestionsPopupShowing", omniboxSuggestionsPopup?.isShowing == true)
+            .put("dockPageVisible", ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE)
+            .put("fullscreenCustomViewShowing", fullscreenCustomView != null)
+            .put("cacheRevision", navigationAcceptanceSnapshotCacheRevision)
+            .put("cacheCapturedAtElapsedRealtimeMs", cache?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L)
+            .put("cachePayloadRevision", cache?.optLong("snapshotCacheRevision", -1L) ?: -1L)
+            .put("cacheTabId", cache?.optString("tabId").orEmpty())
+            .put("cachePageKind", cache?.optString("pageKind").orEmpty())
+            .put("cacheWebViewUrl", cache?.optString("webViewUrl").orEmpty())
+            .put("cacheWebViewTitle", cache?.optString("webViewTitle").orEmpty())
+        extra.keys().forEach { key ->
+            runCatching { payload.put(key, extra.get(key)) }
+        }
+        android.util.Log.i("NQV-NavigationState", "PRIVATE_FOCUS_EVIDENCE|" + payload)
+        val evidenceFile = java.io.File(cacheDir, "nqv-acceptance-private-focus-recovery.jsonl")
+        val evidenceLine = payload.toString()
+        runCatching {
+            navigationAcceptanceDiagnosticsExecutor.execute {
+                runCatching {
+                    val priorLines = if (evidenceFile.isFile) {
+                        evidenceFile.readLines(Charsets.UTF_8).takeLast(79)
+                    } else emptyList()
+                    val atomic = android.util.AtomicFile(evidenceFile)
+                    val output = atomic.startWrite()
+                    try {
+                        val joined = (priorLines + evidenceLine).joinToString("\n", postfix = "\n")
+                        output.write(joined.toByteArray(Charsets.UTF_8))
+                        atomic.finishWrite(output)
+                    } catch (error: Throwable) {
+                        atomic.failWrite(output)
+                        throw error
+                    }
+                }.onFailure { error ->
+                    android.util.Log.e("NQV-NavigationState", "PRIVATE_FOCUS_EVIDENCE_WRITE_FAILED", error)
+                }
+            }
+        }.onFailure { error ->
+            android.util.Log.e("NQV-NavigationState", "PRIVATE_FOCUS_EVIDENCE_ENQUEUE_FAILED", error)
+        }
+    }
+
+    private fun schedulePrivateNavigationSnapshotFocusRecovery(
+        reason: String,
+        resumeGeneration: Long = activityResumeGeneration
+    ) {
+        if (!privateMode ||
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0 ||
+            !::root.isInitialized || isFinishing || isDestroyed
+        ) return
+
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        val recovery = object : Runnable {
+            private var attempts = 0
+
+            private fun finishRecovery(stage: String, detail: String) {
+                recordPrivateSnapshotFocusEvidence(stage, reason, detail)
+                if (this@MainActivity.privateNavigationSnapshotFocusRecoveryRunnable === this) {
+                    this@MainActivity.privateNavigationSnapshotFocusRecoveryRunnable = null
+                }
+            }
+
+            private fun retryOrFinish(stage: String, detail: String, retryable: Boolean) {
+                recordPrivateSnapshotFocusEvidence(
+                    stage, reason, detail,
+                    extra = JSONObject().put("attempt", attempts).put("retryable", retryable)
+                )
+                attempts += 1
+                if (retryable && attempts < 20) {
+                    uiHandler.postDelayed(this, 50L)
+                } else {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "PRIVATE_SNAPSHOT_FOCUS_RECOVERY_STOP|reason=" + reason +
+                            "|stage=" + stage + "|detail=" + detail.take(600) +
+                            "|attempts=" + attempts +
+                            "|pid=" + android.os.Process.myPid() +
+                            "|activityInstance=" + System.identityHashCode(this@MainActivity)
+                    )
+                    finishRecovery("recovery-stopped", stage + ":" + detail)
+                }
+            }
+
+            override fun run() {
+                recordPrivateSnapshotFocusEvidence(
+                    "run-entered", reason,
+                    "attempt=" + attempts + "|scheduledResumeGeneration=" + resumeGeneration
+                )
+                if (resumeGeneration != activityResumeGeneration) {
+                    finishRecovery(
+                        "recovery-aborted-stale-generation",
+                        "scheduled=" + resumeGeneration + ";current=" + activityResumeGeneration
+                    )
+                    return
+                }
+                if (activityInBackground || isFinishing || isDestroyed) {
+                    finishRecovery(
+                        "recovery-aborted-not-foreground",
+                        "background=" + activityInBackground + ";finishing=" + isFinishing +
+                            ";destroyed=" + isDestroyed
+                    )
+                    return
+                }
+                if (navigationAcceptanceActivity?.get() !== this@MainActivity) {
+                    finishRecovery("recovery-aborted-owner-changed", "navigation-owner-is-not-this-Activity")
+                    return
+                }
+                if (!navigationAcceptanceActivityResumed) {
+                    retryOrFinish(
+                        "waiting-for-activity-resumed",
+                        "navigationAcceptanceActivityResumed=false",
+                        true
+                    )
+                    return
+                }
+
+                val tab = activeTab
+                val web = tab?.webView
+                val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    android.app.Application.getProcessName()
+                } else packageName
+                val processId = android.os.Process.myPid()
+                val activityInstanceId = System.identityHashCode(this@MainActivity)
+                val owner = PrivateNavigationSnapshotFocusRecoveryContract.Owner(
+                    isPrivateActivity = this@MainActivity is PrivateActivity,
+                    isCurrentActivity = navigationAcceptanceActivity?.get() === this@MainActivity,
+                    processName = processName,
+                    expectedProcessName = packageName + ":private",
+                    processInstanceId = NQVBApplication.processInstanceId,
+                    expectedProcessInstanceId = NQVBApplication.processInstanceId,
+                    pid = processId,
+                    expectedPid = processId,
+                    activityName = this@MainActivity.javaClass.simpleName,
+                    expectedActivityName = "PrivateActivity",
+                    activityInstanceId = activityInstanceId,
+                    expectedActivityInstanceId = activityInstanceId
+                )
+                val imeVisible = isAddressEditorImeVisible()
+                val modalCount = acceptanceModalDialogs.keys.count { it.isShowing }
+                val state = PrivateNavigationSnapshotFocusRecoveryContract.ViewState(
+                    activityResumed = navigationAcceptanceActivityResumed,
+                    activityForeground = !activityInBackground && !isFinishing && !isDestroyed,
+                    windowHasFocus = navigationAcceptanceWindowHasFocus && window.decorView.hasWindowFocus(),
+                    rootAttached = root.isAttachedToWindow,
+                    rootLaidOut = root.width > 0 && root.height > 0,
+                    webViewAttached = web?.isAttachedToWindow == true,
+                    webViewVisible = web != null && web.visibility == View.VISIBLE &&
+                        web.isShown && web.width > 0 && web.height > 0,
+                    activeTabMatches = tab != null && tab in tabs && activeTab === tab &&
+                        web?.parent === webContainer,
+                    webViewHasFocus = web?.hasFocus() == true,
+                    webViewHasWindowFocus = web?.hasWindowFocus() == true,
+                    addressInputHasFocus = ::addressInput.isInitialized && addressInput.hasFocus(),
+                    imeVisible = imeVisible,
+                    modalCount = modalCount,
+                    suggestionPopupVisible =
+                        homeSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true ||
+                        omniboxSuggestionsPopup?.let { it.isShowing && it.isFocusable } == true
+                )
+                recordPrivateSnapshotFocusEvidence(
+                    "state-observed", reason, "attempt=" + attempts, tab, web,
+                    JSONObject()
+                        .put("ownerExact", PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(owner))
+                        .put("rootReady", state.rootAttached && state.rootLaidOut)
+                        .put("activeWebViewReady", state.webViewAttached && state.webViewVisible && state.activeTabMatches)
+                        .put("windowFocusReady", state.windowHasFocus)
+                        .put("modalBlocksFocus", state.modalCount > 0)
+                        .put("addressImeBlocksFocus", state.addressInputHasFocus && state.imeVisible)
+                )
+
+                if (!PrivateNavigationSnapshotFocusRecoveryContract.isExactPrivateOwner(owner)) {
+                    retryOrFinish(
+                        "private-owner-identity-mismatch",
+                        "process=" + processName + ";pid=" + processId + ";activity=" + this@MainActivity.javaClass.simpleName +
+                            ";instance=" + activityInstanceId,
+                        false
+                    )
+                    return
+                }
+                if (state.webViewHasFocus && state.webViewHasWindowFocus) {
+                    recordPrivateSnapshotFocusEvidence(
+                        "webview-already-fully-focused", reason, "schedule-focused-cache", tab, web
+                    )
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "private-focus-already-restored:" + reason, resumeGeneration
+                    )
+                    finishRecovery("focus-ready-cache-refresh-requested", "WebView was already fully focused")
+                    return
+                }
+                if (modalCount > 0 || state.addressInputHasFocus || imeVisible || state.suggestionPopupVisible) {
+                    retryOrFinish(
+                        "preserve-user-focus",
+                        "modalCount=" + modalCount + ";addressInputHasFocus=" +
+                            state.addressInputHasFocus + ";imeVisible=" + imeVisible +
+                            ";suggestionPopupVisible=" + state.suggestionPopupVisible,
+                        false
+                    )
+                    return
+                }
+                if (!state.activityResumed || !state.activityForeground) {
+                    retryOrFinish(
+                        "activity-not-foreground",
+                        "resumed=" + state.activityResumed + ";foreground=" + state.activityForeground,
+                        false
+                    )
+                    return
+                }
+                if (!state.windowHasFocus || !state.rootAttached || !state.rootLaidOut ||
+                    !state.webViewAttached || !state.webViewVisible || !state.activeTabMatches
+                ) {
+                    retryOrFinish(
+                        "waiting-for-view-readiness",
+                        "window=" + state.windowHasFocus +
+                            ";rootAttached=" + state.rootAttached + ";rootLaidOut=" + state.rootLaidOut +
+                            ";webAttached=" + state.webViewAttached + ";webVisible=" + state.webViewVisible +
+                            ";activeTabMatches=" + state.activeTabMatches,
+                        true
+                    )
+                    return
+                }
+
+                if (PrivateNavigationSnapshotFocusRecoveryContract.shouldRequestWebViewFocus(owner, state)) {
+                    if (state.addressInputHasFocus && !imeVisible) addressInput.clearFocus()
+                    val requestReturned = web?.requestFocus(View.FOCUS_DOWN) == true
+                    val immediatelyHasFocus = web?.hasFocus() == true
+                    val immediatelyHasWindowFocus = web?.hasWindowFocus() == true
+                    val needsTouchFallback =
+                        PrivateNavigationSnapshotFocusRecoveryContract.needsTouchFocusFallback(
+                            immediatelyHasFocus, immediatelyHasWindowFocus
+                        )
+                    val touchReturned = if (needsTouchFallback && web != null && web.isAttachedToWindow) {
+                        web.requestFocusFromTouch()
+                    } else false
+                    val finalHasFocus = web?.hasFocus() == true
+                    val finalHasWindowFocus = web?.hasWindowFocus() == true
+                    val fullyFocused = finalHasFocus && finalHasWindowFocus
+                    val requestDetail =
+                        "requestFocusReturned=" + requestReturned +
+                            ";immediateHasFocus=" + immediatelyHasFocus +
+                            ";immediateHasWindowFocus=" + immediatelyHasWindowFocus +
+                            ";touchFallbackNeeded=" + needsTouchFallback +
+                            ";requestFocusFromTouchReturned=" + touchReturned +
+                            ";finalHasFocus=" + finalHasFocus +
+                            ";finalHasWindowFocus=" + finalHasWindowFocus +
+                            ";focusedView=" + (root.findFocus()?.javaClass?.name ?: "none") +
+                            ";tabId=" + (tab?.id ?: "")
+                    recordPrivateSnapshotFocusEvidence(
+                        if (fullyFocused) "focus-restored" else "focus-request-result",
+                        reason, requestDetail, tab, web,
+                        JSONObject()
+                            .put("requestFocusReturned", requestReturned)
+                            .put("requestFocusFromTouchCalled", needsTouchFallback && web?.isAttachedToWindow == true)
+                            .put("requestFocusFromTouchReturned", touchReturned)
+                            .put("immediateHasFocus", immediatelyHasFocus)
+                            .put("immediateHasWindowFocus", immediatelyHasWindowFocus)
+                            .put("finalHasFocus", finalHasFocus)
+                            .put("finalHasWindowFocus", finalHasWindowFocus)
+                    )
+                    android.util.Log.i(
+                        "NQV-NavigationState",
+                        "PRIVATE_SNAPSHOT_FOCUS_RECOVERY|reason=" + reason +
+                            "|attempt=" + attempts + "|" + requestDetail +
+                            "|windowFocused=" + state.windowHasFocus +
+                            "|addressInputFocused=" + state.addressInputHasFocus +
+                            "|imeVisible=" + imeVisible + "|modalCount=" + modalCount +
+                            "|pid=" + processId + "|activityInstance=" + activityInstanceId
+                    )
+                    if (fullyFocused) {
+                        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                            "private-focus-restored:" + reason, resumeGeneration
+                        )
+                        finishRecovery("focus-ready-cache-refresh-requested", requestDetail)
+                    } else {
+                        retryOrFinish("webview-focus-not-stable", requestDetail, true)
+                    }
+                    return
+                }
+
+                retryOrFinish(
+                    "focus-recovery-policy-rejected",
+                    "webFocused=" + state.webViewHasFocus +
+                        ";webWindowFocused=" + state.webViewHasWindowFocus,
+                    false
+                )
+            }
+        }
+        privateNavigationSnapshotFocusRecoveryRunnable = recovery
+        recordPrivateSnapshotFocusEvidence(
+            "scheduled", reason,
+            "resumeGeneration=" + resumeGeneration + ";rootAttached=" + root.isAttachedToWindow
+        )
+        // Use the Activity's main Handler, not View.postOnAnimation. A detached or
+        // non-invalidated root must not strand a focus-recovery callback in Choreographer.
+        uiHandler.post(recovery)
+    }
 
     private fun updateHeader() {
         if (!::blockStatus.isInitialized) return
@@ -5468,6 +10580,7 @@ open class MainActivity : android.app.Activity() {
                 (if (enabled) "true" else "false") + ")",
             null
         )
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("header-state")
     }
 
     private fun trackerBlockedCount(tab: BrowserTab?): Int {
@@ -5519,9 +10632,16 @@ open class MainActivity : android.app.Activity() {
             NqvDockGlassDrawable(resources.displayMetrics.density, darkGlassEnabled)
         }
         dockGlassLens?.let { lens ->
-            lens.glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+            lens.glassTint = if (darkGlassEnabled) {
+                Color.argb(34, 37, 48, 70)
+            } else {
+                Color.argb(34, 255, 255, 255)
+            }
             lens.invalidate()
         }
+        // Update already-mounted SDF/GPU controls and dock-page lens materials
+        // without changing the dock lens' dedicated CLEAR tint.
+        NqvLiquidTouchStyler.updateGlassTheme(root, darkGlassEnabled, dockGlassLens)
         toolbarRoot.elevation = dp(20).toFloat()
         toolbarRoot.translationZ = dp(3).toFloat()
         addressCard.background = glassBackground(21f, true)
@@ -5543,8 +10663,9 @@ open class MainActivity : android.app.Activity() {
         themeToggleHitTarget.contentDescription =
             if (darkGlassEnabled) "Chuyển sang Kính Sáng" else "Chuyển sang Kính Tối"
         window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = if (darkGlassEnabled) navy else light
-        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        window.navigationBarColor = Color.TRANSPARENT
+        val layoutFlags = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
         val appearanceFlags = if (darkGlassEnabled) 0 else
             (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR)
         window.decorView.systemUiVisibility = layoutFlags or appearanceFlags
@@ -5883,7 +11004,7 @@ open class MainActivity : android.app.Activity() {
             text = "×"; textSize = 27f; gravity = Gravity.CENTER; setTextColor(textSecondary)
             contentDescription = "Đóng menu"; isClickable = true; isFocusable = true
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.argb(210, 255, 255, 255)); setStroke(dp(1), Color.argb(235, 255, 255, 255)); cornerRadius = dp(24).toFloat()
+                setColor(Color.argb(142, 255, 255, 255)); setStroke(dp(1), Color.argb(230, 255, 255, 255)); cornerRadius = dp(24).toFloat()
             }
             setOnClickListener { dialog.dismiss() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -5910,7 +11031,7 @@ open class MainActivity : android.app.Activity() {
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(Color.argb(205, 255, 255, 255)); setStroke(dp(1), Color.argb(240, 255, 255, 255)); cornerRadius = dp(24).toFloat()
+                    setColor(Color.argb(138, 255, 255, 255)); setStroke(dp(1), Color.argb(226, 255, 255, 255)); cornerRadius = dp(24).toFloat()
                 }
                 addView(ImageView(this@MainActivity).apply {
                     setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textPrimary)
@@ -6040,7 +11161,10 @@ open class MainActivity : android.app.Activity() {
         action(R.drawable.ic_menu_update, "Cập nhật danh sách chặn", "Cập nhật danh sách chặn") { refreshFilters() }
 
         sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        dialog.setContentView(sheet); dialog.setCanceledOnTouchOutside(true); dialog.show()
+        // The menu lives in its own Dialog window, so give the full sheet its own
+        // QWEA material surface while preserving the real interactive row tree.
+        val menuGlassSurface = createDockPageGlassHost(sheet)
+        dialog.setContentView(menuGlassSurface); dialog.setCanceledOnTouchOutside(true)
         trackAcceptanceDialog(dialog, "menu") {
             // Compose with the single listener owned by trackAcceptanceDialog.
             // A second setOnDismissListener is overwritten and silently drops actions.
@@ -6053,7 +11177,8 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        applyGlassWindow(dialog)
+        dialog.show()
+        applyGlassWindow(dialog, useWindowBackdropBlur = false)
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
@@ -6063,7 +11188,8 @@ open class MainActivity : android.app.Activity() {
             setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)
             addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             attributes = attributes.apply {
-                dimAmount = 0.28f
+                // Stronger scrim on emulator where compositor blur is unavailable.
+                dimAmount = if (supportsNativeBackdropBlur()) 0.30f else 0.46f
                 y = dp(66)
             }
         }
@@ -6262,7 +11388,7 @@ open class MainActivity : android.app.Activity() {
                     setPadding(dp(12), dp(24), dp(12), dp(24))
                 }, GridLayout.LayoutParams().apply { columnSpec = GridLayout.spec(0, 2) })
             }
-            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 2)
+            NqvLiquidTouchStyler.install(grid, nativeSurfaceLimit = 6)
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -6278,8 +11404,8 @@ open class MainActivity : android.app.Activity() {
             .setPositiveButton("＋ Thẻ mới") { _, _ -> createTab() }
             .setNegativeButton("Xong", null)
             .create()
-        dialog.show()
         trackAcceptanceDialog(dialog, "tabs")
+        dialog.show()
         applyGlassWindow(dialog)
         dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.minHeight = dp(48)
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.minHeight = dp(48)
@@ -6359,7 +11485,7 @@ open class MainActivity : android.app.Activity() {
             pages.forEach { page ->
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = glassBackground(16f, true)
+                    background = dialogGlassBackground(16f)
                     setPadding(dp(14), dp(12), dp(14), dp(12))
                     isClickable = true
                     isFocusable = true
@@ -6411,7 +11537,7 @@ open class MainActivity : android.app.Activity() {
                 ).apply { bottomMargin = dp(7) })
             }
         }
-        content.background = glassBackground(24f, true)
+        content.background = dialogGlassBackground(24f)
         content.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(430)
         ))
@@ -6426,15 +11552,15 @@ open class MainActivity : android.app.Activity() {
             }
         }
         dialog = builder.create()
-        dialog.show()
         trackAcceptanceDialog(dialog, if (allowRemove) "bookmarks" else "history")
-        applyGlassWindow(dialog)
+        dialog.show()
+        applyGlassWindow(dialog, dimAmount = 0.46f)
     }
 
     private fun showDownloads() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = glassBackground(24f, true)
+            background = dialogGlassBackground(24f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         val scroll = ScrollView(this)
@@ -6467,7 +11593,7 @@ open class MainActivity : android.app.Activity() {
                 }
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    background = glassBackground(18f, false)
+                    background = dialogGlassBackground(18f)
                     setPadding(dp(12), dp(11), dp(12), dp(11))
                 }
                 card.addView(ImageView(this).apply {
@@ -6510,11 +11636,91 @@ open class MainActivity : android.app.Activity() {
             .setPositiveButton("Mở danh sách tải xuống") { _, _ ->
                 runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
             }
-            .setNegativeButton("Đóng", null))
+            .setNegativeButton("Đóng", null), dimAmount = 0.46f)
     }
 
     private fun dockPageIsVisible(): Boolean =
         ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE
+
+    /** Only a focused child can own dock-page focus; the host is passive. */
+    private fun dockPageFocusedDescendant(): View? {
+        if (!dockPageIsVisible() || !dockPageHost.isShown) return null
+        val focused = dockPageHost.findFocus() ?: return null
+        return focused.takeIf { it !== dockPageHost && it.isFocused }
+    }
+
+    /**
+     * Native backdrop material for full-screen dock pages. A separate LiquidGlassView
+     * owns only the surface pixels; all real text, scrolling and controls stay in the
+     * original child tree above it. API 31/32 use RenderEffect GPU blur, API 33+ uses
+     * the SDF/AGSL lens. Emulator/unsupported devices retain the translucent drawable.
+     */
+    private fun createDockPageGlassHost(surface: View): View {
+        if (!supportsNativeBackdropBlur()) return surface
+
+        val glass = runCatching {
+            com.example.liquidglass.LiquidGlassView(this).apply {
+                useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                useHardwareBlurWhenPossible = true
+                enableBackdropBlur = true
+                material = com.example.liquidglass.GlassMaterial.REGULAR
+                blurAmount = 0.42f
+                saturation = 165f
+                blurMethod = com.example.liquidglass.BlurMethod.SMART
+                enableChromaticAberration = false
+                enableChromaticDispersion = false
+                enableEdgeHighlight = true
+                edgeHighlightOpacity = 86f
+                edgeHighlightBorderWidth = 1.2f
+                enableSensorHighlight = false
+                enableAdaptiveTint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                enableDynamicBackground = true
+                cornerRadius = dp(28).toFloat()
+                bevelWidth = dp(7).toFloat()
+                refractionHeight = dp(14).toFloat()
+                refractionFalloff = 1.8f
+                glassTint = if (darkGlassEnabled) {
+                    Color.argb(26, 47, 62, 91)
+                } else {
+                    Color.argb(22, 255, 255, 255)
+                }
+                globalDownsampleFactor = 0.68f
+                backdropSource = webContainer
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                clipChildren = true
+                clipToPadding = false
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: android.graphics.Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(28).toFloat())
+                    }
+                }
+                setBackgroundColor(Color.TRANSPARENT)
+            }
+        }.getOrElse { error ->
+            android.util.Log.w("NQV-Glass", "DOCK_PAGE_LENS_FALLBACK|reason=construct-failed", error)
+            return surface
+        }
+
+        surface.background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        glass.addView(
+            surface,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        glass.elevation = dp(2).toFloat()
+        android.util.Log.i(
+            "NQV-Glass",
+            "DOCK_PAGE_LENS_READY|renderer=" +
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "QWEA_SDF_AGSL" else "QWEA_GPU_RENDEREFFECT") +
+                "|material=REGULAR|blurAmount=0.42|source=webContainer"
+        )
+        return glass
+    }
 
     private fun showDockPage(title: String, content: View, accessibilityLabel: String) {
         if (!::dockPageHost.isInitialized || !::toolbarRoot.isInitialized) return
@@ -6567,15 +11773,43 @@ open class MainActivity : android.app.Activity() {
             setOnClickListener { closeDockPage() }
         }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         surface.addView(header, LinearLayout.LayoutParams(-1, dp(54)))
+        surface.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        // Non-ScrollView pages (for example blocked-request history) need the same
+        // descendant focus route as Settings and About.
+        content.isFocusable = true
+        content.isFocusableInTouchMode = true
+        (content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         (content as? ScrollView)?.apply {
             isFillViewport = true
             isSmoothScrollingEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
         surface.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
-        dockPageHost.addView(surface, FrameLayout.LayoutParams(-1, -1))
+        val pageSurface = createDockPageGlassHost(surface)
+        (pageSurface as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        dockPageHost.addView(pageSurface, FrameLayout.LayoutParams(-1, -1))
+        // Dynamic Settings/About/licence surfaces are created after root setup.
+        // Apply the same touch-lens styling to their live controls on insertion.
+        NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)
+        // Reassert the passive root-host contract on every insertion. Focus is requested
+        // from the real scroll/content subtree so controls remain eligible after a tap.
+        dockPageHost.isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE
+        dockPageHost.isFocusable = DockPageHostInteractionPolicy.HOST_FOCUSABLE
+        dockPageHost.isFocusableInTouchMode = DockPageHostInteractionPolicy.HOST_FOCUSABLE_IN_TOUCH_MODE
+        dockPageHost.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         dockPageHost.visibility = View.VISIBLE
+        content.requestFocus(View.FOCUS_DOWN)
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "DOCK_PAGE_FOCUS_TARGET|title=${Uri.encode(title)}" +
+                "|hostFocusable=${dockPageHost.isFocusable}" +
+                "|hostOwnsFocus=${dockPageHost.isFocused}" +
+                "|focusedDescendant=${dockPageHost.findFocus()?.javaClass?.simpleName.orEmpty()}"
+        )
         browserChromeVisible = true
         toolbarRoot.visibility = View.VISIBLE
         toolbarRoot.alpha = 1f
@@ -6588,6 +11822,7 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot.bringToFront()
         android.util.Log.i("NQV-NavigationState", "DOCK_PAGE_SHOWN|title=${Uri.encode(title)}")
         root.invalidate()
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-shown")
     }
 
     private fun closeDockPage(): Boolean {
@@ -6610,6 +11845,36 @@ open class MainActivity : android.app.Activity() {
         }
         addressInput.clearFocus()
         root.invalidate()
+        if (!dockPageIsVisible()) {
+            val openModal = acceptanceModalDialogs.keys.any { it.isShowing }
+            val openSuggestion = omniboxSuggestionsPopup?.isShowing == true ||
+                homeSuggestionsPopup?.isShowing == true
+            val imeVisible = isAddressEditorImeVisible()
+            val restoredWebView = activeTab?.webView
+            if (!openModal && !openSuggestion && !imeVisible &&
+                fullscreenCustomView == null && miniPlayer == null &&
+                restoredWebView != null && restoredWebView.isAttachedToWindow &&
+                restoredWebView.isShown && restoredWebView.isFocusable &&
+                restoredWebView.isFocusableInTouchMode
+            ) {
+                val focusRequested = restoredWebView.hasFocus() ||
+                    restoredWebView.requestFocus() || restoredWebView.requestFocusFromTouch()
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "DOCK_PAGE_CLOSE_FOCUS_RESTORE|owner=webview" +
+                        "|requestAccepted=" + focusRequested +
+                        "|hasFocus=" + restoredWebView.hasFocus() +
+                        "|hasWindowFocus=" + restoredWebView.hasWindowFocus() +
+                        "|tabId=" + activeTab?.id.orEmpty()
+                )
+            }
+            scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")
+            if (privateMode) {
+                schedulePrivateNavigationSnapshotFocusRecovery(
+                    "dock-page-closed", activityResumeGeneration
+                )
+            }
+        }
         return true
     }
 
@@ -6698,12 +11963,15 @@ open class MainActivity : android.app.Activity() {
             text = "Thanh công cụ video: Tải video / Nghe nền / Ghim video / Phim ảnh"
             contentDescription = "Bật hoặc tắt thanh công cụ video"
             setTextColor(textPrimary); textSize = 14f; minHeight = dp(52)
-            isChecked = prefs.getBoolean("video_toolbar_enabled", true)
+            isChecked = prefs.getBoolean(
+                VideoToolbarPreferencePolicy.PREFERENCE_KEY,
+                VideoToolbarPreferencePolicy.DEFAULT_ENABLED
+            )
             setOnCheckedChangeListener { _, checked ->
-                prefs.edit().putBoolean("video_toolbar_enabled", checked).apply()
+                prefs.edit().putBoolean(VideoToolbarPreferencePolicy.PREFERENCE_KEY, checked).apply()
                 tabs.forEach { tab ->
                     if (checked) injectVideoToolbar(tab.webView)
-                    else tab.webView.evaluateJavascript("(function(){var b=document.getElementById('__nqv_video_tools');if(b)b.remove();var s=document.getElementById('__nqv_video_tools_css');if(s)s.remove();window.__nqvVideoToolsController=null;return 'disabled';})()", null)
+                    else disableVideoToolbar(tab.webView)
                 }
                 showToast(if (checked) "Đã bật thanh công cụ video." else "Đã tắt thanh công cụ video.")
             }
@@ -6802,19 +12070,19 @@ open class MainActivity : android.app.Activity() {
         addSwitchCard(youtubeSkipSwitch, 60)
 
         addSection("TRẠNG THÁI BỘ LỌC")
-        val adblockResourceDisclosure =
-            "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
+        val adblockResourceDisclosure = SettingsAdblockDisclosureContract.RESOURCE_DISCLOSURE
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\\n" +
+                "Engine: " + SettingsAdblockDisclosureContract.ENGINE_LABEL + " · " + SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL + "\\n" +
                     adblockResourceDisclosure + "\\n" +
+                    "Bộ lọc: " + SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL + "\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\\n" +
+                "Engine: " + SettingsAdblockDisclosureContract.ENGINE_LABEL + " · " + SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL + "\\n" +
                     adblockResourceDisclosure + "\\n" +
                     "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
-                    "Bộ lọc: 1Hosts Lite · MPL-2.0\\n" +
+                    "Bộ lọc: " + SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL + "\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
                     "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
@@ -6946,8 +12214,9 @@ open class MainActivity : android.app.Activity() {
             https://developer.android.com/jetpack/androidx/releases/dynamicanimation
             LICENSES/Apache-2.0.txt
 
-            Brave adblock-rust Kotlin/JNI wrapper
-            MPL-2.0 · https://github.com/mlm-games/adblock-rs-kt-wrapper
+            adblock-rust Kotlin/JNI wrapper
+            Engine: adblock-rust 0.13.2 · MPL-2.0
+            Wrapper: https://github.com/mlm-games/adblock-rs-kt-wrapper
 
             1Hosts Lite
             MPL-2.0 · danh sách mạng cân bằng cho ads/tracker, tải từ publisher.
@@ -7135,6 +12404,7 @@ open class MainActivity : android.app.Activity() {
     }
 
     private fun downloadFile(url: String, userAgent: String, contentDisposition: String, mimeType: String) {
+        requireMainLooper("downloadFile/CookieManager")
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             showToast("Liên kết tải này chưa được hỗ trợ.")
             return
@@ -7739,11 +13009,21 @@ open class MainActivity : android.app.Activity() {
 
     private fun solidGlassSurface(radius: Float): GradientDrawable {
         val colors = if (darkGlassEnabled) {
-            intArrayOf(Color.rgb(30, 40, 59), Color.rgb(20, 29, 46))
+            intArrayOf(
+                Color.argb(198, 54, 68, 94),
+                Color.argb(168, 27, 39, 61)
+            )
         } else {
-            intArrayOf(Color.rgb(250, 252, 255), Color.rgb(235, 242, 251))
+            intArrayOf(
+                Color.argb(210, 255, 255, 255),
+                Color.argb(178, 234, 243, 255)
+            )
         }
-        val stroke = if (darkGlassEnabled) Color.rgb(92, 111, 145) else Color.rgb(210, 221, 237)
+        val stroke = if (darkGlassEnabled) {
+            Color.argb(225, 190, 207, 236)
+        } else {
+            Color.argb(230, 255, 255, 255)
+        }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
             setStroke(dp(1), stroke)
@@ -7754,25 +13034,48 @@ open class MainActivity : android.app.Activity() {
         // Two-stop alpha gradient: normal pills 45% -> 18%, bright cards 65% -> 32%.
         val colors = when {
             darkGlassEnabled && brighter -> intArrayOf(
-                Color.argb(166, 52, 61, 83),
-                Color.argb(82, 30, 39, 60)
+                Color.argb(148, 58, 72, 100),
+                Color.argb(64, 31, 42, 66)
             )
             darkGlassEnabled -> intArrayOf(
-                Color.argb(115, 34, 43, 65),
-                Color.argb(46, 21, 29, 48)
+                Color.argb(96, 36, 48, 73),
+                Color.argb(34, 22, 32, 53)
             )
             brighter -> intArrayOf(
-                Color.argb(166, 255, 255, 255),
-                Color.argb(82, 238, 244, 255)
+                Color.argb(148, 255, 255, 255),
+                Color.argb(64, 236, 244, 255)
             )
             else -> intArrayOf(
-                Color.argb(115, 248, 251, 255),
-                Color.argb(46, 224, 235, 248)
+                Color.argb(96, 248, 252, 255),
+                Color.argb(34, 225, 237, 252)
             )
         }
         return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
             cornerRadius = dp(radius.toInt()).toFloat()
             setStroke(dp(1), Color.argb(192, 255, 255, 255))
+        }
+    }
+
+    /**
+     * More opaque glass for modal lists. The standard glassBackground is intentionally
+     * translucent for floating controls, but on API 35 emulator fallback it allowed
+     * live video/DOM text behind history, bookmarks and downloads to collide with rows.
+     * Keep a small 5–8% backdrop contribution while preserving legible foreground text.
+     */
+    private fun dialogGlassBackground(radius: Float): GradientDrawable {
+        // Keep modal text crisp while allowing the blurred/dimmed backdrop to read through.
+        val colors = if (darkGlassEnabled) {
+            intArrayOf(Color.argb(218, 48, 62, 88), Color.argb(206, 25, 36, 57))
+        } else {
+            intArrayOf(Color.argb(218, 255, 255, 255), Color.argb(206, 237, 245, 255))
+        }
+        return GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, colors).apply {
+            cornerRadius = dp(radius.toInt()).toFloat()
+            setStroke(dp(1), if (darkGlassEnabled) {
+                Color.argb(225, 112, 132, 164)
+            } else {
+                Color.argb(225, 255, 255, 255)
+            })
         }
     }
 
@@ -7798,7 +13101,7 @@ open class MainActivity : android.app.Activity() {
 
 
     private fun supportsNativeDockLens(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val fingerprint = Build.FINGERPRINT.lowercase(Locale.ROOT)
         val model = Build.MODEL.lowercase(Locale.ROOT)
         val product = Build.PRODUCT.lowercase(Locale.ROOT)
@@ -7820,28 +13123,35 @@ open class MainActivity : android.app.Activity() {
         ) return
         val glass = runCatching {
             com.example.liquidglass.LiquidGlassView(this).apply {
-                // v2.0.11 classic pipeline exposes explicit blur radius and saturation.
-                // 0.625 of a 64dp capsule is approximately a 40dp backdrop blur.
-                useShaderPipeline = false
+                // API 33+ uses QWEA's SDF/AGSL lens; API 31/32 stays on
+                // the RenderEffect GPU path. Android 10/11 use the spring/rim fallback.
+                useShaderPipeline = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 useHardwareBlurWhenPossible = true
                 enableBackdropBlur = true
-                blurAmount = 0.625f
+                material = com.example.liquidglass.GlassMaterial.CLEAR
+                blurAmount = 0.58f
                 saturation = 180f
                 blurMethod = com.example.liquidglass.BlurMethod.SMART
                 enableChromaticAberration = false
-                enableChromaticDispersion = false
+                enableChromaticDispersion = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 enableEdgeHighlight = true
-                edgeHighlightOpacity = 88f
-                edgeHighlightBorderWidth = 1.25f
+                edgeHighlightOpacity = 92f
+                edgeHighlightBorderWidth = 1.35f
                 enableSensorHighlight = false
                 enableAdaptiveTint = false
                 cornerRadius = dp(BottomDockLayoutPolicy.RADIUS_DP).toFloat()
                 enablePressEffect = false
-                bevelWidth = dp(6).toFloat()
-                refractionHeight = dp(18).toFloat()
-                refractionFalloff = 1.9f
-                glassTint = if (darkGlassEnabled) Color.argb(153, 28, 28, 35) else Color.argb(166, 255, 255, 255)
+                bevelWidth = dp(7).toFloat()
+                refractionHeight = dp(20).toFloat()
+                refractionFalloff = 1.75f
+                dispersionStrength = 0.016f
+                glassTint = if (darkGlassEnabled) {
+                    Color.argb(34, 37, 48, 70)
+                } else {
+                    Color.argb(34, 255, 255, 255)
+                }
                 downsampleScale = 2
+                globalDownsampleFactor = 0.68f
                 enableDynamicBackground = true
                 backdropSource = webContainer
                 isClickable = false
@@ -7873,16 +13183,22 @@ open class MainActivity : android.app.Activity() {
         toolbarRoot.background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
         android.util.Log.i(
             "NQV-Glass",
-            "DOCK_LENS_READY|blurAmount=0.625|saturation=180|heightDp=${BottomDockLayoutPolicy.HEIGHT_DP}|source=webContainer"
+            "DOCK_LENS_READY|renderer=" +
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "QWEA_SDF_AGSL" else "QWEA_GPU_RENDEREFFECT") +
+                "|material=CLEAR|blurAmount=0.58|saturation=180|heightDp=${BottomDockLayoutPolicy.HEIGHT_DP}|source=webContainer"
         )
     }
 
-    private fun applyGlassWindow(dialog: android.app.Dialog) {
+    private fun applyGlassWindow(
+        dialog: android.app.Dialog,
+        dimAmount: Float = 0.30f,
+        useWindowBackdropBlur: Boolean = true
+    ) {
         dialog.window?.let { window ->
             window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
             window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window.setDimAmount(0.30f)
-            val useNativeBlur = supportsNativeBackdropBlur()
+            window.setDimAmount(dimAmount.coerceIn(0.0f, 0.70f))
+            val useNativeBlur = useWindowBackdropBlur && supportsNativeBackdropBlur()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 runCatching {
                     if (useNativeBlur) {
@@ -7914,12 +13230,16 @@ open class MainActivity : android.app.Activity() {
 
     private fun showGlassDialog(
         builder: AlertDialog.Builder,
-        onDismiss: (() -> Unit)? = null
+        onDismiss: (() -> Unit)? = null,
+        dimAmount: Float = 0.30f
     ): AlertDialog {
         val dialog = builder.create()
+        trackAcceptanceDialog(dialog, "dialog", onDismiss)
         dialog.show()
-        trackAcceptanceDialog(dialog, classifyAcceptanceDialog(dialog), onDismiss)
-        applyGlassWindow(dialog)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            acceptanceModalDialogs[dialog] = classifyAcceptanceDialog(dialog)
+        }
+        applyGlassWindow(dialog, dimAmount = dimAmount)
         val maxWidth = minOf(dp(560), (resources.displayMetrics.widthPixels * 0.94f).toInt())
         dialog.window?.setLayout(maxWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         dialog.window?.decorView?.post {
@@ -8083,10 +13403,23 @@ open class MainActivity : android.app.Activity() {
         // Compatibility hook only. No top overlay is attached.
         if (!::toolbarRoot.isInitialized) return
         (toolbarRoot.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            val margin = dp(BottomDockLayoutPolicy.EDGE_DP)
+            val margin = BottomDockLayoutPolicy.bottomMarginPx(
+                resources.displayMetrics.density, systemBottomInsetPx
+            )
             if (params.bottomMargin != margin) {
                 params.bottomMargin = margin
                 toolbarRoot.layoutParams = params
+            }
+        }
+        if (::dockPageHost.isInitialized) {
+            (dockPageHost.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+                val margin = BottomDockLayoutPolicy.pageHostBottomMarginPx(
+                    resources.displayMetrics.density, systemBottomInsetPx
+                )
+                if (params.bottomMargin != margin) {
+                    params.bottomMargin = margin
+                    dockPageHost.layoutParams = params
+                }
             }
         }
         if (::protectionPill.isInitialized) protectionPill.visibility = View.GONE
@@ -8288,6 +13621,7 @@ open class MainActivity : android.app.Activity() {
                     .withEndAction { if (!browserChromeVisible) lens.visibility = View.INVISIBLE }.start()
             }
         }
+        scheduleNavigationAcceptanceSnapshotCacheRefresh("browser-fullscreen-state")
     }
 
     private fun showBlockedRequests() {
@@ -8644,27 +13978,204 @@ open class MainActivity : android.app.Activity() {
     private fun flushCookiesAsync() {
         // Private profile data must never be flushed into a retained session store.
         if (privateMode) return
-        Thread {
-            runCatching { CookieManager.getInstance().flush() }
-        }.start()
+        val cookieThread = android.os.HandlerThread("NQV-Cookie-Flush").apply {
+            isDaemon = true
+            start()
+        }
+        val posted = Handler(cookieThread.looper).post {
+            try {
+                check(Looper.myLooper() === cookieThread.looper) {
+                    "CookieManager.flush left its dedicated Looper"
+                }
+                CookieManager.getInstance().flush()
+                android.util.Log.i(
+                    "NQV-Cookies",
+                    "COOKIE_FLUSH_COMPLETE|thread=" + Thread.currentThread().name
+                )
+            } catch (failure: Throwable) {
+                android.util.Log.e("NQV-Cookies", "COOKIE_FLUSH_FAILED", failure)
+            } finally {
+                cookieThread.quitSafely()
+            }
+        }
+        if (!posted) {
+            cookieThread.quitSafely()
+            android.util.Log.e("NQV-Cookies", "COOKIE_FLUSH_FAILED|stage=handler-post")
+        }
     }
 
     override fun onResume() {
+        val resumeStartedAt = android.os.SystemClock.elapsedRealtime()
+        publishNavigationAcceptanceLifecycleBarrier(
+            event = "resuming",
+            resumed = false,
+            background = true
+        )
+        val resumeGeneration = activityResumeGeneration
         activityInBackground = false
         if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
             navigationAcceptanceActivity = WeakReference(this)
+            navigationAcceptanceActivityResumed = true
+            navigationAcceptanceActivityResumedAtElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime()
+            publishNavigationAcceptanceOwnerState("resumed")
+            persistNavigationSnapshotReadiness(this, null, "activity-resuming", false)
+            scheduleSnapshotReadinessWatchdog(this, "activity-resume")
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=resumed|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
         }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_FOREGROUND_RESUMED mediaOwner=${mediaPlaybackTab != null}")
-        super.onResume()
-        tabs.forEach {
-            (it.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, "activity-resumed")
-            runCatching { it.webView.onResume() }
+        measureMainThreadPhase("activity-super-onResume") { super.onResume() }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            val resumedWindowHasFocus = window.decorView.hasWindowFocus()
+            publishNavigationAcceptanceWindowFocusBarrier(resumedWindowHasFocus)
+            navigationAcceptanceWindowHasFocus = resumedWindowHasFocus
+            publishNavigationAcceptanceOwnerState(
+                "resume-window-focus",
+                activityWindowHasFocusOverride = resumedWindowHasFocus
+            )
+            android.util.Log.i("NQV-NavigationState", "ACCEPTANCE_WINDOW_FOCUS|event=resume-state|hasFocus=" + navigationAcceptanceWindowHasFocus +
+                "|instance=" + System.identityHashCode(this))
         }
-        activeTab?.let { startMediaMonitor(it) }
+
+        // Let the first resumed frame lay out native chrome, resume the WebViews,
+        // then capture a focused immutable navigation cache before media-monitor work.
+        val resumeAfterFirstFrame = object : Runnable {
+            private var frameAttempts = 0
+            override fun run() {
+                if (resumeGeneration != activityResumeGeneration || activityInBackground ||
+                    isFinishing || isDestroyed || !::root.isInitialized
+                ) return
+                val geometryReady = root.width > 0 && root.height > 0
+                if (!geometryReady && frameAttempts < 3) {
+                    frameAttempts += 1
+                    root.postOnAnimation(this)
+                    return
+                }
+                if (!geometryReady && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.w(
+                        "NQV-NavigationState",
+                        "SNAPSHOT_CACHE_RESUME_GEOMETRY_UNAVAILABLE|attempts=" + frameAttempts +
+                            "|width=" + root.width + "|height=" + root.height +
+                            "|instance=" + System.identityHashCode(this@MainActivity)
+                    )
+                }
+
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    persistAcceptanceActivityLifecycle(this@MainActivity, "resumed")
+                    android.util.Log.i("NQV-StartupTiming", "MAIN_PHASE|phase=onResume-foreground-ready|elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - resumeStartedAt).coerceAtLeast(0L) +
+                        "|thread=" + Thread.currentThread().name + "|pid=" + android.os.Process.myPid() +
+                        "|activity=" + javaClass.simpleName + "|frameAttempts=" + frameAttempts)
+                }
+                tabs.forEachIndexed { index, tab ->
+                    measureMainThreadPhase("webview-onResume-" + index) {
+                        (tab.webView as? NqvMediaWebView)?.setBackgroundPlaybackVisibilityRetention(false, "activity-resumed")
+                        runCatching { tab.webView.onResume() }
+                    }
+                }
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    // Capture only after WebView.onResume has restored its focus state.
+                    measureMainThreadPhase("navigation-cache-resume-entry") {
+                        scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                            "activity-resumed-webview-ready", resumeGeneration
+                        )
+                        if (privateMode) {
+                            schedulePrivateNavigationSnapshotFocusRecovery(
+                                "activity-resumed", resumeGeneration
+                            )
+                        }
+                    }
+                }
+                measureMainThreadPhase("media-monitor-resume") { activeTab?.let { startMediaMonitor(it) } }
+                if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    android.util.Log.i("NQV-StartupTiming", "MAIN_PHASE|phase=onResume-total|elapsedMs=" +
+                        (android.os.SystemClock.elapsedRealtime() - resumeStartedAt).coerceAtLeast(0L) +
+                        "|thread=" + Thread.currentThread().name + "|pid=" + android.os.Process.myPid() +
+                        "|activity=" + javaClass.simpleName + "|frameAttempts=" + frameAttempts)
+                }
+            }
+        }
+        root.postOnAnimation(resumeAfterFirstFrame)
+        if (privateMode && (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            // This Handler backstop is independent of Choreographer's first-frame callback.
+            uiHandler.postDelayed({
+                if (resumeGeneration == activityResumeGeneration &&
+                    navigationAcceptanceActivity?.get() === this@MainActivity &&
+                    navigationAcceptanceActivityResumed && !activityInBackground &&
+                    !isFinishing && !isDestroyed
+                ) {
+                    schedulePrivateNavigationSnapshotFocusRecovery(
+                        "activity-resumed-handler-backstop", resumeGeneration
+                    )
+                }
+            }, 48L)
+        }
+    }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        if (navigationAcceptanceActivity?.get() !== this) {
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_WINDOW_FOCUS_STALE_ACTIVITY_IGNORED|activityInstanceId=" +
+                    System.identityHashCode(this)
+            )
+            return
+        }
+        publishNavigationAcceptanceWindowFocusBarrier(hasFocus)
+        navigationAcceptanceWindowHasFocus = hasFocus
+        publishNavigationAcceptanceOwnerState(
+            if (hasFocus) "window-focus-gained" else "window-focus-lost",
+            activityWindowHasFocusOverride = hasFocus
+        )
+        if (!hasFocus) persistNavigationSnapshotReadiness(this, null, "window-focus-lost", false)
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_WINDOW_FOCUS|event=changed|hasFocus=$hasFocus|activity=${javaClass.simpleName}|" +
+                "instance=${System.identityHashCode(this)}|resumed=$navigationAcceptanceActivityResumed"
+        )
+        if (!hasFocus || activityInBackground || isFinishing || isDestroyed || !::root.isInitialized) return
+
+        if (privateMode) {
+            schedulePrivateNavigationSnapshotFocusRecovery(
+                "window-focus", activityResumeGeneration
+            )
+        } else {
+            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                "window-focus", activityResumeGeneration
+            )
+        }
     }
 
     override fun onPause() {
-        activityInBackground = true
+        publishNavigationAcceptanceLifecycleBarrier(
+            event = "paused",
+            resumed = false,
+            background = true
+        )
+        navigationAcceptanceFocusRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFocusRefreshRunnable = null
+        navigationAcceptanceFocusRefreshIdentity = null
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        privateNavigationSnapshotFocusRecoveryRunnable = null
+        navigationAcceptanceCacheRefreshRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceCacheRefreshRunnable = null
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
+        if (navigationAcceptanceActivity?.get() === this) {
+            persistNavigationSnapshotReadiness(this, null, "activity-paused", false)
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=paused|activity=${javaClass.simpleName}|" +
+                    "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+            )
+        }
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            persistAcceptanceActivityLifecycle(this, "paused")
+        }
         android.util.Log.i("NQV-MediaPlayback", "ACTIVITY_BACKGROUND_ENTER mediaOwner=${mediaPlaybackTab != null} serviceActive=$mediaServiceActive")
         flushCookiesAsync()
         // Keep WebView media alive and immediately probe before the Activity loses foreground.
@@ -8762,9 +14273,32 @@ open class MainActivity : android.app.Activity() {
     }
 
     override fun onDestroy() {
+        requireMainLooper("onDestroy/WebView/CookieManager")
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            navigationAcceptanceActivity?.get() === this
+        ) {
+            publishNavigationAcceptanceLifecycleBarrier(
+                event = "destroyed",
+                resumed = false,
+                background = true,
+                destroyed = true
+            )
+        }
+        privateNavigationSnapshotFocusRecoveryRunnable?.let(uiHandler::removeCallbacks)
+        privateNavigationSnapshotFocusRecoveryRunnable = null
+        navigationAcceptanceFreshnessHeartbeatRunnable?.let(uiHandler::removeCallbacks)
+        navigationAcceptanceFreshnessHeartbeatRunnable = null
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            persistAcceptanceActivityLifecycle(this, "destroyed")
+        }
         if (navigationAcceptanceActivity?.get() === this) {
             navigationAcceptanceActivity = null
         }
+        android.util.Log.i(
+            "NQV-NavigationState",
+            "ACCEPTANCE_ACTIVITY_LIFECYCLE|event=destroyed|activity=${javaClass.simpleName}|" +
+                "instance=${System.identityHashCode(this)}|pid=${android.os.Process.myPid()}"
+        )
         acceptanceModalDialogs.clear()
         pageTranslationEngine?.close()
         pageTranslationEngine = null
@@ -8895,8 +14429,8 @@ private class NqvDockGlassDrawable(
         paint.style = android.graphics.Paint.Style.FILL
         paint.shader = android.graphics.LinearGradient(
             rect.left, rect.top, rect.left, rect.bottom,
-            if (dark) intArrayOf(Color.argb(153, 28, 28, 35), Color.argb(140, 22, 22, 30))
-            else intArrayOf(Color.argb(166, 255, 255, 255), Color.argb(135, 236, 241, 252)),
+            if (dark) intArrayOf(Color.argb(132, 34, 45, 68), Color.argb(108, 20, 31, 51))
+            else intArrayOf(Color.argb(142, 255, 255, 255), Color.argb(112, 232, 242, 255)),
             null, android.graphics.Shader.TileMode.CLAMP
         )
         canvas.drawRoundRect(rect, radius, radius, paint)

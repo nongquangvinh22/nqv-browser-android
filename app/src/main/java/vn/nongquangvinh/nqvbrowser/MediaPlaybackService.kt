@@ -231,20 +231,36 @@ class MediaPlaybackService : Service() {
     private var observedAudioManager: AudioManager? = null
     private var audioPlaybackObserver: AudioManager.AudioPlaybackCallback? = null
 
+    private fun <T> measureServicePhase(phase: String, block: () -> T): T {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        return try {
+            block()
+        } finally {
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                Log.i("NQV-StartupTiming", "MEDIA_SERVICE_PHASE|phase=" + phase + "|elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L) +
+                    "|thread=" + Thread.currentThread().name)
+            }
+        }
+    }
     override fun onCreate() {
         super.onCreate()
         recordDiagnostic("onCreate: foreground service instance created")
         Log.i("NQV-MediaPlayback", "MediaPlaybackService onCreate")
-        createNotificationChannel()
-        createMediaSession()
-        registerAudioPlaybackObserver()
-        val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NQVBrowser:MediaPlayback").apply {
-            setReferenceCounted(false)
+        measureServicePhase("create-notification-channel") { createNotificationChannel() }
+        measureServicePhase("create-media-session") { createMediaSession() }
+        measureServicePhase("register-audio-playback-observer") { registerAudioPlaybackObserver() }
+        measureServicePhase("create-wake-lock") {
+            val manager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NQVBrowser:MediaPlayback").apply {
+                setReferenceCounted(false)
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val commandStartedAt = android.os.SystemClock.elapsedRealtime()
+        try {
         recordDiagnostic("onStartCommand action=${intent?.action ?: "null"}")
         Log.i("NQV-MediaPlayback", "onStartCommand action=${intent?.action} sdk=${Build.VERSION.SDK_INT}")
         if (intent == null && retainedWebView == null) {
@@ -476,6 +492,14 @@ class MediaPlaybackService : Service() {
             }
         }
         return START_STICKY
+        } finally {
+            if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                Log.i("NQV-StartupTiming", "MEDIA_SERVICE_PHASE|phase=onStartCommand|elapsedMs=" +
+                    (android.os.SystemClock.elapsedRealtime() - commandStartedAt).coerceAtLeast(0L) +
+                    "|action=" + (intent?.action ?: "null") + "|startId=" + startId +
+                    "|thread=" + Thread.currentThread().name)
+            }
+        }
     }
 
     private fun rejectPlaybackIntent(
