@@ -302,18 +302,26 @@ sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
 from ui_observation_recovery import (
+    APP_VIEW_FALLBACK_MINIMUM_SECONDS,
+    APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+    APP_VIEW_OWNER_PROBE_MAX_SECONDS,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
     LAUNCHER_MIN_ATTEMPT_SECONDS,
     LAUNCHER_OBSERVATION_ATTEMPTS,
     LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
     LAUNCHER_MAX_GESTURES,
+    UI_OBSERVATION_GRACE_MAX_SECONDS,
+    UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
     app_owned_fallback_allowed,
+    app_view_owner_probe_timeout,
     classify_launcher_hierarchy,
     classify_postmortem,
+    classify_ui_observation_outcome,
     diagnostic_timeout_budget,
     launcher_attempt_timeout,
     launcher_drawer_outcome,
     ui_attempt_timeout,
+    ui_observation_grace_seconds,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -341,6 +349,7 @@ last_section_path = out / "last-section.txt"
 active_section = None
 active_section_started_at = None
 active_section_deadline = None
+active_section_observation_grace_used = False
 last_checkpoint = "python-acceptance-start"
 last_operation = "python-acceptance-start"
 active_subprocess_command = None
@@ -407,11 +416,13 @@ def checkpoint(name):
 
 def section(name, timeout=360.0):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    global active_section_observation_grace_used
     global youtube_ui_source, youtube_uiautomator_fallback_used, visual_uiautomator_fallback_used
     check_acceptance_deadline("section-start:" + name)
     active_section = name
     active_section_started_at = time.monotonic()
     active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
+    active_section_observation_grace_used = False
     last_checkpoint = name + ":start"
     if name in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         youtube_ui_source = "app-owned"
@@ -430,6 +441,7 @@ def section(name, timeout=360.0):
 
 def section_done(name):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
+    global active_section_observation_grace_used
     check_acceptance_deadline("section-done:" + name)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     elapsed = time.monotonic() - active_section_started_at if active_section_started_at else 0.0
@@ -441,6 +453,7 @@ def section_done(name):
     active_section = None
     active_section_started_at = None
     active_section_deadline = None
+    active_section_observation_grace_used = False
     last_checkpoint = name + ":pass"
 
 def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
@@ -662,6 +675,61 @@ class NavigationDispatchTransportTimeout(TimeoutError):
 
 class NavigationDispatchPublishFailure(RuntimeError):
     """The receiver accepted a snapshot request but the app failed to publish it."""
+
+
+def reserve_ui_observation_budget(operation):
+    """Reserve one bounded hierarchy attempt plus a separate app-view marker window."""
+    global active_section_deadline, active_section_observation_grace_used
+    remaining = check_acceptance_deadline(operation + ":before-grace")
+    required = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    if remaining >= required:
+        return remaining
+    if active_section_deadline is None:
+        raise UiObservationUnavailableError(
+            f"{operation}: insufficient budget outside a section; remaining={remaining:.3f}s "
+            f"required={required:.3f}s"
+        )
+    extension = ui_observation_grace_seconds(
+        remaining,
+        grace_available=not active_section_observation_grace_used,
+    )
+    if extension is None:
+        raise UiObservationUnavailableError(
+            f"{operation}: section observation grace unavailable; "
+            f"remaining={remaining:.3f}s required={required:.3f}s "
+            f"graceUsed={active_section_observation_grace_used}"
+        )
+    suite_room = suite_deadline - active_section_deadline
+    if suite_room < extension:
+        raise UiObservationUnavailableError(
+            f"{operation}: suite deadline cannot fund bounded observation grace; "
+            f"remaining={remaining:.3f}s extensionRequired={extension:.3f}s "
+            f"suiteRoom={max(0.0, suite_room):.3f}s"
+        )
+    previous_deadline = active_section_deadline
+    active_section_deadline = min(suite_deadline, active_section_deadline + extension)
+    granted = active_section_deadline - previous_deadline
+    if granted + 0.001 < extension:
+        active_section_deadline = previous_deadline
+        raise UiObservationUnavailableError(
+            f"{operation}: bounded observation grace was clipped; "
+            f"requested={extension:.3f}s granted={granted:.3f}s"
+        )
+    active_section_observation_grace_used = True
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    detail = (
+        f"{stamp} UI_OBSERVATION_GRACE phase={active_section!r} operation={operation!r} "
+        f"remainingBefore={remaining:.3f}s extension={granted:.3f}s "
+        f"attemptMinimum={UI_SNAPSHOT_MIN_ATTEMPT_SECONDS:.2f}s "
+        f"fallbackMinimum={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.2f}s "
+        f"markerMinimum={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.2f}s "
+        f"cushion={0.5:.2f}s oneShotPerSection=true"
+    )
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(detail + chr(10))
+    (out / "ui-observation-budget.txt").write_text(detail + chr(10), encoding="utf-8")
+    print("[acceptance][ui-observation-grace] " + detail, flush=True)
+    return check_acceptance_deadline(operation + ":after-grace")
 
 
 def acceptance_excepthook(error_type, error, traceback):
@@ -2324,7 +2392,8 @@ def resumed_browser_activity_component():
 
 def uiautomator_snapshot(
     remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0,
-    retry_transient_only=False, minimum_attempt_seconds=1.25
+    retry_transient_only=False, minimum_attempt_seconds=1.25,
+    reserved_after_seconds=0.0
 ):
     """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
     Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
@@ -2332,7 +2401,17 @@ def uiautomator_snapshot(
     active acceptance phase; no assertion or UI target is skipped.
     """
     check_acceptance_deadline("uiautomator-recovery-start:" + remote_prefix)
-    operation_budget = min(total_timeout, check_acceptance_deadline("uiautomator-recovery-budget:" + remote_prefix))
+    phase_remaining = check_acceptance_deadline("uiautomator-recovery-budget:" + remote_prefix)
+    operation_budget = min(
+        float(total_timeout),
+        max(0.0, phase_remaining - max(0.0, float(reserved_after_seconds))),
+    )
+    if operation_budget < minimum_attempt_seconds:
+        raise UiObservationUnavailableError(
+            f"UIAutomator attempt withheld before spawn: operationBudget={operation_budget:.3f}s "
+            f"minimumAttempt={minimum_attempt_seconds:.3f}s "
+            f"reservedAfter={reserved_after_seconds:.3f}s phaseRemaining={phase_remaining:.3f}s"
+        )
     recovery_deadline = time.monotonic() + operation_budget
     # API 35 emulator occasionally loses the UiTestAutomationBridge owner while
     # WebView is still rendering. Use a longer bounded backoff and, only after
@@ -2508,10 +2587,13 @@ def uiautomator_snapshot(
             remaining = recovery_deadline - time.monotonic()
             if remaining > 0.05:
                 time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
-    raise RuntimeError(
-        f"No valid UIAutomator hierarchy after {attempts_started}/{attempts} started attempt(s) " +
+    unavailable = (
+        f"No valid UIAutomator hierarchy after {attempts_started}/{attempts} started attempt(s) "
         f"within {operation_budget:.1f}s: {last_error}"
     )
+    if attempts_started == 0:
+        raise UiObservationUnavailableError(unavailable)
+    raise RuntimeError(unavailable)
 
 
 def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activity, expected_process):
@@ -3556,16 +3638,26 @@ _test_acceptance_channel_readiness_retry_fixtures()
 
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, require_web_dom=False):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
-    deadline = time.monotonic() + timeout
+    effective_timeout = min(float(timeout), check_acceptance_deadline("app-view-fallback-budget:" + str(reason)))
+    if effective_timeout < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+        raise UiObservationUnavailableError(
+            "app-view fallback withheld: independent owner/marker budget is unavailable; "
+            f"remaining={effective_timeout:.3f}s required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
+        )
+    deadline = time.monotonic() + effective_timeout
     package = "vn.nongquangvinh.nqvbrowser"
     owner_dump = ""
     owner_line = ""
     owner_kind = None
     owner_observations = []
     while time.monotonic() < deadline:
+        owner_remaining = deadline - time.monotonic()
+        owner_timeout = app_view_owner_probe_timeout(owner_remaining)
+        if owner_timeout is None:
+            break
         owner_dump = adb(
             "shell", "dumpsys", "activity", "activities",
-            timeout=2.0, check=False
+            timeout=owner_timeout, check=False
         )
         activity_lines = owner_dump.splitlines()
         owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
@@ -3578,9 +3670,11 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             owner_kind = "normal"
             break
         owner_observations.append(owner_line or "no-resumed-Activity")
-        time.sleep(min(0.12, max(0.0, deadline - time.monotonic())))
+        owner_sleep_budget = deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+        if owner_sleep_budget > 0:
+            time.sleep(min(0.12, owner_sleep_budget))
     if owner_kind is None:
-        raise RuntimeError(
+        raise UiObservationUnavailableError(
             "uiautomator-app-snapshot-foreground-owner-unavailable: "
             f"reason={reason!r}; observed={owner_observations[-8:]!r}; "
             f"activityDump={owner_dump[-1800:]}"
@@ -3593,9 +3687,17 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         if owner_kind == "private" else
         package + ".action.DEBUG_UI_TREE_SNAPSHOT"
     )
+    marker_remaining = deadline - time.monotonic()
+    if marker_remaining < APP_VIEW_MARKER_READ_MINIMUM_SECONDS:
+        raise UiObservationUnavailableError(
+            "app-view fallback marker window unavailable before receiver/Activity reads; "
+            f"remaining={max(0.0, marker_remaining):.3f}s "
+            f"required={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.3f}s"
+        )
     readiness = wait_for_acceptance_channel_ready(
         owner_kind, expected_activity, expected_process,
-        timeout=8.0, label="uiautomator-app-snapshot", external_deadline=deadline,
+        timeout=min(8.0, marker_remaining),
+        label="uiautomator-app-snapshot", external_deadline=deadline,
     )
     request_id = "nqv-view-" + str(time.monotonic_ns())
     filename = "nqv-ui-tree-" + request_id + ".json"
@@ -8673,27 +8775,53 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
                 f"screenshot={diagnostics['screenshot'] or 'unavailable'}"
             ) from error
 
-    # Outside YouTube, preserve the existing primary UIAutomator path and recovery.
+    # Outside YouTube, preserve UIAutomator as the primary source. A single
+    # one-shot section grace is allowed only to fund one measured dump/pull/parse
+    # plus an independent current-process receiver/resumed-Activity fallback window.
+    observation_remaining = reserve_ui_observation_budget("ui-tree:" + str(active_section or "unsectioned"))
     try:
         return uiautomator_snapshot(
-            "nqv-window", attempts=attempts, command_timeout=command_timeout, total_timeout=90.0
+            "nqv-window", attempts=attempts, command_timeout=command_timeout,
+            total_timeout=90.0,
+            minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+            reserved_after_seconds=APP_VIEW_FALLBACK_MINIMUM_SECONDS,
         )
     except Exception as error:
         last_error = repr(error)
         try:
+            fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
+            if fallback_remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+                raise UiObservationUnavailableError(
+                    "app-view fallback not started: marker reserve unavailable; "
+                    f"remaining={fallback_remaining:.3f}s "
+                    f"required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
+                )
             # Keep Android UIAutomator as primary. Only after its native hierarchy
             # fails, read the current app View tree and WebView DOM in Debug. All
             # existing semantic selectors, enabled/clickable checks, measured
             # bounds, real coordinate taps and navigation assertions remain active.
-            return application_ui_tree_snapshot(reason=last_error[-900:], timeout=12.0)
+            return application_ui_tree_snapshot(
+                reason=last_error[-900:],
+                timeout=min(12.0, fallback_remaining),
+            )
         except Exception as fallback_error:
             combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
+            evidence_path = out / "ui-observation-timeout.txt"
+            evidence_path.write_text(
+                f"phase={active_section!r}\n"
+                f"remainingAtFallback={max(0.0, check_acceptance_deadline('ui-tree-timeout-evidence')):.3f}s\n"
+                f"primaryError={last_error}\n"
+                f"fallbackError={fallback_error!r}\n"
+                f"classification=TIMEOUT_UI_OBSERVATION\n",
+                encoding="utf-8",
+            )
             if not collect_failure:
-                raise RuntimeError("Bounded UI hierarchy unavailable: " + combined) from error
-            diagnostic_file = collect_ui_automator_failure_diagnostics(combined)
-            raise RuntimeError(
-                f"Could not obtain a valid Android UI snapshot within {attempts} bounded attempt(s): " +
-                combined + "; Android post-mortem saved to screenshots/" + diagnostic_file
+                raise UiObservationUnavailableError(
+                    "Bounded UI hierarchy unavailable; " + combined
+                ) from error
+            raise UiObservationUnavailableError(
+                "Could not obtain a valid Android UI hierarchy; no UI assertion was evaluated. "
+                + combined + "; evidence=screenshots/" + evidence_path.name
             ) from error
 
 def assert_expanded_video_host(evidence_prefix):

@@ -12,11 +12,26 @@ LAUNCHER_MIN_ATTEMPT_SECONDS = 3.25
 LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0
 LAUNCHER_MAX_GESTURES = 2
 
+# A complete generic hierarchy attempt must include dump + pull + XML parse.
+# The 3.25s floor is backed by the measured 2.359s dump plus pull/parse overhead.
+UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS
+# The fallback has a 2s foreground-owner probe and at least 2.75s for
+# pidof + receiver marker + resumed-Activity marker, plus a small command margin.
+APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0
+APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75
+APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
+UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5
+UI_OBSERVATION_GRACE_MAX_SECONDS = (
+    UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+    + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+)
+
 
 def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
                        command_timeout: float,
                        minimum_attempt_seconds: float = MIN_UI_ATTEMPT_SECONDS) -> float | None:
-    """Share the remaining observation budget fairly; yield rather than fake retries."""
+    """Allocate fairly across attempts that fit, not retries that cannot start."""
     values = (remaining_seconds, command_timeout, minimum_attempt_seconds)
     if any(not math.isfinite(float(value)) for value in values):
         raise ValueError("UI recovery budgets must be finite")
@@ -24,10 +39,69 @@ def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
         raise ValueError("attempts_remaining must be positive")
     if remaining_seconds <= 0 or command_timeout <= 0 or minimum_attempt_seconds <= 0:
         return None
-    fair_share = float(remaining_seconds) / int(attempts_remaining)
+    if remaining_seconds < minimum_attempt_seconds:
+        return None
+    attempts_that_fit = max(
+        1,
+        int(math.floor(float(remaining_seconds) / float(minimum_attempt_seconds))),
+    )
+    planned_attempts = min(int(attempts_remaining), attempts_that_fit)
+    fair_share = float(remaining_seconds) / planned_attempts
     if fair_share < float(minimum_attempt_seconds):
         return None
     return min(float(command_timeout), fair_share)
+
+
+def ui_observation_grace_seconds(
+    remaining_seconds: float,
+    minimum_attempt_seconds: float = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    fallback_seconds: float = APP_VIEW_FALLBACK_MINIMUM_SECONDS,
+    cushion_seconds: float = UI_OBSERVATION_GRACE_CUSHION_SECONDS,
+    maximum_grace_seconds: float = UI_OBSERVATION_GRACE_MAX_SECONDS,
+    grace_available: bool = True,
+) -> float | None:
+    """Grant one finite observation reserve only when the section is short of a complete cycle."""
+    values = (
+        remaining_seconds, minimum_attempt_seconds, fallback_seconds,
+        cushion_seconds, maximum_grace_seconds,
+    )
+    if any(not math.isfinite(float(value)) for value in values):
+        raise ValueError("UI observation grace budgets must be finite")
+    if min(float(minimum_attempt_seconds), float(fallback_seconds)) <= 0:
+        raise ValueError("UI observation attempt/fallback budgets must be positive")
+    if remaining_seconds < 0 or cushion_seconds < 0 or maximum_grace_seconds < 0:
+        raise ValueError("UI observation remaining/grace budgets cannot be negative")
+    required = float(minimum_attempt_seconds) + float(fallback_seconds)
+    if remaining_seconds >= required:
+        return 0.0
+    if not grace_available:
+        return None
+    extension = required + float(cushion_seconds) - float(remaining_seconds)
+    if extension <= 0:
+        return 0.0
+    if extension > float(maximum_grace_seconds):
+        return None
+    return extension
+
+
+def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
+    """Cap foreground-owner inspection while preserving a separate marker-read window."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view fallback budgets must be finite")
+    owner_budget = remaining - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+    if owner_budget <= 0.05:
+        return None
+    return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
+
+
+def classify_ui_observation_outcome(
+    valid_hierarchy_observed: bool, assertion_failed: bool = False,
+) -> str:
+    """Only a real hierarchy can make a UI assertion eligible to fail."""
+    if not valid_hierarchy_observed:
+        return "TIMEOUT_UI_OBSERVATION"
+    return "FAIL_ASSERT" if assertion_failed else "ASSERTION_ELIGIBLE"
 
 
 def launcher_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
@@ -130,9 +204,39 @@ def classify_postmortem(adb_state: str, pid_probe_succeeded: bool,
 
 def run_fixtures() -> int:
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
-    assert ui_attempt_timeout(2.4, 10, 14.0) is None
+    # With 10 nominal attempts but only one complete minimum-size attempt left,
+    # allocate the real attempt; never divide it into 10 unstartable fragments.
+    assert ui_attempt_timeout(2.089, 10, 14.0) == 2.089
+    assert ui_attempt_timeout(0.223, 10, 14.0) is None
+    assert ui_attempt_timeout(0.036, 10, 14.0) is None
+    assert ui_attempt_timeout(2.4, 10, 14.0) == 2.4
     assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
     assert ui_attempt_timeout(0.0, 1, 14.0) is None
+
+    # Regression fixtures for Emulator #1042: one finite section grace reserves
+    # a real dump/pull/parse attempt and an independent app-view marker window.
+    for observed_remaining in (2.089, 0.223, 0.036):
+        extension = ui_observation_grace_seconds(observed_remaining)
+        assert extension is not None
+        assert extension <= UI_OBSERVATION_GRACE_MAX_SECONDS
+        granted = observed_remaining + extension
+        primary_budget = granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS
+        attempt = ui_attempt_timeout(
+            primary_budget, 10, 14.0,
+            minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+        )
+        assert attempt is not None and attempt >= UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+        assert granted - primary_budget >= APP_VIEW_FALLBACK_MINIMUM_SECONDS
+        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
+        assert APP_VIEW_FALLBACK_MINIMUM_SECONDS - APP_VIEW_OWNER_PROBE_MAX_SECONDS >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+        assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
+        assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
+
+    # A section may spend its one observation grace only once. If unavailable,
+    # a no-hierarchy result remains an observation timeout, never FAIL_ASSERT.
+    assert ui_observation_grace_seconds(0.223, grace_available=False) is None
+    assert ui_observation_grace_seconds(0.036, grace_available=False) is None
+    assert app_view_owner_probe_timeout(2.74) is None
 
     # Measured #1018: the dump consumed 2.359s; the old 3s outer wait gave a
     # single 2.4s attempt no time to pull/parse XML, then less than MIN_UI_ATTEMPT.
@@ -289,11 +393,11 @@ def run_fixtures() -> int:
     assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
 
     print(
-        "PASS: launcher observation receives 3 fair >=3.25s attempts within 12s; "
-        "slow dump recovers when hierarchy arrives; drawer retries only after a valid "
-        "workspace hierarchy; absent label in valid drawer remains FAIL_ASSERT; "
-        "missing hierarchy is TIMEOUT_UI_OBSERVATION; app-owned fallback is foreground-only; "
-        "existing transport/ANR classifications remain strict",
+        "PASS: UI observations allocate only attempts that fit; #1042 budgets 2.089s/0.223s/0.036s "
+        "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
+        "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
+        "valid-hierarchy assertion failures remain FAIL_ASSERT; "
+        "launcher/app-owned fallback and transport/ANR classifications remain strict",
         flush=True,
     )
     return 0
