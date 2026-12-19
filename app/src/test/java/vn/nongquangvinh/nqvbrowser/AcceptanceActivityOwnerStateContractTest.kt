@@ -202,6 +202,135 @@ class AcceptanceActivityOwnerStateContractTest {
     }
 
     @Test
+    fun omniboxFocusAndImeShowHideRebaseOnlyTheCurrentInputFocusState() {
+        val webView = state(
+            ownerStateSequence = 40L,
+            focusOwnerKind = "webview",
+            focusOwnerInstanceId = 7812L,
+            addressInputHasFocus = false,
+            imeVisible = false
+        )
+        val address = state(
+            ownerStateSequence = 41L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 9901L,
+            addressInputHasFocus = true,
+            imeVisible = false
+        )
+        val focusedAddress = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            webView, address, weakReferenceMatches = true
+        )
+        assertTrue("tapping the omnibox transfers focus from WebView to address", focusedAddress != null)
+        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(focusedAddress!!, address).isEmpty())
+        assertTrue(failures(webView, address).isEmpty())
+
+        val imeShown = address.copy(
+            ownerStateSequence = 43L,
+            focusOwnerKind = "ime",
+            imeVisible = true
+        )
+        val shown = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            address, imeShown, weakReferenceMatches = true
+        )
+        assertTrue("IME display keeps the same address EditText and Activity owner", shown != null)
+        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(shown!!, imeShown).isEmpty())
+        assertTrue(failures(address, imeShown).isEmpty())
+
+        val imeHidden = imeShown.copy(
+            ownerStateSequence = 44L,
+            focusOwnerKind = "address",
+            imeVisible = false
+        )
+        val hidden = AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+            imeShown, imeHidden, weakReferenceMatches = true
+        )
+        assertTrue("hiding IME while address retains focus is also valid", hidden != null)
+        assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(hidden!!, imeHidden).isEmpty())
+    }
+
+    @Test
+    fun inputFocusRebaseRejectsUnrelatedRevisionModalAndInvalidFocusSignals() {
+        val address = state(
+            ownerStateSequence = 40L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 9901L,
+            addressInputHasFocus = true,
+            imeVisible = false
+        )
+        val ime = address.copy(
+            ownerStateSequence = 41L,
+            focusOwnerKind = "ime",
+            imeVisible = true
+        )
+        val wrongRevision = ime.copy(uiStateRevision = address.uiStateRevision + 1L)
+        assertTrue(
+            "focus-only transitions must not move the browser UI revision",
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                address, wrongRevision, weakReferenceMatches = true
+            ) == null
+        )
+        val modal = ime.copy(
+            focusOwnerKind = "modal",
+            focusOwnerInstanceId = 9922L,
+            modalKinds = listOf("tabs"),
+            modalInstanceIds = listOf(9922L)
+        )
+        assertTrue(
+            "a modal is not an IME/input-focus transition",
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                address, modal, weakReferenceMatches = true
+            ) == null
+        )
+        val lostWindow = ime.copy(activityWindowHasFocus = false)
+        assertTrue(
+            "input focus cannot rebase after Activity window focus is lost",
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                address, lostWindow, weakReferenceMatches = true
+            ) == null
+        )
+        val unfocusedIme = ime.copy(focusOwnerHasFocus = false)
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                address, unfocusedIme, weakReferenceMatches = true
+            ) == null
+        )
+    }
+
+    @Test
+    fun inputFocusRebaseStillRejectsActivityProcessAndTabIdentityChanges() {
+        val address = state(
+            ownerStateSequence = 40L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 9901L,
+            addressInputHasFocus = true
+        )
+        val ime = address.copy(
+            ownerStateSequence = 41L,
+            focusOwnerKind = "ime",
+            imeVisible = true
+        )
+        val wrongOwners = listOf(
+            ime.copy(activityInstanceId = 1),
+            ime.copy(processId = 1),
+            ime.copy(processName = "other.process"),
+            ime.copy(processInstanceId = "other-process"),
+            ime.copy(activityResumed = false, activityInBackground = true),
+            ime.copy(activeTabId = "other-tab"),
+            ime.copy(activeTabNavigationGeneration = address.activeTabNavigationGeneration + 1L),
+            ime.copy(pageUrl = "https://example.test/other"),
+            ime.copy(webViewInstanceId = address.webViewInstanceId + 1)
+        )
+        wrongOwners.forEach { changed ->
+            assertTrue(
+                "input focus must not mask Activity/process/tab/page mutation: $changed",
+                AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                    address, changed, weakReferenceMatches = true
+                ) == null
+            )
+        }
+    }
+
+    @Test
     fun lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges() {
         val captured = state(
             lifecycleGeneration = 10L,
