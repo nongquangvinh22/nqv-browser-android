@@ -364,70 +364,164 @@ def run_fixtures() -> int:
     assert ui_observation_plan(3.324, grace_available=True) == ("uiautomator-grace", 5.426)
     assert ui_observation_plan(3.324, grace_available=False) == ("unavailable", 0.0)
 
-    # Every negative mutation rewrites the real module source and executes it.
-    # This prevents inert string-only mutations from being reported as coverage.
+    # Mutations execute only the production policy definitions. Fixture literals and
+    # comments are intentionally outside this source region, so anchors identify
+    # one live implementation site rather than echoing their own test strings.
     source = open(__file__, encoding="utf-8").read()
+    fixture_boundary = "\ndef run_fixtures() -> int:\n"
+    if source.count(fixture_boundary) != 1:
+        raise AssertionError("run_fixtures boundary must match exactly once")
+    policy_source = source.split(fixture_boundary, 1)[0]
+    if not policy_source.endswith("\n"):
+        raise AssertionError("production policy source boundary is incomplete")
+
+    policy_mutations_rejected = []
 
     def policy_mutation(token, replacement, label):
-        matches = source.count(token)
+        matches = policy_source.count(token)
         if matches != 1:
             raise AssertionError(
-                label + " mutation expected one live-source match, got " + str(matches)
+                label + " mutation expected one live-policy match, got " + str(matches)
             )
-        changed = source.replace(token, replacement, 1)
-        if changed == source or token in changed:
-            raise AssertionError(label + " mutation did not alter the executable source")
+        changed = policy_source.replace(token, replacement, 1)
+        if changed == policy_source or token in changed:
+            raise AssertionError(label + " mutation did not uniquely alter policy source")
         namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
         exec(compile(changed, "<" + label + ">", "exec"), namespace, namespace)
         return namespace
+
+    def require_policy(condition, reason):
+        if not condition:
+            raise AssertionError(reason)
+
+    def expect_policy_rejection(label, namespace, checker, expected_reason):
+        try:
+            checker(namespace)
+        except AssertionError as rejection:
+            if str(rejection) != expected_reason:
+                raise AssertionError(
+                    label + " mutation rejected for the wrong reason: " + str(rejection)
+                ) from rejection
+        else:
+            raise AssertionError(label + " mutation escaped its policy contract checker")
+        policy_mutations_rejected.append(label)
 
     mutated_direct = policy_mutation(
         "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:",
         "if False:",
         "direct-route",
     )
-    assert mutated_direct["ui_observation_plan"](6.797, False)[0] != "app-view"
+    direct_route_reason = (
+        "#1086 6.797s observation must select a fresh app-view route after grace is spent"
+    )
+    expect_policy_rejection(
+        "direct-route",
+        mutated_direct,
+        lambda policy: require_policy(
+            policy["ui_observation_plan"](6.797, False) == ("app-view", 0.0),
+            direct_route_reason,
+        ),
+        direct_route_reason,
+    )
 
     direct_budget = (
-        "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (\\n"
-        "    APP_VIEW_FALLBACK_MINIMUM_SECONDS\\n"
-        "    + UI_OBSERVATION_GRACE_CUSHION_SECONDS\\n"
+        "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (\n"
+        "    APP_VIEW_FALLBACK_MINIMUM_SECONDS\n"
+        "    + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
         ")"
-    ).replace("\\n", "\n")
+    )
     mutated_direct_cushion = policy_mutation(
         direct_budget,
         "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = APP_VIEW_FALLBACK_MINIMUM_SECONDS",
         "direct-cushion",
     )
-    assert mutated_direct_cushion["ui_observation_plan"](5.25, False)[0] == "app-view"
+    direct_cushion_reason = (
+        "5.25s must remain below the 5.50s direct app-view floor"
+    )
+    expect_policy_rejection(
+        "direct-cushion",
+        mutated_direct_cushion,
+        lambda policy: require_policy(
+            policy["ui_observation_plan"](5.25, False) == ("unavailable", 0.0),
+            direct_cushion_reason,
+        ),
+        direct_cushion_reason,
+    )
 
     mutated_attempt = policy_mutation(
         "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS",
         "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = 3.0",
         "attempt-minimum",
     )
-    assert abs(mutated_attempt["ui_observation_grace_seconds"](3.324) - 5.176) < 0.001
+    attempt_reason = (
+        "8.74s must remain below the complete 8.75s UIAutomator observation cycle"
+    )
+    expect_policy_rejection(
+        "attempt-minimum",
+        mutated_attempt,
+        lambda policy: require_policy(
+            policy["ui_observation_plan"](8.74, False) == ("app-view", 0.0),
+            attempt_reason,
+        ),
+        attempt_reason,
+    )
 
     mutated_fallback = policy_mutation(
         "APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0",
         "APP_VIEW_FALLBACK_MINIMUM_SECONDS = 4.75",
         "fallback-minimum",
     )
-    assert mutated_fallback["ui_observation_plan"](5.3, False)[0] == "app-view"
+    fallback_reason = "app-view fallback must reserve the full 5.00s owner-plus-marker window"
+    expect_policy_rejection(
+        "fallback-minimum",
+        mutated_fallback,
+        lambda policy: require_policy(
+            not policy["app_view_fallback_budget_ready"](4.9),
+            fallback_reason,
+        ),
+        fallback_reason,
+    )
 
     mutated_cushion = policy_mutation(
         "UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5",
         "UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.0",
         "cushion-minimum",
     )
-    assert mutated_cushion["ui_observation_plan"](5.25, False)[0] == "app-view"
+    cushion_reason = "one-shot observation grace must retain its 0.50s cushion"
+    expect_policy_rejection(
+        "cushion-minimum",
+        mutated_cushion,
+        lambda policy: require_policy(
+            abs(policy["UI_OBSERVATION_GRACE_MAX_SECONDS"] - 8.75) < 0.001,
+            cushion_reason,
+        ),
+        cushion_reason,
+    )
 
     mutated_marker = policy_mutation(
         "APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75",
         "APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.5",
         "marker-minimum",
     )
-    assert mutated_marker["app_view_marker_budget_ready"](2.6)
+    marker_reason = "app-view marker read must reserve at least 2.75s"
+    expect_policy_rejection(
+        "marker-minimum",
+        mutated_marker,
+        lambda policy: require_policy(
+            not policy["app_view_marker_budget_ready"](2.6),
+            marker_reason,
+        ),
+        marker_reason,
+    )
+
+    expected_mutations = {
+        "direct-route", "direct-cushion", "attempt-minimum",
+        "fallback-minimum", "cushion-minimum", "marker-minimum",
+    }
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 6:
+        raise AssertionError(
+            "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
+        )
 
     # Measured #1018: the dump consumed 2.359s; the old 3s outer wait gave a
     # single 2.4s attempt no time to pull/parse XML, then less than MIN_UI_ATTEMPT.
@@ -588,7 +682,8 @@ def run_fixtures() -> int:
         "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
         "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "
-        "launcher/app-owned fallback and transport/ANR classifications remain strict",
+        "launcher/app-owned fallback and transport/ANR classifications remain strict; "
+        "policy-mutations=6/6 exact-live-policy-match/correct-contract-rejection",
         flush=True,
     )
     return 0
