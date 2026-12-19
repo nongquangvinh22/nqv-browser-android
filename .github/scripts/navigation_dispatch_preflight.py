@@ -14,39 +14,14 @@ ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / ".github" / "scripts" / "verify-emulator-ui.sh"
 PYTHON_LAUNCH = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'"
 
-ASSIGNMENTS = {
-    "_NAVIGATION_BROADCAST_NONCES_SENT",
-    "_NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS",
-    "_NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS",
-    "_NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS",
-    "_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS",
-    "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
-    "_NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS",
-    "_NAVIGATION_RETRY_MIN_COMMAND_SECONDS",
-    "_NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS",
-    "_NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS",
-}
-CLASSES = {
-    "BoundedAdbCommandTimeout",
-    "DuplicateNavigationBroadcastNonce",
-    "NavigationDispatchObservationBudgetExhausted",
-}
-FUNCTIONS = {
-    "_navigation_request_id_from_args",
-    "_parse_broadcast_result",
-    "_run_navigation_broadcast_once",
-    "_classify_navigation_dispatch_observation",
-    "_navigation_broadcast_command_timeout_seconds",
-    "_navigation_cat_percentile",
-    "_navigation_cat_next_budget_ms",
-    "_navigation_lifecycle_observation_budget_ms",
-    "_navigation_dispatch_observation_flags",
-    "_navigation_dispatch_retry_allowed",
-    "_navigation_dispatch_failure_class",
-    "_queued_main_looper_start_deadline_seconds",
+FIXTURE_FUNCTIONS = (
     "_test_navigation_main_looper_watchdog_observation_fixtures",
     "_test_navigation_dispatch_timeout_recovery_fixtures",
-}
+)
+INJECTED_BINDINGS = {"out", "bounded_adb_command", "__name__"}
+CONTRACT_GLOBAL_PREFIXES = (
+    "_navigation_", "_NAVIGATION_", "NavigationDispatch", "BoundedAdb",
+)
 
 
 def fail(message: str) -> None:
@@ -73,88 +48,148 @@ def embedded_python_source() -> str:
     return "".join(payload_lines[:end_index])
 
 
-def selected_fixture_module(source: str) -> tuple[ast.Module, int]:
+def _target_names(target: ast.expr) -> set[str]:
+    if isinstance(target, ast.Name):
+        return {target.id}
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return set().union(*(_target_names(item) for item in target.elts))
+    return set()
+
+
+def _top_level_bindings(node: ast.stmt) -> set[str]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {node.name}
+    if isinstance(node, ast.Assign):
+        return set().union(*(_target_names(target) for target in node.targets))
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        return _target_names(node.target)
+    if isinstance(node, ast.Import):
+        return {
+            alias.asname or alias.name.split(".", 1)[0]
+            for alias in node.names
+        }
+    if isinstance(node, ast.ImportFrom):
+        return {
+            alias.asname or alias.name
+            for alias in node.names
+            if alias.name != "*"
+        }
+    return set()
+
+
+def _loaded_names(node: ast.AST) -> set[str]:
+    return {
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+    }
+
+
+def selected_fixture_module(source: str) -> ast.Module:
     try:
         parsed = ast.parse(source, filename=str(HARNESS))
     except SyntaxError as error:
         fail(f"main harness Python is not parseable: {error}")
 
-    top_level_functions = {
-        node.name: node
-        for node in parsed.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    top_level_classes = {
-        node.name: node
-        for node in parsed.body
-        if isinstance(node, ast.ClassDef)
-    }
-    missing = sorted(
-        (FUNCTIONS - set(top_level_functions))
-        | (CLASSES - set(top_level_classes))
-    )
-    if missing:
-        fail("required top-level dispatch/startup definitions missing: " + repr(missing))
-
-    parser_line = top_level_functions["_parse_broadcast_result"].lineno
-    runner_line = top_level_functions["_run_navigation_broadcast_once"].lineno
-    observation_budget_line = top_level_functions["_navigation_lifecycle_observation_budget_ms"].lineno
-    retry_fixture_line = top_level_functions["_test_navigation_dispatch_timeout_recovery_fixtures"].lineno
-    retry_call_lines = [
-        node.lineno
-        for node in parsed.body
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "_test_navigation_dispatch_timeout_recovery_fixtures"
-    ]
-    if len(retry_call_lines) != 1:
-        fail("expected exactly one eager navigation dispatch retry fixture call")
-    if not (
-        parser_line < runner_line < observation_budget_line < retry_fixture_line < retry_call_lines[0]
-    ):
-        fail(
-            "broadcast result parser must be defined before the runner and eager retry fixture; "
-            f"parser={parser_line}, runner={runner_line}, fixture={retry_fixture_line}, "
-            f"call={retry_call_lines[0]}"
-        )
-
-    selected = []
+    bindings: dict[str, list[ast.stmt]] = {}
     for node in parsed.body:
-        if isinstance(node, ast.ClassDef) and node.name in CLASSES:
-            selected.append(node)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in FUNCTIONS:
-            selected.append(node)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            assigned = {
-                target.id
-                for target in targets
-                if isinstance(target, ast.Name)
-            }
-            if assigned & ASSIGNMENTS:
-                selected.append(node)
+        for name in _top_level_bindings(node):
+            bindings.setdefault(name, []).append(node)
 
-    selected_names = {
-        node.name if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-        else target.id
-        for node in selected
-        for target in (
-            node.targets if isinstance(node, ast.Assign)
-            else [node.target] if isinstance(node, ast.AnnAssign)
-            else [ast.Name(id=node.name)]
-        )
-        if isinstance(target, ast.Name)
-    }
-    required_bindings = FUNCTIONS | CLASSES | ASSIGNMENTS
-    missing_bindings = sorted(required_bindings - selected_names)
-    if missing_bindings:
-        fail("fixture extraction omitted required definitions: " + repr(missing_bindings))
+    fixture_calls: dict[str, list[ast.Expr]] = {name: [] for name in FIXTURE_FUNCTIONS}
+    for node in parsed.body:
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in fixture_calls
+        ):
+            fixture_calls[node.value.func.id].append(node)
 
-    # Preserve exact source order so the test exercises the same forward-reference
-    # constraints as the production harness, rather than a hand-reordered mock.
-    selected.sort(key=lambda node: node.lineno)
-    return ast.Module(body=selected, type_ignores=[]), retry_call_lines[0]
+    selected: dict[int, ast.stmt] = {}
+    for fixture_name in FIXTURE_FUNCTIONS:
+        calls = fixture_calls[fixture_name]
+        if len(calls) != 1:
+            fail(
+                f"expected exactly one eager runtime call for {fixture_name}; "
+                f"found {len(calls)}"
+            )
+        call_line = calls[0].lineno
+        pending = [fixture_name]
+        visited: set[str] = set()
+
+        while pending:
+            name = pending.pop()
+            if name in visited or name in INJECTED_BINDINGS:
+                continue
+            visited.add(name)
+
+            candidates = bindings.get(name, [])
+            before_call = [
+                candidate for candidate in candidates
+                if getattr(candidate, "lineno", 0) < call_line
+            ]
+            if not before_call:
+                if candidates:
+                    first_late = min(
+                        getattr(candidate, "lineno", 0)
+                        for candidate in candidates
+                    )
+                    fail(
+                        f"runtime fixture dependency {name} is defined after its eager "
+                        f"call (definition line {first_late}, call line {call_line})"
+                    )
+                if name.startswith(CONTRACT_GLOBAL_PREFIXES):
+                    fail(f"runtime fixture dependency is missing: {name}")
+                continue
+
+            # Resolve the latest top-level definition that had executed at this call site.
+            chosen = max(before_call, key=lambda candidate: candidate.lineno)
+            if id(chosen) not in selected:
+                selected[id(chosen)] = chosen
+                pending.extend(_loaded_names(chosen) - visited)
+
+        selected[id(calls[0])] = calls[0]
+
+    # The source-ordered module contains the exact eager call expressions from runtime.
+    ordered = sorted(selected.values(), key=lambda node: node.lineno)
+    return ast.Module(body=ordered, type_ignores=[])
+
+
+def validate_missing_dependency_mutations(source: str) -> None:
+    mutations = (
+        (
+            "cat budget helper",
+            "def _navigation_cat_next_budget_ms(",
+            "def _navigation_cat_next_budget_ms_removed(",
+            "_navigation_cat_next_budget_ms",
+        ),
+        (
+            "cat timeout sample state",
+            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []",
+            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS_REMOVED = []",
+            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
+        ),
+    )
+    for label, original, replacement, expected_symbol in mutations:
+        if source.count(original) != 1:
+            fail(f"cannot construct missing-dependency mutation for {label}")
+        mutated = source.replace(original, replacement, 1)
+        try:
+            selected_fixture_module(mutated)
+        except SystemExit as error:
+            if expected_symbol not in str(error):
+                fail(
+                    f"missing-dependency mutation for {label} failed for the wrong reason: "
+                    + str(error)
+                )
+        else:
+            fail(f"missing-dependency mutation escaped preflight: {label}")
+    print(
+        "[preflight][navigation-dispatch-dependency-mutations] PASS "
+        "missing-cat-helper=FAIL missing-timeout-sample-state=FAIL",
+        flush=True,
+    )
 
 
 def run_fixtures(module: ast.Module) -> None:
@@ -167,20 +202,18 @@ def run_fixtures(module: ast.Module) -> None:
             "re": re,
             "time": time,
             "out": Path(temporary),
-            # The ACK/retry fixture injects a deterministic runner; real ADB must
-            # never be reached from this host-only preflight.
+            # The exact embedded fixture call uses a deterministic injected runner;
+            # real ADB must never be reached from this host-only preflight.
             "bounded_adb_command": lambda *args, **kwargs: fail(
                 "fixture unexpectedly attempted a real ADB command"
             ),
         }
         try:
             exec(compile(module, str(HARNESS), "exec"), namespace, namespace)
-            namespace["_test_navigation_main_looper_watchdog_observation_fixtures"]()
-            namespace["_test_navigation_dispatch_timeout_recovery_fixtures"]()
         except SystemExit:
             raise
         except Exception as error:
-            fail(f"production navigation dispatch fixture raised {type(error).__name__}: {error}")
+            fail(f"production embedded navigation/startup fixture raised {type(error).__name__}: {error}")
 
 
 def validate_snapshot_logcat_boundary(source: str) -> None:
@@ -693,7 +726,8 @@ def main() -> None:
     validate_navigation_dispatch_budget_contract(source)
     validate_network_final_gate(source)
     validate_owner_lifecycle_rebase_source()
-    module, _ = selected_fixture_module(source)
+    validate_missing_dependency_mutations(source)
+    module = selected_fixture_module(source)
     run_fixtures(module)
     print(
         "[preflight][navigation-dispatch] PASS startup + lifecycle fixtures; "

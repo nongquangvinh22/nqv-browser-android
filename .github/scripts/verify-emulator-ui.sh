@@ -770,6 +770,8 @@ def acceptance_excepthook(error_type, error, traceback):
         failure_class = "TIMEOUT_APP" if active_section else "TIMEOUT_INFRA"
     elif isinstance(error, AssertionError):
         failure_class = "FAIL_HARNESS_ASSERT" if fixture_frame else "FAIL_ASSERT"
+    elif fixture_frame:
+        failure_class = "FAIL_HARNESS_FIXTURE"
     else:
         failure_class = "FAIL_ASSERT"
     with last_section_path.open("a", encoding="utf-8") as marker:
@@ -1870,6 +1872,38 @@ def _test_navigation_main_looper_watchdog_observation_fixtures():
 _test_navigation_main_looper_watchdog_observation_fixtures()
 
 
+_NAVIGATION_CAT_LATENCY_SAMPLES_MS = []
+# Keep censored timeouts separately: a p95 dominated by fast cats must not erase
+# evidence that an individual ADB operation exceeded its allotted wall-clock budget.
+_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []
+
+
+def _navigation_cat_percentile(samples, percentile):
+    values = sorted(int(value) for value in samples if int(value) >= 0)
+    if not values:
+        return None
+    index = min(len(values) - 1, max(0, int(math.ceil(percentile * len(values))) - 1))
+    return values[index]
+
+
+def _navigation_cat_next_budget_ms(
+    samples, previous_budget_ms, remaining_ms, timeout_samples=None
+):
+    """Size the next single cat from successful p95 and recent censored timeout data."""
+    p95 = _navigation_cat_percentile(samples, 0.95)
+    measured_budget = int(math.ceil(p95 * 2.0 + 50)) if p95 is not None else 350
+    recent_timeouts = list(timeout_samples or ())[-4:]
+    timeout_budget = (
+        int(math.ceil(max(int(value) for value in recent_timeouts) * 2.0 + 50))
+        if recent_timeouts else 350
+    )
+    target = max(350, measured_budget, timeout_budget)
+    if previous_budget_ms is not None:
+        target = max(target, int(previous_budget_ms) * 2)
+    # Cap one observation at 1.2s; the monotonic request/phase deadline is tighter.
+    target = min(1200, int(target))
+    return max(1, min(target, max(1, int(remaining_ms))))
+
 def _test_navigation_dispatch_timeout_recovery_fixtures():
     # The largest observed successful adb am-broadcast round trip was 1,365ms.
     # A 1,800ms command cap gives 435ms transport headroom and is > the
@@ -1908,6 +1942,17 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
     )
     if receipt_cat_budget_ms <= 50:
         raise AssertionError("independent reader failed to fund a receipt cat spawn")
+    saved_timeout_samples = list(_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS)
+    try:
+        _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS[:] = [612]
+        timeout_sample_budget_ms = _navigation_cat_next_budget_ms(
+            [first_snapshot_cat_elapsed_ms], None, 2000,
+            timeout_samples=_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS,
+        )
+    finally:
+        _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS[:] = saved_timeout_samples
+    if timeout_sample_budget_ms != 1200:
+        raise AssertionError("censored timeout-sample state did not size the next cat budget")
     try:
         _navigation_lifecycle_observation_budget_ms(600)
     except NavigationDispatchObservationBudgetExhausted:
@@ -11023,39 +11068,6 @@ def _classify_navigation_attempt_cat_result(key, path, result):
     if path.casefold() in folded and "is a directory" in folded:
         return {"state": "not-regular", "raw": "", "output": output}
     return {"state": "read-error", "raw": "", "output": output}
-
-
-_NAVIGATION_CAT_LATENCY_SAMPLES_MS = []
-# Keep censored timeouts separately: a p95 dominated by fast cats must not erase
-# evidence that an individual ADB operation exceeded its allotted wall-clock budget.
-_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []
-
-
-def _navigation_cat_percentile(samples, percentile):
-    values = sorted(int(value) for value in samples if int(value) >= 0)
-    if not values:
-        return None
-    index = min(len(values) - 1, max(0, int(math.ceil(percentile * len(values))) - 1))
-    return values[index]
-
-
-def _navigation_cat_next_budget_ms(
-    samples, previous_budget_ms, remaining_ms, timeout_samples=None
-):
-    """Size the next single cat from successful p95 and recent censored timeout data."""
-    p95 = _navigation_cat_percentile(samples, 0.95)
-    measured_budget = int(math.ceil(p95 * 2.0 + 50)) if p95 is not None else 350
-    recent_timeouts = list(timeout_samples or ())[-4:]
-    timeout_budget = (
-        int(math.ceil(max(int(value) for value in recent_timeouts) * 2.0 + 50))
-        if recent_timeouts else 350
-    )
-    target = max(350, measured_budget, timeout_budget)
-    if previous_budget_ms is not None:
-        target = max(target, int(previous_budget_ms) * 2)
-    # Cap one observation at 1.2s; the monotonic request/phase deadline is tighter.
-    target = min(1200, int(target))
-    return max(1, min(target, max(1, int(remaining_ms))))
 
 
 def _read_navigation_cat_with_retry(
