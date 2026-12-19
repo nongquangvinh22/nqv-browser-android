@@ -56,6 +56,10 @@ jobs:
             .github/scripts/navigation_dispatch_preflight.py \
             .github/scripts/dock_page_host_preflight.py \
             .github/scripts/animation_scale_restore.py
+            .github/scripts/acceptance_readiness_marker_preflight.py
+
+      - name: Execute embedded readiness-marker AtomicFile preflight
+        run: python3 .github/scripts/acceptance_readiness_marker_preflight.py
 
       - name: Validate cold-start navigation cache contract before device startup
         run: python3 .github/scripts/navigation_cache_contract.py

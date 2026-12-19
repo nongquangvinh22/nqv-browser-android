@@ -3049,7 +3049,7 @@ def _test_acceptance_readiness_marker_reader_fixtures():
         "activityResumed": True,
         "activityForeground": True,
         "windowHasFocus": True,
-        "activityWindowFocus": True,
+        "activityWindowHasFocus": True,
         "modalWindowHasFocus": False,
         "focusOwnerKind": "webview",
         "focusOwnerInstanceId": 54112300,
