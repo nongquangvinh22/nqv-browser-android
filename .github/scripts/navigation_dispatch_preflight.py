@@ -717,12 +717,12 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     # The post-write decision must use the fresh immutable owner reference, not
     # the already-normalized value that was used for the preceding AtomicFile write.
     post_write_owner_race = re.search(
-        r"\\bval\\s+ownerAtCommit\\s*=\\s*navigationAcceptanceOwnerState\\s*"
-        r"val\\s+ownerAtCommitDecision\\s*=\\s*"
-        r"AcceptanceActivityOwnerStateContract\\.prepareForAtomicPublication\\s*"
-        r"\\(\\s*captured\\s*=\\s*normalizedOwner\\s*,\\s*"
-        r"current\\s*=\\s*ownerAtCommit\\s*,\\s*"
-        r"weakReferenceMatches\\s*=\\s*navigationAcceptanceActivity\\?\\.get\\(\\)\\s*===\\s*activity\\s*\\)",
+        r"\bval\s+ownerAtCommit\s*=\s*navigationAcceptanceOwnerState\s*"
+        r"val\s+ownerAtCommitDecision\s*=\s*"
+        r"AcceptanceActivityOwnerStateContract\.prepareForAtomicPublication\s*"
+        r"\(\s*captured\s*=\s*normalizedOwner\s*,\s*"
+        r"current\s*=\s*ownerAtCommit\s*,\s*"
+        r"weakReferenceMatches\s*=\s*navigationAcceptanceActivity\?\.get\(\)\s*===\s*activity\s*\)",
         confirm,
         re.DOTALL,
     )
@@ -734,8 +734,8 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     # Extract the real AtomicFile read-back race guard from the Kotlin block.
     # The marker is valid only after the entire guard body has been parsed.
     owner_race = re.search(
-        r"\\bif\\s*\\(\\s*!\\s*persistedOwnerMatches\\s*"
-        r"\\(\\s*persistedOwnerSnapshot\\s*,\\s*normalizedOwner\\s*\\)\\s*\\)\\s*\\{",
+        r"\bif\s*\(\s*!\s*persistedOwnerMatches\s*"
+        r"\(\s*persistedOwnerSnapshot\s*,\s*normalizedOwner\s*\)\s*\)\s*\{",
         needs_rebase,
     )
     owner_race_body = ""
