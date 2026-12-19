@@ -1880,137 +1880,173 @@ open class MainActivity : android.app.Activity() {
                                     )
                                 }
 
-                                // The owner reference can advance while the AtomicFile is being
-                                // read back. Rebase only through the same strict identity/focus
-                                // contract; one bounded repair write handles a sequence-only race.
-                                val ownerAtCommit = navigationAcceptanceOwnerState
-                                val ownerAtCommitDecision =
-                                    AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
-                                        captured = normalizedOwner,
-                                        current = ownerAtCommit,
-                                        weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
-                                    )
-                                if (!ownerAtCommitDecision.allowed) {
-                                    val focusFailure = ownerAtCommitDecision.failures.any { failure ->
-                                        failure.startsWith("focus-") ||
-                                            failure.contains("modal") ||
-                                            failure.contains("ime") ||
-                                            failure.contains("suggestion") ||
-                                            failure.contains("dock-page") ||
-                                            failure.contains("activity-window")
+                                // Reconcile a bounded sequence of same-owner input-focus transitions.
+                                // Each pass captures one immutable current owner, validates the strict
+                                // Activity/process/tab/page/revision/modal contract, and preserves
+                                // focusFailures through prepareForAtomicPublication. No dispatch is replayed.
+                                var ownerToReconcile = normalizedOwner
+                                var finalOwner = normalizedOwner
+                                var finalChangedFields: List<String> = emptyList()
+                                var repairWrites = 0
+                                var confirmationPasses = 0
+                                var ownerConfirmed = false
+                                while (!ownerConfirmed) {
+                                    if (
+                                        confirmationPasses >=
+                                        AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES + 1
+                                    ) {
+                                        ownerChangeDiagnostic =
+                                            "owner-state-did-not-stabilize-within-bounded-rebase" +
+                                                "|confirmationPasses=" + confirmationPasses +
+                                                "|repairWrites=" + repairWrites +
+                                                "|maximumRepairWrites=" +
+                                                    AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES +
+                                                "|ownerStateSequence=" + finalOwner.ownerStateSequence
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                            revisionAfter
+                                        )
                                     }
-                                    ownerChangeDiagnostic =
-                                        "owner-rebase-rejected-before-stable-return" +
-                                            "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
-                                            "|failures=" + ownerAtCommitDecision.failures.joinToString(",") +
-                                            "|expectedOwnerStateSequence=" + normalizedOwner.ownerStateSequence +
-                                            "|observedOwnerStateSequence=" +
-                                                (ownerAtCommit?.ownerStateSequence ?: -1L)
-                                    android.util.Log.w(
-                                        "NQV-NavigationState",
-                                        "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
-                                            "|" + ownerChangeDiagnostic
-                                    )
-                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                        if (focusFailure) {
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID
-                                        } else {
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED
-                                        },
-                                        revisionAfter
-                                    )
-                                }
+                                    confirmationPasses += 1
 
-                                var finalOwner = ownerAtCommitDecision.normalized ?: run {
-                                    ownerChangeDiagnostic =
-                                        "owner-normalization-missing-before-bounded-sequence-rebase" +
-                                            "|failures=" + ownerAtCommitDecision.failures.joinToString(",")
-                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
-                                        revisionAfter
-                                    )
-                                }
-                                if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
-                                    val sequenceBeforeRepair = normalizedOwner.ownerStateSequence
-                                    val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)
-                                    val verifiedRepairSnapshot = repairedSnapshot ?: run {
-                                        ownerChangeDiagnostic =
-                                            "atomic-owner-sequence-rebase-readback-missing" +
-                                                "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
-                                                "|ownerStateSequence=" + finalOwner.ownerStateSequence
-                                        android.util.Log.w(
-                                            "NQV-NavigationState",
-                                            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
-                                                requestId + "|" + ownerChangeDiagnostic
-                                        )
-                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
-                                            revisionAfter
-                                        )
-                                    }
-                                    if (!persistedOwnerMatches(verifiedRepairSnapshot, finalOwner)) {
-                                        ownerChangeDiagnostic =
-                                            "atomic-owner-sequence-rebase-readback-failed" +
-                                                "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
-                                                "|ownerStateSequence=" + finalOwner.ownerStateSequence
-                                        android.util.Log.w(
-                                            "NQV-NavigationState",
-                                            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
-                                                requestId + "|" + ownerChangeDiagnostic
-                                        )
-                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
-                                            revisionAfter
-                                        )
-                                    }
-                                    val ownerAfterRepair = navigationAcceptanceOwnerState
-                                    val afterRepairDecision =
+                                    val ownerAtConfirm = navigationAcceptanceOwnerState
+                                    val ownerDecision =
                                         AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
-                                            captured = finalOwner,
-                                            current = ownerAfterRepair,
+                                            captured = ownerToReconcile,
+                                            current = ownerAtConfirm,
                                             weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
                                         )
-                                    if (!afterRepairDecision.allowed) {
+                                    if (!ownerDecision.allowed) {
+                                        val focusFailure = ownerDecision.failures.any { failure ->
+                                            failure.startsWith("focus-") ||
+                                                failure.contains("modal") ||
+                                                failure.contains("ime") ||
+                                                failure.contains("suggestion") ||
+                                                failure.contains("dock-page") ||
+                                                failure.contains("activity-window")
+                                        }
                                         ownerChangeDiagnostic =
-                                            "owner-changed-during-bounded-sequence-rebase" +
-                                                "|changedFields=" + afterRepairDecision.changedFields.joinToString(",") +
-                                                "|failures=" + afterRepairDecision.failures.joinToString(",")
+                                            "owner-rebase-rejected-before-stable-return" +
+                                                "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                "|failures=" + ownerDecision.failures.joinToString(",") +
+                                                "|expectedOwnerStateSequence=" + ownerToReconcile.ownerStateSequence +
+                                                "|observedOwnerStateSequence=" +
+                                                    (ownerAtConfirm?.ownerStateSequence ?: -1L)
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            if (focusFailure) {
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID
+                                            } else {
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED
+                                            },
+                                            revisionAfter
+                                        )
+                                    }
+
+                                    val normalizedAtConfirm = ownerDecision.normalized ?: run {
+                                        ownerChangeDiagnostic =
+                                            "owner-normalization-missing-during-bounded-rebase" +
+                                                "|failures=" + ownerDecision.failures.joinToString(",")
                                         return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
                                             NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
                                             revisionAfter
                                         )
                                     }
-                                    val confirmedAfterRepair = afterRepairDecision.normalized ?: run {
-                                        ownerChangeDiagnostic =
-                                            "owner-normalization-missing-after-bounded-sequence-rebase" +
-                                                "|failures=" + afterRepairDecision.failures.joinToString(",")
-                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
-                                            revisionAfter
+                                    finalChangedFields = ownerDecision.changedFields
+
+                                    if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedAtConfirm)) {
+                                        if (
+                                            repairWrites >=
+                                            AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES
+                                        ) {
+                                            ownerChangeDiagnostic =
+                                                "owner-state-did-not-stabilize-within-bounded-rebase" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|expectedOwnerStateSequence=" + normalizedAtConfirm.ownerStateSequence +
+                                                    "|persistedOwnerStateSequence=" +
+                                                        (persistedOwnerSnapshot?.optLong("activityOwnerStateSequence", -1L) ?: -1L) +
+                                                    "|repairWrites=" + repairWrites +
+                                                    "|maximumRepairWrites=" +
+                                                        AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_CONFIRM_REJECTED|requestId=" + requestId +
+                                                    "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                                revisionAfter
+                                            )
+                                        }
+
+                                        val sequenceBeforeRepair = ownerToReconcile.ownerStateSequence
+                                        val repairedSnapshot = writeAndReadOwnerRebase(normalizedAtConfirm)
+                                        val verifiedRepairSnapshot = repairedSnapshot ?: run {
+                                            ownerChangeDiagnostic =
+                                                "atomic-owner-sequence-rebase-readback-missing" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|ownerStateSequence=" + normalizedAtConfirm.ownerStateSequence
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                    requestId + "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                                revisionAfter
+                                            )
+                                        }
+                                        if (!persistedOwnerMatches(verifiedRepairSnapshot, normalizedAtConfirm)) {
+                                            ownerChangeDiagnostic =
+                                                "atomic-owner-sequence-rebase-readback-failed" +
+                                                    "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                    "|ownerStateSequence=" + normalizedAtConfirm.ownerStateSequence
+                                            android.util.Log.w(
+                                                "NQV-NavigationState",
+                                                "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                    requestId + "|" + ownerChangeDiagnostic
+                                            )
+                                            return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                                NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                                revisionAfter
+                                            )
+                                        }
+
+                                        persistedOwnerSnapshot = verifiedRepairSnapshot
+                                        finalOwner = normalizedAtConfirm
+                                        ownerToReconcile = normalizedAtConfirm
+                                        repairWrites += 1
+                                        android.util.Log.i(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED|requestId=" + requestId +
+                                                "|fromSequence=" + sequenceBeforeRepair +
+                                                "|toSequence=" + finalOwner.ownerStateSequence +
+                                                "|repairWrite=" + repairWrites +
+                                                "|changedFields=" + ownerDecision.changedFields.joinToString(",") +
+                                                "|revision=" + revisionAfter
                                         )
+                                        // Re-read the current owner after every bounded AtomicFile repair.
+                                        continue
                                     }
-                                    if (!persistedOwnerMatches(verifiedRepairSnapshot, confirmedAfterRepair)) {
-                                        ownerChangeDiagnostic =
-                                            "owner-advanced-again-after-bounded-sequence-rebase" +
-                                                "|changedFields=" + afterRepairDecision.changedFields.joinToString(",") +
-                                                "|expectedOwnerStateSequence=" + confirmedAfterRepair.ownerStateSequence +
-                                                "|persistedOwnerStateSequence=" +
-                                                    verifiedRepairSnapshot.optLong("activityOwnerStateSequence", -1L)
-                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
-                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
-                                            revisionAfter
-                                        )
+
+                                    // Close the owner-reference race even when read-back already matches.
+                                    if (navigationAcceptanceOwnerState !== ownerAtConfirm) {
+                                        finalOwner = normalizedAtConfirm
+                                        ownerToReconcile = normalizedAtConfirm
+                                        continue
                                     }
-                                    finalOwner = confirmedAfterRepair
-                                    persistedOwnerSnapshot = verifiedRepairSnapshot
-                                    android.util.Log.i(
-                                        "NQV-NavigationState",
-                                        "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED|requestId=" + requestId +
-                                            "|fromSequence=" + sequenceBeforeRepair +
-                                            "|toSequence=" + finalOwner.ownerStateSequence +
-                                            "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
-                                            "|revision=" + revisionAfter
-                                    )
+
+                                    finalOwner = normalizedAtConfirm
+                                    ownerConfirmed = true
                                 }
 
                                 if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
@@ -2030,7 +2066,7 @@ open class MainActivity : android.app.Activity() {
                                         "|lifecycleGeneration=" + finalOwner.lifecycleGeneration +
                                         "|ownerStateSequence=" + finalOwner.ownerStateSequence +
                                         "|tabId=" + finalOwner.activeTabId +
-                                        "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
+                                        "|changedFields=" + finalChangedFields.joinToString(",") +
                                         "|revision=" + revisionAfter
                                 )
 

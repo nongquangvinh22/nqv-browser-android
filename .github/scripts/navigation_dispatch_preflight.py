@@ -704,16 +704,9 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         'persisted.optInt("processId", 0) == owner.processId',
         'persisted.optString("processInstanceId") == owner.processInstanceId',
         'persisted.optString("tabId") == owner.activeTabId',
-        "val ownerAtCommit = navigationAcceptanceOwnerState",
-        "AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(",
-        "var finalOwner = ownerAtCommitDecision.normalized ?: run",
-        "owner-normalization-missing-before-bounded-sequence-rebase",
-        "val verifiedRepairSnapshot = repairedSnapshot ?: run",
-        "atomic-owner-sequence-rebase-readback-missing",
-        "val confirmedAfterRepair = afterRepairDecision.normalized ?: run",
-        "if (!persistedOwnerMatches(verifiedRepairSnapshot, confirmedAfterRepair))",
-        'verifiedRepairSnapshot.optLong("activityOwnerStateSequence", -1L)',
-        "persistedOwnerSnapshot = verifiedRepairSnapshot",
+        "while (!ownerConfirmed)",
+        "MAX_ATOMIC_PUBLICATION_REBASE_WRITES",
+        "owner-state-did-not-stabilize-within-bounded-rebase",
         "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED",
         "SNAPSHOT_OWNER_CONFIRM_LINEARIZED",
     )
@@ -739,22 +732,44 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             repr(missing_owner_payload_identity)
         )
 
-    # The post-write decision must use the fresh immutable owner reference, not
-    # the already-normalized value that was used for the preceding AtomicFile write.
-    post_write_owner_race = re.search(
-        r"\bval\s+ownerAtCommit\s*=\s*navigationAcceptanceOwnerState\s*"
-        r"val\s+ownerAtCommitDecision\s*=\s*"
-        r"AcceptanceActivityOwnerStateContract\.prepareForAtomicPublication\s*"
-        r"\(\s*captured\s*=\s*normalizedOwner\s*,\s*"
-        r"current\s*=\s*ownerAtCommit\s*,\s*"
-        r"weakReferenceMatches\s*=\s*navigationAcceptanceActivity\?\.get\(\)\s*===\s*activity\s*\)",
+    # Each bounded confirmation pass must sample the latest immutable owner reference.
+    owner_reconcile_loop = re.search(
+        r"while\\s*\\(\\s*!ownerConfirmed\\s*\\)\\s*\\{",
         confirm,
-        re.DOTALL,
     )
-    if post_write_owner_race is None:
-        violations.append(
-            "post-write publication must use the latest owner snapshot as current in prepareForAtomicPublication"
+    if owner_reconcile_loop is None:
+        violations.append("publication must use a bounded repeated owner reconcile/confirm loop")
+    else:
+        try:
+            owner_reconcile_body = _kotlin_braced_region(
+                confirm, owner_reconcile_loop.end() - 1, "bounded owner reconcile loop"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            owner_reconcile_body = ""
+        required_loop_contract = (
+            "val ownerAtConfirm = navigationAcceptanceOwnerState",
+            "captured = ownerToReconcile",
+            "current = ownerAtConfirm",
+            "AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(",
+            "repairWrites >=",
+            "MAX_ATOMIC_PUBLICATION_REBASE_WRITES",
+            "owner-state-did-not-stabilize-within-bounded-rebase",
+            "navigationAcceptanceOwnerState !== ownerAtConfirm",
+            "writeAndReadOwnerRebase(normalizedAtConfirm)",
+            "persistedOwnerMatches(verifiedRepairSnapshot, normalizedAtConfirm)",
+            "persistedOwnerSnapshot = verifiedRepairSnapshot",
+            "repairWrites += 1",
+            "continue",
         )
+        missing_loop_contract = [
+            token for token in required_loop_contract if token not in owner_reconcile_body
+        ]
+        if missing_loop_contract:
+            violations.append(
+                "bounded owner reconcile loop is incomplete or no longer fail-closed: " +
+                repr(missing_loop_contract)
+            )
 
     # Extract the real AtomicFile read-back race guard from the Kotlin block.
     # The marker is valid only after the entire guard body has been parsed.
@@ -788,81 +803,12 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
                 "AtomicFile read-back race guard must remain fail-closed: " + repr(missing_owner_race_body)
             )
 
-    final_owner_guard = re.search(
-        r"\bvar\s+finalOwner\s*=\s*ownerAtCommitDecision\.normalized\s*\?:\s*run\s*\{",
-        confirm,
-    )
-    if final_owner_guard is None:
-        violations.append("initial post-write owner normalization must fail closed when absent")
-    else:
-        try:
-            final_owner_guard_body = _kotlin_braced_region(
-                confirm, final_owner_guard.end() - 1, "nullable initial publication owner guard"
-            )
-        except ValueError as error:
-            violations.append(str(error))
-            final_owner_guard_body = ""
-        if (
-            "owner-normalization-missing-before-bounded-sequence-rebase" not in final_owner_guard_body
-            or "NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED" not in final_owner_guard_body
-            or "return@synchronized" not in final_owner_guard_body
-        ):
-            violations.append("missing initial publication owner must remain fail-closed as OWNER_CHANGED")
-
-    repair_snapshot_guard = re.search(
-        r"\bval\s+verifiedRepairSnapshot\s*=\s*repairedSnapshot\s*\?:\s*run\s*\{",
-        confirm,
-    )
-    if repair_snapshot_guard is None:
-        violations.append(
-            "repair snapshot must be null-checked before JSONObject field access and fail closed"
-        )
-    else:
-        try:
-            repair_snapshot_guard_body = _kotlin_braced_region(
-                confirm, repair_snapshot_guard.end() - 1, "nullable AtomicFile repair snapshot guard"
-            )
-        except ValueError as error:
-            violations.append(str(error))
-            repair_snapshot_guard_body = ""
-        required_null_rejection = (
-            "atomic-owner-sequence-rebase-readback-missing",
-            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED",
-            "NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID",
-            "return@synchronized",
-        )
-        missing_null_rejection = [
-            token for token in required_null_rejection if token not in repair_snapshot_guard_body
-        ]
-        if missing_null_rejection:
-            violations.append(
-                "nullable repair snapshot must return SNAPSHOT_INVALID: " + repr(missing_null_rejection)
-            )
+    if "val verifiedRepairSnapshot = repairedSnapshot ?: run" not in confirm:
+        violations.append("every bounded owner repair write must null-check its AtomicFile read-back")
     if "repairedSnapshot.optLong(" in confirm or "persistedOwnerSnapshot = repairedSnapshot" in confirm:
-        violations.append(
-            "nullable repairedSnapshot must not be dereferenced or published before its non-null local is established"
-        )
-
-    normalized_repair_guard = re.search(
-        r"\bval\s+confirmedAfterRepair\s*=\s*afterRepairDecision\.normalized\s*\?:\s*run\s*\{",
-        confirm,
-    )
-    if normalized_repair_guard is None:
-        violations.append("normalized owner after bounded repair must fail closed when absent")
-    else:
-        try:
-            normalized_repair_guard_body = _kotlin_braced_region(
-                confirm, normalized_repair_guard.end() - 1, "nullable normalized repair owner guard"
-            )
-        except ValueError as error:
-            violations.append(str(error))
-            normalized_repair_guard_body = ""
-        if (
-            "owner-normalization-missing-after-bounded-sequence-rebase" not in normalized_repair_guard_body
-            or "NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED" not in normalized_repair_guard_body
-            or "return@synchronized" not in normalized_repair_guard_body
-        ):
-            violations.append("missing normalized repair owner must remain fail-closed as OWNER_CHANGED")
+        violations.append("nullable repairedSnapshot must not be dereferenced or published before non-null is established")
+    if "val normalizedAtConfirm = ownerDecision.normalized ?: run" not in confirm:
+        violations.append("every owner reconcile pass must fail closed when normalization is absent")
 
     if "navigationAcceptanceOwnerState !== ownerNow" in confirm:
         violations.append(
@@ -897,15 +843,19 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         if published.start() < needs_rebase_end:
             violations.append("terminal published marker precedes completion of the normalized-owner AtomicFile path")
 
-    if "val ownerAtCommit = navigationAcceptanceOwnerState" not in confirm:
-        violations.append("non-rebased publication must also reconcile the latest immutable owner snapshot")
-    if "owner-advanced-again-after-bounded-sequence-rebase" not in confirm:
-        violations.append("a second race during the bounded repair write must still fail closed")
+    if "owner-state-did-not-stabilize-within-bounded-rebase" not in confirm:
+        violations.append("continuous owner changes must fail with the bounded-instability diagnostic")
+    if "const val MAX_ATOMIC_PUBLICATION_REBASE_WRITES = 3" not in owner:
+        violations.append("AtomicFile owner rebase write ceiling must remain fixed at three")
+    if "val focusProblems = focusFailures(normalized, current)" not in owner:
+        violations.append("approved owner rebase must continue running focusFailures after normalization")
 
     required_fixtures = (
         "omniboxFocusAndImeShowHideRebaseOnlyTheCurrentInputFocusState",
         "emulator1057SameOwnerSequenceAdvanceAfterAtomicWriteIsRebased",
         "emulator1057PublicationRebaseRejectsOwnerTabModalAndInvalidFocusChanges",
+        "emulator1067SameOwnerFocusImeTransitionsReconcileAcrossBoundedAtomicWrites",
+        "emulator1067RebaseRejectsOwnerModalDockFocusAndUnstableBeyondWriteLimit",
         "inputFocusRebaseRejectsUnrelatedRevisionModalAndInvalidFocusSignals",
         "inputFocusRebaseStillRejectsActivityProcessAndTabIdentityChanges",
         "lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges",
@@ -956,8 +906,8 @@ def validate_owner_lifecycle_rebase_source() -> None:
     if violations:
         fail("owner lifecycle/input-focus publish contract is incomplete: " + repr(violations))
 
-    # Negative preflight fixtures prove that the old marker, missing normalizedOwner,
-    # and a rebase against the wrong owner cannot pass merely because related tokens exist.
+    # Negative preflight fixtures prove request ownership, per-pass owner reconciliation,
+    # bounded repair and fail-closed AtomicFile read-back contracts.
     negative_fixtures = (
         (
             "legacy marker",
@@ -980,12 +930,22 @@ def validate_owner_lifecycle_rebase_source() -> None:
             "normalizedOwner must be the fail-closed rebase of capturedOwner against ownerNow",
         ),
         (
-            "post-write rebase against stale owner",
+            "bounded reconcile uses stale owner snapshot",
             lambda: _replace_in_confirm(
-                main, "current = ownerAtCommit,", "current = normalizedOwner,",
-                after="val ownerAtCommit = navigationAcceptanceOwnerState",
+                main, "current = ownerAtConfirm,", "current = ownerToReconcile,",
+                after="val ownerAtConfirm = navigationAcceptanceOwnerState",
             ),
-            "post-write publication must use the latest owner snapshot as current",
+            "bounded owner reconcile loop is incomplete or no longer fail-closed",
+        ),
+        (
+            "bounded repair write ceiling removed",
+            lambda: _replace_in_confirm(
+                main,
+                "repairWrites >=\n                                            AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES",
+                "repairWrites >\n                                            AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES",
+                after="if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedAtConfirm)) {",
+            ),
+            "bounded owner reconcile loop is incomplete or no longer fail-closed",
         ),
         (
             "owner rebase payload uses shared live-cache nonce",
@@ -1023,27 +983,19 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 main,
                 "val verifiedRepairSnapshot = repairedSnapshot ?: run {",
                 "val verifiedRepairSnapshot = repairedSnapshot",
-                after="val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)",
+                after="val repairedSnapshot = writeAndReadOwnerRebase(normalizedAtConfirm)",
             ),
             "repair snapshot must be null-checked before JSONObject field access and fail closed",
         ),
         (
-            "nullable initial publication owner",
+            "missing per-pass owner normalization guard",
             lambda: _replace_in_confirm(
                 main,
-                "var finalOwner = ownerAtCommitDecision.normalized ?: run {",
-                "var finalOwner = ownerAtCommitDecision.normalized!!",
+                "val normalizedAtConfirm = ownerDecision.normalized ?: run {",
+                "val normalizedAtConfirm = ownerDecision.normalized",
+                after="val ownerAtConfirm = navigationAcceptanceOwnerState",
             ),
-            "initial post-write owner normalization must fail closed when absent",
-        ),
-        (
-            "missing initial owner null guard",
-            lambda: _replace_in_confirm(
-                main,
-                "var finalOwner = ownerAtCommitDecision.normalized ?: run {",
-                "var finalOwner = ownerAtCommitDecision.normalized",
-            ),
-            "initial post-write owner normalization must fail closed when absent",
+            "every owner reconcile pass must fail closed when normalization is absent",
         ),
     )
     for label, mutate, expected_diagnostic in negative_fixtures:

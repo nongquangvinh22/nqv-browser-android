@@ -9,6 +9,8 @@ package vn.nongquangvinh.nqvbrowser
  * a pause/resume advances the former without implying a tab navigation.
  */
 internal object AcceptanceActivityOwnerStateContract {
+    const val MAX_ATOMIC_PUBLICATION_REBASE_WRITES = 3
+
     data class Snapshot(
         val activityInstanceId: Int,
         val activityName: String,

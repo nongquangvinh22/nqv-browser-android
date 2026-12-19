@@ -374,6 +374,159 @@ class AcceptanceActivityOwnerStateContractTest {
     }
 
     @Test
+    fun emulator1067SameOwnerFocusImeTransitionsReconcileAcrossBoundedAtomicWrites() {
+        // #1067: readiness/cache revision 133, MainActivity 128825955, PID 24824.
+        // Persisted sequence 98 was followed by sequence 99 with these exact changes.
+        val persisted98 = state(
+            activityInstanceId = 128825955,
+            processId = 24824,
+            processInstanceId = "02937a8d-cde5-4c31-a63e-aa4de934af1d",
+            lifecycleGeneration = 3L,
+            ownerStateSequence = 98L,
+            uiStateRevision = 133L,
+            activeTabId = "775bc084-fb76-4d2c-94ee-f932489d77d2",
+            activeTabNavigationGeneration = 18L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 99001L,
+            addressInputHasFocus = true,
+            imeVisible = false
+        )
+        val ime99 = persisted98.copy(
+            ownerStateSequence = 99L,
+            focusOwnerKind = "ime",
+            imeVisible = true,
+            observedAtElapsedRealtimeMs = persisted98.observedAtElapsedRealtimeMs + 1L
+        )
+        val firstDecision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+            persisted98, ime99, weakReferenceMatches = true
+        )
+        assertTrue("address->IME transition at #1067 must be permitted: ${firstDecision.failures}", firstDecision.allowed)
+        assertTrue(
+            firstDecision.changedFields ==
+                listOf("ownerStateSequence", "focusOwnerKind", "imeVisible")
+        )
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.focusFailures(firstDecision.normalized!!, ime99).isEmpty()
+        )
+
+        // Additional valid address/IME transitions arrive during successive repair writes.
+        val address100 = ime99.copy(
+            ownerStateSequence = 100L,
+            focusOwnerKind = "address",
+            imeVisible = false,
+            observedAtElapsedRealtimeMs = ime99.observedAtElapsedRealtimeMs + 1L
+        )
+        val ime101 = address100.copy(
+            ownerStateSequence = 101L,
+            focusOwnerKind = "ime",
+            imeVisible = true,
+            observedAtElapsedRealtimeMs = address100.observedAtElapsedRealtimeMs + 1L
+        )
+        var normalized = persisted98
+        var repairWrites = 0
+        listOf(ime99, address100, ime101).forEach { observed ->
+            val decision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                normalized, observed, weakReferenceMatches = true
+            )
+            assertTrue("same-owner input-focus advance must rebase: $decision", decision.allowed)
+            val next = decision.normalized ?: throw AssertionError("approved focus rebase returned no owner")
+            assertTrue(AcceptanceActivityOwnerStateContract.focusFailures(next, observed).isEmpty())
+            if (next.ownerStateSequence != normalized.ownerStateSequence) {
+                assertTrue(repairWrites < AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES)
+                repairWrites += 1
+            }
+            normalized = next
+        }
+        assertTrue(repairWrites == 3)
+        assertTrue(normalized.ownerStateSequence == 101L)
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                normalized, ime101, weakReferenceMatches = true
+            ).allowed
+        )
+    }
+
+    @Test
+    fun emulator1067RebaseRejectsOwnerModalDockFocusAndUnstableBeyondWriteLimit() {
+        val persisted98 = state(
+            activityInstanceId = 128825955,
+            processId = 24824,
+            processInstanceId = "02937a8d-cde5-4c31-a63e-aa4de934af1d",
+            lifecycleGeneration = 3L,
+            ownerStateSequence = 98L,
+            uiStateRevision = 133L,
+            activeTabId = "775bc084-fb76-4d2c-94ee-f932489d77d2",
+            activeTabNavigationGeneration = 18L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 99001L,
+            addressInputHasFocus = true
+        )
+        val ime99 = persisted98.copy(
+            ownerStateSequence = 99L,
+            focusOwnerKind = "ime",
+            imeVisible = true
+        )
+        val invalidOwners = listOf(
+            ime99.copy(activityInstanceId = 1),
+            ime99.copy(processId = 1),
+            ime99.copy(processInstanceId = "replacement-process"),
+            ime99.copy(activeTabId = "replacement-tab"),
+            ime99.copy(activeTabNavigationGeneration = 19L),
+            ime99.copy(uiStateRevision = 134L),
+            ime99.copy(
+                focusOwnerKind = "modal",
+                focusOwnerInstanceId = 99102L,
+                activityWindowHasFocus = false,
+                focusOwnerHasWindowFocus = false,
+                modalKinds = listOf("settings"),
+                modalInstanceIds = listOf(99102L)
+            ),
+            ime99.copy(dockPageVisible = true),
+            ime99.copy(focusOwnerHasFocus = false),
+            ime99.copy(focusOwnerHasWindowFocus = false)
+        )
+        invalidOwners.forEach { invalid ->
+            val decision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                persisted98, invalid, weakReferenceMatches = true
+            )
+            assertTrue("invalid owner/modal/dock/focus state must fail closed: $decision", !decision.allowed)
+        }
+        assertTrue(
+            !AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                persisted98, ime99, weakReferenceMatches = false
+            ).allowed
+        )
+
+        // A fresh valid input-focus advance on every write consumes the finite budget.
+        val unstableOwners = listOf(
+            ime99,
+            ime99.copy(ownerStateSequence = 100L, focusOwnerKind = "address", imeVisible = false),
+            ime99.copy(ownerStateSequence = 101L, focusOwnerKind = "ime", imeVisible = true),
+            ime99.copy(ownerStateSequence = 102L, focusOwnerKind = "address", imeVisible = false)
+        )
+        var expected = persisted98
+        var writes = 0
+        var failure: String? = null
+        for (observed in unstableOwners) {
+            val decision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                expected, observed, weakReferenceMatches = true
+            )
+            assertTrue("only legitimate input-focus movement is admitted: $decision", decision.allowed)
+            val next = decision.normalized ?: throw AssertionError("approved rebase returned no owner")
+            if (next.ownerStateSequence != expected.ownerStateSequence) {
+                if (writes >= AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES) {
+                    failure = "owner-state-did-not-stabilize-within-bounded-rebase"
+                    break
+                }
+                writes += 1
+                expected = next
+            }
+        }
+        assertTrue(writes == AcceptanceActivityOwnerStateContract.MAX_ATOMIC_PUBLICATION_REBASE_WRITES)
+        assertTrue(failure == "owner-state-did-not-stabilize-within-bounded-rebase")
+    }
+
+    @Test
     fun emulator1057SameOwnerSequenceAdvanceAfterAtomicWriteIsRebased() {
         // #1057: cache revision 311, Activity 15154103, PID 15890, lifecycle 3.
         // The AtomicFile read-back raced only owner sequence 443 -> 444.
