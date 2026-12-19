@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Execute the exact embedded readiness reader in verify-emulator-ui.sh before device boot."""
 import ast
+import builtins
 import copy
+import dis
 import json
+import math
 import re
 import subprocess
 import tempfile
 import time
+import types
 from pathlib import Path
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
@@ -16,6 +20,57 @@ READY_PATH = "cache/nqv-acceptance-snapshot-ready-main.json"
 
 class BoundedAdbCommandTimeout(RuntimeError):
     pass
+
+
+def _runtime_global_loads(code):
+    """Collect true global/name loads from a function and all nested code objects."""
+    pending = [code]
+    seen = set()
+    names = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for instruction in dis.get_instructions(current):
+            if instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                names.add(instruction.argval)
+        pending.extend(
+            value for value in current.co_consts
+            if isinstance(value, types.CodeType)
+        )
+    return names
+
+
+def require_runtime_dependency_closure(selected, namespace):
+    """Fail before fixtures run when extracted functions lack a runtime global."""
+    required = set()
+    for node in selected:
+        required.update(_runtime_global_loads(namespace[node.name].__code__))
+    missing = sorted(
+        name for name in required
+        if name not in namespace and not hasattr(builtins, name)
+    )
+    if missing:
+        raise AssertionError(
+            "Embedded readiness runtime namespace has unresolved global dependencies: " +
+            repr(missing)
+        )
+
+
+def assert_runtime_dependency_binding_is_required(selected, namespace):
+    """Prove that the closure check catches the exact missing-math regression."""
+    broken = dict(namespace)
+    broken.pop("math", None)
+    try:
+        require_runtime_dependency_closure(selected, broken)
+    except AssertionError as error:
+        if "math" not in str(error):
+            raise AssertionError(
+                "Runtime dependency mutation was rejected for the wrong name: " + str(error)
+            ) from error
+    else:
+        raise AssertionError("Runtime dependency closure did not reject a missing math binding")
 
 
 def extract_runtime_functions():
@@ -28,6 +83,16 @@ def extract_runtime_functions():
         raise AssertionError("Could not find the embedded emulator Python runtime")
     embedded = match.group(1)
     tree = ast.parse(embedded, filename=str(HARNESS) + "::embedded-runtime")
+    math_imports = [
+        node for node in tree.body
+        if isinstance(node, ast.Import)
+        and any(alias.name == "math" and alias.asname is None for alias in node.names)
+    ]
+    if len(math_imports) != 1:
+        raise AssertionError(
+            "Embedded readiness runtime must have exactly one live top-level 'import math'; " +
+            "found=" + str(len(math_imports))
+        )
     names = {
         "_validate_acceptance_snapshot_focus_owner",
         "_validate_acceptance_snapshot_readiness",
@@ -51,12 +116,18 @@ def extract_runtime_functions():
         )
     namespace = {
         "json": json,
+        "math": math,
         "subprocess": subprocess,
         "time": time,
         "Path": Path,
         "BoundedAdbCommandTimeout": BoundedAdbCommandTimeout,
+        # These are supplied by the preflight fixture immediately before reader calls.
+        "bounded_adb_command": None,
+        "out": None,
     }
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(HARNESS), "exec"), namespace)
+    require_runtime_dependency_closure(selected, namespace)
+    assert_runtime_dependency_binding_is_required(selected, namespace)
     return namespace, {node.name: node for node in selected}
 
 
@@ -894,6 +965,7 @@ def main():
         "seq341-polls48-50=passive-host-rejected; focused-dock-descendant=accepted; webview-visible-dock=accepted; "
         "seq342-then341=sequence-regression-terminal-before-uptime; empty/short-uptime=controlled-clock-read-error; "
         "AST-markers=14/14-unique; AST-mutations=12/12-changed-and-rejected-exactly; "
+        "runtime-global-dependencies=closed; missing-math-binding=detected; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
         "permission-transport-invalid-json=distinct; deadline-47ms=no-read",
