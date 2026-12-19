@@ -11088,6 +11088,17 @@ open class MainActivity : android.app.Activity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             isFocusable = true
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            setOnScrollChangeListener { view, _, scrollY, _, oldScrollY ->
+                if (scrollY != oldScrollY) {
+                    val menuScroll = view as ScrollView
+                    val contentHeight = menuScroll.getChildAt(0)?.height ?: 0
+                    val maxScrollY = (contentHeight - menuScroll.height).coerceAtLeast(0)
+                    android.util.Log.i(
+                        "NQV-Menu",
+                        "MENU_SCROLL_OFFSET|from=" + oldScrollY + "|to=" + scrollY + "|maxScrollY=" + maxScrollY
+                    )
+                }
+            }
         }
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
@@ -11190,6 +11201,17 @@ open class MainActivity : android.app.Activity() {
         }
         dialog.show()
         applyGlassWindow(dialog, useWindowBackdropBlur = false)
+        scroll.post {
+            val contentHeight = scroll.getChildAt(0)?.height ?: 0
+            val maxScrollY = (contentHeight - scroll.height).coerceAtLeast(0)
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_SCROLL_READY|viewportHeight=" + scroll.height
+                    + "|contentHeight=" + contentHeight
+                    + "|maxScrollY=" + maxScrollY
+                    + "|scrollY=" + scroll.scrollY
+            )
+        }
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))

@@ -332,7 +332,15 @@ from ui_observation_recovery import (
     ui_observation_grace_seconds,
     ui_observation_plan,
 )
+from menu_scroll_policy import (
+    menu_scroll_center_x,
+    menu_scroll_next_direction,
+    run_fixtures as run_menu_scroll_policy_fixtures,
+)
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+run_menu_scroll_policy_fixtures()
+print("[acceptance][menu-scroll-policy] PASS center-corridor=middle-half; retry=2-per-direction; both-directions-stall=terminal", flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True, write_through=True)
@@ -6519,6 +6527,44 @@ def _test_ui_observation_budget_1071():
         _require_progress_call_in_if(actual, "point is not None", "menu scroll must credit only a visible target")
         _require_progress_call_in_if(actual, "previous_signature is not None", "menu scroll must credit viewport progress only after an earlier signature exists")
 
+    def require_menu_scroll_gesture_contract(actual):
+        tree = parse_live_member(actual, "menu scroll gesture/recovery")
+        center_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "menu_scroll_center_x"
+        ]
+        recovery_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "menu_scroll_next_direction"
+        ]
+        x_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "x"
+        ]
+        if len(center_calls) != 1 or len(x_assignments) != 1:
+            raise AssertionError(
+                "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback"
+            )
+        if (
+            not isinstance(x_assignments[0].value, ast.Call)
+            or not isinstance(x_assignments[0].value.func, ast.Name)
+            or x_assignments[0].value.func.id != "menu_scroll_center_x"
+        ):
+            raise AssertionError(
+                "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback"
+            )
+        if len(recovery_calls) != 1:
+            raise AssertionError(
+                "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall"
+            )
+
     def require_progress_recorder_contract(actual):
         tree = parse_live_member(actual, "observation progress recorder")
         increments = [
@@ -6882,6 +6928,7 @@ def _test_ui_observation_budget_1071():
     require_allocator_progress_contract(allocator)
     require_scroll_progress_contract(scroll_member)
     require_menu_scroll_progress_contract(menu_scroll_member)
+    require_menu_scroll_gesture_contract(menu_scroll_member)
     require_progress_recorder_contract(progress_recorder_member)
     require_section_progress_reset_contract(section_member, "section start progress reset")
     require_section_progress_reset_contract(section_done_member, "section completion progress reset")
@@ -7086,6 +7133,29 @@ def _test_ui_observation_budget_1071():
         mutated_menu_progress, require_menu_scroll_progress_contract,
         "Measured menu scroll progress",
         "menu scroll must credit viewport progress only after an earlier signature exists",
+    )
+
+
+    mutated_menu_edge = mutate_exactly_once(
+        menu_scroll_member, "x = menu_scroll_center_x(bounds)", "x = right - 24",
+        "Menu scrollbar-edge gesture",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_edge, require_menu_scroll_gesture_contract,
+        "Menu scrollbar-edge gesture",
+        "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback",
+    )
+
+    mutated_menu_recovery = mutate_exactly_once(
+        menu_scroll_member,
+        "direction, disposition = menu_scroll_next_direction(direction, no_progress_by_direction)",
+        'direction, disposition = direction, "retry-current-direction"',
+        "Menu unbounded no-progress retry",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_recovery, require_menu_scroll_gesture_contract,
+        "Menu unbounded no-progress retry",
+        "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall",
     )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
@@ -7301,6 +7371,8 @@ def _test_ui_observation_budget_1071():
         "Progress baseline capture",
         "Measured scroll progress",
         "Measured menu scroll progress",
+        "Menu scrollbar-edge gesture",
+        "Menu unbounded no-progress retry",
         "Stale process owner",
         "Activity instance",
         "Stale active tab",
@@ -7309,9 +7381,9 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "Empty hierarchy",
     }
-    if len(harness_mutations_rejected) != 23 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 25 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 23 unique live-source mutations: "
+            "Harness mutation matrix must reject all 25 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -7325,7 +7397,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=23; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=25; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
@@ -12736,7 +12808,8 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
     """Scroll the actual menu ScrollView with measured bounds until its requested row is visible."""
     trace = []
     previous_signature = None
-    stagnant = 0
+    no_progress_by_direction = {-1: 0, 1: 0}
+    last_swipe_direction = None
     # The menu may retain its previous scroll offset when reopened. Search both
     # directions: first toward later rows, then reverse at the first detected edge.
     direction = 1
@@ -12798,22 +12871,74 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
             f"attempt={attempt} target={needle!r} scrollBounds={bounds} "
             f"visibleRows={rows[-6:]} signatureChanged={signature != previous_signature}"
         )
-        if signature == previous_signature:
-            stagnant += 1
-            # A repeated viewport signature means this direction reached an edge
-            # (or the center gesture was intercepted). Reverse direction rather
-            # than issuing sixteen identical swipes at the same boundary.
-            if stagnant == 1:
-                direction *= -1
-        else:
-            if previous_signature is not None:
-                record_ui_observation_progress("measured-menu-scroll-changed:" + needle + ":" + str(attempt))
-            stagnant = 0
+        if previous_signature is not None and last_swipe_direction is not None:
+            if signature == previous_signature:
+                no_progress_by_direction[last_swipe_direction] += 1
+                next_direction, disposition = menu_scroll_next_direction(
+                    last_swipe_direction, no_progress_by_direction,
+                )
+                trace.append(
+                    f"no-progress direction={last_swipe_direction} "
+                    f"count={no_progress_by_direction[last_swipe_direction]} "
+                    f"decision={disposition} nextDirection={next_direction}"
+                )
+                if next_direction is None:
+                    diagnostic = {
+                        "classification": "menu-scroll-no-progress-both-directions",
+                        "target": needle,
+                        "attempts": attempt,
+                        "scrollBounds": bounds,
+                        "scrollable": scroll_view.attrib.get("scrollable", ""),
+                        "noProgressByDirection": no_progress_by_direction,
+                        "lastSwipeDirection": last_swipe_direction,
+                        "visibleRows": rows[-12:],
+                        "trace": trace,
+                        "uiText": visible_text,
+                    }
+                    (out / "settings-menu-scroll-failed.json").write_text(
+                        json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    (out / "settings-menu-scroll-trace.txt").write_text(
+                        "\n".join(trace) + "\n", encoding="utf-8"
+                    )
+                    (out / "settings-menu-scroll-failed.txt").write_text(
+                        "classification=menu-scroll-no-progress-both-directions\n"
+                        + visible_text + "\n\nAccessibility XML:\n" + xml_text,
+                        encoding="utf-8",
+                    )
+                    try:
+                        capture("settings-menu-scroll-no-progress.png")
+                    except Exception as screenshot_error:
+                        print(
+                            "[acceptance][menu-scroll][capture-error] "
+                            + repr(screenshot_error), flush=True,
+                        )
+                    raise RuntimeError(
+                        "menu-scroll-no-progress-both-directions: "
+                        "the measured ScrollView made no progress in either direction; "
+                        + "scrollable=" + repr(scroll_view.attrib.get("scrollable", ""))
+                        + "; target=" + repr(needle)
+                        + "; bounds=" + repr(bounds)
+                        + "; noProgress=" + repr(no_progress_by_direction)
+                    )
+                if next_direction != direction:
+                    direction = next_direction
+                    trace.append(
+                        "recovery-direction-switch=" + str(direction)
+                        + " reason=" + disposition
+                    )
+            else:
+                no_progress_by_direction = {-1: 0, 1: 0}
+                record_ui_observation_progress(
+                    "measured-menu-scroll-changed:" + needle + ":" + str(attempt)
+                )
         previous_signature = signature
 
-        # Long, measured gestures stay inside the ScrollView and avoid the fixed
-        # header/quick-action strip. Reverse the gesture to move toward earlier rows.
-        x = right - 24 if stagnant else (left + right) // 2
+        # Every menu gesture stays in the middle half of the measured ScrollView.
+        # Never drag on the right edge: that region may hit a scrollbar/rounded glass
+        # boundary rather than the scroll container's content gesture surface.
+        x = menu_scroll_center_x(bounds)
         if direction > 0:
             start_y, end_y = bottom - 120, top + 120
         else:
@@ -12821,6 +12946,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
         if abs(start_y - end_y) < 300:
             raise RuntimeError("Menu ScrollView has no safe vertical swipe span: " + repr(bounds))
         adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
+        last_swipe_direction = direction
         time.sleep(0.65)
 
     root = ui_tree()
