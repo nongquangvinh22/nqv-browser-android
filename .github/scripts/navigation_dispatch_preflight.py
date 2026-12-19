@@ -18,6 +18,7 @@ PYTHON_LAUNCH = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'"
 FIXTURE_FUNCTIONS = (
     "_test_navigation_main_looper_watchdog_observation_fixtures",
     "_test_navigation_dispatch_timeout_recovery_fixtures",
+    "_test_terminal_published_receipt_snapshot_fixture",
 )
 INJECTED_BINDINGS = {"out", "bounded_adb_command", "__name__"}
 CONTRACT_GLOBAL_PREFIXES = (
@@ -839,6 +840,43 @@ def validate_owner_lifecycle_rebase_source() -> None:
 
 
 
+
+def validate_terminal_publication_reader_contract(source: str) -> None:
+    parsed = ast.parse(source, filename=str(HARNESS))
+    request = next(
+        (node for node in parsed.body if isinstance(node, ast.FunctionDef)
+         and node.name == "request_app_navigation_snapshot"),
+        None,
+    )
+    if request is None:
+        fail("request_app_navigation_snapshot is missing for terminal publication proof")
+    request_source = "\n".join(source.splitlines()[request.lineno - 1:request.end_lineno])
+    required = (
+        "_validate_terminal_published_navigation_snapshot(",
+        "progress_optional_from_terminal_snapshot",
+        'dispatch_validation.get("accepted") is True',
+        "navigation-terminal-proof",
+        "if progress is not None:",
+    )
+    missing = [item for item in required if item not in request_source]
+    if missing:
+        fail("published receipt/snapshot terminal reader contract is incomplete: " + repr(missing))
+
+    loop_start = request_source.find("while time.monotonic() < progress_deadline:")
+    terminal_check = request_source.find(
+        "_validate_terminal_published_navigation_snapshot(", loop_start
+    )
+    progress_read = request_source.find('"observe-navigation-progress-after-snapshot-"', loop_start)
+    if loop_start < 0 or terminal_check < 0 or progress_read < 0 or terminal_check > progress_read:
+        fail("exact accepted receipt + snapshot must be checked before optional progress cat")
+
+    if 'progress_state == "published-mismatch"' not in request_source:
+        fail("present contradictory progress must remain fail-closed")
+    if 'progress_state == "write-failed"' not in request_source:
+        fail("explicit progress writer failure must remain fail-closed")
+
+
+
 def validate_navigation_dispatch_budget_contract(source: str) -> None:
     parsed = ast.parse(source, filename=str(HARNESS))
     request = next(
@@ -887,6 +925,7 @@ def main() -> None:
     source = embedded_python_source()
     validate_snapshot_logcat_boundary(source)
     validate_navigation_dispatch_budget_contract(source)
+    validate_terminal_publication_reader_contract(source)
     validate_network_final_gate(source)
     validate_owner_lifecycle_rebase_source()
     validate_missing_dependency_mutations(source)

@@ -4931,6 +4931,237 @@ def _validate_snapshot_progress_owner(
     return problems
 
 
+
+def _validate_terminal_published_navigation_snapshot(
+    snapshot, request_id, expected_activity, expected_process,
+    dispatch_validation, snapshot_readiness,
+):
+    """An accepted request plus its exact ready immutable payload proves terminal publication."""
+    problems = []
+    if not isinstance(snapshot, dict):
+        return ["snapshot-missing"]
+    if not isinstance(dispatch_validation, dict) or dispatch_validation.get("accepted") is not True:
+        problems.append("dispatch-receipt-not-accepted")
+    elif not (
+        dispatch_validation.get("published") is True
+        or dispatch_validation.get("queued") is True
+    ):
+        problems.append("dispatch-receipt-not-terminal")
+
+    if snapshot.get("requestId") != request_id:
+        problems.append("snapshot-request-id-mismatch")
+    if snapshot.get("ready") is not True:
+        problems.append("snapshot-not-ready")
+    if snapshot.get("activity") != expected_activity:
+        problems.append("snapshot-activity-mismatch")
+    if snapshot.get("processName") != expected_process:
+        problems.append("snapshot-process-name-mismatch")
+    if str(snapshot.get("activityInstanceId")) != str(
+        dispatch_validation.get("instance") if isinstance(dispatch_validation, dict) else None
+    ):
+        problems.append("snapshot-activity-instance-mismatch")
+    if str(snapshot.get("processId")) != str(
+        dispatch_validation.get("pid") if isinstance(dispatch_validation, dict) else None
+    ):
+        problems.append("snapshot-pid-mismatch")
+    expected_process_instance = (
+        dispatch_validation.get("processInstanceId")
+        if isinstance(dispatch_validation, dict) else None
+    )
+    if (
+        not str(expected_process_instance or "").strip()
+        or str(snapshot.get("processInstanceId") or "") != str(expected_process_instance)
+    ):
+        problems.append("snapshot-process-instance-mismatch")
+    if snapshot.get("activityResumed") is not True or snapshot.get("activityForeground") is not True:
+        problems.append("snapshot-activity-not-foreground")
+    if snapshot.get("activityInBackground") is True:
+        problems.append("snapshot-activity-in-background")
+    if snapshot.get("activityFinishing") is True or snapshot.get("activityDestroyed") is True:
+        problems.append("snapshot-activity-finishing-or-destroyed")
+
+    if not isinstance(snapshot_readiness, dict):
+        snapshot_readiness = {}
+    expected_tab_id = str(snapshot_readiness.get("tabId") or "")
+    actual_tab_id = str(snapshot.get("tabId") or "")
+    if not expected_tab_id or actual_tab_id != expected_tab_id:
+        problems.append("snapshot-active-tab-mismatch")
+    expected_page_kind = snapshot_readiness.get("pageKind")
+    if expected_page_kind in ("home", "website", "other") and snapshot.get("pageKind") != expected_page_kind:
+        problems.append("snapshot-page-kind-mismatch")
+    if snapshot.get("pageKind") not in ("home", "website", "other"):
+        problems.append("snapshot-page-kind-invalid")
+    expected_private = expected_process.endswith(":private")
+    if snapshot.get("privateMode") is not expected_private:
+        problems.append("snapshot-private-owner-mismatch")
+
+    try:
+        cache_revision = int(snapshot.get("snapshotCacheRevision"))
+        readiness_revision = int(snapshot_readiness.get("cacheRevision"))
+        ui_revision = int(snapshot.get("uiStateRevision"))
+    except (TypeError, ValueError):
+        cache_revision = readiness_revision = ui_revision = 0
+        problems.append("snapshot-revision-metadata-invalid")
+    if cache_revision <= 0 or readiness_revision <= 0 or cache_revision < readiness_revision:
+        problems.append("snapshot-cache-revision-regressed")
+    try:
+        expected_ui_revision = int(snapshot_readiness.get("uiStateRevision"))
+    except (TypeError, ValueError):
+        expected_ui_revision = 0
+    if ui_revision <= 0 or (expected_ui_revision > 0 and ui_revision < expected_ui_revision):
+        problems.append("snapshot-ui-state-revision-regressed")
+    try:
+        captured_at = int(snapshot.get("snapshotCapturedAtElapsedRealtimeMs"))
+    except (TypeError, ValueError):
+        captured_at = 0
+    if captured_at <= 0:
+        problems.append("snapshot-capture-time-invalid")
+    if "snapshotCacheAgeMs" in snapshot:
+        try:
+            cache_age = int(snapshot.get("snapshotCacheAgeMs"))
+        except (TypeError, ValueError):
+            cache_age = -1
+        if cache_age < 0 or cache_age > 15000:
+            problems.append("snapshot-cache-stale")
+
+    ready_failures = snapshot.get("readyFailures")
+    if not isinstance(ready_failures, list) or ready_failures:
+        problems.append("snapshot-ready-failures")
+
+    modal_kinds = snapshot.get("modalKinds")
+    try:
+        modal_count = int(snapshot.get("modalCount"))
+    except (TypeError, ValueError):
+        modal_count = -1
+    if not isinstance(modal_kinds, list) or modal_count != len(modal_kinds):
+        problems.append("snapshot-modal-state-invalid")
+        modal_kinds = []
+    problems.extend(_validate_acceptance_snapshot_focus_owner(snapshot, modal_kinds))
+
+    if not str(snapshot.get("webViewUrl") or "").strip():
+        problems.append("snapshot-webview-url-missing")
+    if not str(snapshot.get("webViewTitle") or "").strip():
+        problems.append("snapshot-webview-title-missing")
+    return problems
+
+
+def _test_terminal_published_receipt_snapshot_fixture():
+    """Reproduce #1054's broadcast timeout and prove only the exact terminal payload settles it."""
+    request_id = "2224255945-a1"
+    package = "vn.nongquangvinh.nqvbrowser"
+    process_instance = "864ac256-054b-4fc6-9286-c469a0321300"
+    tab_id = "0d83a1b7-b7fc-4907-9a46-f00359485a18"
+    dispatch_validation = {
+        "accepted": True, "queued": False, "published": True,
+        "requestId": request_id, "kind": "navigation", "outcome": "published",
+        "activity": "MainActivity", "process": package,
+        "processInstanceId": process_instance, "pid": 14799, "instance": 230502294,
+    }
+    readiness = {
+        "pid": 14799, "processInstanceId": process_instance,
+        "activityInstanceId": 230502294, "cacheRevision": 18,
+        "uiStateRevision": 18, "tabId": tab_id, "pageKind": "home",
+    }
+    snapshot = {
+        "requestId": request_id, "ready": True,
+        "activity": "MainActivity", "activityInstanceId": 230502294,
+        "processId": 14799, "processName": package, "processInstanceId": process_instance,
+        "activityResumed": True, "activityForeground": True,
+        "activityInBackground": False, "activityFinishing": False, "activityDestroyed": False,
+        "privateMode": False, "tabId": tab_id, "pageKind": "home",
+        "snapshotCacheRevision": 20, "uiStateRevision": 19,
+        "snapshotCapturedAtElapsedRealtimeMs": 1095142, "snapshotCacheAgeMs": 1727,
+        "readyFailures": [],
+        "windowHasFocus": True, "activityWindowHasFocus": True, "modalWindowHasFocus": False,
+        "focusOwnerKind": "webview", "focusOwnerInstanceId": 54112300,
+        "focusOwnerHasFocus": True, "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "",
+        "modalInstanceIds": [], "modalCount": 0, "modalKinds": [],
+        "addressInputHasFocus": False, "imeVisible": False, "suggestionPopupVisible": False,
+        "dockPageVisible": False, "webViewHasFocus": True, "webViewHasWindowFocus": True,
+        "webViewUrl": "https://start.nqv.local/", "webViewTitle": "NQV Browser",
+        # DOM readiness is downstream: it must not gate a valid native cache publication.
+        "homeDom": {"ready": False},
+    }
+
+    broadcast_budget_ms = 1800
+    broadcast_elapsed_ms = 1803
+    if broadcast_elapsed_ms <= broadcast_budget_ms:
+        raise AssertionError("#1054 must retain its 1803ms/1800ms broadcast timeout")
+
+    receipt_observation = _classify_navigation_dispatch_observation(
+        None, dispatch_validation, None, snapshot, None, True, request_id,
+    )
+    if receipt_observation != "dispatch-receipt-ready":
+        raise AssertionError("published same-request receipt did not settle the timed-out broadcast")
+    if _navigation_dispatch_retry_allowed(receipt_observation, 1, 2, 5.0):
+        raise AssertionError("receiver-entered/published request must never dispatch a second nonce")
+
+    # A queued or stuck request without a published payload stays on the same nonce.
+    queued = dict(dispatch_validation, outcome="queued", queued=True, published=False)
+    no_snapshot = _validate_terminal_published_navigation_snapshot(
+        None, request_id, "MainActivity", package, queued, readiness
+    )
+    if "snapshot-missing" not in no_snapshot:
+        raise AssertionError("queued/stuck receiver without a snapshot was treated as published")
+    queued_observation = _classify_navigation_dispatch_observation(
+        {"requestId": request_id, "kind": "navigation", "state": "receiver-entered"},
+        queued, {"requestId": request_id, "kind": "navigation", "state": "started"},
+        None, None, True, request_id,
+    )
+    if _navigation_dispatch_retry_allowed(queued_observation, 1, 2, 5.0):
+        raise AssertionError("delayed publication must keep polling the same requestId")
+
+    problems = _validate_terminal_published_navigation_snapshot(
+        snapshot, request_id, "MainActivity", package, dispatch_validation, readiness
+    )
+    if problems:
+        raise AssertionError(
+            "same-nonce published receipt + valid snapshot must settle without progress: " +
+            repr(problems)
+        )
+
+    mutations = (
+        ({**snapshot, "requestId": "other-nonce"}, "snapshot-request-id-mismatch"),
+        ({**snapshot, "processId": 14800}, "snapshot-pid-mismatch"),
+        ({**snapshot, "processInstanceId": "previous-process"}, "snapshot-process-instance-mismatch"),
+        ({**snapshot, "activityInstanceId": 230502295}, "snapshot-activity-instance-mismatch"),
+        ({**snapshot, "tabId": "other-tab"}, "snapshot-active-tab-mismatch"),
+        ({**snapshot, "snapshotCacheRevision": 17}, "snapshot-cache-revision-regressed"),
+        ({**snapshot, "readyFailures": ["focus-owner-not-focused"]}, "snapshot-ready-failures"),
+        ({**snapshot, "focusOwnerHasWindowFocus": False}, "focus-owner-window-not-focused"),
+        ({**snapshot, "modalCount": 1}, "snapshot-modal-state-invalid"),
+    )
+    for candidate, expected_problem in mutations:
+        rejected = _validate_terminal_published_navigation_snapshot(
+            candidate, request_id, "MainActivity", package, dispatch_validation, readiness
+        )
+        if expected_problem not in rejected:
+            raise AssertionError(
+                "terminal snapshot validator did not reject " + expected_problem + ": " +
+                repr(rejected)
+            )
+
+    queued_with_payload = _validate_terminal_published_navigation_snapshot(
+        snapshot, request_id, "MainActivity", package, queued, readiness
+    )
+    if not queued_with_payload or "dispatch-receipt-not-terminal" not in queued_with_payload:
+        raise AssertionError("queued-only receipt must not be confused with a terminal published receipt")
+
+    print(
+        "[acceptance][navigation-terminal-publication-fixture] PASS "
+        "cold-relaunch=pid14799/activity230502294/revision18->20; "
+        "broadcast=1803ms/1800ms-timeout; queued-or-stuck=no-replay; "
+        "published-receipt+same-nonce-ready-snapshot=terminal-without-progress; "
+        "missing-payload/wrong-owner-tab-revision-modal-focus=FAIL_CLOSED; "
+        "home-DOM-enrichment=non-blocking",
+        flush=True,
+    )
+
+
+_test_terminal_published_receipt_snapshot_fixture()
+
+
+
 def _classify_request_progress_observation(
     progress, request_id, receipt_validation, max_elapsed_ms=None
 ):
@@ -13488,6 +13719,21 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 except Exception as error:
                     snapshot_read_error = repr(error)
 
+        if snapshot is not None and dispatch_validation.get("accepted") is True:
+            terminal_problems = _validate_terminal_published_navigation_snapshot(
+                snapshot, request_id, expected_activity, expected_process,
+                dispatch_validation, snapshot_readiness,
+            )
+            if not terminal_problems:
+                print(
+                    "[acceptance][navigation-terminal-proof] "
+                    f"requestId={request_id} receipt={dispatch_status} "
+                    f"pid={snapshot.get('processId')} activityInstance={snapshot.get('activityInstanceId')} "
+                    f"tabId={snapshot.get('tabId')} cacheRevision={snapshot.get('snapshotCacheRevision')} "
+                    f"uiStateRevision={snapshot.get('uiStateRevision')} progress=not-required",
+                    flush=True,
+                )
+                break
         if snapshot is not None and progress_state in terminal_progress_states:
             break
 
@@ -13565,117 +13811,140 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "navigation-snapshot-activity-not-foreground: request=" + request_id +
                 "; payload=" + repr(snapshot)
             )
+        progress_optional_from_terminal_snapshot = False
         if progress is None:
-            progress_failure = _classify_navigation_progress_read_failure(progress_read_error)
-            progress_detail = (
-                progress_failure + ": accepted receiver dispatch did not yield a readable " +
-                "terminal progress AtomicFile; request=" + request_id +
-                "; progressReadError=" + repr(progress_read_error) +
-                "; receipt=" + repr(dispatch_receipt)
+            terminal_problems = _validate_terminal_published_navigation_snapshot(
+                snapshot, request_id, expected_activity, expected_process,
+                dispatch_validation, snapshot_readiness,
             )
-            if progress_failure == "navigation-progress-read-incomplete":
-                raise NavigationDispatchTransportTimeout(
-                    "TIMEOUT_TRANSPORT: receiver ACK was received, but the host progress-file "
-                    "read timed out; " + progress_detail
+            if not terminal_problems:
+                progress_optional_from_terminal_snapshot = True
+                progress_observation = (
+                    "not-read" if not progress_read_error else
+                    _classify_navigation_progress_read_failure(progress_read_error)
                 )
-            fail_navigation_publish(progress_detail)
-        if progress_state == "stale-progress-nonce":
-            raise RuntimeError(
-                "navigation-progress-stale-nonce-deadline: progress did not advance to the current request nonce; "
-                "stale progress is tolerated only while the dispatch receipt is queued and before deadline; "
-                "request=" + request_id + "; receiptStatus=" + dispatch_status +
-                "; receipt=" + repr(dispatch_receipt) + "; progress=" + repr(progress)
-                + "; snapshotMetadata=" + repr({
-                    key: snapshot.get(key) for key in (
-                        "requestId", "ready", "activity", "activityInstanceId", "processId",
-                        "processName", "processInstanceId", "privateMode", "tabId",
-                        "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
-                        "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
-                        "snapshotCacheRevision",
+                print(
+                    "[acceptance][navigation-terminal-proof] "
+                    f"requestId={request_id} receipt={dispatch_status} "
+                    f"pid={snapshot.get('processId')} activityInstance={snapshot.get('activityInstanceId')} "
+                    f"tabId={snapshot.get('tabId')} cacheRevision={snapshot.get('snapshotCacheRevision')} "
+                    f"uiStateRevision={snapshot.get('uiStateRevision')} "
+                    f"progress=optional-unobserved:{progress_observation}",
+                    flush=True,
+                )
+            else:
+                progress_failure = _classify_navigation_progress_read_failure(progress_read_error)
+                progress_detail = (
+                    progress_failure + ": no valid terminal receipt/snapshot proof and no readable "
+                    "terminal progress AtomicFile; request=" + request_id +
+                    "; terminalSnapshotProblems=" + repr(terminal_problems) +
+                    "; progressReadError=" + repr(progress_read_error) +
+                    "; receipt=" + repr(dispatch_receipt)
+                )
+                if progress_failure == "navigation-progress-read-incomplete":
+                    raise NavigationDispatchTransportTimeout(
+                        "TIMEOUT_TRANSPORT: receiver ACK was received, but lifecycle observation "
+                        "could not complete; " + progress_detail
                     )
-                })
-            )
-        if progress_state in ("queued-not-started", "started-not-finished"):
-            pending_owner_problems = _validate_snapshot_progress_owner(
-                progress, request_id, "navigation", expected_activity,
-                expected_process, dispatch_validation,
-            )
-            if pending_owner_problems:
+                fail_navigation_publish(progress_detail)
+        if progress is not None:
+            if progress is not None and progress_state == "stale-progress-nonce":
                 raise RuntimeError(
-                    "navigation-progress-owner-mismatch: current nonce progress has wrong owner; "
-                    f"request={request_id}; problems={pending_owner_problems!r}; "
-                    f"receipt={dispatch_receipt!r}; progress={progress!r}"
+                    "navigation-progress-stale-nonce-deadline: progress did not advance to the current request nonce; "
+                    "stale progress is tolerated only while the dispatch receipt is queued and before deadline; "
+                    "request=" + request_id + "; receiptStatus=" + dispatch_status +
+                    "; receipt=" + repr(dispatch_receipt) + "; progress=" + repr(progress)
+                    + "; snapshotMetadata=" + repr({
+                        key: snapshot.get(key) for key in (
+                            "requestId", "ready", "activity", "activityInstanceId", "processId",
+                            "processName", "processInstanceId", "privateMode", "tabId",
+                            "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
+                            "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
+                            "snapshotCacheRevision",
+                        )
+                    })
                 )
-            fail_navigation_publish(
-                "navigation-progress-not-terminal: current nonce remained " +
-                progress_state + " after bounded observation; progress=" +
-                repr(progress) + "; snapshotMetadata=" + repr({
-                    key: snapshot.get(key) for key in (
-                        "requestId", "ready", "activity", "activityInstanceId", "processId",
-                        "processName", "processInstanceId", "privateMode", "tabId",
-                        "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
-                        "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
-                        "snapshotCacheRevision",
+            if progress_state in ("queued-not-started", "started-not-finished"):
+                pending_owner_problems = _validate_snapshot_progress_owner(
+                    progress, request_id, "navigation", expected_activity,
+                    expected_process, dispatch_validation,
+                )
+                if pending_owner_problems:
+                    raise RuntimeError(
+                        "navigation-progress-owner-mismatch: current nonce progress has wrong owner; "
+                        f"request={request_id}; problems={pending_owner_problems!r}; "
+                        f"receipt={dispatch_receipt!r}; progress={progress!r}"
                     )
-                })
-            )
-        if progress_state == "write-failed":
-            fail_navigation_publish(
-                "navigation-progress-terminal-failure: state=write-failed; progress=" +
-                repr(progress)
-            )
-        if progress_state == "activity-instance-changed":
-            raise RuntimeError(
-                "navigation-progress-terminal-failure: request=" + request_id +
-                "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
-                "; progress=" + repr(progress)
-            )
-        if progress_state == "published-late":
-            # Validate identity separately: the published-only validator intentionally
-            # marks late timing as a problem and would mislabel it as an owner mismatch.
-            progress_problems = _validate_snapshot_progress_owner(
-                progress, request_id, "navigation", expected_activity,
-                expected_process, dispatch_validation,
-            )
+                fail_navigation_publish(
+                    "navigation-progress-not-terminal: current nonce remained " +
+                    progress_state + " after bounded observation; progress=" +
+                    repr(progress) + "; snapshotMetadata=" + repr({
+                        key: snapshot.get(key) for key in (
+                            "requestId", "ready", "activity", "activityInstanceId", "processId",
+                            "processName", "processInstanceId", "privateMode", "tabId",
+                            "pageKind", "webViewUrl", "chromeVisible", "addressVisible",
+                            "activityResumed", "activityForeground", "snapshotCapturedAtElapsedRealtimeMs",
+                            "snapshotCacheRevision",
+                        )
+                    })
+                )
+            if progress_state == "write-failed":
+                fail_navigation_publish(
+                    "navigation-progress-terminal-failure: state=write-failed; progress=" +
+                    repr(progress)
+                )
+            if progress_state == "activity-instance-changed":
+                raise RuntimeError(
+                    "navigation-progress-terminal-failure: request=" + request_id +
+                    "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
+                    "; progress=" + repr(progress)
+                )
+            if progress_state == "published-late":
+                # Validate identity separately: the published-only validator intentionally
+                # marks late timing as a problem and would mislabel it as an owner mismatch.
+                progress_problems = _validate_snapshot_progress_owner(
+                    progress, request_id, "navigation", expected_activity,
+                    expected_process, dispatch_validation,
+                )
+                if progress_problems:
+                    raise RuntimeError(
+                        "navigation-published-mismatch: late progress owner differs from receipt; "
+                        f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
+                    )
+                fail_navigation_publish(
+                    "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
+                    "; progress=" + repr(progress)
+                )
+            if progress_state == "published-mismatch":
+                raise RuntimeError(
+                    "navigation-published-mismatch: dispatch receipt is terminal but progress nonce differs; "
+                    f"request={request_id}; receipt={dispatch_receipt!r}; progress={progress!r}"
+                )
+            if progress_state != "published":
+                raise RuntimeError(
+                    "navigation-progress-terminal-state-invalid: request=" + request_id +
+                    "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
+                    "; progress=" + repr(progress)
+                )
+            progress_problems = progress_owner_problems(progress)
             if progress_problems:
                 raise RuntimeError(
-                    "navigation-published-mismatch: late progress owner differs from receipt; "
+                    "navigation-published-mismatch: progress owner/nonce does not match receipt; "
                     f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
                 )
-            fail_navigation_publish(
-                "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
-                "; progress=" + repr(progress)
+            progress_class = _classify_snapshot_progress(
+                progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
             )
-        if progress_state == "published-mismatch":
-            raise RuntimeError(
-                "navigation-published-mismatch: dispatch receipt is terminal but progress nonce differs; "
-                f"request={request_id}; receipt={dispatch_receipt!r}; progress={progress!r}"
-            )
-        if progress_state != "published":
-            raise RuntimeError(
-                "navigation-progress-terminal-state-invalid: request=" + request_id +
-                "; state=" + progress_state + "; receipt=" + repr(dispatch_receipt) +
-                "; progress=" + repr(progress)
-            )
-        progress_problems = progress_owner_problems(progress)
-        if progress_problems:
-            raise RuntimeError(
-                "navigation-published-mismatch: progress owner/nonce does not match receipt; "
-                f"request={request_id}; problems={progress_problems!r}; progress={progress!r}"
-            )
-        progress_class = _classify_snapshot_progress(
-            progress, request_id, snapshot, max_elapsed_ms=int(timeout * 1000)
-        )
-        if progress_class == "published-late":
-            fail_navigation_publish(
-                "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
-                "; progress=" + repr(progress)
-            )
-        if progress_class != "published":
-            raise RuntimeError(
-                "navigation-published-mismatch: receipt says published but progress says " +
-                progress_class + "; progress=" + repr(progress)
-            )
+            if progress_class == "published-late":
+                fail_navigation_publish(
+                    "navigation-published-late: timeoutMs=" + str(int(timeout * 1000)) +
+                    "; progress=" + repr(progress)
+                )
+            if progress_class != "published":
+                raise RuntimeError(
+                    "navigation-published-mismatch: receipt says published but progress says " +
+                    progress_class + "; progress=" + repr(progress)
+                )
         owner_after = snapshot_adb(
             ("shell", "dumpsys", "activity", "activities"),
             1.2, "verify-owner-after-snapshot",
