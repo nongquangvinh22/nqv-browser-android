@@ -5605,6 +5605,67 @@ def _test_cold_start_navigation_main_looper_contract():
     focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
     readiness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
     owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
+    readiness_write_source_path = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessWriteContract.kt"
+    )
+
+    def load_readiness_write_source(source_path):
+        try:
+            return source_path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise AssertionError(
+                "Readiness writer source missing/unreadable: "
+                + str(source_path) + ": " + str(error)
+            )
+
+    def validate_readiness_write_source(source_text):
+        required = "AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind(candidate.focusOwnerKind)"
+        if required not in source_text:
+            raise AssertionError(
+                "Readiness writer source does not use the canonical focused-owner taxonomy"
+            )
+
+    readiness_write_source = load_readiness_write_source(readiness_write_source_path)
+    validate_readiness_write_source(readiness_write_source)
+
+    # Mutate the exact source loaded from disk: missing file and stale/altered writer
+    # must fail for their own contract reason, while the checked-in source above passes.
+    missing_source_path = readiness_write_source_path.with_name(
+        readiness_write_source_path.name + ".preflight-missing"
+    )
+    try:
+        load_readiness_write_source(missing_source_path)
+    except AssertionError as error:
+        if "Readiness writer source missing/unreadable:" not in str(error):
+            raise AssertionError(
+                "Missing readiness writer source failed for the wrong reason: " + str(error)
+            )
+    else:
+        raise AssertionError("Missing readiness writer source escaped preflight")
+
+    wrong_readiness_write_source = readiness_write_source.replace(
+        "AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind(candidate.focusOwnerKind)",
+        "isLegacyDockOwnerKind(candidate.focusOwnerKind)",
+        1,
+    )
+    if wrong_readiness_write_source == readiness_write_source:
+        raise AssertionError(
+            "Could not construct wrong readiness writer source mutation"
+        )
+    try:
+        validate_readiness_write_source(wrong_readiness_write_source)
+    except AssertionError as error:
+        if "canonical focused-owner taxonomy" not in str(error):
+            raise AssertionError(
+                "Wrong readiness writer source failed for the wrong reason: " + str(error)
+            )
+    else:
+        raise AssertionError("Wrong readiness writer source escaped preflight")
+    print(
+        "[acceptance][readiness-write-source-fixtures] PASS "
+        "checked-in-source=PASS missing-source=FAIL wrong-owner-gate=FAIL",
+        flush=True,
+    )
     required_contract = (
         "dispatchAcceptanceSnapshotToMain(",
         "postAtFrontOfQueue(mainTask)",
@@ -5650,8 +5711,7 @@ def _test_cold_start_navigation_main_looper_contract():
             "Focus-owner contract must validate exact modal identity, reject passive DockPageHost ownership, bind exact dock content focus, and gate WebView focus strictly: "
             + repr(missing_focus_owner)
         )
-    if "AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind(candidate.focusOwnerKind)" not in readiness_write_source:
-        raise AssertionError("Readiness writer must consume the canonical focused-owner taxonomy")
+    validate_readiness_write_source(readiness_write_source)
     readiness_owner_contract = (
         'if (!activityResumed) failures += "activity-not-resumed"',
         'if (!activityForeground) failures += "activity-not-foreground"',
