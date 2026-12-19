@@ -575,7 +575,7 @@ open class MainActivity : android.app.Activity() {
             val liveDockPageFocusedDescendant = if (liveDockPageVisible) {
                 activity.dockPageFocusedDescendant()
             } else null
-            val liveDockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendant?.hasFocus() == true
+            val liveDockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendant?.isFocused == true
             val liveFocusedView = livePopupContent?.findFocus()
                 ?: activity.window.decorView.findFocus()
                 ?: if (activity::root.isInitialized) activity.root.findFocus() else null
@@ -2800,7 +2800,7 @@ open class MainActivity : android.app.Activity() {
         val dockVisible = ::dockPageHost.isInitialized &&
             dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
         val dockPageFocusedDescendant = if (dockVisible) dockPageFocusedDescendant() else null
-        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
         val activityWindowFocus = activityWindowHasFocusOverride
             ?: if (!navigationAcceptanceActivityResumed || activityInBackground || finishingOverride || destroyedOverride) {
                 false
@@ -3732,7 +3732,7 @@ open class MainActivity : android.app.Activity() {
         val dockPageVisible = ::dockPageHost.isInitialized &&
             dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
         val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
-        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
         val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
             modalVisible = activeModalEntry != null,
             suggestionPopupVisible = suggestionPopupVisible,
@@ -9487,7 +9487,7 @@ open class MainActivity : android.app.Activity() {
             ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
         val identityDock = dockPageIsVisible()
         val identityDockFocusedDescendant = if (identityDock) dockPageFocusedDescendant() else null
-        val identityDockFocusedDescendantHasFocus = identityDockFocusedDescendant?.hasFocus() == true
+        val identityDockFocusedDescendantHasFocus = identityDockFocusedDescendant?.isFocused == true
         val identityOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
             modalVisible = identityModal != null,
             suggestionPopupVisible = identitySuggestion != null,
@@ -9625,7 +9625,7 @@ open class MainActivity : android.app.Activity() {
                 val popupContent = suggestionPopup?.contentView
                 val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
                 val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
-                val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
+                val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.isFocused == true
                 val popupWindowFocus = popupContent?.hasWindowFocus() == true
                 val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
                     modalVisible = modalEntry != null,
@@ -11396,7 +11396,7 @@ open class MainActivity : android.app.Activity() {
     private fun dockPageFocusedDescendant(): View? {
         if (!dockPageIsVisible() || !dockPageHost.isShown) return null
         val focused = dockPageHost.findFocus() ?: return null
-        return focused.takeIf { it !== dockPageHost && it.hasFocus() }
+        return focused.takeIf { it !== dockPageHost && it.isFocused }
     }
 
     /**

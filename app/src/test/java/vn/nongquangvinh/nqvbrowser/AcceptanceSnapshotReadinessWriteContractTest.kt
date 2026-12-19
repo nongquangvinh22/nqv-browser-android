@@ -102,6 +102,70 @@ class AcceptanceSnapshotReadinessWriteContractTest {
     }
 
     @Test
+    fun emulator1049FocusedDockPageContentPublishesForExactLiveOwnerAndCache() {
+        val processInstance = "9c719512-a273-46bb-bc6d-7d9cb3ad35a8"
+        val activityInstance = 221236184
+        val tab = "c5fabe1d-1699-4456-b5bf-ab230419bced"
+        val focusedViewId = 182697108L
+        val capturedAt = 2_336_273L
+        val candidate = marker(
+            processInstanceId = processInstance,
+            pid = 25218,
+            activityInstanceId = activityInstance,
+            tabId = tab,
+            expectedTabId = tab,
+            uiStateRevision = 59L,
+            cacheCapturedAt = capturedAt,
+            cacheRevision = 115L,
+            payloadRevision = 115L,
+            focusOwnerKind = "dock-page-content",
+            focusOwnerInstanceId = focusedViewId,
+            focusOwnerHasFocus = true,
+            focusOwnerHasWindowFocus = true
+        )
+        val liveOwner = live(
+            processInstanceId = processInstance,
+            pid = 25218,
+            activityInstanceId = activityInstance,
+            uiStateRevision = 59L,
+            activeTabId = tab,
+            cacheCapturedAt = capturedAt,
+            cacheRevision = 115L,
+            cachePayloadRevision = 115L,
+            cacheProcessInstanceId = processInstance,
+            cachePid = 25218,
+            cacheActivityInstanceId = activityInstance,
+            cacheUiStateRevision = 59L,
+            cacheTabId = tab,
+            cacheFocusOwnerKind = "dock-page-content",
+            cacheFocusOwnerInstanceId = focusedViewId,
+            cacheFocusOwnerHasFocus = true,
+            cacheFocusOwnerHasWindowFocus = true
+        )
+        val decision = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(candidate, liveOwner)
+        assertTrue("the exact focused dock child must be accepted: \${decision.reason}", decision.allowed)
+        assertTrue(AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind("dock-page-content"))
+        assertFalse(AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind("dock-page"))
+    }
+
+    @Test
+    fun passiveDockPageHostAliasIsNeverAReadyOwner() {
+        val passiveHost = marker(
+            focusOwnerKind = "dock-page",
+            focusOwnerInstanceId = 701L
+        )
+        val livePassiveHost = live(
+            cacheFocusOwnerKind = "dock-page",
+            cacheFocusOwnerInstanceId = 701L
+        )
+        val decision = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            passiveHost, livePassiveHost
+        )
+        assertFalse(decision.allowed)
+        assertEquals("candidate-focus-owner-missing", decision.reason)
+    }
+
+    @Test
     fun readyMarkerRequiresOwnerIdentityToMatchTheCurrentImmutableCache() {
         val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
             marker(focusOwnerInstanceId = 111L), live(cacheFocusOwnerInstanceId = 222L)

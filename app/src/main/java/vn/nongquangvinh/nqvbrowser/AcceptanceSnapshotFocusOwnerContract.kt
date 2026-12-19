@@ -5,6 +5,12 @@ package vn.nongquangvinh.nqvbrowser
  * DockPageHost is only a layout host; its real focused descendant may own focus by identity.
  */
 internal object AcceptanceSnapshotFocusOwnerContract {
+    private val readinessOwnerKinds = setOf(
+        "webview", "modal", "address", "ime", "suggestion", "dock-page-content"
+    )
+
+    /** Only a concrete, focused interaction surface may be published as ready. */
+    fun isReadinessOwnerKind(ownerKind: String): Boolean = ownerKind in readinessOwnerKinds
     fun resolveOwnerKind(
         modalVisible: Boolean,
         suggestionPopupVisible: Boolean,

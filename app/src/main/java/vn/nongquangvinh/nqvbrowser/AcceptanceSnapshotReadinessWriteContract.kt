@@ -116,7 +116,7 @@ internal object AcceptanceSnapshotReadinessWriteContract {
         }
 
         if (candidate.state == "ready") {
-            if (candidate.focusOwnerKind !in setOf("webview", "modal", "suggestion", "ime", "dock-page", "address")) return reject("candidate-focus-owner-missing")
+            if (!AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind(candidate.focusOwnerKind)) return reject("candidate-focus-owner-missing")
             if (candidate.focusOwnerInstanceId <= 0L) return reject("candidate-focus-owner-instance-missing")
             if (!candidate.focusOwnerHasFocus) return reject("candidate-focus-owner-not-focused")
             if (!candidate.focusOwnerHasWindowFocus) return reject("candidate-focus-owner-window-not-focused")

@@ -2826,7 +2826,7 @@ def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
         problems.append("focus-owner-metadata-invalid")
     if marker.get("windowHasFocus") is not True:
         problems.append("window-not-focused")
-    if owner_kind not in ("webview", "modal", "address", "ime", "suggestion", "dock-page"):
+    if owner_kind not in ("webview", "modal", "address", "ime", "suggestion", "dock-page-content"):
         problems.append("focus-owner-missing")
     if owner_instance <= 0:
         problems.append("focus-owner-instance-missing")
@@ -2861,7 +2861,7 @@ def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
             if owner_kind != "ime":
                 problems.append("ime-focus-owner-mismatch")
         elif dock_visible:
-            if owner_kind != "dock-page":
+            if owner_kind != "dock-page-content":
                 problems.append("dock-page-focus-owner-mismatch")
         elif address_focus:
             if owner_kind != "address":
@@ -3221,7 +3221,7 @@ def _test_cold_start_snapshot_readiness_fixtures():
         ("address", {"addressInputHasFocus": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
         ("ime", {"addressInputHasFocus": True, "imeVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
         ("suggestion", {"suggestionPopupVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
-        ("dock-page", {"dockPageVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),  # Settings/About dock surface
+        ("dock-page-content", {"dockPageVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": True}),  # Exact focused dock-page child
     ):
         owner_case = _validate_acceptance_snapshot_readiness(
             {**base, "focusOwnerKind": owner_kind, "focusOwnerInstanceId": 8822, **flags},
@@ -3229,6 +3229,21 @@ def _test_cold_start_snapshot_readiness_fixtures():
         )
         if not owner_case["accepted"]:
             raise AssertionError("valid UI focus owner rejected " + owner_kind + ": " + repr(owner_case))
+    passive_dock_host = _validate_acceptance_snapshot_readiness(
+        {**base, "focusOwnerKind": "dock-page", "focusOwnerInstanceId": 701,
+         "dockPageVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": True},
+        receiver, "MainActivity", "vn.nongquangvinh.nqvbrowser", 40300,
+    )
+    if (
+        passive_dock_host["accepted"]
+        or "focus-owner-missing" not in passive_dock_host["problems"]
+        or "dock-page-focus-owner-mismatch" not in passive_dock_host["problems"]
+    ):
+        raise AssertionError(
+            "passive DockPageHost alias was accepted as a live focus owner: "
+            + repr(passive_dock_host)
+        )
+
     modal_wrong_owner = _validate_acceptance_snapshot_readiness(
         {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
          "modalWindowHasFocus": True, "focusOwnerKind": "webview",
@@ -5614,6 +5629,8 @@ def _test_cold_start_navigation_main_looper_contract():
         "return failures",
         'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
         'if (ownerKind == "dock-page") failures += "passive-dock-page-cannot-own-focus"',
+        "fun isReadinessOwnerKind(ownerKind: String)",
+        '"dock-page-content"',
         'if (!dockPageFocusedDescendantHasFocus) failures += "dock-page-content-descendant-not-focused"',
         'ownerInstanceId != dockPageFocusedDescendantInstanceId',
         'ownerInstanceId == dockPageHostInstanceId',
@@ -5633,6 +5650,8 @@ def _test_cold_start_navigation_main_looper_contract():
             "Focus-owner contract must validate exact modal identity, reject passive DockPageHost ownership, bind exact dock content focus, and gate WebView focus strictly: "
             + repr(missing_focus_owner)
         )
+    if "AcceptanceSnapshotFocusOwnerContract.isReadinessOwnerKind(candidate.focusOwnerKind)" not in readiness_write_source:
+        raise AssertionError("Readiness writer must consume the canonical focused-owner taxonomy")
     readiness_owner_contract = (
         'if (!activityResumed) failures += "activity-not-resumed"',
         'if (!activityForeground) failures += "activity-not-foreground"',
