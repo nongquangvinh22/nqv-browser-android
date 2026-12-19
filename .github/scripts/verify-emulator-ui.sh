@@ -6033,6 +6033,8 @@ def _test_ui_observation_budget_1071():
     snapshot_readiness_poll_member = member(source, "def wait_for_acceptance_snapshot_ready(", "\ndef _test_cold_start_snapshot_readiness_fixtures(")
     snapshot_behavior_fixture_member = member(source, "def _test_cold_start_snapshot_readiness_fixtures(", "\ndef _test_cold_start_receiver_readiness_fixtures(")
     marker_behavior_fixture_member = member(source, "def _test_acceptance_readiness_marker_reader_fixtures(", "\ndef wait_for_acceptance_snapshot_ready(")
+    navigation_dispatch_member = member(source, "def request_app_navigation_snapshot(", "\ndef _snapshot_rect(")
+    cold_relaunch_member = member(source, "def background_switch_checked()", "\ndef cached_filter_files(")
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
@@ -6418,9 +6420,22 @@ def _test_ui_observation_budget_1071():
         "App-view fallback must chain both timeout exceptions from its fallback_error binding",
     )
 
-    # The receiver/Activity handshake and UI cache readiness handshake are separate
-    # live pollers. The former validates process/Activity; the latter validates
-    # process generation, cache freshness, tab, modal, and focus.
+    # Cross-check all three layers: receiver poll, snapshot-ready poll, and
+    # the production callers that must execute them before navigation/cold relaunch.
+    policy_tree = ast.parse(policy_source)
+    policy_definitions = {
+        node.name for node in ast.walk(policy_tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for helper_name in (
+        "ui_observation_plan", "ui_observation_grace_seconds",
+        "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
+        "app_view_owner_probe_timeout",
+    ):
+        if helper_name not in policy_definitions:
+            raise AssertionError(
+                "ui_observation_recovery.py is missing imported live policy helper " + helper_name
+            )
+
     require_call_count(
         receiver_readiness_poll_member, "_validate_acceptance_readiness", 1,
         "receiver readiness poll must call its live process/Activity validator once",
@@ -6428,6 +6443,22 @@ def _test_ui_observation_budget_1071():
     require_call_count(
         snapshot_readiness_poll_member, "_validate_acceptance_snapshot_readiness", 2,
         "snapshot readiness poll must validate structural and current-uptime cache state",
+    )
+    require_call_count(
+        navigation_dispatch_member, "wait_for_acceptance_channel_ready", 1,
+        "navigation dispatch must wait for the current live receiver/Activity",
+    )
+    require_call_count(
+        navigation_dispatch_member, "wait_for_acceptance_snapshot_ready", 1,
+        "navigation dispatch must await process/tab/modal/focus snapshot readiness",
+    )
+    require_call_count(
+        cold_relaunch_member, "wait_for_acceptance_channel_ready", 1,
+        "cold relaunch must await fresh receiver/Activity readiness",
+    )
+    require_call_count(
+        cold_relaunch_member, "wait_for_acceptance_snapshot_ready", 1,
+        "cold relaunch must await a focused current-process snapshot before navigation",
     )
     require_call_count(
         fallback_member, "wait_for_acceptance_channel_ready", 1,
@@ -6527,9 +6558,42 @@ def _test_ui_observation_budget_1071():
         "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
     )
     require_grace_formula_contract(grace_policy)
+    require_if_returns(
+        grace_policy, "not grace_available", "None",
+        "one-shot grace must return unavailable after the section has consumed it",
+    )
+    require_if_returns(
+        grace_policy, "extension > float(maximum_grace_seconds)", "None",
+        "one-shot grace must fail closed above its bounded maximum",
+    )
     require_fallback_minimum_contract(fallback_policy)
+    require_if_returns(
+        fallback_policy, "remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS", "False",
+        "app-view fallback must return unavailable below its 5.00s floor",
+    )
+    require_return_expression(
+        fallback_policy,
+        "remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "app-view fallback must preserve a full marker window after owner probing",
+    )
     require_marker_minimum_contract(marker_policy)
     require_allocator_one_shot_contract(allocator)
+    require_if_returns(
+        planner_policy,
+        "remaining >= UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS",
+        '("uiautomator", 0.0)',
+        "planner must choose the complete UIAutomator cycle at 8.75s or more",
+    )
+    require_if_returns(
+        planner_policy,
+        "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+        '("app-view", 0.0)',
+        "planner must choose direct app-view for the 5.50s to 8.75s interval",
+    )
+    require_if_returns(
+        planner_policy, "extension is None", '("unavailable", 0.0)',
+        "planner must fail closed when no complete route or one-shot grace remains",
+    )
 
     # Behaviourally exercise the exact AST expression passed to the live UIAutomator call.
     # 8.75s leaves a complete 3.25s dump; 5.2s is withheld before spawn while
@@ -6899,8 +6963,8 @@ def _test_ui_observation_budget_1071():
     print(
         "[acceptance][ui-observation-budget] PASS mutations=20; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
-        "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller-process/tab/modal/focus-AST; "
-        "fallback-exception-scope; bounded-one-shot-grace; "
+        "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
+        "process/tab/modal/focus; fallback-exception-scope; bounded-one-shot-grace; "
         "fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
