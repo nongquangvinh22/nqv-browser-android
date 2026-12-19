@@ -313,6 +313,7 @@ from ui_observation_recovery import (
     LAUNCHER_OBSERVATION_ATTEMPTS,
     LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
     LAUNCHER_MAX_GESTURES,
+    MAX_PROGRESS_GRACE_GRANTS_PER_SECTION,
     UI_OBSERVATION_GRACE_CUSHION_SECONDS,
     UI_OBSERVATION_GRACE_MAX_SECONDS,
     UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
@@ -327,6 +328,7 @@ from ui_observation_recovery import (
     launcher_attempt_timeout,
     launcher_drawer_outcome,
     ui_attempt_timeout,
+    ui_observation_progress_grace_available,
     ui_observation_grace_seconds,
     ui_observation_plan,
 )
@@ -357,6 +359,9 @@ active_section = None
 active_section_started_at = None
 active_section_deadline = None
 active_section_observation_grace_used = False
+active_section_observation_progress_count = 0
+active_section_observation_grace_progress_count = 0
+active_section_observation_grace_grants = 0
 last_checkpoint = "python-acceptance-start"
 last_operation = "python-acceptance-start"
 active_subprocess_command = None
@@ -424,12 +429,17 @@ def checkpoint(name):
 def section(name, timeout=360.0):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
     global active_section_observation_grace_used
+    global active_section_observation_progress_count, active_section_observation_grace_progress_count
+    global active_section_observation_grace_grants
     global youtube_ui_source, youtube_uiautomator_fallback_used, visual_uiautomator_fallback_used
     check_acceptance_deadline("section-start:" + name)
     active_section = name
     active_section_started_at = time.monotonic()
     active_section_deadline = min(suite_deadline, active_section_started_at + timeout)
     active_section_observation_grace_used = False
+    active_section_observation_progress_count = 0
+    active_section_observation_grace_progress_count = 0
+    active_section_observation_grace_grants = 0
     last_checkpoint = name + ":start"
     if name in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         youtube_ui_source = "app-owned"
@@ -449,6 +459,8 @@ def section(name, timeout=360.0):
 def section_done(name):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
     global active_section_observation_grace_used
+    global active_section_observation_progress_count, active_section_observation_grace_progress_count
+    global active_section_observation_grace_grants
     check_acceptance_deadline("section-done:" + name)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     elapsed = time.monotonic() - active_section_started_at if active_section_started_at else 0.0
@@ -461,6 +473,9 @@ def section_done(name):
     active_section_started_at = None
     active_section_deadline = None
     active_section_observation_grace_used = False
+    active_section_observation_progress_count = 0
+    active_section_observation_grace_progress_count = 0
+    active_section_observation_grace_grants = 0
     last_checkpoint = name + ":pass"
 
 def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
@@ -684,13 +699,38 @@ class NavigationDispatchPublishFailure(RuntimeError):
     """The receiver accepted a snapshot request but the app failed to publish it."""
 
 
+def record_ui_observation_progress(reason):
+    """Unlock later section grace only after a target appears or measured scroll changes."""
+    global active_section_observation_progress_count
+    if active_section is None:
+        return
+    active_section_observation_progress_count += 1
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    remaining = max(0.0, active_section_deadline - time.monotonic()) if active_section_deadline is not None else 0.0
+    detail = (
+        f"{stamp} UI_OBSERVATION_PROGRESS phase={active_section!r} "
+        f"generation={active_section_observation_progress_count} remaining={remaining:.3f}s evidence={reason!r}"
+    )
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(detail + chr(10))
+    print("[acceptance][ui-observation-progress] " + detail, flush=True)
+
+
 def reserve_ui_observation_budget(operation):
     """Select a complete UIAutomator cycle or a fresh app-owned snapshot per operation."""
     global active_section_deadline, active_section_observation_grace_used
+    global active_section_observation_grace_progress_count, active_section_observation_grace_grants
     remaining = check_acceptance_deadline(operation + ":before-observation")
+    progress_grace_available = ui_observation_progress_grace_available(
+        active_section_observation_grace_used,
+        active_section_observation_progress_count,
+        active_section_observation_grace_progress_count,
+        active_section_observation_grace_grants,
+        MAX_PROGRESS_GRACE_GRANTS_PER_SECTION,
+    )
     route, extension = ui_observation_plan(
         remaining,
-        grace_available=not active_section_observation_grace_used,
+        grace_available=progress_grace_available,
     )
     if route == "uiautomator":
         return route
@@ -738,6 +778,8 @@ def reserve_ui_observation_budget(operation):
             f"requested={extension:.3f}s granted={granted:.3f}s"
         )
     active_section_observation_grace_used = True
+    active_section_observation_grace_progress_count = active_section_observation_progress_count
+    active_section_observation_grace_grants += 1
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     detail = (
         f"{stamp} UI_OBSERVATION_GRACE phase={active_section!r} operation={operation!r} "
@@ -745,7 +787,11 @@ def reserve_ui_observation_budget(operation):
         f"attemptMinimum={UI_SNAPSHOT_MIN_ATTEMPT_SECONDS:.2f}s "
         f"fallbackMinimum={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.2f}s "
         f"markerMinimum={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.2f}s "
-        f"cushion={UI_OBSERVATION_GRACE_CUSHION_SECONDS:.2f}s oneShotPerSection=true"
+        f"cushion={UI_OBSERVATION_GRACE_CUSHION_SECONDS:.2f}s "
+        f"progressGeneration={active_section_observation_progress_count} "
+        f"progressBaseline={active_section_observation_grace_progress_count} "
+        f"grant={active_section_observation_grace_grants}/{MAX_PROGRESS_GRACE_GRANTS_PER_SECTION} "
+        f"requiresNewObservedProgress=true"
     )
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(detail + chr(10))
