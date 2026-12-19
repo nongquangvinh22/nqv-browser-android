@@ -14630,11 +14630,20 @@ if float(dock_snapshot.get("webViewportPercent", 0)) < 98.0:
 system_bottom_inset_dp = dock_snapshot.get("systemBottomInsetDp")
 if not isinstance(system_bottom_inset_dp, (int, float)) or system_bottom_inset_dp < 0:
     raise AssertionError("System navigation/gesture bottom inset was not exposed as a non-negative measurement: " + json.dumps(dock_snapshot, ensure_ascii=False))
-expected_dock_bottom_margin_dp = 16 + system_bottom_inset_dp
-for metric, expected in (("toolbarBottomMarginDp", expected_dock_bottom_margin_dp), ("toolbarLeftMarginDp", 16), ("toolbarRightMarginDp", 16)):
+expected_dock_bottom_margin_dp = 16
+expected_dock_physical_bottom_margin_dp = expected_dock_bottom_margin_dp + system_bottom_inset_dp
+for metric, expected in (
+    ("toolbarBottomMarginDp", expected_dock_bottom_margin_dp),
+    ("toolbarBottomPhysicalMarginDp", expected_dock_physical_bottom_margin_dp),
+    ("toolbarLeftMarginDp", 16),
+    ("toolbarRightMarginDp", 16),
+):
     actual = dock_snapshot.get(metric)
     if not isinstance(actual, (int, float)) or abs(actual - expected) > 1:
-        raise AssertionError(f"Bottom dock {metric} must be {expected}dp including actual system inset: " + json.dumps(dock_snapshot, ensure_ascii=False))
+        raise AssertionError(
+            f"Bottom dock {metric} must be {expected}dp (base clearance is 16dp; system inset is applied once): " +
+            json.dumps(dock_snapshot, ensure_ascii=False)
+        )
 dock_height_dp = dock_snapshot.get("toolbarHeightDp")
 if not isinstance(dock_height_dp, (int, float)) or abs(dock_height_dp - 64) > 1:
     raise AssertionError("Fixed bottom dock height must remain 64dp on every viewport: " + json.dumps(dock_snapshot, ensure_ascii=False))
@@ -15025,6 +15034,20 @@ def assert_fixed_dock_page(expected_title, evidence_name):
                 "Fixed dock geometry outside target on " + expected_title +
                 ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
             )
+    system_bottom_inset_dp = snapshot.get("systemBottomInsetDp")
+    physical_bottom_margin_dp = snapshot.get("toolbarBottomPhysicalMarginDp")
+    if not isinstance(system_bottom_inset_dp, (int, float)) or system_bottom_inset_dp < 0:
+        raise AssertionError("Dock page snapshot is missing a valid system navigation inset: " + repr(snapshot))
+    expected_physical_bottom_dp = measured_geometry["toolbarBottomMarginDp"] + float(system_bottom_inset_dp)
+    if (
+        not isinstance(physical_bottom_margin_dp, (int, float))
+        or abs(float(physical_bottom_margin_dp) - expected_physical_bottom_dp) > 1
+    ):
+        raise AssertionError(
+            "Dock physical root gap must equal the 16dp clearance plus one system inset on " +
+            expected_title + ": physical=" + repr(physical_bottom_margin_dp) +
+            " expected=" + repr(expected_physical_bottom_dp) + "; snapshot=" + repr(snapshot)
+        )
 
     controls = (
         ("Quay lại", "dockBackButtonBounds", 48.0),
@@ -20894,6 +20917,20 @@ def assert_fixed_dock_visual_measurement(snapshot, label):
                 "Fixed dock geometry outside 64dp/16dp target on " + label +
                 ": " + key + "=" + str(actual) + " expected " + repr((minimum, maximum))
             )
+    system_bottom_inset_dp = snapshot.get("systemBottomInsetDp")
+    physical_bottom_margin_dp = snapshot.get("toolbarBottomPhysicalMarginDp")
+    if not isinstance(system_bottom_inset_dp, (int, float)) or system_bottom_inset_dp < 0:
+        raise AssertionError("Visual dock snapshot is missing a valid system navigation inset: " + repr(snapshot))
+    expected_physical_bottom_dp = measured_geometry["toolbarBottomMarginDp"] + float(system_bottom_inset_dp)
+    if (
+        not isinstance(physical_bottom_margin_dp, (int, float))
+        or abs(float(physical_bottom_margin_dp) - expected_physical_bottom_dp) > 1
+    ):
+        raise AssertionError(
+            "Visual dock physical gap must equal base clearance plus one system inset on " +
+            label + ": physical=" + repr(physical_bottom_margin_dp) +
+            " expected=" + repr(expected_physical_bottom_dp) + "; snapshot=" + repr(snapshot)
+        )
 
     controls = (
         ("Back", "dockBackButtonBounds", 48.0, 47.0),

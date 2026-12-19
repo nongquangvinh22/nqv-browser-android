@@ -35,6 +35,21 @@ internal object BottomDockLayoutPolicy {
 
     fun hasApprovedSlotOrder(actual: List<String>): Boolean = actual == SLOT_ORDER
 
+    /**
+     * The root is laid out behind transparent system bars. Its bottom-to-dock
+     * distance therefore contains both this 16dp visual clearance and the
+     * navigation/gesture inset. This helper removes that inset once for the
+     * user-visible clearance measurement; it never changes layout geometry.
+     */
+    fun measuredBottomClearancePx(
+        rootHeightPx: Int,
+        dockBottomPx: Int,
+        systemBottomInsetPx: Int
+    ): Int = rootHeightPx - dockBottomPx - systemBottomInsetPx.coerceAtLeast(0)
+
+    fun acceptsMeasuredBottomClearancePx(clearancePx: Int, density: Float): Boolean =
+        density > 0f && clearancePx / density in 14f..18f
+
     fun bottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =
         (EDGE_DP * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)
 

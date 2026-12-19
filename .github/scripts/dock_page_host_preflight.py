@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
 POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicy.kt"
 TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicyTest.kt"
+DOCK_LAYOUT = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt"
+DOCK_LAYOUT_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicyTest.kt"
 
 HOST_BINDINGS = (
     "isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE",
@@ -46,12 +48,14 @@ def child_can_receive_focus(host: dict[str, bool], child: dict[str, bool]) -> bo
 
 
 def main() -> None:
-    for path in (MAIN, POLICY, TEST):
+    for path in (MAIN, POLICY, TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST):
         if not path.is_file():
             fail("required contract source is missing: " + str(path))
     source = MAIN.read_text(encoding="utf-8")
     policy = POLICY.read_text(encoding="utf-8")
     tests = TEST.read_text(encoding="utf-8")
+    dock_layout = DOCK_LAYOUT.read_text(encoding="utf-8")
+    dock_layout_tests = DOCK_LAYOUT_TEST.read_text(encoding="utf-8")
 
     required_policy = (
         "const val HOST_CLICKABLE = false",
@@ -153,9 +157,66 @@ def main() -> None:
     if not child_can_receive_focus(passive_host, control):
         fail("passive host fixture did not route child focus")
 
+    # The dock is laid out edge-to-edge behind the transparent navigation bar.
+    # Its physical root-edge gap is 16dp + one system inset; the user-visible
+    # clearance above the navigation region remains 16dp. Settings/modal hosts
+    # have their own sibling layout margin and may not alter the dock margin.
+    required_dock_layout = (
+        "const val EDGE_DP = 16",
+        "fun bottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =",
+        "(EDGE_DP * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)",
+        "fun measuredBottomClearancePx(",
+        "rootHeightPx - dockBottomPx - systemBottomInsetPx.coerceAtLeast(0)",
+        "fun pageHostBottomMarginPx(density: Float, systemBottomInsetPx: Int): Int =",
+        "((HEIGHT_DP + EDGE_DP + 8) * density).toInt() + systemBottomInsetPx.coerceAtLeast(0)",
+    )
+    missing_dock_layout = [item for item in required_dock_layout if item not in dock_layout]
+    if missing_dock_layout:
+        fail("fixed-dock geometry/inset policy is incomplete: " + repr(missing_dock_layout))
+
+    required_edge_to_edge = (
+        "View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION",
+        "WindowInsets.Type.systemBars()",
+        "systemBottomInsetPx = bottomInset",
+        "view.setPadding(0, 0, 0, 0)",
+        "BottomDockLayoutPolicy.bottomMarginPx(",
+        "BottomDockLayoutPolicy.pageHostBottomMarginPx(",
+        "BottomDockLayoutPolicy.measuredBottomClearancePx(",
+        '"toolbarBottomPhysicalMarginDp"',
+        "root.addView(dockPageHost, FrameLayout.LayoutParams(-1, -1).apply {",
+        "root.addView(toolbarRoot, FrameLayout.LayoutParams(-1, dp(BottomDockLayoutPolicy.HEIGHT_DP), Gravity.BOTTOM).apply {",
+    )
+    missing_edge_to_edge = [item for item in required_edge_to_edge if item not in source]
+    if missing_edge_to_edge:
+        fail("Activity edge-to-edge dock/inset wiring is incomplete: " + repr(missing_edge_to_edge))
+
+    required_dock_fixtures = (
+        "measuredBottomClearanceSubtractsTheSingleNavigationInsetExactlyOnce",
+        "doubleInsetWouldFailTheApprovedSixteenDpClearance",
+        "dockPageHostClearanceDoesNotMutateTheFixedDockClearance",
+        "measuredClearanceAfterDoubleInset == 40",
+        "acceptsMeasuredBottomClearancePx(measuredClearanceAfterDoubleInset, 1f)",
+    )
+    missing_dock_fixtures = [item for item in required_dock_fixtures if item not in dock_layout_tests]
+    if missing_dock_fixtures:
+        fail("16dp/single-inset/double-inset negative fixtures are incomplete: " + repr(missing_dock_fixtures))
+
+    # Deterministic preflight mirror: a 24dp navigation inset produces a 40dp
+    # physical root gap, which normalizes to 16dp. A duplicate 24dp inset leaves
+    # 40dp of usable clearance and must fail the production 14..18dp contract.
+    edge_dp, inset_dp = 16, 24
+    single_physical = edge_dp + inset_dp
+    single_clearance = single_physical - inset_dp
+    double_physical = edge_dp + inset_dp + inset_dp
+    double_clearance = double_physical - inset_dp
+    if (single_physical, single_clearance) != (40, 16):
+        fail("single-inset fixture did not preserve 16dp usable clearance")
+    if 14 <= double_clearance <= 18:
+        fail("double-inset negative fixture incorrectly passed the 16dp clearance contract")
+
     print(
-        "[preflight][dock-page-host] PASS focusable-host=FAIL; passive-host=PASS; "
-        "child-touch=PASS; descendant-focus=PASS; fixed-dock-front=PASS",
+        "[preflight][dock-page-host] PASS passive-host=PASS; child-touch/focus=PASS; "
+        "dock-clearance=16dp; navigation-inset=once; doubled-inset=FAIL; host-margin-independent=PASS",
         flush=True,
     )
 

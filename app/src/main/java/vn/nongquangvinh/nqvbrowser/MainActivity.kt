@@ -3907,7 +3907,14 @@ open class MainActivity : android.app.Activity() {
             .put("toolbarBounds", rectSnapshot(toolbarRoot))
             .put("systemBottomInsetPx", systemBottomInsetPx)
             .put("systemBottomInsetDp", (systemBottomInsetPx / density).toInt())
-            .put("toolbarBottomMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
+            // Expose the 16dp clearance above the navigation area separately from
+            // the physical root-edge gap (clearance + the single system inset).
+            .put("toolbarBottomMarginDp", (
+                BottomDockLayoutPolicy.measuredBottomClearancePx(
+                    root.height, toolbarRoot.bottom, systemBottomInsetPx
+                ) / density
+            ).toInt())
+            .put("toolbarBottomPhysicalMarginDp", ((root.height - toolbarRoot.bottom) / density).toInt())
             .put("toolbarLeftMarginDp", (toolbarRoot.left / density).toInt())
             .put("toolbarRightMarginDp", ((root.width - toolbarRoot.right) / density).toInt())
             .put("dockBackButtonBounds", rectSnapshot(backButton))

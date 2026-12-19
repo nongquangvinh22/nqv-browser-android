@@ -18,6 +18,55 @@ class BottomDockLayoutPolicyTest {
     }
 
     @Test
+    fun measuredBottomClearanceSubtractsTheSingleNavigationInsetExactlyOnce() {
+        val rootHeightPx = 1_000
+        val navigationInsetPx = 24
+        val singleInsetBottomMarginPx = BottomDockLayoutPolicy.bottomMarginPx(
+            density = 1f,
+            systemBottomInsetPx = navigationInsetPx
+        )
+        assertTrue("layout clearance is 16dp plus one 24dp system inset", singleInsetBottomMarginPx == 40)
+
+        val measuredClearancePx = BottomDockLayoutPolicy.measuredBottomClearancePx(
+            rootHeightPx = rootHeightPx,
+            dockBottomPx = rootHeightPx - singleInsetBottomMarginPx,
+            systemBottomInsetPx = navigationInsetPx
+        )
+        assertTrue("visible clearance above navigation controls remains 16dp", measuredClearancePx == 16)
+        assertTrue(BottomDockLayoutPolicy.acceptsMeasuredBottomClearancePx(measuredClearancePx, 1f))
+    }
+
+    @Test
+    fun doubleInsetWouldFailTheApprovedSixteenDpClearance() {
+        val rootHeightPx = 1_000
+        val navigationInsetPx = 24
+        val singleInsetMarginPx = BottomDockLayoutPolicy.bottomMarginPx(1f, navigationInsetPx)
+        val doubleInsetMarginPx = singleInsetMarginPx + navigationInsetPx
+        val measuredClearanceAfterDoubleInset = BottomDockLayoutPolicy.measuredBottomClearancePx(
+            rootHeightPx = rootHeightPx,
+            dockBottomPx = rootHeightPx - doubleInsetMarginPx,
+            systemBottomInsetPx = navigationInsetPx
+        )
+        assertTrue("double-applying 24dp leaves 40dp instead of 16dp", measuredClearanceAfterDoubleInset == 40)
+        assertFalse(
+            "a 40dp measured base clearance must never satisfy the 16dp dock contract",
+            BottomDockLayoutPolicy.acceptsMeasuredBottomClearancePx(measuredClearanceAfterDoubleInset, 1f)
+        )
+    }
+
+    @Test
+    fun dockPageHostClearanceDoesNotMutateTheFixedDockClearance() {
+        val insetPx = 24
+        val dockBottomMarginBeforeSettings = BottomDockLayoutPolicy.bottomMarginPx(1f, insetPx)
+        val settingsPageHostBottomMargin = BottomDockLayoutPolicy.pageHostBottomMarginPx(1f, insetPx)
+        val modalPageHostBottomMargin = BottomDockLayoutPolicy.pageHostBottomMarginPx(1f, insetPx)
+        assertTrue(dockBottomMarginBeforeSettings == 40)
+        assertTrue(settingsPageHostBottomMargin == 112)
+        assertTrue(modalPageHostBottomMargin == settingsPageHostBottomMargin)
+        assertTrue(BottomDockLayoutPolicy.bottomMarginPx(1f, insetPx) == dockBottomMarginBeforeSettings)
+    }
+
+    @Test
     fun dockControlsKeepTheExisting48dpAcceptanceThreshold() {
         assertTrue(BottomDockLayoutPolicy.acceptsTouchTarget(48, 48))
         assertTrue(BottomDockLayoutPolicy.acceptsTouchTarget(52, 48))
