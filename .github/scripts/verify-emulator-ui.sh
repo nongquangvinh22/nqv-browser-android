@@ -2963,11 +2963,270 @@ def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected
         "modalKinds": modal_kinds if isinstance(modal_kinds, list) else [],
     }
 
+def _acceptance_readiness_read_budget_available(remaining_seconds):
+    """The bounded subprocess wrapper refuses to spawn a command with <= 50ms left."""
+    return remaining_seconds > 0.05
+
+
+def _classify_acceptance_readiness_marker_result(path, result, atomic_sidecars=()):
+    """Keep missing files, AtomicFile replacement, transport, permissions and JSON distinct."""
+    output = result.stdout if isinstance(getattr(result, "stdout", ""), str) else ""
+    return_code = getattr(result, "returncode", None)
+    if return_code == 0:
+        try:
+            marker = json.loads(output)
+        except (TypeError, ValueError) as error:
+            return {"state": "invalid-json", "marker": None, "error": repr(error), "output": output}
+        if not isinstance(marker, dict):
+            return {"state": "invalid-json", "marker": None, "error": "marker-root-is-not-object", "output": output}
+        return {
+            "state": "present",
+            "marker": marker,
+            "sequence": marker.get("writeSequence"),
+            "error": "",
+            "output": output,
+        }
+
+    folded = output.casefold()
+    if path.casefold() in folded and "no such file or directory" in folded:
+        return {
+            "state": "replace-in-progress" if atomic_sidecars else "missing-persistent",
+            "marker": None,
+            "sequence": None,
+            "atomicSidecars": tuple(atomic_sidecars),
+            "error": "",
+            "output": output,
+        }
+    if any(token in folded for token in (
+        "permission denied", "operation not permitted", "access denied", "not permitted"
+    )):
+        state = "permission-error"
+    elif any(token in folded for token in (
+        "device offline", "device not found", "no devices/emulators found",
+        "cannot connect to daemon", "daemon not running", "connection reset",
+        "connection refused", "protocol fault", "closed"
+    )):
+        state = "transport-error"
+    else:
+        state = "read-error"
+    return {
+        "state": state,
+        "marker": None,
+        "sequence": None,
+        "error": output.strip() or "adb-read-returncode-" + str(return_code),
+        "output": output,
+    }
+
+
+def _acceptance_readiness_identity_problems(problems):
+    return {
+        "activity-owner-mismatch",
+        "process-name-mismatch",
+        "process-instance-mismatch",
+        "pid-mismatch",
+        "activity-instance-mismatch",
+    }.intersection(problems or ())
+
+
+def _test_acceptance_readiness_marker_reader_fixtures():
+    """Reproduce seq341/polls 48-51 and reject cleanup, stale owners and invalid focus."""
+    package = "vn.nongquangvinh.nqvbrowser"
+    path = "cache/nqv-acceptance-snapshot-ready-main.json"
+    receiver = {
+        "pid": 25020,
+        "processInstanceId": "fixture-process-generation",
+        "activityInstanceId": 181474258,
+        "activityLifecycleElapsedRealtimeMs": 2713000,
+    }
+    marker = {
+        "state": "ready",
+        "writeSequence": 341,
+        "activity": "MainActivity",
+        "processName": package,
+        "processInstanceId": receiver["processInstanceId"],
+        "pid": receiver["pid"],
+        "activityInstanceId": receiver["activityInstanceId"],
+        "activityResumed": True,
+        "activityForeground": True,
+        "windowHasFocus": True,
+        "activityWindowFocus": True,
+        "modalWindowHasFocus": False,
+        "focusOwnerKind": "webview",
+        "focusOwnerInstanceId": 54112300,
+        "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True,
+        "focusOwnerModalKind": "",
+        "modalInstanceIds": [],
+        "addressInputHasFocus": False,
+        "imeVisible": False,
+        "suggestionPopupVisible": False,
+        "dockPageVisible": False,
+        "webViewHasFocus": True,
+        "webViewHasWindowFocus": True,
+        "cacheRequestId": "nqv-live-navigation-cache",
+        "cacheCapturedAtElapsedRealtimeMs": 2713700,
+        "cacheRevision": 272,
+        "payloadRevision": 272,
+        "uiStateRevision": 173,
+        "tabId": "fixture-active-tab",
+        "expectedTabId": "fixture-active-tab",
+        "pageKind": "home",
+        "expectedPageKind": "home",
+        "webViewUrl": "about:blank",
+        "webViewTitle": "NQV Browser",
+        "modalCount": 0,
+        "modalKinds": [],
+    }
+
+    def cat_result(payload, return_code=0):
+        return subprocess.CompletedProcess(
+            ["adb", "-s", "emulator-fixture", "shell", "run-as", package, "cat", path],
+            return_code,
+            stdout=payload,
+        )
+
+    # The three observations that preceded #1051's final poll all carried seq=341.
+    # A focus mismatch is a real validation failure; "ready" text is not acceptance.
+    blocked_marker = {**marker, "dockPageVisible": True}
+    for poll_number in (48, 49, 50):
+        observed = _classify_acceptance_readiness_marker_result(
+            path, cat_result(json.dumps(blocked_marker, separators=(",", ":")))
+        )
+        validation = _validate_acceptance_snapshot_readiness(
+            observed["marker"], receiver, "MainActivity", package,
+            blocked_marker["cacheCapturedAtElapsedRealtimeMs"] + 100,
+        )
+        if (
+            observed["state"] != "present"
+            or observed["sequence"] != 341
+            or validation["accepted"]
+            or "dock-page-focus-owner-mismatch" not in validation["problems"]
+        ):
+            raise AssertionError(
+                "seq341 ready poll " + str(poll_number) +
+                " must remain a focus-validation failure: " +
+                repr((observed, validation))
+            )
+
+    # At #1051 attempt 51 only 47ms remained. Do not spawn a 50ms command and
+    # misreport its pre-spawn rejection as a missing marker.
+    if _acceptance_readiness_read_budget_available(0.047):
+        raise AssertionError("47ms remaining must not launch a readiness-marker read")
+    if not _acceptance_readiness_read_budget_available(0.051):
+        raise AssertionError("A read with more than the 50ms subprocess floor was suppressed")
+
+    missing_payload = "cat: " + path + ": No such file or directory"
+    deleted_same_owner = _classify_acceptance_readiness_marker_result(
+        path, cat_result(missing_payload, 1)
+    )
+    if deleted_same_owner["state"] != "missing-persistent":
+        raise AssertionError(
+            "Same-process/Activity marker deletion must fail closed, not become ready: " +
+            repr(deleted_same_owner)
+        )
+
+    # AtomicFile may briefly expose its backup/new sidecar while replacing the base.
+    # That is the only missing-file condition eligible for a bounded reread.
+    replacing = _classify_acceptance_readiness_marker_result(
+        path, cat_result(missing_payload, 1), atomic_sidecars=(".bak",)
+    )
+    replacement_marker = {
+        **marker,
+        "writeSequence": 342,
+        "cacheRevision": 273,
+        "payloadRevision": 273,
+    }
+    replaced = _classify_acceptance_readiness_marker_result(
+        path, cat_result(json.dumps(replacement_marker, separators=(",", ":")))
+    )
+    replacement_validation = _validate_acceptance_snapshot_readiness(
+        replaced["marker"], receiver, "MainActivity", package,
+        replacement_marker["cacheCapturedAtElapsedRealtimeMs"] + 100,
+    )
+    if (
+        replacing["state"] != "replace-in-progress"
+        or replaced["state"] != "present"
+        or replaced["sequence"] != 342
+        or replaced["sequence"] <= marker["writeSequence"]
+        or not replacement_validation["accepted"]
+    ):
+        raise AssertionError(
+            "Atomic replacement must be reread as the newer same-owner sequence: " +
+            repr((replacing, replaced, replacement_validation))
+        )
+
+    wrong_owner = _validate_acceptance_snapshot_readiness(
+        {**replacement_marker, "processInstanceId": "previous-process"},
+        receiver, "MainActivity", package,
+        replacement_marker["cacheCapturedAtElapsedRealtimeMs"] + 100,
+    )
+    if wrong_owner["accepted"] or "process-instance-mismatch" not in wrong_owner["problems"]:
+        raise AssertionError("Wrong process owner must remain rejected: " + repr(wrong_owner))
+
+    invalid_focus = _validate_acceptance_snapshot_readiness(
+        {**replacement_marker, "dockPageVisible": True},
+        receiver, "MainActivity", package,
+        replacement_marker["cacheCapturedAtElapsedRealtimeMs"] + 100,
+    )
+    if invalid_focus["accepted"] or "dock-page-focus-owner-mismatch" not in invalid_focus["problems"]:
+        raise AssertionError("Focus validation problems must remain rejected: " + repr(invalid_focus))
+
+    wrong_path = _classify_acceptance_readiness_marker_result(
+        "cache/nqv-acceptance-snapshot-ready-private.json",
+        cat_result(missing_payload, 1),
+    )
+    if wrong_path["state"] != "read-error":
+        raise AssertionError("A missing file under the wrong owner path must not masquerade as this owner's marker")
+
+    permission = _classify_acceptance_readiness_marker_result(
+        path, cat_result("cat: " + path + ": Permission denied", 1)
+    )
+    transport = _classify_acceptance_readiness_marker_result(
+        path, cat_result("adb: device offline", 1)
+    )
+    if permission["state"] != "permission-error" or transport["state"] != "transport-error":
+        raise AssertionError(
+            "Permission and transport failures must stay distinguishable: " +
+            repr((permission, transport))
+        )
+
+    main_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
+    ).read_text(encoding="utf-8")
+    readiness_delete_patterns = (
+        r"AtomicFile\(\s*markerFile\s*\)\.delete\(\)",
+        r"markerFile\.delete\(\)",
+        r"markerFile\.deleteRecursively\(\)",
+        r"markerFile\.renameTo\(",
+    )
+    readiness_deletes = [
+        pattern for pattern in readiness_delete_patterns
+        if re.search(pattern, main_source)
+    ]
+    if readiness_deletes:
+        raise AssertionError(
+            "Readiness marker must not be deleted/renamed by same-owner cleanup: " +
+            repr(readiness_deletes)
+        )
+
+    print(
+        "[acceptance][readiness-marker-reader-fixtures] PASS "
+        "seq341-polls48-50=present-but-focus-rejected; "
+        "poll51-47ms=no-spawn-not-missing; "
+        "same-owner-delete=FAIL_CLOSED; "
+        "atomic-replace-seq342=READ_NEW_SEQUENCE; "
+        "persistent-missing=FAIL_CLOSED; wrong-owner=FAIL_CLOSED; "
+        "validation-problems=FAIL_CLOSED; permission=distinct; transport=distinct; "
+        "no-readiness-delete-path=PASS",
+        flush=True,
+    )
+
+
 def wait_for_acceptance_snapshot_ready(
     owner_kind, readiness, expected_activity, expected_process,
     timeout=10.0, label="navigation-snapshot", clock=time.monotonic, sleeper=time.sleep,
 ):
-    """Do not dispatch a fresh nonce until this exact foreground UI cache has been published."""
+    """Wait for the exact published marker; never turn an unread file into readiness."""
     package = "vn.nongquangvinh.nqvbrowser"
     ready_name = (
         "nqv-acceptance-snapshot-ready-private.json"
@@ -2975,62 +3234,236 @@ def wait_for_acceptance_snapshot_ready(
         else "nqv-acceptance-snapshot-ready-main.json"
     )
     ready_path = "cache/" + ready_name
+    expected_ready_name = (
+        "nqv-acceptance-snapshot-ready-private.json"
+        if owner_kind == "private"
+        else "nqv-acceptance-snapshot-ready-main.json"
+    )
+    if owner_kind not in ("private", "normal") or ready_name != expected_ready_name:
+        raise RuntimeError(
+            "acceptance-readiness-wrong-owner-path: owner=" +
+            repr(owner_kind) + "; path=" + ready_path
+        )
     started, deadline = clock(), clock() + timeout
     last_marker, last_validation, last_uptime, last_error = None, None, "", ""
+    last_read_state = "not-read"
     attempt = 0
+    replace_retries = 0
+    transport_retries = 0
+    clock_transport_retries = 0
+    last_seen_sequence = 0
+
     while clock() < deadline:
         attempt += 1
+        remaining = deadline - clock()
+        if not _acceptance_readiness_read_budget_available(remaining):
+            # The subprocess wrapper has the same 50ms lower bound. Ending this
+            # poll as "missing" would fabricate a deletion without reading the path.
+            last_read_state = "deadline-no-read"
+            last_error = "read-not-started:remaining-below-subprocess-floor"
+            print(
+                "[acceptance][snapshot-readiness-poll] "
+                f"label={label} owner={owner_kind} attempt={attempt} "
+                f"state={(last_marker or {}).get('state', last_read_state)} "
+                f"readState={last_read_state} "
+                f"sequence={(last_marker or {}).get('writeSequence', 'unknown')} "
+                f"revision={(last_marker or {}).get('cacheRevision', 'missing')} "
+                f"problems={(last_validation or {}).get('problems', [])!r} "
+                f"readError={last_error!r} remainingMs={max(0, int(remaining * 1000))}",
+                flush=True,
+            )
+            break
+
         try:
-            raw = bounded_adb_command(
+            read_result = bounded_adb_command(
                 ["shell", "run-as", package, "cat", ready_path],
-                timeout=min(0.8, max(0.05, deadline-clock())), check=False,
+                timeout=min(0.8, remaining),
+                check=False,
+                return_result=True,
             )
-            parsed = json.loads(raw)
-            last_marker = parsed if isinstance(parsed, dict) else None
-        except Exception as error:
-            last_marker = None
-            last_error = "snapshot-ready-marker:" + repr(error)
-        try:
-            last_uptime = bounded_adb_command(
-                ["shell", "cat", "/proc/uptime"],
-                timeout=min(0.45, max(0.05, deadline-clock())), check=False,
-            ).strip()
-            now_elapsed_ms = int(float(last_uptime.split()[0]) * 1000)
-        except Exception as error:
-            now_elapsed_ms = 0
-            last_error = "device-uptime:" + repr(error)
-        if last_marker is not None and now_elapsed_ms > 0:
-            last_validation = _validate_acceptance_snapshot_readiness(
-                last_marker, readiness, expected_activity, expected_process, now_elapsed_ms
+            classified = _classify_acceptance_readiness_marker_result(
+                ready_path, read_result
             )
-            if last_validation["accepted"]:
-                host_wait_ms = int((clock()-started)*1000)
-                print(
-                    "[acceptance][snapshot-ready] "
-                    f"label={label} owner={owner_kind} pid={last_validation['pid']} "
-                    f"activityInstance={last_validation['activityInstanceId']} "
-                    f"processInstance={last_validation['processInstanceId']} "
-                    f"revision={last_validation['cacheRevision']} ageMs={last_validation['cacheAgeMs']} "
-                    f"tabId={last_validation['tabId']} pageKind={last_validation['pageKind']} "
-                    f"modalKinds={last_validation['modalKinds']!r} hostWaitMs={host_wait_ms} attempts={attempt}",
-                    flush=True,
+            if classified["state"] == "missing-persistent":
+                atomic_sidecars = []
+                sidecar_probe_error = None
+                sidecar_probe_state = "read-error"
+                for suffix in (".bak", ".new"):
+                    sidecar_remaining = deadline - clock()
+                    if not _acceptance_readiness_read_budget_available(sidecar_remaining):
+                        sidecar_probe_error = "sidecar-probe-not-started:deadline-below-subprocess-floor"
+                        break
+                    sidecar_path = ready_path + suffix
+                    sidecar_result = bounded_adb_command(
+                        ["shell", "run-as", package, "ls", sidecar_path],
+                        timeout=min(0.35, sidecar_remaining),
+                        check=False,
+                        return_result=True,
+                    )
+                    sidecar_output = (
+                        sidecar_result.stdout
+                        if isinstance(getattr(sidecar_result, "stdout", ""), str)
+                        else ""
+                    )
+                    if sidecar_result.returncode == 0:
+                        atomic_sidecars.append(suffix)
+                    elif (
+                        sidecar_path.casefold() not in sidecar_output.casefold()
+                        or "no such file or directory" not in sidecar_output.casefold()
+                    ):
+                        sidecar_error = _classify_acceptance_readiness_marker_result(
+                            sidecar_path, sidecar_result
+                        )
+                        sidecar_probe_error = (
+                            sidecar_error["state"] + ":" + sidecar_error["error"]
+                        )
+                        sidecar_probe_state = sidecar_error["state"]
+                        break
+                if sidecar_probe_error:
+                    classified = {
+                        "state": sidecar_probe_state,
+                        "marker": None,
+                        "sequence": None,
+                        "error": sidecar_probe_error,
+                    }
+                else:
+                    classified = _classify_acceptance_readiness_marker_result(
+                        ready_path, read_result, atomic_sidecars=atomic_sidecars
+                    )
+        except BoundedAdbCommandTimeout as error:
+            classified = {
+                "state": "transport-timeout", "marker": None,
+                "sequence": None, "error": repr(error),
+            }
+        except Exception as error:
+            classified = {
+                "state": "read-error", "marker": None,
+                "sequence": None, "error": repr(error),
+            }
+
+        last_read_state = classified["state"]
+        last_error = classified.get("error", "")
+        if last_read_state == "present":
+            last_marker = classified["marker"]
+            last_validation = None
+            replace_retries = 0
+            transport_retries = 0
+            try:
+                sequence = int(classified.get("sequence"))
+            except (TypeError, ValueError):
+                sequence = 0
+            if sequence <= 0:
+                last_validation = {
+                    "accepted": False,
+                    "problems": ["readiness-write-sequence-invalid"],
+                }
+                last_read_state = "validation-problems"
+            elif sequence < last_seen_sequence:
+                last_validation = {
+                    "accepted": False,
+                    "problems": ["readiness-write-sequence-regressed"],
+                }
+                last_read_state = "sequence-regressed"
+            else:
+                last_seen_sequence = max(last_seen_sequence, sequence)
+                captured_at = last_marker.get("cacheCapturedAtElapsedRealtimeMs")
+                try:
+                    structural_now = int(captured_at)
+                except (TypeError, ValueError):
+                    structural_now = 0
+                structural_validation = _validate_acceptance_snapshot_readiness(
+                    last_marker, readiness, expected_activity, expected_process, structural_now
                 )
-                last_validation["hostWaitMs"] = host_wait_ms
-                last_validation["readinessAttempts"] = attempt
-                last_validation["markerPath"] = ready_path
-                return last_validation
-        remaining = deadline-clock()
+                if structural_validation["problems"]:
+                    last_validation = structural_validation
+                    if _acceptance_readiness_identity_problems(structural_validation["problems"]):
+                        last_read_state = "wrong-owner"
+                    else:
+                        last_read_state = "validation-problems"
+                else:
+                    clock_remaining = deadline - clock()
+                    if not _acceptance_readiness_read_budget_available(clock_remaining):
+                        last_validation = structural_validation
+                        last_read_state = "clock-deadline-no-read"
+                        last_error = "device-uptime-read-not-started:remaining-below-subprocess-floor"
+                    else:
+                        try:
+                            last_uptime = bounded_adb_command(
+                                ["shell", "cat", "/proc/uptime"],
+                                timeout=min(0.45, clock_remaining),
+                                check=False,
+                            ).strip()
+                            now_elapsed_ms = int(float(last_uptime.split()[0]) * 1000)
+                            clock_transport_retries = 0
+                            last_validation = _validate_acceptance_snapshot_readiness(
+                                last_marker, readiness, expected_activity, expected_process,
+                                now_elapsed_ms,
+                            )
+                            if last_validation["accepted"]:
+                                host_wait_ms = int((clock() - started) * 1000)
+                                print(
+                                    "[acceptance][snapshot-ready] "
+                                    f"label={label} owner={owner_kind} pid={last_validation['pid']} "
+                                    f"activityInstance={last_validation['activityInstanceId']} "
+                                    f"processInstance={last_validation['processInstanceId']} "
+                                    f"revision={last_validation['cacheRevision']} ageMs={last_validation['cacheAgeMs']} "
+                                    f"tabId={last_validation['tabId']} pageKind={last_validation['pageKind']} "
+                                    f"modalKinds={last_validation['modalKinds']!r} hostWaitMs={host_wait_ms} attempts={attempt}",
+                                    flush=True,
+                                )
+                                last_validation["hostWaitMs"] = host_wait_ms
+                                last_validation["readinessAttempts"] = attempt
+                                last_validation["markerPath"] = ready_path
+                                return last_validation
+                            if _acceptance_readiness_identity_problems(last_validation["problems"]):
+                                last_read_state = "wrong-owner"
+                            else:
+                                last_read_state = "validation-problems"
+                        except BoundedAdbCommandTimeout as error:
+                            last_read_state = "clock-read-timeout"
+                            last_error = repr(error)
+                        except (TypeError, ValueError, IndexError) as error:
+                            last_read_state = "clock-read-error"
+                            last_error = repr(error)
+            if last_read_state == "clock-read-timeout":
+                clock_transport_retries += 1
+                if clock_transport_retries > 2:
+                    break
+            elif last_read_state == "clock-read-error":
+                break
+            if last_read_state in ("sequence-regressed", "wrong-owner"):
+                break
+        elif last_read_state == "replace-in-progress":
+            replace_retries += 1
+            if replace_retries > 2:
+                last_read_state = "replace-in-progress-exhausted"
+                break
+        elif last_read_state in ("transport-error", "transport-timeout"):
+            transport_retries += 1
+            if transport_retries > 2:
+                break
+        else:
+            last_marker = None
+            last_validation = None
+            # A confirmed missing base without AtomicFile sidecars, a permissions
+            # error, malformed JSON, or unknown read error is terminal and fail-closed.
+            break
+
+        remaining = deadline - clock()
         print(
             "[acceptance][snapshot-readiness-poll] "
             f"label={label} owner={owner_kind} attempt={attempt} "
-            f"state={(last_marker or {}).get('state','missing')} "
-            f"revision={(last_marker or {}).get('cacheRevision','missing')} "
-            f"problems={(last_validation or {}).get('problems',['marker-or-clock-unavailable'])!r} "
-            f"remainingMs={max(0,int(remaining*1000))}",
+            f"state={(last_marker or {}).get('state', last_read_state)} "
+            f"readState={last_read_state} "
+            f"sequence={(last_marker or {}).get('writeSequence', 'unknown')} "
+            f"revision={(last_marker or {}).get('cacheRevision', 'missing')} "
+            f"problems={(last_validation or {}).get('problems', [])!r} "
+            f"readError={last_error!r} remainingMs={max(0, int(remaining * 1000))}",
             flush=True,
         )
         if remaining > 0:
             sleeper(min(0.16, remaining))
+
     watchdog_path = (
         "cache/nqv-acceptance-snapshot-readiness-watchdog-private.json"
         if owner_kind == "private"
@@ -3123,6 +3556,8 @@ def wait_for_acceptance_snapshot_ready(
         "receiverReadiness": readiness,
         "readinessMarker": last_marker,
         "readinessValidation": last_validation,
+        "readinessMarkerReadState": last_read_state,
+        "readinessMarkerReadError": last_error,
         "deviceUptime": last_uptime,
         "watchdogSidecar": watchdog_evidence,
         "privateFocusSidecar": private_focus_evidence,
@@ -3143,7 +3578,7 @@ def wait_for_acceptance_snapshot_ready(
         "refusing navigation dispatch until a focused immutable cache for the current "
         "process/Activity/tab/page/modal state is published. "
         f"owner={owner_kind}; readiness={readiness!r}; path={ready_path}; marker={last_marker!r}; "
-        f"validation={last_validation!r}; uptime={last_uptime!r}; lastError={last_error!r}; "
+        f"validation={last_validation!r}; readState={last_read_state!r}; uptime={last_uptime!r}; lastError={last_error!r}; "
         f"watchdogEvidence={watchdog_evidence!r}; privateFocusEvidence={private_focus_evidence[-12000:]!r}; "
         f"normalFocusEvidence={normal_focus_evidence[-16000:]!r}; "
         f"focusLogLines={focus_log_lines[-80:]!r}; windowFocus={window_focus_lines!r}; "
@@ -8357,6 +8792,7 @@ _test_video_toolbar_master_switch_contract()
 _test_snapshot_dispatch_receipt_contract()
 _test_cold_start_receiver_readiness_fixtures()
 _test_cold_start_snapshot_readiness_fixtures()
+_test_acceptance_readiness_marker_reader_fixtures()
 _test_cold_start_navigation_main_looper_contract()
 _test_app_owned_ui_snapshot_recovery_contract()
 
