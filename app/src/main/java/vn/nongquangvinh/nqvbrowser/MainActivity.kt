@@ -1431,17 +1431,73 @@ open class MainActivity : android.app.Activity() {
             var publishedUrl = ""
             var publishedTitle = ""
             var ownerChangeDiagnostic = ""
+            var sourceCacheText: String? = null
+            var cacheOwnerRebased = false
+            var cacheUiRevisionBefore = -1L
+            var cacheOwnerSequenceBefore = -1L
 
             val result = NavigationSnapshotRevisionPublisher.publishStable(
                 maxAttempts = maxAttempts,
                 readLatest = {
                     synchronized(navigationAcceptanceSnapshotCacheLock) {
-                        navigationAcceptanceSnapshotCache?.let { cachedText ->
-                            NavigationSnapshotRevisionPublisher.VersionedSnapshot(
-                                navigationAcceptanceSnapshotCacheRevision,
-                                cachedText
+                        val cachedText = navigationAcceptanceSnapshotCache
+                            ?: return@synchronized null
+                        val currentOwner = navigationAcceptanceOwnerState
+                            ?: return@synchronized null
+                        val revision = navigationAcceptanceSnapshotCacheRevision
+                        val cachedJson = runCatching { JSONObject(cachedText) }.getOrNull()
+                            ?: return@synchronized null
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val cacheOwner = acceptanceOwnerSnapshotFromJson(cachedJson)
+                        val ownerDecision = NavigationSnapshotCacheOwnerRebaseContract.evaluate(
+                            cachedRequestId = cachedJson.optString("requestId"),
+                            expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID,
+                            cacheReady = cachedJson.optBoolean("ready", false),
+                            cacheRevision = revision,
+                            payloadRevision = cachedJson.optLong("snapshotCacheRevision", -1L),
+                            capturedAtElapsedRealtimeMs =
+                                cachedJson.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L),
+                            cachedOwner = cacheOwner,
+                            currentOwner = currentOwner,
+                            nowElapsedRealtimeMs = now,
+                            maxCacheAgeMs = NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS
+                        )
+                        if (!ownerDecision.allowed) {
+                            android.util.Log.w(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_CACHE_OWNER_REBASE_REJECTED|requestId=" + requestId +
+                                    "|reason=" + ownerDecision.reason +
+                                    "|cacheRevision=" + revision +
+                                    "|cacheAgeMs=" +
+                                        (now - cachedJson.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L)) +
+                                    "|cacheUiRevision=" + cacheOwner.uiStateRevision +
+                                    "|currentUiRevision=" + currentOwner.uiStateRevision +
+                                    "|cacheOwnerSequence=" + cacheOwner.ownerStateSequence +
+                                    "|currentOwnerSequence=" + currentOwner.ownerStateSequence +
+                                    "|tabId=" + currentOwner.activeTabId +
+                                    "|pageUrl=" + currentOwner.pageUrl
                             )
+                            return@synchronized null
                         }
+                        sourceCacheText = cachedText
+                        cacheOwnerRebased =
+                            ownerDecision.reason == "same-page-owner-metadata-rebased"
+                        cacheUiRevisionBefore = cacheOwner.uiStateRevision
+                        cacheOwnerSequenceBefore = cacheOwner.ownerStateSequence
+                        val normalizedOwner = ownerDecision.normalizedOwner
+                            ?: return@synchronized null
+                        val candidateText = if (cacheOwnerRebased) {
+                            JSONObject(cachedJson)
+                                .put("uiStateRevision", normalizedOwner.uiStateRevision)
+                                .put("activityOwnerStateSequence", normalizedOwner.ownerStateSequence)
+                                .put("activityOwnerStateObservedAtElapsedRealtimeMs",
+                                    normalizedOwner.observedAtElapsedRealtimeMs)
+                                .put("snapshotOwnerStateRebased", true)
+                                .put("snapshotOwnerStateSourceUiRevision", cacheOwner.uiStateRevision)
+                                .put("snapshotOwnerStateSourceSequence", cacheOwner.ownerStateSequence)
+                                .toString()
+                        } else cachedText
+                        NavigationSnapshotRevisionPublisher.VersionedSnapshot(revision, candidateText)
                     }
                 },
                 isUsable = { candidate ->
@@ -1560,7 +1616,7 @@ open class MainActivity : android.app.Activity() {
                     synchronized(navigationAcceptanceSnapshotCacheLock) {
                         val revisionAfter = navigationAcceptanceSnapshotCacheRevision
                         val cacheTextStillMatches =
-                            navigationAcceptanceSnapshotCache === candidate.value
+                            navigationAcceptanceSnapshotCache === sourceCacheText
                         if (revisionAfter != candidate.revision || !cacheTextStillMatches) {
                             NavigationSnapshotRevisionPublisher.Confirmation(
                                 NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
@@ -2191,6 +2247,9 @@ open class MainActivity : android.app.Activity() {
                     "|cacheAgeMs=" + cacheAgeForPublication +
                     "|revision=" + (result.snapshot?.revision ?: -1L) +
                     "|attempts=" + result.attempts +
+                    "|ownerStateRebased=" + cacheOwnerRebased +
+                    "|sourceUiRevision=" + cacheUiRevisionBefore +
+                    "|sourceOwnerSequence=" + cacheOwnerSequenceBefore +
                     "|url=" + publishedUrl + "|title=" + publishedTitle +
                     "|pid=" + pid + "|activity=" + activity.javaClass.simpleName +
                     "|instance=" + identity + "|thread=" + Thread.currentThread().name
