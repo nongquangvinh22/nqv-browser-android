@@ -26,6 +26,15 @@ UI_OBSERVATION_GRACE_MAX_SECONDS = (
     + APP_VIEW_FALLBACK_MINIMUM_SECONDS
     + UI_OBSERVATION_GRACE_CUSHION_SECONDS
 )
+UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS = (
+    UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+    + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+)
+APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
+    APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+)
 
 
 def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
@@ -86,6 +95,29 @@ def ui_observation_grace_seconds(
     if extension > float(maximum_grace_seconds):
         return None
     return extension
+
+
+def ui_observation_plan(remaining_seconds: float, grace_available: bool = True) -> tuple[str, float]:
+    """Select a complete observation route for one UI-tree operation."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("UI observation route budgets must be finite")
+    if remaining < 0:
+        raise ValueError("UI observation remaining budget cannot be negative")
+    if remaining >= UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS:
+        return "uiautomator", 0.0
+    # A fresh app-owned View snapshot has its own foreground-owner and marker
+    # validation. Prefer it directly when its 5s owner+marker window and 0.5s
+    # cushion fit; this is per observation, not a reusable section grace.
+    if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+        return "app-view", 0.0
+    extension = ui_observation_grace_seconds(
+        remaining,
+        grace_available=grace_available,
+    )
+    if extension is None:
+        return "unavailable", 0.0
+    return "uiautomator-grace", extension
 
 
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
@@ -316,6 +348,86 @@ def run_fixtures() -> int:
     assert ui_observation_grace_seconds(0.223, grace_available=False) is None
     assert ui_observation_grace_seconds(0.036, grace_available=False) is None
     assert app_view_owner_probe_timeout(2.74) is None
+
+    # Exact Emulator #1086 budget: the first observation was seen at 7.318s;
+    # the following observation arrived at 6.797s after the old one-shot grace
+    # was spent. Both must use a fresh app-owned tree, not fail for lack of 8.75s.
+    assert abs(UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS - 8.75) < 0.001
+    assert abs(APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS - 5.50) < 0.001
+    assert ui_observation_plan(7.318, grace_available=True) == ("app-view", 0.0)
+    assert ui_observation_plan(6.797, grace_available=False) == ("app-view", 0.0)
+    assert app_view_fallback_budget_ready(6.797)
+    assert app_view_owner_probe_timeout(6.797) == APP_VIEW_OWNER_PROBE_MAX_SECONDS
+    assert app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS)
+    assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
+    assert ui_observation_plan(9.0, grace_available=False) == ("uiautomator", 0.0)
+    assert ui_observation_plan(3.324, grace_available=True) == ("uiautomator-grace", 5.426)
+    assert ui_observation_plan(3.324, grace_available=False) == ("unavailable", 0.0)
+
+    # Every negative mutation rewrites the real module source and executes it.
+    # This prevents inert string-only mutations from being reported as coverage.
+    source = open(__file__, encoding="utf-8").read()
+
+    def policy_mutation(token, replacement, label):
+        matches = source.count(token)
+        if matches != 1:
+            raise AssertionError(
+                label + " mutation expected one live-source match, got " + str(matches)
+            )
+        changed = source.replace(token, replacement, 1)
+        if changed == source or token in changed:
+            raise AssertionError(label + " mutation did not alter the executable source")
+        namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
+        exec(compile(changed, "<" + label + ">", "exec"), namespace, namespace)
+        return namespace
+
+    mutated_direct = policy_mutation(
+        "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:",
+        "if False:",
+        "direct-route",
+    )
+    assert mutated_direct["ui_observation_plan"](6.797, False)[0] != "app-view"
+
+    direct_budget = (
+        "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (\\n"
+        "    APP_VIEW_FALLBACK_MINIMUM_SECONDS\\n"
+        "    + UI_OBSERVATION_GRACE_CUSHION_SECONDS\\n"
+        ")"
+    ).replace("\\n", "\n")
+    mutated_direct_cushion = policy_mutation(
+        direct_budget,
+        "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = APP_VIEW_FALLBACK_MINIMUM_SECONDS",
+        "direct-cushion",
+    )
+    assert mutated_direct_cushion["ui_observation_plan"](5.25, False)[0] == "app-view"
+
+    mutated_attempt = policy_mutation(
+        "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS",
+        "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = 3.0",
+        "attempt-minimum",
+    )
+    assert abs(mutated_attempt["ui_observation_grace_seconds"](3.324) - 5.176) < 0.001
+
+    mutated_fallback = policy_mutation(
+        "APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0",
+        "APP_VIEW_FALLBACK_MINIMUM_SECONDS = 4.75",
+        "fallback-minimum",
+    )
+    assert mutated_fallback["ui_observation_plan"](5.3, False)[0] == "app-view"
+
+    mutated_cushion = policy_mutation(
+        "UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5",
+        "UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.0",
+        "cushion-minimum",
+    )
+    assert mutated_cushion["ui_observation_plan"](5.25, False)[0] == "app-view"
+
+    mutated_marker = policy_mutation(
+        "APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75",
+        "APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.5",
+        "marker-minimum",
+    )
+    assert mutated_marker["app_view_marker_budget_ready"](2.6)
 
     # Measured #1018: the dump consumed 2.359s; the old 3s outer wait gave a
     # single 2.4s attempt no time to pull/parse XML, then less than MIN_UI_ATTEMPT.

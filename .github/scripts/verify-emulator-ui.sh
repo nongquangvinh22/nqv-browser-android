@@ -325,6 +325,7 @@ from ui_observation_recovery import (
     launcher_drawer_outcome,
     ui_attempt_timeout,
     ui_observation_grace_seconds,
+    ui_observation_plan,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -681,30 +682,41 @@ class NavigationDispatchPublishFailure(RuntimeError):
 
 
 def reserve_ui_observation_budget(operation):
-    """Reserve one bounded hierarchy attempt plus a separate app-view marker window."""
+    """Select a complete UIAutomator cycle or a fresh app-owned snapshot per operation."""
     global active_section_deadline, active_section_observation_grace_used
-    remaining = check_acceptance_deadline(operation + ":before-grace")
-    required = (
-        UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
-        + APP_VIEW_FALLBACK_MINIMUM_SECONDS
-        + UI_OBSERVATION_GRACE_CUSHION_SECONDS
-    )
-    if remaining >= required:
-        return remaining
-    if active_section_deadline is None:
-        raise UiObservationUnavailableError(
-            f"{operation}: insufficient budget outside a section; remaining={remaining:.3f}s "
-            f"required={required:.3f}s"
-        )
-    extension = ui_observation_grace_seconds(
+    remaining = check_acceptance_deadline(operation + ":before-observation")
+    route, extension = ui_observation_plan(
         remaining,
         grace_available=not active_section_observation_grace_used,
     )
-    if extension is None:
-        raise UiObservationUnavailableError(
-            f"{operation}: section observation grace unavailable; "
-            f"remaining={remaining:.3f}s required={required:.3f}s "
+    if route == "uiautomator":
+        return route
+    if route == "app-view":
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        detail = (
+            f"{stamp} UI_OBSERVATION_ROUTE phase={active_section!r} operation={operation!r} "
+            f"route=app-view-direct remaining={remaining:.3f}s "
+            f"required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
+            f"ownerAndMarkerMinimum={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.2f}s "
+            f"markerMinimum={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.2f}s "
+            f"cushion={UI_OBSERVATION_GRACE_CUSHION_SECONDS:.2f}s "
             f"graceUsed={active_section_observation_grace_used}"
+        )
+        with last_section_path.open("a", encoding="utf-8") as marker:
+            marker.write(detail + chr(10))
+        (out / "ui-observation-budget.txt").write_text(detail + chr(10), encoding="utf-8")
+        print("[acceptance][ui-observation-route] " + detail, flush=True)
+        return route
+    if route != "uiautomator-grace" or extension is None:
+        raise UiObservationUnavailableError(
+            f"{operation}: no complete UIAutomator or app-view observation budget; "
+            f"remaining={remaining:.3f}s required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
+            f"graceUsed={active_section_observation_grace_used}"
+        )
+    if active_section_deadline is None:
+        raise UiObservationUnavailableError(
+            f"{operation}: insufficient budget outside a section; "
+            f"remaining={remaining:.3f}s required={UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS:.3f}s"
         )
     suite_room = suite_deadline - active_section_deadline
     if suite_room < extension:
@@ -726,17 +738,18 @@ def reserve_ui_observation_budget(operation):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     detail = (
         f"{stamp} UI_OBSERVATION_GRACE phase={active_section!r} operation={operation!r} "
-        f"remainingBefore={remaining:.3f}s extension={granted:.3f}s "
+        f"route=uiautomator-grace remainingBefore={remaining:.3f}s extension={granted:.3f}s "
         f"attemptMinimum={UI_SNAPSHOT_MIN_ATTEMPT_SECONDS:.2f}s "
         f"fallbackMinimum={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.2f}s "
         f"markerMinimum={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.2f}s "
-        f"cushion={0.5:.2f}s oneShotPerSection=true"
+        f"cushion={UI_OBSERVATION_GRACE_CUSHION_SECONDS:.2f}s oneShotPerSection=true"
     )
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(detail + chr(10))
     (out / "ui-observation-budget.txt").write_text(detail + chr(10), encoding="utf-8")
     print("[acceptance][ui-observation-grace] " + detail, flush=True)
-    return check_acceptance_deadline(operation + ":after-grace")
+    check_acceptance_deadline(operation + ":after-grace")
+    return "uiautomator"
 
 
 def acceptance_excepthook(error_type, error, traceback):
@@ -6012,6 +6025,8 @@ def _test_ui_observation_budget_1071():
 
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
+    planner_policy = member(policy_source, "def ui_observation_plan(", "\ndef app_view_owner_probe_timeout(")
+    readiness_poll_member = member(source, "def wait_for_acceptance_channel_ready(", "\ndef _test_acceptance_channel_readiness_retry_fixtures(")
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
@@ -6060,8 +6075,10 @@ def _test_ui_observation_budget_1071():
     )
 
     required = (
-        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "8.75s grace cycle attempt+fallback+cushion"),
-        (allocator, "grace_available=not active_section_observation_grace_used", "one-shot grace gate"),
+        (planner_policy, "if remaining >= UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS:", "complete 8.75s UIAutomator cycle"),
+        (planner_policy, "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:", "complete 5.50s direct app-view route"),
+        (planner_policy, 'return "app-view", 0.0', "direct app-view route selection"),
+        (allocator, "grace_available=not active_section_observation_grace_used", "one-shot UIAutomator grace gate"),
         (allocator, "active_section_observation_grace_used = True", "one-shot grace consumption"),
         (ui_tree_member, attempt_call_contract, "UIAutomator attempt minimum"),
         (ui_tree_member, cushion_call_contract, "UIAutomator fallback+cushion reservation"),
@@ -6076,6 +6093,7 @@ def _test_ui_observation_budget_1071():
         (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fail-closed diagnostic"),
         (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker minimum"),
         (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
+        (readiness_poll_member, "_validate_acceptance_snapshot_readiness(", "live process/tab/modal/focus readiness validation"),
         (fallback_member, "_validate_dispatch_against_readiness(receipt_validation, readiness)", "dispatch/readiness identity"),
         (fallback_member, "_validate_ui_tree_metadata(", "nonce-bound process/Activity metadata"),
         (fallback_member, "if len(root) == 0:", "empty hierarchy rejection"),
@@ -6238,6 +6256,21 @@ def _test_ui_observation_budget_1071():
     )
     require_mutation_rejected(mutated_empty_hierarchy, "if len(root) == 0:", "Empty hierarchy")
 
+    # Exact Emulator #1086: first observation at 7.318s, second at 6.797s
+    # after the old section grace was consumed. Both must select fresh app-view.
+    if ui_observation_plan(7.318, grace_available=True) != ("app-view", 0.0):
+        raise AssertionError("#1086 first late observation did not choose direct app-view")
+    if ui_observation_plan(6.797, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("#1086 second observation must survive graceUsed=True via app-view")
+    if not app_view_fallback_budget_ready(6.797):
+        raise AssertionError("#1086 6.797s does not preserve the owner/marker fallback window")
+    if app_view_owner_probe_timeout(6.797) != APP_VIEW_OWNER_PROBE_MAX_SECONDS:
+        raise AssertionError("#1086 direct route lost the bounded foreground-owner probe")
+    if not app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS):
+        raise AssertionError("#1086 direct route lost the separate marker reserve")
+    if ui_observation_plan(5.499, grace_available=False)[0] != "unavailable":
+        raise AssertionError("5.499s must remain a fail-closed observation timeout")
+
     # Behavioural checks on the actual imported functions, not copied arithmetic.
     extension = ui_observation_grace_seconds(3.324)
     if extension is None or abs(extension - 5.426) > 0.001:
@@ -6291,9 +6324,9 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     print(
-        "[acceptance][ui-observation-budget-1071] PASS mutations=19; grace=5.426s total=8.75s "
-        "attempt=3.25s fallback=5.00s cushion=0.50s; 2.75s-marker-pass/2.749s-marker-fail; "
-        "late-entry=5.2s-withholds-UIA; one-shot-grace; fail-closed-owner/tab/modal/focus/hierarchy",
+        "[acceptance][ui-observation-budget] PASS #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
+        "2.75s-marker-pass/2.749s-marker-fail; bounded-one-shot-grace; fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
 
@@ -10075,39 +10108,51 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
                 f"screenshot={diagnostics['screenshot'] or 'unavailable'}"
             ) from error
 
-    # Outside YouTube, preserve UIAutomator as the primary source. A single
-    # one-shot section grace is allowed only to fund one measured dump/pull/parse
-    # plus an independent current-process receiver/resumed-Activity fallback window.
-    observation_remaining = reserve_ui_observation_budget("ui-tree:" + str(active_section or "unsectioned"))
-    try:
-        return uiautomator_snapshot(
-            "nqv-window", attempts=attempts, command_timeout=command_timeout,
-            total_timeout=90.0,
-            minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
-            reserved_after_seconds=(
-                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
-            ),
-        )
-    except Exception as error:
-        last_error = repr(error)
+    # Use UIAutomator only when a complete 3.25s attempt + 5.00s fresh
+    # owner/marker fallback + 0.50s cushion fit. Otherwise use the independently
+    # validated app-owned snapshot directly when its 5.00s + 0.50s budget fits.
+    observation_route = reserve_ui_observation_budget(
+        "ui-tree:" + str(active_section or "unsectioned")
+    )
+    if observation_route == "uiautomator":
         try:
-            fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
-            if not app_view_fallback_budget_ready(fallback_remaining):
-                raise UiObservationUnavailableError(
-                    "app-view fallback not started: marker reserve unavailable; "
-                    f"remaining={fallback_remaining:.3f}s "
-                    f"required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
-                )
-            # Keep Android UIAutomator as primary. Only after its native hierarchy
-            # fails, read the current app View tree and WebView DOM in Debug. All
-            # existing semantic selectors, enabled/clickable checks, measured
-            # bounds, real coordinate taps and navigation assertions remain active.
-            return application_ui_tree_snapshot(
-                reason=last_error[-900:],
-                timeout=min(12.0, fallback_remaining),
-                require_web_dom=require_web_dom,
+            return uiautomator_snapshot(
+                "nqv-window", attempts=attempts, command_timeout=command_timeout,
+                total_timeout=90.0,
+                minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+                reserved_after_seconds=(
+                    APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+                ),
             )
-        except Exception as fallback_error:
+        except Exception as error:
+            last_error = repr(error)
+    else:
+        last_error = (
+            "UIAutomator withheld before spawn; complete app-owned snapshot route "
+            "selected from the per-operation budget."
+        )
+    try:
+        fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
+        if not app_view_fallback_budget_ready(fallback_remaining):
+            raise UiObservationUnavailableError(
+                "app-view fallback not started: owner/marker reserve unavailable; "
+                f"remaining={fallback_remaining:.3f}s "
+                f"required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
+            )
+        # This is a new nonce-bound live View-tree request, never a cached or
+        # stale UIAutomator hierarchy. It validates the foreground Activity,
+        # process/PID/instance, active tab, modal stack, and focus owner; existing
+        # selectors, measured bounds, and all video assertions remain unchanged.
+        return application_ui_tree_snapshot(
+            reason=(
+                "direct-app-view-budget-route:" + str(active_section or "unsectioned")
+                if observation_route == "app-view"
+                else last_error[-900:]
+            ),
+            timeout=min(12.0, fallback_remaining),
+            require_web_dom=require_web_dom,
+        )
+    except Exception as fallback_error:
             combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
             evidence_path = out / "ui-observation-timeout.txt"
             evidence_path.write_text(
