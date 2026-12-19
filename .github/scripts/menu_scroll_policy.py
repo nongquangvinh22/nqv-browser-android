@@ -19,6 +19,11 @@ def menu_scroll_center_x(bounds: tuple[int, int, int, int]) -> int:
     return x
 
 
+def menu_scroll_signature_changed(previous_signature: object, current_signature: object) -> bool:
+    """Credit only a measured change after a prior viewport signature exists."""
+    return previous_signature is not None and current_signature != previous_signature
+
+
 def menu_scroll_next_direction(
     direction: int,
     no_progress_by_direction: dict[int, int],
@@ -50,6 +55,12 @@ def run_fixtures() -> None:
     assert x == 540
     assert bounds[0] + 24 < x < bounds[2] - 24
     assert menu_scroll_center_x([0, 0, 100, 600]) == 50
+
+    initial_signature = (("Trang chủ", 500, 620), bounds)
+    moved_signature = (("Chia sẻ liên kết", 400, 520), bounds)
+    assert menu_scroll_signature_changed(None, initial_signature) is False
+    assert menu_scroll_signature_changed(initial_signature, initial_signature) is False
+    assert menu_scroll_signature_changed(initial_signature, moved_signature) is True
 
     assert menu_scroll_next_direction(1, {-1: 0, 1: 0}) == (
         1, "retry-current-direction"

@@ -335,6 +335,7 @@ from ui_observation_recovery import (
 from menu_scroll_policy import (
     menu_scroll_center_x,
     menu_scroll_next_direction,
+    menu_scroll_signature_changed,
     run_fixtures as run_menu_scroll_policy_fixtures,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -6490,16 +6491,22 @@ def _test_ui_observation_budget_1071():
     def _require_progress_call_in_if(actual, condition, reason):
         tree = parse_live_member(actual, reason)
         expected = ast.parse(condition, mode="eval").body
-        matches = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
-            and any(
-                isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            if ast.dump(node.test, include_attributes=False) != ast.dump(expected, include_attributes=False):
+                continue
+            guarded_calls = [
+                child
+                for statement in node.body
+                for child in ast.walk(statement)
+                if isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
                 and child.func.id == "record_ui_observation_progress"
-                for statement in node.body for child in ast.walk(statement)
-            )
-        ]
+            ]
+            if len(guarded_calls) == 1:
+                matches.append(node)
         if len(matches) != 1:
             raise AssertionError(reason)
 
@@ -6524,8 +6531,36 @@ def _test_ui_observation_budget_1071():
         ]
         if len(calls) != 2:
             raise AssertionError("menu scroll must record target visibility and measured viewport changes exactly once each")
-        _require_progress_call_in_if(actual, "point is not None", "menu scroll must credit only a visible target")
-        _require_progress_call_in_if(actual, "previous_signature is not None", "menu scroll must credit viewport progress only after an earlier signature exists")
+        signature_assignments = [
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "signature_changed"
+        ]
+        expected_signature_call = ast.parse(
+            "menu_scroll_signature_changed(previous_signature, signature)",
+            mode="eval",
+        ).body
+        if (
+            len(signature_assignments) != 1
+            or ast.dump(signature_assignments[0], include_attributes=False)
+            != ast.dump(expected_signature_call, include_attributes=False)
+        ):
+            raise AssertionError(
+                "menu scroll must require an earlier signature and a true signature change before crediting viewport progress"
+            )
+        _require_progress_call_in_if(
+            actual,
+            "point is not None",
+            "menu scroll must credit only a visible target",
+        )
+        _require_progress_call_in_if(
+            actual,
+            "signature_changed",
+            "menu scroll must require an earlier signature and a true signature change before crediting viewport progress",
+        )
 
     def require_menu_scroll_gesture_contract(actual):
         tree = parse_live_member(actual, "menu scroll gesture/recovery")
@@ -7126,13 +7161,15 @@ def _test_ui_observation_budget_1071():
     )
 
     mutated_menu_progress = mutate_exactly_once(
-        menu_scroll_member, "if previous_signature is not None:", "if False:",
+        menu_scroll_member,
+        "signature_changed = menu_scroll_signature_changed(previous_signature, signature)",
+        "signature_changed = signature != previous_signature",
         "Measured menu scroll progress",
     )
     require_mutation_rejected_by(
         mutated_menu_progress, require_menu_scroll_progress_contract,
         "Measured menu scroll progress",
-        "menu scroll must credit viewport progress only after an earlier signature exists",
+        "menu scroll must require an earlier signature and a true signature change before crediting viewport progress",
     )
 
 
@@ -12867,12 +12904,13 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
             tuple((label, y1, y2) for y1, y2, label in rows[-8:]),
             bounds,
         )
+        signature_changed = menu_scroll_signature_changed(previous_signature, signature)
         trace.append(
             f"attempt={attempt} target={needle!r} scrollBounds={bounds} "
-            f"visibleRows={rows[-6:]} signatureChanged={signature != previous_signature}"
+            f"visibleRows={rows[-6:]} signatureChanged={signature_changed}"
         )
         if previous_signature is not None and last_swipe_direction is not None:
-            if signature == previous_signature:
+            if not signature_changed:
                 no_progress_by_direction[last_swipe_direction] += 1
                 next_direction, disposition = menu_scroll_next_direction(
                     last_swipe_direction, no_progress_by_direction,
@@ -12928,11 +12966,11 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
                         "recovery-direction-switch=" + str(direction)
                         + " reason=" + disposition
                     )
-            else:
-                no_progress_by_direction = {-1: 0, 1: 0}
-                record_ui_observation_progress(
-                    "measured-menu-scroll-changed:" + needle + ":" + str(attempt)
-                )
+        if signature_changed:
+            no_progress_by_direction = {-1: 0, 1: 0}
+            record_ui_observation_progress(
+                "measured-menu-scroll-changed:" + needle + ":" + str(attempt)
+            )
         previous_signature = signature
 
         # Every menu gesture stays in the middle half of the measured ScrollView.
