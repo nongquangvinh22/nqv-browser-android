@@ -26,7 +26,10 @@ internal object AcceptanceSnapshotReadinessMarkerContract {
         val suggestionPopupVisible: Boolean,
         val dockPageVisible: Boolean,
         val webViewHasFocus: Boolean,
-        val webViewHasWindowFocus: Boolean
+        val webViewHasWindowFocus: Boolean,
+        val dockPageHostInstanceId: Long = 0L,
+        val dockPageFocusedDescendantInstanceId: Long = 0L,
+        val dockPageFocusedDescendantHasFocus: Boolean = false
     )
 
     /**

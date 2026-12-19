@@ -86,6 +86,27 @@ class AcceptanceSnapshotReadinessMarkerContractTest {
     }
 
     @Test
+    fun readyMarkerPreservesDockHostAndFocusedDescendantIdentity() {
+        val captured = webViewIdentity().copy(
+            dockPageVisible = true,
+            focusOwnerKind = "dock-page-content",
+            focusOwnerInstanceId = 133869753L,
+            focusOwnerHasFocus = true,
+            focusOwnerHasWindowFocus = true,
+            webViewHasFocus = false,
+            webViewHasWindowFocus = true,
+            dockPageHostInstanceId = 133869752L,
+            dockPageFocusedDescendantInstanceId = 133869753L,
+            dockPageFocusedDescendantHasFocus = true
+        )
+        val resolved = AcceptanceSnapshotReadinessMarkerContract.resolve(captured, webViewIdentity())
+        assertSame(captured, resolved)
+        assertEquals(133869752L, resolved.dockPageHostInstanceId)
+        assertEquals(133869753L, resolved.dockPageFocusedDescendantInstanceId)
+        assertEquals(true, resolved.dockPageFocusedDescendantHasFocus)
+    }
+
+    @Test
     fun capturedSnapshotIdentityIsNeverReplacedByLaterLiveState() {
         val captured = webViewIdentity()
         val live = modalIdentity()

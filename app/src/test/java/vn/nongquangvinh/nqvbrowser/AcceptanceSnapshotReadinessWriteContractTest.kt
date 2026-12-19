@@ -194,6 +194,117 @@ class AcceptanceSnapshotReadinessWriteContractTest {
     }
 
     @Test
+    fun emulator1093StaleCandidateIsSkippedThenFreshDockOwnerPublishesThroughSequence319() {
+        // PID 25739, MainActivity 111437517, active tab d0746bbb; stale marker
+        // 314/UI168/cache251 is skipped, 315/316 remain pending, then fresh UI170
+        // cache252/253/254 publishes as 317/318/319. Looper stalls were 469/504ms.
+        val processInstance = "530b1827-8475-4197-8b98-18eb1a241df5"
+        val tab = "d0746bbb-9dd1-4507-8485-da6a83a8c634"
+        val pid = 25739
+        val activityInstance = 111437517
+        val dockChild = 133869753L
+        val existing314 = marker(
+            processInstanceId = processInstance, pid = pid, activityInstanceId = activityInstance,
+            tabId = tab, expectedTabId = tab, pageKind = "home", expectedPageKind = "home",
+            uiStateRevision = 168L, cacheCapturedAt = 2_000_001L,
+            cacheRevision = 251L, payloadRevision = 251L, writeSequence = 314L,
+            focusOwnerKind = "dock-page-content", focusOwnerInstanceId = dockChild,
+            ownerStateSequence = 283L
+        )
+        fun liveAt(revision: Long, at: Long) = live(
+            processInstanceId = processInstance, pid = pid, activityInstanceId = activityInstance,
+            uiStateRevision = 170L, activeTabId = tab, cacheCapturedAt = at,
+            cacheRevision = revision, cachePayloadRevision = revision,
+            cacheProcessInstanceId = processInstance, cachePid = pid,
+            cacheActivityInstanceId = activityInstance, cacheUiStateRevision = 170L,
+            cacheTabId = tab, cachePageKind = "home", cacheFocusOwnerKind = "dock-page-content",
+            cacheFocusOwnerInstanceId = dockChild, ownerStateSequence = 284L, cacheOwnerStateSequence = 284L
+        )
+        val stale = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
+            existing314.copy(writeSequence = 0L), liveAt(252L, 2_000_010L)
+        )
+        assertFalse(stale.allowed)
+        assertEquals("candidate-owner-state-sequence-stale", stale.reason)
+        assertTrue(AcceptanceSnapshotReadinessWriteContract.shouldRefreshAfterSkippedLiveState(stale.reason))
+
+        var sequence = 314L
+        var existing = existing314
+        fun publish(candidate: AcceptanceSnapshotReadinessWriteContract.Marker,
+                    currentLive: AcceptanceSnapshotReadinessWriteContract.LiveOwner
+        ): AcceptanceSnapshotReadinessWriteContract.Marker {
+            val assigned = AcceptanceSnapshotReadinessWriteContract.nextWriteSequence(sequence, existing, candidate)
+            val written = candidate.copy(writeSequence = assigned)
+            val decision = AcceptanceSnapshotReadinessWriteContract.evaluate(written, existing, currentLive)
+            assertTrue("same-owner bounded write must pass: $decision", decision.allowed)
+            sequence = assigned
+            existing = written
+            return written
+        }
+        fun pending() = marker(
+            state = "not-ready", processInstanceId = processInstance, pid = pid,
+            activityInstanceId = activityInstance, tabId = tab, expectedTabId = tab,
+            pageKind = "home", expectedPageKind = "home", uiStateRevision = 170L,
+            cacheCapturedAt = 0L, cacheRevision = 0L, payloadRevision = -1L, writeSequence = 0L,
+            focusOwnerKind = "dock-page-content", focusOwnerInstanceId = dockChild,
+            ownerStateSequence = 284L
+        )
+        assertEquals(315L, publish(pending(), liveAt(252L, 2_000_010L)).writeSequence)
+        assertEquals(316L, publish(pending(), liveAt(252L, 2_000_010L)).writeSequence)
+        fun ready(revision: Long, at: Long) = marker(
+            processInstanceId = processInstance, pid = pid, activityInstanceId = activityInstance,
+            tabId = tab, expectedTabId = tab, pageKind = "home", expectedPageKind = "home",
+            uiStateRevision = 170L, cacheCapturedAt = at,
+            cacheRevision = revision, payloadRevision = revision, writeSequence = 0L,
+            focusOwnerKind = "dock-page-content", focusOwnerInstanceId = dockChild,
+            focusOwnerHasFocus = true, focusOwnerHasWindowFocus = true, ownerStateSequence = 284L
+        )
+        val seq317 = publish(ready(252L, 2_000_010L), liveAt(252L, 2_000_010L))
+        val seq318 = publish(ready(253L, 2_000_020L), liveAt(253L, 2_000_020L))
+        val seq319 = publish(ready(254L, 2_000_030L), liveAt(254L, 2_000_030L))
+        assertEquals(317L, seq317.writeSequence)
+        assertEquals(318L, seq318.writeSequence)
+        assertEquals(319L, seq319.writeSequence)
+        assertEquals(252L, seq317.cacheRevision)
+        assertEquals(253L, seq318.cacheRevision)
+        assertEquals(254L, seq319.cacheRevision)
+        assertEquals(170L, seq319.uiStateRevision)
+        assertEquals(dockChild, seq319.focusOwnerInstanceId)
+        assertEquals("dock-page-content", seq319.focusOwnerKind)
+
+        val replay314 = AcceptanceSnapshotReadinessWriteContract.evaluate(
+            seq319.copy(writeSequence = 314L), seq319, liveAt(254L, 2_000_030L)
+        )
+        assertFalse(replay314.allowed)
+        assertEquals("existing-write-sequence-is-newer-or-equal", replay314.reason)
+        val mutations = listOf(
+            seq319.copy(processInstanceId = "previous-process") to "candidate-process-identity-stale",
+            seq319.copy(pid = pid + 1) to "candidate-pid-stale",
+            seq319.copy(activityInstanceId = activityInstance + 1) to "candidate-activity-identity-stale",
+            seq319.copy(expectedTabId = "previous-tab") to "candidate-expected-tab-stale",
+            seq319.copy(ownerStateSequence = 283L) to "candidate-owner-state-sequence-stale",
+            seq319.copy(focusOwnerHasFocus = false) to "candidate-focus-owner-not-focused",
+            seq319.copy(focusOwnerInstanceId = dockChild + 1L) to "live-cache-focus-owner-changed"
+        )
+        mutations.forEach { (candidate, reason) ->
+            val rejected = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(candidate, liveAt(254L, 2_000_030L))
+            assertFalse("$reason should be fail-closed: $rejected", rejected.allowed)
+            assertEquals(reason, rejected.reason)
+        }
+        val modalMismatch = AcceptanceSnapshotFocusOwnerContract.validate(
+            effectiveWindowHasFocus = true, activityWindowHasFocus = true, modalWindowHasFocus = true,
+            ownerKind = "dock-page-content", ownerInstanceId = dockChild,
+            ownerHasFocus = true, ownerHasWindowFocus = true, ownerModalKind = "",
+            modalKinds = listOf("tabs"), modalInstanceIds = listOf(7711L),
+            webViewHasFocus = false, webViewHasWindowFocus = true,
+            addressInputHasFocus = false, imeVisible = false, suggestionPopupVisible = false,
+            dockPageVisible = true, dockPageHostInstanceId = 133869752L,
+            dockPageFocusedDescendantInstanceId = dockChild,
+            dockPageFocusedDescendantHasFocus = true
+        )
+        assertTrue(modalMismatch.contains("modal-focus-owner-mismatch"))
+    }
+
+    @Test
     fun staleActivityLifecycleGenerationCannotPublishAfterPauseResume() {
         val result = AcceptanceSnapshotReadinessWriteContract.evaluateLiveOwner(
             marker(lifecycleGeneration = 7L),

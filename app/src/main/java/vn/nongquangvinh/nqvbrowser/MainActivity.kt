@@ -640,7 +640,12 @@ open class MainActivity : android.app.Activity() {
                 suggestionPopupVisible = liveSuggestionPopupVisible,
                 dockPageVisible = liveDockPageVisible,
                 webViewHasFocus = liveWebView?.hasFocus() == true,
-                webViewHasWindowFocus = liveWebView?.hasWindowFocus() == true
+                webViewHasWindowFocus = liveWebView?.hasWindowFocus() == true,
+                dockPageHostInstanceId = if (activity::dockPageHost.isInitialized) {
+                    identityOf(activity.dockPageHost)
+                } else 0L,
+                dockPageFocusedDescendantInstanceId = identityOf(liveDockPageFocusedDescendant),
+                dockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendantHasFocus
             )
             val snapshotIdentity = snapshot?.let { captured ->
                 val kinds = captured.optJSONArray("modalKinds") ?: JSONArray()
@@ -665,7 +670,10 @@ open class MainActivity : android.app.Activity() {
                     suggestionPopupVisible = captured.optBoolean("suggestionPopupVisible", false),
                     dockPageVisible = captured.optBoolean("dockPageVisible", false),
                     webViewHasFocus = captured.optBoolean("webViewHasFocus", false),
-                    webViewHasWindowFocus = captured.optBoolean("webViewHasWindowFocus", false)
+                    webViewHasWindowFocus = captured.optBoolean("webViewHasWindowFocus", false),
+                    dockPageHostInstanceId = captured.optLong("dockPageHostInstanceId", 0L),
+                    dockPageFocusedDescendantInstanceId = captured.optLong("dockPageFocusedDescendantInstanceId", 0L),
+                    dockPageFocusedDescendantHasFocus = captured.optBoolean("dockPageFocusedDescendantHasFocus", false)
                 )
             }
             val contractFailures = if (snapshot == null) {
@@ -745,6 +753,9 @@ open class MainActivity : android.app.Activity() {
                 .put("imeVisible", markerIdentity.imeVisible)
                 .put("suggestionPopupVisible", markerIdentity.suggestionPopupVisible)
                 .put("dockPageVisible", markerIdentity.dockPageVisible)
+                .put("dockPageHostInstanceId", markerIdentity.dockPageHostInstanceId)
+                .put("dockPageFocusedDescendantInstanceId", markerIdentity.dockPageFocusedDescendantInstanceId)
+                .put("dockPageFocusedDescendantHasFocus", markerIdentity.dockPageFocusedDescendantHasFocus)
                 .put("uiStateRevision", if (ready) {
                     snapshot?.optLong("uiStateRevision", navigationAcceptanceUiStateRevision)
                         ?: navigationAcceptanceUiStateRevision

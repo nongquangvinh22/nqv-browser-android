@@ -274,6 +274,34 @@ class AcceptanceSnapshotFocusOwnerContractTest {
     }
 
     @Test
+    fun emulator1093VisibleDockHostAndWebViewFocusAreNotConflated() {
+        val passiveHost = validate(
+            ownerKind = "webview", ownerId = 54112300L, activityWindow = true,
+            dock = true, dockHostId = 133869752L, dockContentId = 0L,
+            dockContentFocus = false, webFocus = true, webWindow = true
+        )
+        assertTrue(passiveHost.isEmpty())
+        val exactDockChild = validate(
+            ownerKind = "dock-page-content", ownerId = 133869753L, activityWindow = true,
+            dock = true, dockHostId = 133869752L, dockContentId = 133869753L,
+            dockContentFocus = true, webFocus = false, webWindow = true
+        )
+        assertTrue(exactDockChild.isEmpty())
+        val staleChild = validate(
+            ownerKind = "dock-page-content", ownerId = 133869753L, activityWindow = true,
+            dock = true, dockHostId = 133869752L, dockContentId = 133869753L,
+            dockContentFocus = false, webFocus = false, webWindow = true
+        )
+        assertTrue(staleChild.contains("dock-page-content-descendant-not-focused"))
+        val wrongChild = validate(
+            ownerKind = "dock-page-content", ownerId = 133869753L, activityWindow = true,
+            dock = true, dockHostId = 133869752L, dockContentId = 133869754L,
+            dockContentFocus = true, webFocus = false, webWindow = true
+        )
+        assertTrue(wrongChild.contains("dock-page-content-identity-mismatch"))
+    }
+
+    @Test
     fun focusedModalChildRemainsOwnerAboveVisibleDockPage() {
         assertEquals("modal", AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
             true, false, false, false, true, dockPageFocusedDescendantHasFocus = true

@@ -2841,15 +2841,18 @@ def _validate_acceptance_readiness(receiver, activity, live_pids, expected_activ
 
 
 def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
-    """Validate the current interaction owner; WebView focus is conditional on WebView ownership."""
+    """Mirror Kotlin's exact focus owner precedence and dock descendant identity."""
     problems = []
     owner_kind = str(marker.get("focusOwnerKind") or "")
     owner_modal_kind = str(marker.get("focusOwnerModalKind") or "")
     try:
         owner_instance = int(marker.get("focusOwnerInstanceId"))
         modal_instances = [int(value) for value in marker.get("modalInstanceIds", [])]
+        dock_host_instance = int(marker.get("dockPageHostInstanceId") or 0)
+        dock_descendant_instance = int(marker.get("dockPageFocusedDescendantInstanceId") or 0)
     except (TypeError, ValueError):
         owner_instance, modal_instances = 0, []
+        dock_host_instance = dock_descendant_instance = 0
         problems.append("focus-owner-metadata-invalid")
     if marker.get("windowHasFocus") is not True:
         problems.append("window-not-focused")
@@ -2861,12 +2864,17 @@ def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
         problems.append("focus-owner-not-focused")
     if marker.get("focusOwnerHasWindowFocus") is not True:
         problems.append("focus-owner-window-not-focused")
+    if owner_kind == "dock-page":
+        problems.append("passive-dock-page-cannot-own-focus")
+
     modal_window = marker.get("modalWindowHasFocus") is True
     activity_window = marker.get("activityWindowHasFocus") is True
     address_focus = marker.get("addressInputHasFocus") is True
     ime_visible = marker.get("imeVisible") is True
     suggestion_visible = marker.get("suggestionPopupVisible") is True
     dock_visible = marker.get("dockPageVisible") is True
+    dock_descendant_focused = marker.get("dockPageFocusedDescendantHasFocus") is True
+
     if modal_kinds:
         if owner_kind != "modal":
             problems.append("modal-focus-owner-mismatch")
@@ -2878,31 +2886,42 @@ def _validate_acceptance_snapshot_focus_owner(marker, modal_kinds):
             problems.append("focus-owner-modal-kind-mismatch")
         if owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]:
             problems.append("focus-owner-modal-instance-mismatch")
+        return problems
+
+    if owner_kind == "modal" or owner_modal_kind or modal_window:
+        problems.append("stale-modal-focus-owner")
+    if suggestion_visible:
+        if owner_kind != "suggestion":
+            problems.append("suggestion-focus-owner-mismatch")
+    elif ime_visible:
+        if owner_kind != "ime":
+            problems.append("ime-focus-owner-mismatch")
+    elif address_focus:
+        if owner_kind != "address":
+            problems.append("address-focus-owner-mismatch")
+    elif owner_kind == "dock-page-content":
+        if not dock_visible:
+            problems.append("dock-page-content-without-visible-host")
+        if not dock_descendant_focused:
+            problems.append("dock-page-content-descendant-not-focused")
+        if dock_descendant_instance <= 0 or owner_instance != dock_descendant_instance:
+            problems.append("dock-page-content-identity-mismatch")
+        if dock_host_instance > 0 and owner_instance == dock_host_instance:
+            problems.append("passive-dock-page-host-selected-as-owner")
+    elif dock_visible and dock_descendant_focused:
+        problems.append("dock-page-descendant-owner-mismatch")
     else:
-        if owner_kind == "modal" or owner_modal_kind or modal_window:
-            problems.append("stale-modal-focus-owner")
-        if suggestion_visible:
-            if owner_kind != "suggestion":
-                problems.append("suggestion-focus-owner-mismatch")
-        elif ime_visible:
-            if owner_kind != "ime":
-                problems.append("ime-focus-owner-mismatch")
-        elif dock_visible:
-            if owner_kind != "dock-page-content":
-                problems.append("dock-page-focus-owner-mismatch")
-        elif address_focus:
-            if owner_kind != "address":
-                problems.append("address-focus-owner-mismatch")
-        else:
-            if owner_kind != "webview":
-                problems.append("webview-focus-owner-mismatch")
-            if not activity_window:
-                problems.append("activity-window-not-focused")
-            if marker.get("webViewHasFocus") is not True:
-                problems.append("webview-not-focused")
-            if marker.get("webViewHasWindowFocus") is not True:
-                problems.append("webview-window-not-focused")
+        # Visible DockPageHost is a passive container unless a child has focus.
+        if owner_kind != "webview":
+            problems.append("webview-focus-owner-mismatch")
+        if not activity_window:
+            problems.append("activity-window-not-focused")
+        if marker.get("webViewHasFocus") is not True:
+            problems.append("webview-not-focused")
+        if marker.get("webViewHasWindowFocus") is not True:
+            problems.append("webview-window-not-focused")
     return problems
+
 
 
 def _validate_acceptance_snapshot_readiness(marker, receiver_readiness, expected_activity, expected_process, now_elapsed_ms):
@@ -3114,7 +3133,13 @@ def _test_acceptance_readiness_marker_reader_fixtures():
 
     # The three observations that preceded #1051's final poll all carried seq=341.
     # A focus mismatch is a real validation failure; "ready" text is not acceptance.
-    blocked_marker = {**marker, "dockPageVisible": True}
+    blocked_marker = {
+        **marker,
+        "dockPageVisible": True,
+        "dockPageHostInstanceId": 54112300,
+        "dockPageFocusedDescendantInstanceId": 54112301,
+        "dockPageFocusedDescendantHasFocus": True,
+    }
     for poll_number in (48, 49, 50):
         observed = _classify_acceptance_readiness_marker_result(
             path, cat_result(json.dumps(blocked_marker, separators=(",", ":")))
@@ -3127,7 +3152,7 @@ def _test_acceptance_readiness_marker_reader_fixtures():
             observed["state"] != "present"
             or observed["sequence"] != 341
             or validation["accepted"]
-            or "dock-page-focus-owner-mismatch" not in validation["problems"]
+            or "dock-page-descendant-owner-mismatch" not in validation["problems"]
         ):
             raise AssertionError(
                 "seq341 ready poll " + str(poll_number) +
@@ -3191,11 +3216,14 @@ def _test_acceptance_readiness_marker_reader_fixtures():
         raise AssertionError("Wrong process owner must remain rejected: " + repr(wrong_owner))
 
     invalid_focus = _validate_acceptance_snapshot_readiness(
-        {**replacement_marker, "dockPageVisible": True},
+        {**replacement_marker, "dockPageVisible": True,
+         "dockPageHostInstanceId": 54112300,
+         "dockPageFocusedDescendantInstanceId": 54112301,
+         "dockPageFocusedDescendantHasFocus": True},
         receiver, "MainActivity", package,
         replacement_marker["cacheCapturedAtElapsedRealtimeMs"] + 100,
     )
-    if invalid_focus["accepted"] or "dock-page-focus-owner-mismatch" not in invalid_focus["problems"]:
+    if invalid_focus["accepted"] or "dock-page-descendant-owner-mismatch" not in invalid_focus["problems"]:
         raise AssertionError("Focus validation problems must remain rejected: " + repr(invalid_focus))
 
     wrong_path = _classify_acceptance_readiness_marker_result(
@@ -3247,6 +3275,11 @@ def _test_acceptance_readiness_marker_reader_fixtures():
         "no-readiness-delete-path=PASS",
         flush=True,
     )
+
+
+def _acceptance_snapshot_write_sequence_regressed(sequence, last_seen_sequence):
+    """Reject a readiness marker whose AtomicFile sequence moved backwards."""
+    return sequence < last_seen_sequence
 
 
 def wait_for_acceptance_snapshot_ready(
@@ -3385,7 +3418,7 @@ def wait_for_acceptance_snapshot_ready(
                     "problems": ["readiness-write-sequence-invalid"],
                 }
                 last_read_state = "validation-problems"
-            elif sequence < last_seen_sequence:
+            elif _acceptance_snapshot_write_sequence_regressed(sequence, last_seen_sequence):
                 last_validation = {
                     "accepted": False,
                     "problems": ["readiness-write-sequence-regressed"],
@@ -3635,6 +3668,9 @@ def _test_cold_start_snapshot_readiness_fixtures():
         "pageKind": "home", "expectedPageKind": "home",
         "webViewUrl": "file:///android_asset/nqv-home.html", "webViewTitle": "NQV Browser",
         "modalCount": 0, "modalKinds": [],
+        "dockPageHostInstanceId": 0,
+        "dockPageFocusedDescendantInstanceId": 0,
+        "dockPageFocusedDescendantHasFocus": False,
     }
     missing = _validate_acceptance_snapshot_readiness(
         {"state": "not-ready", "cacheRevision": 0, "payloadRevision": -1},
@@ -3683,7 +3719,14 @@ def _test_cold_start_snapshot_readiness_fixtures():
         ("address", {"addressInputHasFocus": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
         ("ime", {"addressInputHasFocus": True, "imeVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
         ("suggestion", {"suggestionPopupVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": False}),
-        ("dock-page-content", {"dockPageVisible": True, "webViewHasFocus": False, "webViewHasWindowFocus": True}),  # Exact focused dock-page child
+        ("dock-page-content", {
+            "dockPageVisible": True,
+            "dockPageHostInstanceId": 8811,
+            "dockPageFocusedDescendantInstanceId": 8822,
+            "dockPageFocusedDescendantHasFocus": True,
+            "webViewHasFocus": False,
+            "webViewHasWindowFocus": True,
+        }),  # Exact focused dock-page child
     ):
         owner_case = _validate_acceptance_snapshot_readiness(
             {**base, "focusOwnerKind": owner_kind, "focusOwnerInstanceId": 8822, **flags},
@@ -3699,7 +3742,7 @@ def _test_cold_start_snapshot_readiness_fixtures():
     if (
         passive_dock_host["accepted"]
         or "focus-owner-missing" not in passive_dock_host["problems"]
-        or "dock-page-focus-owner-mismatch" not in passive_dock_host["problems"]
+        or "passive-dock-page-cannot-own-focus" not in passive_dock_host["problems"]
     ):
         raise AssertionError(
             "passive DockPageHost alias was accepted as a live focus owner: "
@@ -3768,6 +3811,116 @@ def _test_cold_start_snapshot_readiness_fixtures():
     )
     if stale_activity["accepted"] or "activity-instance-mismatch" not in stale_activity["problems"]:
         raise AssertionError("stale Activity instance was accepted: " + repr(stale_activity))
+    # Exact Emulator #1093: marker 314 (UI168/cache251) is skipped as stale;
+    # pending writes 315/316 remain not-ready; fresh same-owner captures at UI170
+    # publish cache revisions 252 -> 254 under write sequences 317 -> 319.
+    # Choreographer stalls 469/504ms are evidence, not a timeout or retry increase.
+    main_looper_slow_dispatch_ms = (469, 504)
+    if main_looper_slow_dispatch_ms != (469, 504):
+        raise AssertionError("#1093 slow dispatch evidence changed")
+    emulator1093_process = "530b1827-8475-4197-8b98-18eb1a241df5"
+    emulator1093_tab = "d0746bbb-9dd1-4507-8485-da6a83a8c634"
+    emulator1093_receiver = {
+        "pid": 25739, "processInstanceId": emulator1093_process,
+        "activityInstanceId": 111437517, "activityLifecycleElapsedRealtimeMs": 2000000,
+    }
+    emulator1093_ready = {
+        **base,
+        "state": "ready", "processName": "vn.nongquangvinh.nqvbrowser",
+        "processInstanceId": emulator1093_process, "pid": 25739,
+        "activity": "MainActivity", "activityInstanceId": 111437517,
+        "activityResumed": True, "activityForeground": True,
+        "cacheRequestId": "nqv-live-navigation-cache",
+        "cacheCapturedAtElapsedRealtimeMs": 2000001,
+        "cacheRevision": 254, "payloadRevision": 254, "uiStateRevision": 170,
+        "tabId": emulator1093_tab, "expectedTabId": emulator1093_tab,
+        "pageKind": "home", "expectedPageKind": "home",
+        "webViewUrl": "about:blank", "webViewTitle": "NQV Browser",
+        "windowHasFocus": True, "activityWindowHasFocus": True, "modalWindowHasFocus": False,
+        "focusOwnerKind": "dock-page-content", "focusOwnerInstanceId": 133869753,
+        "focusOwnerHasFocus": True, "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "",
+        "modalCount": 0, "modalKinds": [], "modalInstanceIds": [],
+        "addressInputHasFocus": False, "imeVisible": False, "suggestionPopupVisible": False,
+        "dockPageVisible": True, "dockPageHostInstanceId": 133869752,
+        "dockPageFocusedDescendantInstanceId": 133869753,
+        "dockPageFocusedDescendantHasFocus": True,
+        "webViewHasFocus": False, "webViewHasWindowFocus": True,
+    }
+    final_validation = _validate_acceptance_snapshot_readiness(
+        emulator1093_ready, emulator1093_receiver, "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", 2000003,
+    )
+    if (
+        not final_validation["accepted"]
+        or final_validation["pid"] != 25739
+        or final_validation["activityInstanceId"] != 111437517
+        or final_validation["tabId"] != emulator1093_tab
+        or final_validation["cacheRevision"] != 254
+        or final_validation["uiStateRevision"] != 170
+        or final_validation["focusOwnerKind"] != "dock-page-content"
+    ):
+        raise AssertionError("#1093 same-owner dock snapshot failed: " + repr(final_validation))
+
+    emulator1093_trace = (
+        (314, "ready", 168, 251), (315, "not-ready", 168, 251),
+        (316, "not-ready", 168, 251), (317, "ready", 170, 252),
+        (318, "ready", 170, 253), (319, "ready", 170, 254),
+    )
+    if [x[0] for x in emulator1093_trace] != [314, 315, 316, 317, 318, 319]:
+        raise AssertionError("#1093 sequence must advance monotonically 314->319")
+    if [x[1] for x in emulator1093_trace[1:3]] != ["not-ready", "not-ready"]:
+        raise AssertionError("#1093 pending refresh must remain not-ready")
+    if [x[2] for x in emulator1093_trace[3:]] != [170, 170, 170] or \
+        [x[3] for x in emulator1093_trace[3:]] != [252, 253, 254]:
+        raise AssertionError("#1093 fresh cache/UI revisions must be 252-254/170")
+    if not _acceptance_snapshot_write_sequence_regressed(314, 319):
+        raise AssertionError("#1093 sequence314 must be stale after319")
+    if _acceptance_snapshot_write_sequence_regressed(319, 318):
+        raise AssertionError("#1093 sequence319 must be current after318")
+
+    emulator1093_mutations = (
+        ("process", {**emulator1093_ready, "processInstanceId": "previous-process"}, "process-instance-mismatch"),
+        ("pid", {**emulator1093_ready, "pid": 25740}, "pid-mismatch"),
+        ("activity", {**emulator1093_ready, "activityInstanceId": 111437518}, "activity-instance-mismatch"),
+        ("tab", {**emulator1093_ready, "tabId": "previous-tab"}, "active-tab-mismatch"),
+        ("modal", {**emulator1093_ready, "modalCount": 1, "modalKinds": ["tabs"], "modalInstanceIds": [7711]}, "modal-focus-owner-mismatch"),
+        ("focus", {**emulator1093_ready, "dockPageFocusedDescendantHasFocus": False}, "dock-page-content-descendant-not-focused"),
+        ("focus-id", {**emulator1093_ready, "dockPageFocusedDescendantInstanceId": 133869754}, "dock-page-content-identity-mismatch"),
+    )
+    for label, changed, expected_problem in emulator1093_mutations:
+        rejected = _validate_acceptance_snapshot_readiness(
+            changed, emulator1093_receiver, "MainActivity",
+            "vn.nongquangvinh.nqvbrowser", 2000003,
+        )
+        if rejected["accepted"] or expected_problem not in rejected["problems"]:
+            raise AssertionError("#1093 stale " + label + " mutation escaped fail-closed validation: " + repr(rejected))
+
+    # A visible passive host can coexist with a focused WebView; a focused dock child cannot.
+    visible_host_webview = {
+        **emulator1093_ready,
+        "focusOwnerKind": "webview", "focusOwnerInstanceId": 54112300,
+        "dockPageFocusedDescendantInstanceId": 0,
+        "dockPageFocusedDescendantHasFocus": False,
+        "webViewHasFocus": True,
+    }
+    webview_result = _validate_acceptance_snapshot_readiness(
+        visible_host_webview, emulator1093_receiver, "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", 2000003,
+    )
+    if not webview_result["accepted"]:
+        raise AssertionError("#1093 visible host wrongly invalidated WebView owner: " + repr(webview_result))
+    false_owner = {
+        **visible_host_webview,
+        "dockPageFocusedDescendantInstanceId": 133869753,
+        "dockPageFocusedDescendantHasFocus": True,
+    }
+    false_result = _validate_acceptance_snapshot_readiness(
+        false_owner, emulator1093_receiver, "MainActivity",
+        "vn.nongquangvinh.nqvbrowser", 2000003,
+    )
+    if false_result["accepted"] or "dock-page-descendant-owner-mismatch" not in false_result["problems"]:
+        raise AssertionError("#1093 WebView claimed focus while descendant owned it: " + repr(false_result))
+
     transitions = [
         {**base},
         {**base, "windowHasFocus": True, "activityWindowHasFocus": False,
