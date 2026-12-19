@@ -1665,28 +1665,78 @@ open class MainActivity : android.app.Activity() {
                                         NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
                                         revisionAfter
                                     )
+                                val publishedSnapshot = latest
+                                    ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                        revisionAfter
+                                    )
                                 val snapshotLifecycleGeneration =
-                                    latest?.optLong("activityLifecycleGeneration", -1L) ?: -1L
+                                    publishedSnapshot.optLong("activityLifecycleGeneration", -1L)
                                 val snapshotOwnerSequence =
-                                    latest?.optLong("activityOwnerStateSequence", -1L) ?: -1L
-                                val needsLifecycleRebase =
-                                    snapshotLifecycleGeneration != ownerNow.lifecycleGeneration ||
-                                        snapshotOwnerSequence != ownerNow.ownerStateSequence
-                                if (needsLifecycleRebase) {
-                                    // The same foreground Activity may cross pause/resume while
-                                    // this receiver writes its nonce file. Rewrite the persisted
-                                    // receipt payload to the exact current Activity epoch; tab
-                                    // navigation generation remains independently unchanged.
-                                    val rebasedPayload = JSONObject(latest!!.toString())
-                                        .put("activityLifecycleGeneration", ownerNow.lifecycleGeneration)
-                                        .put("activityOwnerStateSequence", ownerNow.ownerStateSequence)
-                                        .put(
-                                            "activityOwnerStateObservedAtElapsedRealtimeMs",
-                                            ownerNow.observedAtElapsedRealtimeMs
-                                        )
+                                    publishedSnapshot.optLong("activityOwnerStateSequence", -1L)
+                                val capturedOwner = acceptanceOwnerSnapshotFromJson(publishedSnapshot)
+                                val normalizedOwner =
+                                    AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(
+                                        captured = capturedOwner,
+                                        current = ownerNow,
+                                        weakReferenceMatches = navigationAcceptanceActivity?.get() === activity
+                                    ) ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                val needsOwnerStateRebase =
+                                    snapshotLifecycleGeneration != normalizedOwner.lifecycleGeneration ||
+                                        snapshotOwnerSequence != normalizedOwner.ownerStateSequence ||
+                                        publishedSnapshot.optLong("uiStateRevision", -1L) != normalizedOwner.uiStateRevision ||
+                                        publishedSnapshot.optString("focusOwnerKind") != normalizedOwner.focusOwnerKind ||
+                                        publishedSnapshot.optLong("focusOwnerInstanceId", 0L) != normalizedOwner.focusOwnerInstanceId ||
+                                        publishedSnapshot.optBoolean("focusOwnerHasFocus", false) != normalizedOwner.focusOwnerHasFocus ||
+                                        publishedSnapshot.optBoolean("focusOwnerHasWindowFocus", false) != normalizedOwner.focusOwnerHasWindowFocus ||
+                                        publishedSnapshot.optBoolean("activityWindowHasFocus", false) != normalizedOwner.activityWindowHasFocus ||
+                                        publishedSnapshot.optBoolean("imeVisible", false) != normalizedOwner.imeVisible ||
+                                        publishedSnapshot.optBoolean("addressInputHasFocus", false) != normalizedOwner.addressInputHasFocus
+                                if (needsOwnerStateRebase) {
+                                    // Rebase a same-owner resume or a validated WebView/address/IME
+                                    // focus transition into the nonce AtomicFile. Do not mark it
+                                    // published until those exact current fields read back.
+                                    val effectiveFocus = when (normalizedOwner.focusOwnerKind) {
+                                        "modal", "suggestion" -> normalizedOwner.focusOwnerHasWindowFocus
+                                        else -> normalizedOwner.activityWindowHasFocus &&
+                                            normalizedOwner.focusOwnerHasWindowFocus
+                                    }
+                                    val rebasedPayload = JSONObject(publishedSnapshot.toString())
+                                        .put("activityLifecycleGeneration", normalizedOwner.lifecycleGeneration)
+                                        .put("activityOwnerStateSequence", normalizedOwner.ownerStateSequence)
+                                        .put("activityOwnerStateObservedAtElapsedRealtimeMs", normalizedOwner.observedAtElapsedRealtimeMs)
+                                        .put("uiStateRevision", normalizedOwner.uiStateRevision)
+                                        .put("activityResumed", normalizedOwner.activityResumed)
+                                        .put("activityInBackground", normalizedOwner.activityInBackground)
+                                        .put("activityFinishing", normalizedOwner.activityFinishing)
+                                        .put("activityDestroyed", normalizedOwner.activityDestroyed)
+                                        .put("activityWindowHasFocus", normalizedOwner.activityWindowHasFocus)
+                                        .put("windowHasFocus", effectiveFocus)
+                                        .put("focusOwnerKind", normalizedOwner.focusOwnerKind)
+                                        .put("focusOwnerInstanceId", normalizedOwner.focusOwnerInstanceId)
+                                        .put("focusOwnerHasFocus", normalizedOwner.focusOwnerHasFocus)
+                                        .put("focusOwnerHasWindowFocus", normalizedOwner.focusOwnerHasWindowFocus)
+                                        .put("focusOwnerModalKind", normalizedOwner.modalKinds.lastOrNull().orEmpty())
+                                        .put("modalWindowHasFocus", normalizedOwner.focusOwnerKind == "modal" &&
+                                            normalizedOwner.focusOwnerHasWindowFocus)
+                                        .put("modalKinds", JSONArray(normalizedOwner.modalKinds))
+                                        .put("modalInstanceIds", JSONArray(normalizedOwner.modalInstanceIds))
+                                        .put("imeVisible", normalizedOwner.imeVisible)
+                                        .put("addressInputHasFocus", normalizedOwner.addressInputHasFocus)
+                                        .put("suggestionPopupVisible", normalizedOwner.suggestionPopupVisible)
+                                        .put("dockPageVisible", normalizedOwner.dockPageVisible)
+                                        .put("homeSuggestionsPopupShowing", normalizedOwner.suggestionPopupVisible)
+                                        .put("homeSuggestionsPopupFocusable", normalizedOwner.suggestionPopupVisible)
+                                        .put("webViewHasFocus", normalizedOwner.focusOwnerKind == "webview" &&
+                                            normalizedOwner.focusOwnerHasFocus)
+                                        .put("webViewHasWindowFocus", normalizedOwner.focusOwnerKind == "webview" &&
+                                            normalizedOwner.focusOwnerHasWindowFocus)
                                         .put(
                                             "activeTabNavigationGeneration",
-                                            ownerNow.activeTabNavigationGeneration
+                                            normalizedOwner.activeTabNavigationGeneration
                                         )
                                     val atomicRebase = android.util.AtomicFile(snapshotFile)
                                     var rebaseOutput: java.io.FileOutputStream? = null
@@ -1701,7 +1751,7 @@ open class MainActivity : android.app.Activity() {
                                         }
                                         android.util.Log.e(
                                             "NQV-NavigationState",
-                                            "SNAPSHOT_OWNER_LIFECYCLE_REBASE_WRITE_FAILED|requestId=" +
+                                            "SNAPSHOT_OWNER_STATE_REBASE_WRITE_FAILED|requestId=" +
                                                 requestId + "|path=" + snapshotFile.absolutePath,
                                             error
                                         )
@@ -1716,19 +1766,37 @@ open class MainActivity : android.app.Activity() {
                                     val ownerStillSameReference = navigationAcceptanceOwnerState === ownerNow
                                     val persistedOwnerMatches = persistedRebase != null &&
                                         persistedRebase.optLong("activityLifecycleGeneration", -1L) ==
-                                            ownerNow.lifecycleGeneration &&
+                                            normalizedOwner.lifecycleGeneration &&
                                         persistedRebase.optLong("activityOwnerStateSequence", -1L) ==
-                                            ownerNow.ownerStateSequence &&
+                                            normalizedOwner.ownerStateSequence &&
+                                        persistedRebase.optLong("uiStateRevision", -1L) ==
+                                            normalizedOwner.uiStateRevision &&
                                         persistedRebase.optLong("activeTabNavigationGeneration", -1L) ==
-                                            ownerNow.activeTabNavigationGeneration &&
+                                            normalizedOwner.activeTabNavigationGeneration &&
+                                        persistedRebase.optString("focusOwnerKind") == normalizedOwner.focusOwnerKind &&
+                                        persistedRebase.optLong("focusOwnerInstanceId", 0L) ==
+                                            normalizedOwner.focusOwnerInstanceId &&
+                                        persistedRebase.optBoolean("focusOwnerHasFocus", false) ==
+                                            normalizedOwner.focusOwnerHasFocus &&
+                                        persistedRebase.optBoolean("focusOwnerHasWindowFocus", false) ==
+                                            normalizedOwner.focusOwnerHasWindowFocus &&
+                                        persistedRebase.optBoolean("activityWindowHasFocus", false) ==
+                                            normalizedOwner.activityWindowHasFocus &&
+                                        persistedRebase.optBoolean("imeVisible", false) == normalizedOwner.imeVisible &&
+                                        persistedRebase.optBoolean("addressInputHasFocus", false) ==
+                                            normalizedOwner.addressInputHasFocus &&
+                                        persistedRebase.optJSONArray("modalKinds")?.toString() ==
+                                            JSONArray(normalizedOwner.modalKinds).toString() &&
+                                        persistedRebase.optJSONArray("modalInstanceIds")?.toString() ==
+                                            JSONArray(normalizedOwner.modalInstanceIds).toString() &&
                                         persistedRebase.optInt("activityInstanceId", 0) ==
-                                            ownerNow.activityInstanceId &&
-                                        persistedRebase.optInt("processId", 0) == ownerNow.processId &&
-                                        persistedRebase.optString("processInstanceId") == ownerNow.processInstanceId &&
-                                        persistedRebase.optString("tabId") == ownerNow.activeTabId
+                                            normalizedOwner.activityInstanceId &&
+                                        persistedRebase.optInt("processId", 0) == normalizedOwner.processId &&
+                                        persistedRebase.optString("processInstanceId") == normalizedOwner.processInstanceId &&
+                                        persistedRebase.optString("tabId") == normalizedOwner.activeTabId
                                     if (!ownerStillSameReference || !persistedOwnerMatches) {
                                         ownerChangeDiagnostic =
-                                            "owner-lifecycle-rebase-raced" +
+                                            "owner-focus-state-rebase-raced" +
                                                 "|ownerStillSameReference=" + ownerStillSameReference +
                                                 "|persistedOwnerMatches=" + persistedOwnerMatches +
                                                 "|expectedActivityInstanceId=" + ownerNow.activityInstanceId +
@@ -1741,7 +1809,7 @@ open class MainActivity : android.app.Activity() {
                                                     ownerNow.activeTabNavigationGeneration
                                         android.util.Log.w(
                                             "NQV-NavigationState",
-                                            "SNAPSHOT_OWNER_LIFECYCLE_REBASE_RACED|requestId=" + requestId +
+                                            "SNAPSHOT_OWNER_STATE_REBASE_RACED|requestId=" + requestId +
                                                 "|ownerStillSameReference=" + ownerStillSameReference +
                                                 "|persistedOwnerMatches=" + persistedOwnerMatches +
                                                 "|expectedLifecycleGeneration=" + ownerNow.lifecycleGeneration +
@@ -1755,7 +1823,7 @@ open class MainActivity : android.app.Activity() {
                                     }
                                     android.util.Log.i(
                                         "NQV-NavigationState",
-                                        "SNAPSHOT_OWNER_LIFECYCLE_REBASED|requestId=" + requestId +
+                                        "SNAPSHOT_OWNER_STATE_REBASED|requestId=" + requestId +
                                             "|fromGeneration=" + snapshotLifecycleGeneration +
                                             "|toGeneration=" + ownerNow.lifecycleGeneration +
                                             "|fromSequence=" + snapshotOwnerSequence +
@@ -3086,7 +3154,17 @@ open class MainActivity : android.app.Activity() {
                 }
             })
             root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                scheduleNavigationAcceptanceSnapshotCacheRefresh("root-layout")
+                val inputOwnsFocus = ::addressInput.isInitialized &&
+                    (addressInput.hasFocus() || isAddressEditorImeVisible())
+                if (inputOwnsFocus) {
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "root-layout-input-focus", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
+                } else {
+                    scheduleNavigationAcceptanceSnapshotCacheRefresh("root-layout")
+                }
                 if (privateMode) {
                     schedulePrivateNavigationSnapshotFocusRecovery(
                         "root-layout", activityResumeGeneration
@@ -3095,7 +3173,12 @@ open class MainActivity : android.app.Activity() {
             }
             root.viewTreeObserver.addOnGlobalFocusChangeListener { _, _ ->
                 if (!isFinishing && !isDestroyed) {
-                    scheduleNavigationAcceptanceSnapshotCacheRefresh("focus-owner-changed")
+                    // Input focus belongs to the focus-owner clock, not browser content.
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "focus-owner-changed", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
                 }
             }
         }
@@ -4377,7 +4460,11 @@ open class MainActivity : android.app.Activity() {
                 view.setPadding(0, 0, 0, 0)
                 view.post {
                     applyDynamicIslandLayout(centeredCutout, insets.displayCutout?.safeInsetTop ?: 0)
-                    scheduleNavigationAcceptanceSnapshotCacheRefresh("window-insets-focus-owner")
+                    scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                        "window-insets-focus-owner", activityResumeGeneration,
+                        advanceUiStateRevision = false,
+                        publishPendingReadiness = false
+                    )
                 }
                 insets
             }
