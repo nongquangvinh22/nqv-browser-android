@@ -703,7 +703,12 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         'persisted.optString("tabId") == owner.activeTabId',
         "val ownerAtCommit = navigationAcceptanceOwnerState",
         "AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(",
-        "if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner))",
+        "val verifiedRepairSnapshot = repairedSnapshot ?: run",
+        "atomic-owner-sequence-rebase-readback-missing",
+        "val confirmedAfterRepair = afterRepairDecision.normalized ?: run",
+        "if (!persistedOwnerMatches(verifiedRepairSnapshot, confirmedAfterRepair))",
+        'verifiedRepairSnapshot.optLong("activityOwnerStateSequence", -1L)',
+        "persistedOwnerSnapshot = verifiedRepairSnapshot",
         "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED",
         "SNAPSHOT_OWNER_CONFIRM_LINEARIZED",
     )
@@ -762,6 +767,61 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             violations.append(
                 "AtomicFile read-back race guard must remain fail-closed: " + repr(missing_owner_race_body)
             )
+
+    repair_snapshot_guard = re.search(
+        r"\\bval\\s+verifiedRepairSnapshot\\s*=\\s*repairedSnapshot\\s*\\?\\:\\s*run\\s*\\{",
+        confirm,
+    )
+    if repair_snapshot_guard is None:
+        violations.append(
+            "repair snapshot must be null-checked before JSONObject field access and fail closed"
+        )
+    else:
+        try:
+            repair_snapshot_guard_body = _kotlin_braced_region(
+                confirm, repair_snapshot_guard.end() - 1, "nullable AtomicFile repair snapshot guard"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            repair_snapshot_guard_body = ""
+        required_null_rejection = (
+            "atomic-owner-sequence-rebase-readback-missing",
+            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED",
+            "NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID",
+            "return@synchronized",
+        )
+        missing_null_rejection = [
+            token for token in required_null_rejection if token not in repair_snapshot_guard_body
+        ]
+        if missing_null_rejection:
+            violations.append(
+                "nullable repair snapshot must return SNAPSHOT_INVALID: " + repr(missing_null_rejection)
+            )
+    if "repairedSnapshot.optLong(" in confirm or "persistedOwnerSnapshot = repairedSnapshot" in confirm:
+        violations.append(
+            "nullable repairedSnapshot must not be dereferenced or published before its non-null local is established"
+        )
+
+    normalized_repair_guard = re.search(
+        r"\\bval\\s+confirmedAfterRepair\\s*=\\s*afterRepairDecision\\.normalized\\s*\\?\\:\\s*run\\s*\\{",
+        confirm,
+    )
+    if normalized_repair_guard is None:
+        violations.append("normalized owner after bounded repair must fail closed when absent")
+    else:
+        try:
+            normalized_repair_guard_body = _kotlin_braced_region(
+                confirm, normalized_repair_guard.end() - 1, "nullable normalized repair owner guard"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            normalized_repair_guard_body = ""
+        if (
+            "owner-normalization-missing-after-bounded-sequence-rebase" not in normalized_repair_guard_body
+            or "NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED" not in normalized_repair_guard_body
+            or "return@synchronized" not in normalized_repair_guard_body
+        ):
+            violations.append("missing normalized repair owner must remain fail-closed as OWNER_CHANGED")
 
     if "navigationAcceptanceOwnerState !== ownerNow" in confirm:
         violations.append(
@@ -905,6 +965,16 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 after="if (!persistedOwnerMatches(persistedOwnerSnapshot, normalizedOwner)) {",
             ),
             "AtomicFile read-back race guard must remain fail-closed",
+        ),
+        (
+            "nullable AtomicFile repair snapshot",
+            lambda: _replace_in_confirm(
+                main,
+                "val verifiedRepairSnapshot = repairedSnapshot ?: run {",
+                "val verifiedRepairSnapshot = repairedSnapshot",
+                after="val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)",
+            ),
+            "repair snapshot must be null-checked before JSONObject field access and fail closed",
         ),
     )
     for label, mutate, expected_diagnostic in negative_fixtures:
