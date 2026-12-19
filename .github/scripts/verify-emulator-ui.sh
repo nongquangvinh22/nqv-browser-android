@@ -6029,7 +6029,10 @@ def _test_ui_observation_budget_1071():
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
     planner_policy = member(policy_source, "def ui_observation_plan(", "\ndef app_view_owner_probe_timeout(")
-    readiness_poll_member = member(source, "def wait_for_acceptance_channel_ready(", "\ndef _test_acceptance_channel_readiness_retry_fixtures(")
+    receiver_readiness_poll_member = member(source, "def wait_for_acceptance_channel_ready(", "\ndef _test_acceptance_channel_readiness_retry_fixtures(")
+    snapshot_readiness_poll_member = member(source, "def wait_for_acceptance_snapshot_ready(", "\ndef _test_cold_start_snapshot_readiness_fixtures(")
+    snapshot_behavior_fixture_member = member(source, "def _test_cold_start_snapshot_readiness_fixtures(", "\ndef _test_cold_start_receiver_readiness_fixtures(")
+    marker_behavior_fixture_member = member(source, "def _test_acceptance_readiness_marker_reader_fixtures(", "\ndef wait_for_acceptance_snapshot_ready(")
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
@@ -6076,37 +6079,9 @@ def _test_ui_observation_budget_1071():
         '                problems.append("webview-not-focused")'
     )
 
-    required = (
-        (planner_policy, "if remaining >= UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS:", "complete 8.75s UIAutomator cycle"),
-        (planner_policy, "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:", "complete 5.50s direct app-view route"),
-        (planner_policy, 'return "app-view", 0.0', "direct app-view route selection"),
-        (allocator, "grace_available=not active_section_observation_grace_used", "one-shot UIAutomator grace gate"),
-        (allocator, "active_section_observation_grace_used = True", "one-shot grace consumption"),
-        (ui_tree_member, "require_web_dom=require_web_dom", "caller DOM requirement"),
-        (grace_policy, grace_formula, "executable attempt/fallback/cushion sum"),
-        (grace_policy, "if not grace_available:", "grace unavailable after one-shot use"),
-        (grace_policy, "if extension > float(maximum_grace_seconds):", "bounded grace ceiling"),
-        (fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:", "fallback minimum"),
-        (fallback_policy, "return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "fallback preserves marker reserve after owner probe"),
-        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fail-closed diagnostic"),
-        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker minimum"),
-        (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
-        (readiness_poll_member, "_validate_acceptance_snapshot_readiness(", "live process/tab/modal/focus readiness validation"),
-        (fallback_member, "_validate_dispatch_against_readiness(receipt_validation, readiness)", "dispatch/readiness identity"),
-        (fallback_member, "_validate_ui_tree_metadata(", "nonce-bound process/Activity metadata"),
-        (fallback_member, "if len(root) == 0:", "empty hierarchy rejection"),
-        (fallback_member, "uiautomator-app-snapshot-had-no-measured-bounds:", "invalid hierarchy error reason"),
-        (readiness_member, stale_owner_contract, "stale process-generation rejection"),
-        (readiness_member, '    if activity_instance == 0:\n        problems.append("activity-instance-invalid")', "Activity-instance rejection"),
-        (snapshot_readiness_member, stale_tab_contract, "stale active-tab rejection"),
-        (snapshot_readiness_member, invalid_modal_contract, "invalid modal-state rejection"),
-        (focus_member, invalid_modal_focus_contract, "modal focus-owner identity rejection"),
-        (focus_member, invalid_webview_focus_contract, "WebView focus rejection"),
-    )
+    # Each live contract below is checked structurally or through its real policy
+    # function. No indent-sensitive string tuple is used as a readiness substitute.
 
-    def require_contract(actual, token, label):
-        if token not in actual:
-            raise AssertionError("#1071 contract missing " + label + ": " + token)
 
     def parse_live_member(actual, label):
         try:
@@ -6266,6 +6241,137 @@ def _test_ui_observation_budget_1071():
                 "granting UIAutomator grace must consume the section's one-shot allowance"
             )
 
+    def require_call_count(actual, function_name, expected_count, reason):
+        tree = parse_live_member(actual, function_name)
+        count = sum(
+            1 for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == function_name
+        )
+        if count != expected_count:
+            raise AssertionError(reason)
+
+    def require_if_with_problem(actual, condition, problem_tag, reason):
+        tree = parse_live_member(actual, reason)
+        expected = ast.parse(condition, mode="eval").body
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            if ast.dump(node.test, include_attributes=False) != ast.dump(expected, include_attributes=False):
+                continue
+            has_problem = any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "append"
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id == "problems"
+                and child.args
+                and isinstance(child.args[0], ast.Constant)
+                and child.args[0].value == problem_tag
+                for child in ast.walk(node)
+            )
+            if has_problem:
+                matches.append(node)
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_if_returns(actual, condition, return_expression, reason):
+        tree = parse_live_member(actual, reason)
+        expected_test = ast.parse(condition, mode="eval").body
+        expected_value = ast.parse(return_expression, mode="eval").body
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            if ast.dump(node.test, include_attributes=False) != ast.dump(expected_test, include_attributes=False):
+                continue
+            if any(
+                isinstance(child, ast.Return)
+                and ast.dump(child.value, include_attributes=False) == ast.dump(expected_value, include_attributes=False)
+                for statement in node.body for child in ast.walk(statement)
+            ):
+                matches.append(node)
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_return_expression(actual, expression, reason):
+        tree = parse_live_member(actual, reason)
+        expected = ast.parse(expression, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Return)
+            and ast.dump(node.value, include_attributes=False) == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_raise_contains(actual, text, reason):
+        tree = parse_live_member(actual, reason)
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Raise) or node.exc is None:
+                continue
+            if any(
+                isinstance(child, ast.Constant) and isinstance(child.value, str) and text in child.value
+                for child in ast.walk(node.exc)
+            ):
+                matches.append(node)
+        if not matches:
+            raise AssertionError(reason)
+
+    def require_if_raises_empty_hierarchy(actual, reason):
+        tree = parse_live_member(actual, reason)
+        expected = ast.parse("len(root) == 0", mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
+            and any(
+                isinstance(child, ast.Raise)
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_call_keyword_for_all(actual, function_name, keyword_name, expected_expression, reason):
+        tree = parse_live_member(actual, function_name)
+        expected = ast.parse(expected_expression, mode="eval").body
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == function_name
+        ]
+        if not calls:
+            raise AssertionError(reason)
+        for call in calls:
+            values = [keyword.value for keyword in call.keywords if keyword.arg == keyword_name]
+            if len(values) != 1 or ast.dump(values[0], include_attributes=False) != ast.dump(expected, include_attributes=False):
+                raise AssertionError(reason)
+
+    def require_fixture_case(actual, variable_name, reason):
+        tree = parse_live_member(actual, "snapshot readiness behavior fixtures")
+        assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == variable_name for target in node.targets)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_validate_acceptance_snapshot_readiness"
+        ]
+        checked = any(
+            isinstance(node, ast.If)
+            and any(isinstance(child, ast.Name) and child.id == variable_name for child in ast.walk(node.test))
+            for node in ast.walk(tree)
+        )
+        if len(assignments) != 1 or not checked:
+            raise AssertionError(reason)
+
+    harness_mutations_rejected = []
+
     def require_mutation_rejected_by(mutated, checker, label, expected_reason):
         try:
             checker(mutated)
@@ -6276,6 +6382,7 @@ def _test_ui_observation_budget_1071():
                 ) from rejection
         else:
             raise AssertionError(label + " mutation escaped its executable contract checker")
+        harness_mutations_rejected.append(label)
 
     def mutate_exactly_once(actual, token, replacement, label):
         count = actual.count(token)
@@ -6289,19 +6396,13 @@ def _test_ui_observation_budget_1071():
             raise AssertionError(label + " mutation did not apply completely at its intended source location")
         return mutated
 
-    def require_mutation_rejected(mutated, token, label):
-        if token in mutated:
-            raise AssertionError(label + " mutation was not rejected: required source contract still exists")
-
     def require_fallback_exception_binding(actual):
         binding_count = actual.count("except Exception as fallback_error:")
         cause_count = actual.count("from fallback_error")
         stale_cause_count = actual.count("from error")
         if binding_count != 1 or cause_count != 2 or stale_cause_count != 0:
             raise AssertionError(
-                "App-view fallback must chain both timeout exceptions from its own "
-                "fallback_error binding; "
-                f"binding={binding_count}; validCauses={cause_count}; staleCauses={stale_cause_count}"
+                "App-view fallback must chain both timeout exceptions from its fallback_error binding"
             )
 
     require_fallback_exception_binding(route_member)
@@ -6311,15 +6412,107 @@ def _test_ui_observation_budget_1071():
         route_member, "except Exception as fallback_error:",
         "except Exception as error:", "Fallback exception alias scope",
     )
-    try:
-        require_fallback_exception_binding(mutated_fallback_exception_alias)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Renaming fallback_error did not invalidate exception-cause scope")
+    require_mutation_rejected_by(
+        mutated_fallback_exception_alias, require_fallback_exception_binding,
+        "Fallback exception alias scope",
+        "App-view fallback must chain both timeout exceptions from its fallback_error binding",
+    )
 
-    for actual, token, label in required:
-        require_contract(actual, token, label)
+    # The receiver/Activity handshake and UI cache readiness handshake are separate
+    # live pollers. The former validates process/Activity; the latter validates
+    # process generation, cache freshness, tab, modal, and focus.
+    require_call_count(
+        receiver_readiness_poll_member, "_validate_acceptance_readiness", 1,
+        "receiver readiness poll must call its live process/Activity validator once",
+    )
+    require_call_count(
+        snapshot_readiness_poll_member, "_validate_acceptance_snapshot_readiness", 2,
+        "snapshot readiness poll must validate structural and current-uptime cache state",
+    )
+    require_call_count(
+        fallback_member, "wait_for_acceptance_channel_ready", 1,
+        "app-owned snapshot must wait for the current resumed receiver/Activity",
+    )
+    require_call_count(
+        fallback_member, "_validate_dispatch_against_readiness", 1,
+        "app-owned snapshot must cross-check dispatch against live receiver readiness",
+    )
+    require_call_count(
+        fallback_member, "_validate_ui_tree_metadata", 1,
+        "app-owned snapshot must validate nonce-bound process/Activity metadata",
+    )
+    require_call_keyword_for_all(
+        ui_tree_member, "application_ui_tree_snapshot", "require_web_dom",
+        "require_web_dom",
+        "ui_tree must preserve the caller's DOM requirement on every app-owned fallback",
+    )
+    require_if_raises_empty_hierarchy(
+        fallback_member, "app-owned snapshot must reject an empty or unmeasured hierarchy",
+    )
+    require_raise_contains(
+        fallback_member, "uiautomator-app-snapshot-had-no-measured-bounds",
+        "empty app-owned hierarchy rejection must retain its fail-closed classification",
+    )
+    require_raise_contains(
+        fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads",
+        "app-view fallback must retain its independent marker-window underflow failure",
+    )
+    require_if_with_problem(
+        readiness_member,
+        'not process_instance or process_instance != str(activity.get("processInstanceId") or "")',
+        "process-instance-mismatch",
+        "receiver readiness must reject a stale process generation",
+    )
+    require_if_with_problem(
+        readiness_member, "activity_instance == 0", "activity-instance-invalid",
+        "receiver readiness must reject a missing Activity instance",
+    )
+    require_if_with_problem(
+        snapshot_readiness_member,
+        'not expected_tab_id or str(marker.get("tabId") or "") != expected_tab_id',
+        "active-tab-mismatch",
+        "snapshot readiness must reject a stale active-tab identity",
+    )
+    require_if_with_problem(
+        snapshot_readiness_member,
+        "not isinstance(modal_kinds, list) or modal_count < 0 or len(modal_kinds) != modal_count",
+        "modal-state-invalid",
+        "snapshot readiness must reject an invalid modal stack",
+    )
+    require_if_with_problem(
+        focus_member,
+        "owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]",
+        "focus-owner-modal-instance-mismatch",
+        "focus readiness must bind the focus owner to the topmost modal instance",
+    )
+    require_if_with_problem(
+        focus_member, 'marker.get("webViewHasFocus") is not True', "webview-not-focused",
+        "WebView focus must be validated when WebView owns interaction",
+    )
+    require_fixture_case(
+        snapshot_behavior_fixture_member, "old_process",
+        "cold-start behavior fixture must execute stale process-generation rejection",
+    )
+    require_fixture_case(
+        snapshot_behavior_fixture_member, "stale_tab",
+        "cold-start behavior fixture must execute stale active-tab rejection",
+    )
+    require_fixture_case(
+        snapshot_behavior_fixture_member, "modal_wrong_owner",
+        "cold-start behavior fixture must execute modal focus-owner rejection",
+    )
+    require_fixture_case(
+        snapshot_behavior_fixture_member, "stale_top_modal",
+        "cold-start behavior fixture must execute covered top-modal identity rejection",
+    )
+    require_fixture_case(
+        marker_behavior_fixture_member, "invalid_focus",
+        "readiness-marker behavior fixture must execute invalid focus-owner rejection",
+    )
+    if source.count("\n_test_cold_start_snapshot_readiness_fixtures()\n") != 1:
+        raise AssertionError("cold-start process/tab/modal/focus behavior fixtures must run once before UI budget acceptance")
+    if source.count("\n_test_acceptance_readiness_marker_reader_fixtures()\n") != 1:
+        raise AssertionError("readiness-marker focus behavior fixtures must run once before UI budget acceptance")
 
     reserve_after_contract = require_ui_automator_reserve_contract(ui_tree_member)
     require_ui_automator_attempt_contract(ui_tree_member)
@@ -6498,42 +6691,106 @@ def _test_ui_observation_budget_1071():
         '    if False:\n        problems.append("process-instance-mismatch")',
         "Stale process owner",
     )
-    require_mutation_rejected(mutated_stale_owner, stale_owner_contract, "Stale process owner")
+    require_mutation_rejected_by(
+        mutated_stale_owner,
+        lambda actual: require_if_with_problem(
+            actual,
+            'not process_instance or process_instance != str(activity.get("processInstanceId") or "")',
+            "process-instance-mismatch",
+            "receiver readiness must reject a stale process generation",
+        ),
+        "Stale process owner",
+        "receiver readiness must reject a stale process generation",
+    )
     activity_instance_contract = '    if activity_instance == 0:\n        problems.append("activity-instance-invalid")'
     mutated_activity_instance = mutate_exactly_once(
         readiness_member, activity_instance_contract,
         '    if False:\n        problems.append("activity-instance-invalid")',
         "Activity instance",
     )
-    require_mutation_rejected(mutated_activity_instance, activity_instance_contract, "Activity instance")
+    require_mutation_rejected_by(
+        mutated_activity_instance,
+        lambda actual: require_if_with_problem(
+            actual, "activity_instance == 0", "activity-instance-invalid",
+            "receiver readiness must reject a missing Activity instance",
+        ),
+        "Activity instance",
+        "receiver readiness must reject a missing Activity instance",
+    )
     mutated_stale_tab = mutate_exactly_once(
         snapshot_readiness_member, stale_tab_contract,
         '    if False:\n        problems.append("active-tab-mismatch")',
         "Stale active tab",
     )
-    require_mutation_rejected(mutated_stale_tab, stale_tab_contract, "Stale active tab")
+    require_mutation_rejected_by(
+        mutated_stale_tab,
+        lambda actual: require_if_with_problem(
+            actual,
+            'not expected_tab_id or str(marker.get("tabId") or "") != expected_tab_id',
+            "active-tab-mismatch",
+            "snapshot readiness must reject a stale active-tab identity",
+        ),
+        "Stale active tab",
+        "snapshot readiness must reject a stale active-tab identity",
+    )
     mutated_modal = mutate_exactly_once(
         snapshot_readiness_member, invalid_modal_contract,
         '    if False:\n        problems.append("modal-state-invalid")',
         "Modal state",
     )
-    require_mutation_rejected(mutated_modal, invalid_modal_contract, "Modal state")
+    require_mutation_rejected_by(
+        mutated_modal,
+        lambda actual: require_if_with_problem(
+            actual,
+            "not isinstance(modal_kinds, list) or modal_count < 0 or len(modal_kinds) != modal_count",
+            "modal-state-invalid",
+            "snapshot readiness must reject an invalid modal stack",
+        ),
+        "Modal state",
+        "snapshot readiness must reject an invalid modal stack",
+    )
     mutated_modal_focus = mutate_exactly_once(
         focus_member, invalid_modal_focus_contract,
         '        if False:\n            problems.append("focus-owner-modal-instance-mismatch")',
         "Modal focus owner",
     )
-    require_mutation_rejected(mutated_modal_focus, invalid_modal_focus_contract, "Modal focus owner")
+    require_mutation_rejected_by(
+        mutated_modal_focus,
+        lambda actual: require_if_with_problem(
+            actual,
+            "owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]",
+            "focus-owner-modal-instance-mismatch",
+            "focus readiness must bind the focus owner to the topmost modal instance",
+        ),
+        "Modal focus owner",
+        "focus readiness must bind the focus owner to the topmost modal instance",
+    )
     mutated_webview_focus = mutate_exactly_once(
         focus_member, invalid_webview_focus_contract,
         '            if False:\n                problems.append("webview-not-focused")',
         "WebView focus",
     )
-    require_mutation_rejected(mutated_webview_focus, invalid_webview_focus_contract, "WebView focus")
+    require_mutation_rejected_by(
+        mutated_webview_focus,
+        lambda actual: require_if_with_problem(
+            actual, 'marker.get("webViewHasFocus") is not True',
+            "webview-not-focused",
+            "WebView focus must be validated when WebView owns interaction",
+        ),
+        "WebView focus",
+        "WebView focus must be validated when WebView owns interaction",
+    )
     mutated_empty_hierarchy = mutate_exactly_once(
         fallback_member, "if len(root) == 0:", "if False:", "Empty hierarchy",
     )
-    require_mutation_rejected(mutated_empty_hierarchy, "if len(root) == 0:", "Empty hierarchy")
+    require_mutation_rejected_by(
+        mutated_empty_hierarchy,
+        lambda actual: require_if_raises_empty_hierarchy(
+            actual, "app-owned snapshot must reject an empty or unmeasured hierarchy",
+        ),
+        "Empty hierarchy",
+        "app-owned snapshot must reject an empty or unmeasured hierarchy",
+    )
 
     # Exact Emulator #1086: first observation at 7.318s, second at 6.797s
     # after the old section grace was consumed. Both must select fresh app-view.
@@ -6602,10 +6859,48 @@ def _test_ui_observation_budget_1071():
     if classify_ui_observation_outcome(True, True) != "FAIL_ASSERT":
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
+    expected_harness_mutations = {
+        "Fallback exception alias scope",
+        "Dump eats fallback/marker reserve",
+        "Dump cushion reserve",
+        "UIAutomator attempt minimum",
+        "Grace cushion operand",
+        "Grace attempt operand",
+        "Grace fallback operand",
+        "Fallback minimum",
+        "Fallback gate",
+        "Marker gate",
+        "Marker minimum",
+        "One-shot grace gate",
+        "One-shot grace consumption",
+        "Stale process owner",
+        "Activity instance",
+        "Stale active tab",
+        "Modal state",
+        "Modal focus owner",
+        "WebView focus",
+        "Empty hierarchy",
+    }
+    if len(harness_mutations_rejected) != 20 or set(harness_mutations_rejected) != expected_harness_mutations:
+        raise AssertionError(
+            "Harness mutation matrix must reject all 20 unique live-source mutations: "
+            + repr(harness_mutations_rejected)
+        )
+
+    if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
+        raise AssertionError("8.75s must select a complete UIAutomator observation cycle")
+    if ui_observation_plan(8.74, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("8.74s must select the direct app-view route")
+    if ui_observation_plan(5.50, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("5.50s must select the direct app-view route")
+    if ui_observation_plan(5.499, grace_available=False) != ("unavailable", 0.0):
+        raise AssertionError("below 5.50s must remain fail-closed without another grace")
+
     print(
         "[acceptance][ui-observation-budget] PASS mutations=20; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
-        "2.75s-marker-pass/2.749s-marker-fail; fallback-exception-scope; bounded-one-shot-grace; "
+        "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller-process/tab/modal/focus-AST; "
+        "fallback-exception-scope; bounded-one-shot-grace; "
         "fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
