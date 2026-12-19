@@ -12070,19 +12070,19 @@ open class MainActivity : android.app.Activity() {
         addSwitchCard(youtubeSkipSwitch, 60)
 
         addSection("TRẠNG THÁI BỘ LỌC")
-        val adblockResourceDisclosure =
-            "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
+        val adblockResourceDisclosure = SettingsAdblockDisclosureContract.RESOURCE_DISCLOSURE
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine adblock-rust · MPL-2.0\\n" +
+                "Engine: \${SettingsAdblockDisclosureContract.ENGINE_LABEL} · \${SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL}\\n" +
                     adblockResourceDisclosure + "\\n" +
+                    "Bộ lọc: \${SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL}\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: Brave adblock-rust 0.13.x · MPL-2.0\\n" +
+                "Engine: \${SettingsAdblockDisclosureContract.ENGINE_LABEL} · \${SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL}\\n" +
                     adblockResourceDisclosure + "\\n" +
                     "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
-                    "Bộ lọc: 1Hosts Lite · MPL-2.0\\n" +
+                    "Bộ lọc: \${SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL}\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
                     "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
@@ -12214,8 +12214,9 @@ open class MainActivity : android.app.Activity() {
             https://developer.android.com/jetpack/androidx/releases/dynamicanimation
             LICENSES/Apache-2.0.txt
 
-            Brave adblock-rust Kotlin/JNI wrapper
-            MPL-2.0 · https://github.com/mlm-games/adblock-rs-kt-wrapper
+            adblock-rust Kotlin/JNI wrapper
+            Engine: adblock-rust 0.13.2 · MPL-2.0
+            Wrapper: https://github.com/mlm-games/adblock-rs-kt-wrapper
 
             1Hosts Lite
             MPL-2.0 · danh sách mạng cân bằng cho ads/tracker, tải từ publisher.

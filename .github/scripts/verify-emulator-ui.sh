@@ -1059,14 +1059,18 @@ def ui_text(root=None):
         for node in root.iter("node")
     )
 
+ADBLOCK_ENGINE_LABEL = "adblock-rust 0.13.2"
+SETTINGS_SCROLL_CONTAINER = "Danh sách cài đặt NQV Browser"
 ADBLOCK_RESOURCE_DISCLOSURE = (
     "Resource catalog dự án rỗng; không đóng gói tài nguyên scriptlet/redirect GPL"
 )
 
 def require_adblock_resource_disclosure(settings_text, context):
     normalized = " ".join(settings_text.split()).casefold()
-    required = ("adblock-rust", "mpl-2.0", ADBLOCK_RESOURCE_DISCLOSURE.casefold())
+    required = (ADBLOCK_ENGINE_LABEL.casefold(), "1hosts lite", "mpl-2.0", ADBLOCK_RESOURCE_DISCLOSURE.casefold())
     missing = [label for label in required if label not in normalized]
+    if re.search(r"\bbrave\b", normalized):
+        missing.append("competitor-brand-not-present")
     if not missing:
         return settings_text
     filename = re.sub(r"[^a-z0-9-]+", "-", context.casefold()).strip("-")
@@ -19234,10 +19238,10 @@ capture("06-youtube-page.png")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Brave adblock-rust")
+scroll_until_visible(ADBLOCK_ENGINE_LABEL, scroll_container_description=SETTINGS_SCROLL_CONTAINER)
 settings_text = ui_text()
 require_adblock_resource_disclosure(settings_text, "native-filter-cache-settings")
-for label in ("Brave adblock-rust", "1Hosts Lite", "MPL-2.0"):
+for label in (ADBLOCK_ENGINE_LABEL, "1Hosts Lite", "MPL-2.0"):
     if label.casefold() not in settings_text.casefold():
         (out / "settings-filter-provider-attribution-failed.txt").write_text(settings_text, encoding="utf-8")
         raise AssertionError("Approved Rust filter provider attribution missing: " + label + "; text=" + settings_text[-3000:])
@@ -19315,7 +19319,7 @@ if not required_filter_files.issubset(set(cached_filters)):
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible("Brave adblock-rust")
+scroll_until_visible(ADBLOCK_ENGINE_LABEL, scroll_container_description=SETTINGS_SCROLL_CONTAINER)
 engine_text = ui_text()
 list_match = re.search("Danh sách đã nạp: *([0-9]+)", engine_text)
 rule_match = re.search("Số quy tắc: *([0-9]+)", engine_text)
@@ -21545,13 +21549,13 @@ for settings_label, evidence_name in (
 
 # Scroll the Settings panel to the engine/licenses, then the version/copyright
 # footer. These checks use the visible TextView, not an off-screen aggregate.
-scroll_until_visible("Brave adblock-rust")
+scroll_until_visible(ADBLOCK_ENGINE_LABEL, scroll_container_description=SETTINGS_SCROLL_CONTAINER)
 engine_settings_text = ui_text()
 require_adblock_resource_disclosure(engine_settings_text, "settings-engine-license-details")
 # The approved 2.0.3 filter stack is Brave adblock-rust + 1Hosts Lite.
 # Do not assert legacy GPL/CC-BY-SA subscriptions (EasyList/uAssets/AdGuard)
 # or uBlock Origin: they are intentionally not configured or shown in Settings.
-for label in ("Brave adblock-rust", "1Hosts Lite", "MPL-2.0"):
+for label in (ADBLOCK_ENGINE_LABEL, "1Hosts Lite", "MPL-2.0"):
     if label.casefold() not in engine_settings_text.casefold():
         (out / "settings-engine-provider-attribution-failed.txt").write_text(engine_settings_text, encoding="utf-8")
         raise AssertionError("Approved Settings engine/provider attribution is missing: " + label)
@@ -22493,9 +22497,11 @@ license_text = ui_text()
 assert_fixed_dock_page("Nguồn & giấy phép", "licenses")
 capture("84-open-source-licenses-fixed-dock.png")
 capture("74-open-source-licenses.png")
-for license_label in ("MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "Powered by Google Translate", "device/per-installation identifiers", "kích thước đầu vào/đầu ra", "DỊCH TỰ ĐỘNG", "THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE"):
+for license_label in ("adblock-rust 0.13.2", "MPL-2.0", "Apache-2.0", "MIT", "QWEA0 Liquid-Glass-Android", "1Hosts Lite", "Resource catalog adblock/resources.json", "Google ML Kit Translate 17.0.3", "Language ID 17.0.6", "NGOẠI LỆ GIẤY PHÉP", "KHÔNG PHẢI FOSS", "Powered by Google Translate", "device/per-installation identifiers", "kích thước đầu vào/đầu ra", "DỊCH TỰ ĐỘNG", "THIS SERVICE MAY CONTAIN TRANSLATIONS POWERED BY GOOGLE"):
     if license_label.casefold() not in license_text.casefold():
         raise AssertionError("About source/licence disclosure is missing " + license_label + ": " + license_text[-3000:])
+if re.search(r"\bbrave\b", license_text, re.IGNORECASE):
+    raise AssertionError("Competitor brand leaked into the in-app About/licence page: " + license_text[-3000:])
 (out / "74-open-source-licenses.txt").write_text(license_text, encoding="utf-8")
 tap("Xong")
 assert_fixed_dock_page("Giới thiệu NQV Browser", "about-restored")
