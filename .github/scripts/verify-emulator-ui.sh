@@ -6032,6 +6032,7 @@ def _test_ui_observation_budget_1071():
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
+    route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
     focus_member = member(source, "def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
@@ -6127,6 +6128,31 @@ def _test_ui_observation_budget_1071():
     def require_mutation_rejected(mutated, token, label):
         if token in mutated:
             raise AssertionError(label + " mutation was not rejected: required source contract still exists")
+
+    def require_fallback_exception_binding(actual):
+        binding_count = actual.count("except Exception as fallback_error:")
+        cause_count = actual.count("from fallback_error")
+        stale_cause_count = actual.count("from error")
+        if binding_count != 1 or cause_count != 2 or stale_cause_count != 0:
+            raise AssertionError(
+                "App-view fallback must chain both timeout exceptions from its own "
+                "fallback_error binding; "
+                f"binding={binding_count}; validCauses={cause_count}; staleCauses={stale_cause_count}"
+            )
+
+    require_fallback_exception_binding(route_member)
+    # Mutate the except alias in the extracted production route. The scope
+    # checker must reject both exception-cause references using the old alias.
+    mutated_fallback_exception_alias = mutate_exactly_once(
+        route_member, "except Exception as fallback_error:",
+        "except Exception as error:", "Fallback exception alias scope",
+    )
+    try:
+        require_fallback_exception_binding(mutated_fallback_exception_alias)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Renaming fallback_error did not invalidate exception-cause scope")
 
     for actual, token, label in required:
         require_contract(actual, token, label)
@@ -6326,9 +6352,10 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     print(
-        "[acceptance][ui-observation-budget] PASS #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=20; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
-        "2.75s-marker-pass/2.749s-marker-fail; bounded-one-shot-grace; fail-closed-owner/tab/modal/focus/hierarchy",
+        "2.75s-marker-pass/2.749s-marker-fail; fallback-exception-scope; bounded-one-shot-grace; "
+        "fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
 
@@ -10155,24 +10182,24 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             require_web_dom=require_web_dom,
         )
     except Exception as fallback_error:
-            combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
-            evidence_path = out / "ui-observation-timeout.txt"
-            evidence_path.write_text(
-                f"phase={active_section!r}\n"
-                f"remainingAtFallback={max(0.0, check_acceptance_deadline('ui-tree-timeout-evidence')):.3f}s\n"
-                f"primaryError={last_error}\n"
-                f"fallbackError={fallback_error!r}\n"
-                f"classification=TIMEOUT_UI_OBSERVATION\n",
-                encoding="utf-8",
-            )
-            if not collect_failure:
-                raise UiObservationUnavailableError(
-                    "Bounded UI hierarchy unavailable; " + combined
-                ) from error
+        combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
+        evidence_path = out / "ui-observation-timeout.txt"
+        evidence_path.write_text(
+            f"phase={active_section!r}\n"
+            f"remainingAtFallback={max(0.0, check_acceptance_deadline('ui-tree-timeout-evidence')):.3f}s\n"
+            f"primaryError={last_error}\n"
+            f"fallbackError={fallback_error!r}\n"
+            f"classification=TIMEOUT_UI_OBSERVATION\n",
+            encoding="utf-8",
+        )
+        if not collect_failure:
             raise UiObservationUnavailableError(
-                "Could not obtain a valid Android UI hierarchy; no UI assertion was evaluated. "
-                + combined + "; evidence=screenshots/" + evidence_path.name
-            ) from error
+                "Bounded UI hierarchy unavailable; " + combined
+            ) from fallback_error
+        raise UiObservationUnavailableError(
+            "Could not obtain a valid Android UI hierarchy; no UI assertion was evaluated. "
+            + combined + "; evidence=screenshots/" + evidence_path.name
+        ) from fallback_error
 
 def assert_expanded_video_host(evidence_prefix):
     # A log marker alone is not enough: the old mini window can remain visible
