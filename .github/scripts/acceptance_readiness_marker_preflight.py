@@ -247,7 +247,7 @@ def assert_contract_mutations_are_rejected(runtime):
         ("replace-retry-counter-increment", mutate_retry_increment),
         ("replace-retry-limit", mutate_retry_limit),
         ("sequence-monotonicity-guard", mutate_sequence_guard),
-        ("sequence-regression-branch", mutate_sequence_state),
+        ("sequence-regressed-state", mutate_sequence_state),
         ("read-budget-gate", mutate_budget),
         ("marker-result-classifier", mutate_classifier),
     )
