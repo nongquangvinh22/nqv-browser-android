@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute the exact embedded readiness reader in verify-emulator-ui.sh before device boot."""
 import ast
+import copy
 import json
 import re
 import subprocess
@@ -33,6 +34,7 @@ def extract_runtime_functions():
         "_acceptance_readiness_read_budget_available",
         "_classify_acceptance_readiness_marker_result",
         "_acceptance_readiness_identity_problems",
+        "_acceptance_snapshot_write_sequence_regressed",
         "wait_for_acceptance_snapshot_ready",
     }
     selected = [
@@ -52,23 +54,217 @@ def extract_runtime_functions():
         "BoundedAdbCommandTimeout": BoundedAdbCommandTimeout,
     }
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(HARNESS), "exec"), namespace)
-    wait_node = next(node for node in selected if node.name == "wait_for_acceptance_snapshot_ready")
-    return namespace, ast.get_source_segment(embedded, wait_node)
+    return namespace, {node.name: node for node in selected}
 
 
-def require_reader_contract(source):
-    required = (
-        'elif last_read_state == "replace-in-progress":',
-        "replace_retries += 1",
-        "if replace_retries > 2:",
-        "sequence < last_seen_sequence",
-        'last_read_state = "sequence-regressed"',
-        "_acceptance_readiness_read_budget_available(remaining)",
-        "_classify_acceptance_readiness_marker_result",
+def _nodes(root, predicate):
+    return [node for node in ast.walk(root) if predicate(node)]
+
+
+def _one(root, predicate, marker):
+    matches = _nodes(root, predicate)
+    if len(matches) != 1:
+        raise AssertionError(
+            "Embedded readiness reader contract marker '" + marker +
+            "' expected exactly one live-source match; found=" + str(len(matches))
+        )
+    return matches[0]
+
+
+def _name(node, value):
+    return isinstance(node, ast.Name) and node.id == value
+
+
+def _string(node, value):
+    return isinstance(node, ast.Constant) and node.value == value
+
+
+def _state_equals(node, value):
+    return (
+        isinstance(node, ast.Compare)
+        and _name(node.left, "last_read_state")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+        and len(node.comparators) == 1 and _string(node.comparators[0], value)
     )
-    missing = [item for item in required if item not in source]
-    if missing:
-        raise AssertionError("Embedded readiness reader lost fail-closed retry/sequence contract: " + repr(missing))
+
+
+def _is_elif_descendant(root, target):
+    for parent in _nodes(root, lambda item: isinstance(item, ast.If)):
+        branch = parent
+        while len(branch.orelse) == 1 and isinstance(branch.orelse[0], ast.If):
+            branch = branch.orelse[0]
+            if branch is target:
+                return True
+    return False
+
+
+def require_reader_contract(wait_node, sequence_node):
+    if not isinstance(wait_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise AssertionError("Embedded readiness reader contract marker 'wait-function' missing")
+    if not isinstance(sequence_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise AssertionError("Embedded readiness reader contract marker 'sequence-helper' missing")
+
+    replace_branch = _one(
+        wait_node,
+        lambda node: isinstance(node, ast.If) and _state_equals(node.test, "replace-in-progress"),
+        "replacement-retry-branch",
+    )
+    if not _is_elif_descendant(wait_node, replace_branch):
+        raise AssertionError("Embedded readiness reader contract marker 'replacement-retry-branch' is not an elif branch")
+    _one(
+        replace_branch,
+        lambda node: isinstance(node, ast.AugAssign)
+        and _name(node.target, "replace_retries")
+        and isinstance(node.op, ast.Add)
+        and isinstance(node.value, ast.Constant) and node.value.value == 1,
+        "replace-retry-counter-increment",
+    )
+    retry_limit = _one(
+        replace_branch,
+        lambda node: isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and _name(node.test.left, "replace_retries")
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Gt)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == 2,
+        "replace-retry-limit",
+    )
+    exhausted_state = _nodes(
+        retry_limit,
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "last_read_state") for target in node.targets)
+        and _string(node.value, "replace-in-progress-exhausted"),
+    )
+    if len(exhausted_state) != 1 or not _nodes(retry_limit, lambda node: isinstance(node, ast.Break)):
+        raise AssertionError("Embedded readiness reader contract marker 'replace-retry-limit' must fail closed after two retries")
+
+    sequence_guard = _one(
+        wait_node,
+        lambda node: isinstance(node, ast.If)
+        and isinstance(node.test, ast.Call)
+        and _name(node.test.func, "_acceptance_snapshot_write_sequence_regressed")
+        and len(node.test.args) == 2
+        and _name(node.test.args[0], "sequence")
+        and _name(node.test.args[1], "last_seen_sequence"),
+        "sequence-regression-branch",
+    )
+    _one(
+        sequence_node,
+        lambda node: isinstance(node, ast.Return)
+        and isinstance(node.value, ast.Compare)
+        and _name(node.value.left, "sequence")
+        and len(node.value.ops) == 1 and isinstance(node.value.ops[0], ast.Lt)
+        and len(node.value.comparators) == 1
+        and _name(node.value.comparators[0], "last_seen_sequence"),
+        "sequence-monotonicity-guard",
+    )
+    regression_state = _nodes(
+        sequence_guard,
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "last_read_state") for target in node.targets)
+        and _string(node.value, "sequence-regressed"),
+    )
+    if len(regression_state) != 1 or not _nodes(sequence_guard, lambda node: isinstance(node, ast.Break)):
+        raise AssertionError("Embedded readiness reader contract marker 'sequence-regressed-state' must terminate polling")
+    _one(
+        wait_node,
+        lambda node: isinstance(node, ast.Call)
+        and _name(node.func, "_acceptance_readiness_read_budget_available")
+        and len(node.args) == 1 and _name(node.args[0], "remaining"),
+        "read-budget-gate",
+    )
+    _one(
+        wait_node,
+        lambda node: isinstance(node, ast.Call)
+        and _name(node.func, "_classify_acceptance_readiness_marker_result")
+        and len(node.args) == 2
+        and _name(node.args[0], "ready_path")
+        and _name(node.args[1], "read_result"),
+        "marker-result-classifier",
+    )
+
+
+def assert_contract_mutations_are_rejected(runtime):
+    def mutate_retry_branch(wait, helper):
+        branch = _one(wait, lambda n: isinstance(n, ast.If) and _state_equals(n.test, "replace-in-progress"),
+                      "mutation-target-replacement-branch")
+        branch.test = ast.Constant(value=False)
+
+    def mutate_retry_increment(wait, helper):
+        branch = _one(wait, lambda n: isinstance(n, ast.If) and _state_equals(n.test, "replace-in-progress"),
+                      "mutation-target-replacement-branch")
+        increment = _one(branch, lambda n: isinstance(n, ast.AugAssign) and _name(n.target, "replace_retries")
+                         and isinstance(n.op, ast.Add) and isinstance(n.value, ast.Constant) and n.value.value == 1,
+                         "mutation-target-retry-increment")
+        branch.body.remove(increment)
+
+    def mutate_retry_limit(wait, helper):
+        branch = _one(wait, lambda n: isinstance(n, ast.If) and _state_equals(n.test, "replace-in-progress"),
+                      "mutation-target-replacement-branch")
+        limit = _one(branch, lambda n: isinstance(n, ast.If) and isinstance(n.test, ast.Compare)
+                     and _name(n.test.left, "replace_retries") and len(n.test.ops) == 1
+                     and isinstance(n.test.ops[0], ast.Gt) and len(n.test.comparators) == 1
+                     and isinstance(n.test.comparators[0], ast.Constant) and n.test.comparators[0].value == 2,
+                     "mutation-target-retry-limit")
+        limit.test.ops[0] = ast.GtE()
+
+    def mutate_sequence_guard(wait, helper):
+        result = _one(helper, lambda n: isinstance(n, ast.Return) and isinstance(n.value, ast.Compare)
+                      and _name(n.value.left, "sequence") and len(n.value.ops) == 1
+                      and isinstance(n.value.ops[0], ast.Lt) and len(n.value.comparators) == 1
+                      and _name(n.value.comparators[0], "last_seen_sequence"),
+                      "mutation-target-sequence-comparison")
+        result.value.ops[0] = ast.GtE()
+
+    def mutate_sequence_state(wait, helper):
+        guard = _one(wait, lambda n: isinstance(n, ast.If) and isinstance(n.test, ast.Call)
+                     and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+                     "mutation-target-sequence-branch")
+        assignment = _one(guard, lambda n: isinstance(n, ast.Assign)
+                          and any(_name(t, "last_read_state") for t in n.targets)
+                          and _string(n.value, "sequence-regressed"),
+                          "mutation-target-sequence-state")
+        assignment.value = ast.Constant(value="sequence-accepted")
+
+    def mutate_budget(wait, helper):
+        call = _one(wait, lambda n: isinstance(n, ast.Call)
+                    and _name(n.func, "_acceptance_readiness_read_budget_available")
+                    and len(n.args) == 1 and _name(n.args[0], "remaining"),
+                    "mutation-target-read-budget")
+        call.args[0] = ast.Name(id="remaining_seconds", ctx=ast.Load())
+
+    def mutate_classifier(wait, helper):
+        call = _one(wait, lambda n: isinstance(n, ast.Call)
+                    and _name(n.func, "_classify_acceptance_readiness_marker_result")
+                    and len(n.args) == 2 and _name(n.args[0], "ready_path")
+                    and _name(n.args[1], "read_result"),
+                    "mutation-target-marker-classifier")
+        call.func = ast.Name(id="_classify_wrong_marker_result", ctx=ast.Load())
+
+    mutation_cases = (
+        ("replacement-retry-branch", mutate_retry_branch),
+        ("replace-retry-counter-increment", mutate_retry_increment),
+        ("replace-retry-limit", mutate_retry_limit),
+        ("sequence-monotonicity-guard", mutate_sequence_guard),
+        ("sequence-regression-branch", mutate_sequence_state),
+        ("read-budget-gate", mutate_budget),
+        ("marker-result-classifier", mutate_classifier),
+    )
+    for expected_marker, mutation in mutation_cases:
+        wait_copy = copy.deepcopy(runtime["wait_for_acceptance_snapshot_ready"])
+        sequence_copy = copy.deepcopy(runtime["_acceptance_snapshot_write_sequence_regressed"])
+        mutation(wait_copy, sequence_copy)
+        try:
+            require_reader_contract(wait_copy, sequence_copy)
+        except AssertionError as error:
+            if expected_marker not in str(error):
+                raise AssertionError(
+                    "AST mutation was rejected for the wrong contract marker; expected=" +
+                    expected_marker + "; actual=" + str(error)
+                ) from error
+        else:
+            raise AssertionError("AST mutation escaped readiness reader contract: " + expected_marker)
 
 
 def completed(args, return_code, stdout):
@@ -234,28 +430,69 @@ def run_expected_failure(namespace, fake_adb, expected_reason):
                 namespace["out"] = previous_out
 
 
-def main():
-    namespace, wait_source = extract_runtime_functions()
-    require_reader_contract(wait_source)
+def run_replacement_retry_limit(namespace):
+    previous_out = namespace.get("out")
+    marker_reads = 0
+    sidecar_reads = []
+    fake_time = [0.0]
 
-    no_reread_mutation = wait_source.replace(
-        'elif last_read_state == "replace-in-progress":',
-        'elif last_read_state == "replace-in-progress-disabled":',
-        1,
-    )
-    stale_sequence_mutation = wait_source.replace(
-        "sequence < last_seen_sequence", "sequence >= last_seen_sequence", 1
-    )
-    for label, mutation in (
-        ("missing-reread", no_reread_mutation),
-        ("stale-sequence-guard", stale_sequence_mutation),
-    ):
+    def fake_clock():
+        return fake_time[0]
+
+    def fake_sleep(seconds):
+        fake_time[0] += seconds
+
+    def fake_adb(args, timeout=4.0, check=True, return_result=False):
+        nonlocal marker_reads
+        args = list(args)
+        if len(args) >= 2 and args[-2] == "cat" and args[-1] == READY_PATH:
+            marker_reads += 1
+            result = completed(args, 1, "cat: " + READY_PATH + ": No such file or directory")
+            return result if return_result else result.stdout
+        if len(args) >= 2 and args[-2] == "ls" and args[-1].endswith((".bak", ".new")):
+            suffix = ".bak" if args[-1].endswith(".bak") else ".new"
+            sidecar_reads.append(suffix)
+            result = (
+                completed(args, 0, args[-1])
+                if suffix == ".bak"
+                else completed(args, 1, "ls: " + args[-1] + ": No such file or directory")
+            )
+            return result if return_result else result.stdout
+        return ""
+
+    with tempfile.TemporaryDirectory(prefix="nqv-readiness-retry-limit-") as temp_dir:
+        namespace["out"] = Path(temp_dir)
+        namespace["bounded_adb_command"] = fake_adb
         try:
-            require_reader_contract(mutation)
-        except AssertionError:
-            pass
+            namespace["wait_for_acceptance_snapshot_ready"](
+                "normal", readiness_fixture(), "MainActivity", PACKAGE,
+                timeout=2.0, label="fixture-replacement-retry-limit",
+                clock=fake_clock, sleeper=fake_sleep,
+            )
+        except RuntimeError as error:
+            if "replace-in-progress-exhausted" not in str(error):
+                raise AssertionError("AtomicFile replacement retry stopped for the wrong reason: " + str(error)) from error
         else:
-            raise AssertionError("Preflight mutation escaped: " + label)
+            raise AssertionError("AtomicFile replacement did not fail closed after the bounded retry allowance")
+        finally:
+            if previous_out is None:
+                namespace.pop("out", None)
+            else:
+                namespace["out"] = previous_out
+    if marker_reads != 3 or sidecar_reads != [".bak", ".new"] * 3:
+        raise AssertionError(
+            "AtomicFile replacement retry count changed: " +
+            repr((marker_reads, sidecar_reads))
+        )
+
+
+def main():
+    namespace, runtime = extract_runtime_functions()
+    require_reader_contract(
+        runtime["wait_for_acceptance_snapshot_ready"],
+        runtime["_acceptance_snapshot_write_sequence_regressed"],
+    )
+    assert_contract_mutations_are_rejected(runtime)
 
     marker341_blocked = marker_fixture(341, dock_page_visible=True)
     for poll in (48, 49, 50):
@@ -342,6 +579,7 @@ def main():
     run_expected_failure(namespace, sequence_adb, "sequence-regressed")
     if seq_reads[0] != 2:
         raise AssertionError("Old sequence fixture did not reach the embedded regression guard")
+    run_replacement_retry_limit(namespace)
 
     def missing_adb(args, timeout=4.0, check=True, return_result=False):
         args = list(args)
@@ -360,8 +598,9 @@ def main():
     print(
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
-        "seq341-polls48-50=dock-focus-rejected; missing-reread-mutation=REJECTED; "
-        "old-sequence=FAIL_CLOSED; stale-sequence-mutation=REJECTED; "
+        "seq341-polls48-50=dock-focus-rejected; "
+        "AST-markers=7/7-unique; AST-mutations=7/7-rejected; "
+        "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
         "permission-transport-invalid-json=distinct; deadline-47ms=no-read",
         flush=True,
