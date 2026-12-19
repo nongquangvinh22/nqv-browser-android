@@ -448,14 +448,14 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         violations.append("confirmation must capture the latest Activity owner and snapshot: " + repr(missing_setup))
 
     normalized_call = re.search(
-        r"val\\s+normalizedOwner\\s*=\\s*"
-        r"AcceptanceActivityOwnerStateContract\\.rebaseSameResumedActivityLifecycle\\s*"
-        r"\\(\\s*captured\\s*=\\s*capturedOwner\\s*,\\s*"
-        r"current\\s*=\\s*ownerNow\\s*,\\s*"
-        r"weakReferenceMatches\\s*=\\s*navigationAcceptanceActivity\\?\\.\\s*get\\(\\)\\s*===\\s*activity"
-        r"\\s*\\)\\s*\\?:\\s*return@synchronized\\s*"
-        r"NavigationSnapshotRevisionPublisher\\.Confirmation\\s*\\(\\s*"
-        r"NavigationSnapshotRevisionPublisher\\.ConfirmationState\\.OWNER_CHANGED",
+        r"val\s+normalizedOwner\s*=\s*"
+        r"AcceptanceActivityOwnerStateContract\.rebaseSameResumedActivityLifecycle\s*"
+        r"\(\s*captured\s*=\s*capturedOwner\s*,\s*"
+        r"current\s*=\s*ownerNow\s*,\s*"
+        r"weakReferenceMatches\s*=\s*navigationAcceptanceActivity\?\.\s*get\(\)\s*===\s*activity"
+        r"\s*\)\s*\?:\s*return@synchronized\s*"
+        r"NavigationSnapshotRevisionPublisher\.Confirmation\s*\(\s*"
+        r"NavigationSnapshotRevisionPublisher\.ConfirmationState\.OWNER_CHANGED",
         confirm,
         re.DOTALL,
     )
@@ -465,7 +465,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             "with the exact current Activity weak-reference identity"
         )
 
-    rebase_if = re.search(r"\\bif\\s*\\(\\s*needsOwnerStateRebase\\s*\\)\\s*\\{", confirm)
+    rebase_if = re.search(r"\bif\s*\(\s*needsOwnerStateRebase\s*\)\s*\{", confirm)
     if rebase_if is None:
         violations.append("normalized owner must flow through the guarded needsOwnerStateRebase publish branch")
         needs_rebase = ""
@@ -499,7 +499,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         violations.append("atomic rebase must persist and read back the normalized owner identity: " + repr(missing_atomic))
 
     owner_race = re.search(
-        r"if\\s*\\(\\s*!ownerStillSameReference\\s*\\|\\|\\s*!persistedOwnerMatches\\s*\\)\\s*\\{",
+        r"if\s*\(\s*!ownerStillSameReference\s*\|\|\s*!persistedOwnerMatches\s*\)\s*\{",
         needs_rebase,
     )
     if owner_race is None:
@@ -517,9 +517,9 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         violations.append("owner/read-back race must terminate confirmation as OWNER_CHANGED")
 
     marker = re.search(
-        r'android\\.util\\.Log\\.i\\s*\\(\\s*'
-        r'"NQV-NavigationState"\\s*,\\s*'
-        r'"SNAPSHOT_OWNER_STATE_REBASED\\|"',
+        r'android\.util\.Log\.i\s*\(\s*'
+        r'"NQV-NavigationState"\s*,\s*'
+        r'"SNAPSHOT_OWNER_STATE_REBASED\|"',
         needs_rebase,
     )
     if marker is None or "SNAPSHOT_OWNER_LIFECYCLE_REBASED" in main:
@@ -530,10 +530,11 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         owner_race_close = owner_race.end() - 1 + len(owner_race_body)
         if marker.start() < owner_race_close:
             violations.append("SNAPSHOT_OWNER_STATE_REBASED must follow the complete owner/read-back race guard")
+
     # The terminal 'published' progress state must follow the complete rebase/read-back path.
     published = re.search(
-        r'writeAcceptanceSnapshotProgress\\s*\\(\\s*activity\\s*,\\s*'
-        r'"navigation"\\s*,\\s*requestId\\s*,\\s*"published"',
+        r'writeAcceptanceSnapshotProgress\s*\(\s*activity\s*,\s*'
+        r'"navigation"\s*,\s*requestId\s*,\s*"published"',
         confirm,
     )
     if published is None or rebase_if is None or not needs_rebase:
