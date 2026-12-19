@@ -12073,16 +12073,16 @@ open class MainActivity : android.app.Activity() {
         val adblockResourceDisclosure = SettingsAdblockDisclosureContract.RESOURCE_DISCLOSURE
         val filterInfo = TextView(this).apply {
             text = if (privateMode) {
-                "Engine: \${SettingsAdblockDisclosureContract.ENGINE_LABEL} · \${SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL}\\n" +
+                "Engine: " + SettingsAdblockDisclosureContract.ENGINE_LABEL + " · " + SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL + "\\n" +
                     adblockResourceDisclosure + "\\n" +
-                    "Bộ lọc: \${SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL}\\n" +
+                    "Bộ lọc: " + SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL + "\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}"
             } else {
-                "Engine: \${SettingsAdblockDisclosureContract.ENGINE_LABEL} · \${SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL}\\n" +
+                "Engine: " + SettingsAdblockDisclosureContract.ENGINE_LABEL + " · " + SettingsAdblockDisclosureContract.ENGINE_LICENSE_LABEL + "\\n" +
                     adblockResourceDisclosure + "\\n" +
                     "Cosmetic selectors từ filter lists vẫn hoạt động.\\n" +
-                    "Bộ lọc: \${SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL}\\n" +
+                    "Bộ lọc: " + SettingsAdblockDisclosureContract.FILTER_LICENSE_LABEL + "\\n" +
                     "Danh sách đã nạp: ${NativeAdBlockManager.loadedListCount(this@MainActivity)}\\n" +
                     "Số quy tắc: ${NativeAdBlockManager.ruleCount(this@MainActivity)}\\n" +
                     "Lần cập nhật: ${NativeAdBlockManager.lastUpdatedText(this@MainActivity)}\\n" +
