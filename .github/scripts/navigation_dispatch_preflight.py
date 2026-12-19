@@ -734,7 +734,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
 
     # Each bounded confirmation pass must sample the latest immutable owner reference.
     owner_reconcile_loop = re.search(
-        r"while\\s*\\(\\s*!ownerConfirmed\\s*\\)\\s*\\{",
+        r"while\s*\(\s*!ownerConfirmed\s*\)\s*\{",
         confirm,
     )
     if owner_reconcile_loop is None:
