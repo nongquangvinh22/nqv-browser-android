@@ -5990,34 +5990,64 @@ def _test_snapshot_dispatch_receipt_contract():
 
 
 def _test_ui_observation_budget_1071():
-    """Bind #1071's measured arithmetic to the actual bounded fallback and strict validators."""
+    """Bind #1071 timing to executable policy and the actual source functions."""
     source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     policy_source = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
 
-    def member(start, end):
-        begin = source.find(start)
-        finish = source.find(end, begin + len(start))
-        if begin < 0 or finish < 0:
-            raise AssertionError("Missing #1071 contract member: " + start)
-        return source[begin:finish]
+    def member(text, start_marker, end_marker):
+        # Match real top-level definitions only. Plain str.find() previously
+        # selected this fixture's own string literal for def ui_tree(...).
+        start_match = re.search(r"(?m)^" + re.escape(start_marker.lstrip("\n")), text)
+        if start_match is None:
+            raise AssertionError("Missing #1071 contract member: " + start_marker)
+        tail = text[start_match.end():]
+        end_match = re.search(r"(?m)^" + re.escape(end_marker.lstrip("\n")), tail)
+        if end_match is None:
+            raise AssertionError("Missing #1071 contract terminator: " + end_marker)
+        return text[start_match.start():start_match.end() + end_match.start()]
 
-    allocator = member("def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
-    ui_tree_member = member("def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
-    fallback_member = member("def application_ui_tree_snapshot(", "\ndef _capture_ui_tree_recovery_diagnostics(")
-    readiness_member = member("def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
-    snapshot_readiness_member = member("def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
-    focus_member = member("def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
-    marker_policy_start = policy_source.find("def app_view_marker_budget_ready(")
-    marker_policy_end = policy_source.find("\ndef app_view_fallback_budget_ready(", marker_policy_start)
-    if marker_policy_start < 0 or marker_policy_end <= marker_policy_start:
-        raise AssertionError("Missing #1071 executable marker-budget policy helper")
-    marker_policy = policy_source[marker_policy_start:marker_policy_end]
+    allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
+    ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
+    fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _capture_ui_tree_recovery_diagnostics(")
+    readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
+    snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
+    focus_member = member(source, "def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
+    grace_policy = member(policy_source, "def ui_observation_grace_seconds(", "\ndef app_view_owner_probe_timeout(")
+    fallback_policy = member(policy_source, "def app_view_fallback_budget_ready(", "\ndef classify_ui_observation_outcome(")
+    marker_policy = member(policy_source, "def app_view_marker_budget_ready(", "\ndef app_view_fallback_budget_ready(")
+
+    grace_formula = (
+        "required = (\n"
+        "        float(minimum_attempt_seconds)\n"
+        "        + float(fallback_seconds)\n"
+        "        + float(cushion_seconds)\n"
+        "    )"
+    )
+    cushion_call_contract = (
+        "reserved_after_seconds=(\n"
+        "                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
+        "            )"
+    )
+    attempt_call_contract = "minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS"
+    fallback_gate_contract = "if not app_view_fallback_budget_ready(fallback_remaining):"
+    marker_gate_contract = "if not app_view_marker_budget_ready(marker_remaining):"
 
     required = (
-        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "grace allocator cushion"),
-        (ui_tree_member, "reserved_after_seconds=(\n                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "UIA post-attempt cushion"),
-        (ui_tree_member, "if not app_view_fallback_budget_ready(fallback_remaining):", "fallback minimum gate"),
+        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "8.75s grace cycle: attempt + fallback + cushion"),
+        (allocator, "grace_available=not active_section_observation_grace_used", "one-shot grace gate"),
+        (allocator, "active_section_observation_grace_used = True", "one-shot grace consumption"),
+        (ui_tree_member, attempt_call_contract, "UIAutomator attempt minimum"),
+        (ui_tree_member, cushion_call_contract, "UIAutomator fallback+cushion reservation"),
+        (ui_tree_member, fallback_gate_contract, "fallback minimum gate"),
         (ui_tree_member, "require_web_dom=require_web_dom", "caller DOM requirement"),
+        (grace_policy, grace_formula, "executable attempt/fallback/cushion sum"),
+        (grace_policy, "if not grace_available:", "grace unavailable after one-shot use"),
+        (grace_policy, "if extension > float(maximum_grace_seconds):", "bounded grace ceiling"),
+        (fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:", "fallback minimum"),
+        (fallback_policy, "return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "fallback preserves marker reserve after owner probe"),
+        (fallback_member, "if not app_view_marker_budget_ready(marker_remaining):", "separate marker reserve gate in fallback path"),
+        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fails closed"),
+        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker threshold"),
         (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
         (fallback_member, "_validate_dispatch_against_readiness(receipt_validation, readiness)", "dispatch/readiness identity"),
         (fallback_member, "_validate_ui_tree_metadata(", "nonce-bound process/Activity metadata"),
@@ -6028,89 +6058,167 @@ def _test_ui_observation_budget_1071():
         (snapshot_readiness_member, "modal-state-invalid", "modal-state rejection"),
         (focus_member, "focus-owner-modal-instance-mismatch", "modal-instance rejection"),
         (focus_member, "webview-not-focused", "focus rejection"),
-        (fallback_member, "if not app_view_marker_budget_ready(marker_remaining):", "separate marker reserve gate in fallback path"),
-        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fails closed"),
-        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker threshold"),
     )
+
     def require_contract(actual, token, label):
         if token not in actual:
             raise AssertionError("#1071 fallback contract missing " + label + ": " + token)
 
+    def require_mutation_rejected(mutated, token, label):
+        if token in mutated:
+            raise AssertionError(label + " mutation was not rejected by the contract checker")
+
     for actual, token, label in required:
         require_contract(actual, token, label)
 
-    # Mutation guards execute the same checker against deliberately broken
-    # production-member text. Removing either reserve must be rejected.
-    cushion_token = "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS"
-    mutated_ui_tree = ui_tree_member.replace(cushion_token, "", 1)
+    # Remove the executable reserve expression, not a repeated fragment in this
+    # test's own source. The checker must reject the exact mutated live function.
+    mutated_ui_tree = ui_tree_member.replace(
+        cushion_call_contract,
+        "reserved_after_seconds=APP_VIEW_FALLBACK_MINIMUM_SECONDS",
+        1,
+    )
     if mutated_ui_tree == ui_tree_member:
-        raise AssertionError("Fallback-cushion mutation fixture could not mutate its production member")
-    try:
-        require_contract(mutated_ui_tree, cushion_token, "UIA post-attempt cushion")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Fallback-cushion mutation was not rejected by the contract checker")
+        raise AssertionError("Fallback-cushion mutation fixture could not mutate live ui_tree()")
+    require_mutation_rejected(mutated_ui_tree, cushion_call_contract, "Fallback-cushion")
 
-    marker_gate_token = "if not app_view_marker_budget_ready(marker_remaining):"
-    mutated_fallback = fallback_member.replace(marker_gate_token, "if True:", 1)
-    if mutated_fallback == fallback_member:
-        raise AssertionError("Marker-gate mutation fixture could not mutate the live fallback member")
-    try:
-        require_contract(mutated_fallback, marker_gate_token, "separate marker reserve gate in fallback path")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Removing the live marker gate was not rejected")
+    mutated_attempt = ui_tree_member.replace(
+        attempt_call_contract,
+        "minimum_attempt_seconds=MIN_UI_ATTEMPT_SECONDS",
+        1,
+    )
+    if mutated_attempt == ui_tree_member:
+        raise AssertionError("Attempt-minimum mutation fixture could not mutate live ui_tree()")
+    require_mutation_rejected(mutated_attempt, attempt_call_contract, "Attempt-minimum")
 
-    marker_threshold_token = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
-    mutated_marker_policy = marker_policy.replace(marker_threshold_token, "return True", 1)
-    if mutated_marker_policy == marker_policy:
-        raise AssertionError("Marker-threshold mutation fixture could not mutate the executable policy")
-    try:
-        require_contract(mutated_marker_policy, marker_threshold_token, "executable marker threshold")
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("Removing the marker minimum comparison was not rejected")
+    mutated_grace_formula_cushion = grace_policy.replace(
+        "        + float(cushion_seconds)\n", "", 1
+    )
+    if mutated_grace_formula_cushion == grace_policy:
+        raise AssertionError("Grace-cushion mutation fixture could not mutate executable formula")
+    require_mutation_rejected(mutated_grace_formula_cushion, grace_formula, "Grace-cushion")
 
-    if not app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS):
-        raise AssertionError("Exact #1071 marker minimum must be accepted")
-    if app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS - 0.001):
-        raise AssertionError("Marker budget below minimum must fail closed")
-    try:
-        app_view_marker_budget_ready(float("nan"))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Non-finite marker budget must fail closed")
+    mutated_grace_formula_attempt = grace_policy.replace(
+        "        float(minimum_attempt_seconds)\n", "        0.0\n", 1
+    )
+    if mutated_grace_formula_attempt == grace_policy:
+        raise AssertionError("Attempt-minimum grace mutation fixture could not mutate executable formula")
+    require_mutation_rejected(mutated_grace_formula_attempt, grace_formula, "Attempt-minimum grace")
 
+    mutated_grace_formula_fallback = grace_policy.replace(
+        "        + float(fallback_seconds)\n", "", 1
+    )
+    if mutated_grace_formula_fallback == grace_policy:
+        raise AssertionError("Fallback-minimum mutation fixture could not mutate executable formula")
+    require_mutation_rejected(mutated_grace_formula_fallback, grace_formula, "Fallback-minimum grace")
+
+    mutated_fallback_minimum = fallback_policy.replace(
+        "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
+        "if remaining < 4.0:",
+        1,
+    )
+    require_mutation_rejected(
+        mutated_fallback_minimum,
+        "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
+        "Fallback-minimum threshold",
+    )
+
+    mutated_marker_gate = fallback_member.replace(marker_gate_contract, "if True:", 1)
+    require_mutation_rejected(mutated_marker_gate, marker_gate_contract, "Marker-gate")
+    mutated_marker_threshold = marker_policy.replace(
+        "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "return True",
+        1,
+    )
+    require_mutation_rejected(
+        mutated_marker_threshold,
+        "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "Marker-minimum threshold",
+    )
+
+    mutated_one_shot_gate = allocator.replace(
+        "grace_available=not active_section_observation_grace_used",
+        "grace_available=True",
+        1,
+    )
+    require_mutation_rejected(
+        mutated_one_shot_gate,
+        "grace_available=not active_section_observation_grace_used",
+        "One-shot grace gate",
+    )
+    mutated_one_shot_consumption = allocator.replace(
+        "active_section_observation_grace_used = True",
+        "active_section_observation_grace_used = False",
+        1,
+    )
+    require_mutation_rejected(
+        mutated_one_shot_consumption,
+        "active_section_observation_grace_used = True",
+        "One-shot grace consumption",
+    )
+
+    # Behavioural checks against the actual imported policy functions. Each
+    # component must change the computed grace; a report/comment alone cannot pass.
     extension = ui_observation_grace_seconds(3.324)
     if extension is None or abs(extension - 5.426) > 0.001:
         raise AssertionError("Emulator #1071 grace arithmetic drifted: " + repr(extension))
-    reserve_after = APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
-    if ui_attempt_timeout(
-        max(0.0, 5.2 - reserve_after), 10, 14.0,
-        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
-    ) is not None:
-        raise AssertionError("Late #1071 UIAutomator attempt must be withheld before spawn")
+    granted = 3.324 + extension
+    if abs(granted - 8.75) > 0.001:
+        raise AssertionError("Emulator #1071 total cycle must be exactly 8.75s: " + repr(granted))
+
+    no_cushion_extension = ui_observation_grace_seconds(3.324, cushion_seconds=0.0)
+    if no_cushion_extension is None or abs(no_cushion_extension - 4.926) > 0.001:
+        raise AssertionError("Removing 0.50s cushion did not change grace arithmetic: " + repr(no_cushion_extension))
+    no_attempt_minimum_extension = ui_observation_grace_seconds(3.324, minimum_attempt_seconds=3.0)
+    if no_attempt_minimum_extension is None or abs(no_attempt_minimum_extension - 5.176) > 0.001:
+        raise AssertionError("Attempt-minimum contribution is not reflected in grace arithmetic")
+    no_fallback_minimum_extension = ui_observation_grace_seconds(3.324, fallback_seconds=4.75)
+    if no_fallback_minimum_extension is None or abs(no_fallback_minimum_extension - 5.176) > 0.001:
+        raise AssertionError("Fallback-minimum contribution is not reflected in grace arithmetic")
+    if ui_observation_grace_seconds(3.324, grace_available=False) is not None:
+        raise AssertionError("One-shot grace must fail closed after the section has used it")
+
+    if not app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS):
+        raise AssertionError("Exact marker minimum must be accepted")
+    if app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS - 0.001):
+        raise AssertionError("Marker budget below minimum must fail closed")
     if not app_view_fallback_budget_ready(5.2):
         raise AssertionError("Fresh app-view fallback must start with 5.2s remaining")
     if app_view_fallback_budget_ready(4.866):
         raise AssertionError("Fallback must reject the old 4.866s remainder")
+    if app_view_fallback_budget_ready(4.999):
+        raise AssertionError("Fallback must reject a value below its 5.00s minimum")
+    if app_view_owner_probe_timeout(5.2) != APP_VIEW_OWNER_PROBE_MAX_SECONDS:
+        raise AssertionError("Fallback owner probe may not consume its marker reserve")
+
+    reserve_after = APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+    exact_dump_attempt = ui_attempt_timeout(
+        UI_SNAPSHOT_MIN_ATTEMPT_SECONDS, 1, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    if exact_dump_attempt is None or abs(exact_dump_attempt - 3.25) > 0.001:
+        raise AssertionError("A complete 3.25s UIAutomator attempt must remain available")
+    delayed_dump_budget = max(0.0, 5.2 - reserve_after)
+    if ui_attempt_timeout(
+        delayed_dump_budget, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    ) is not None:
+        raise AssertionError("Late #1071 UIAutomator attempt must be withheld before spawn")
+    if abs(reserve_after - 5.5) > 0.001:
+        raise AssertionError("UIAutomator must leave 5.00s fallback plus 0.50s cushion")
     if classify_ui_observation_outcome(False, False) != "TIMEOUT_UI_OBSERVATION":
         raise AssertionError("No valid hierarchy must remain TIMEOUT_UI_OBSERVATION")
     if classify_ui_observation_outcome(True, True) != "FAIL_ASSERT":
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     print(
-        "[acceptance][ui-observation-budget-1071] PASS grace=5.426s; "
-        "late-entry=5.2s-withholds-UIA-and-starts-live-app-view; "
-        "4.866s-fallback-rejected; owner/process/Activity/tab/modal/focus "
-        "validators-preserved; DOM-requirement-preserved; invalid-hierarchy=TIMEOUT_UI_OBSERVATION",
+        "[acceptance][ui-observation-budget-1071] PASS grace=5.426s total=8.75s "
+        "attempt=3.25s fallback=5.00s cushion=0.50s; late-entry=5.2s-withholds-UIA; "
+        "one-shot-grace; fallback+marker-underflow-fail-closed; "
+        "owner/process/Activity/tab/modal/focus validators preserved; "
+        "invalid-hierarchy=TIMEOUT_UI_OBSERVATION",
         flush=True,
     )
-
 
 def _test_app_owned_ui_snapshot_recovery_contract():
     """Cover delayed publication, deadline expiry, wrong owner, UIA timeout and dual-source loss."""
