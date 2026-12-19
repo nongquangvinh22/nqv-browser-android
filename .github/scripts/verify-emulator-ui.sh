@@ -6008,8 +6008,8 @@ def _test_ui_observation_budget_1071():
     snapshot_readiness_member = member("def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
     focus_member = member("def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
     marker_policy_start = policy_source.find("def app_view_marker_budget_ready(")
-    marker_policy_end = policy_source.find("\\ndef app_view_fallback_budget_ready(", marker_policy_start)
-    if marker_policy_start < 0 or marker_policy_end < 0:
+    marker_policy_end = policy_source.find("\ndef app_view_fallback_budget_ready(", marker_policy_start)
+    if marker_policy_start < 0 or marker_policy_end <= marker_policy_start:
         raise AssertionError("Missing #1071 executable marker-budget policy helper")
     marker_policy = policy_source[marker_policy_start:marker_policy_end]
 
