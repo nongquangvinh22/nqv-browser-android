@@ -374,6 +374,88 @@ class AcceptanceActivityOwnerStateContractTest {
     }
 
     @Test
+    fun emulator1057SameOwnerSequenceAdvanceAfterAtomicWriteIsRebased() {
+        // #1057: cache revision 311, Activity 15154103, PID 15890, lifecycle 3.
+        // The AtomicFile read-back raced only owner sequence 443 -> 444.
+        val captured = state(
+            activityInstanceId = 15154103,
+            processId = 15890,
+            processInstanceId = "318303b1-2909-4474-8907-fdf58055fe52",
+            lifecycleGeneration = 3L,
+            ownerStateSequence = 443L,
+            uiStateRevision = 262L,
+            activeTabId = "be95b7cc-9974-4915-b22b-fd4f6eb3f982",
+            activeTabNavigationGeneration = 6L,
+            pageUrl = "https://nqv-fixture.test/browser-fixture.html",
+            focusOwnerKind = "webview",
+            focusOwnerInstanceId = 7812L
+        )
+        val observed = captured.copy(
+            ownerStateSequence = 444L,
+            observedAtElapsedRealtimeMs = captured.observedAtElapsedRealtimeMs + 1L
+        )
+        val decision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+            captured, observed, weakReferenceMatches = true
+        )
+
+        assertTrue("sequence-only owner swap must be normalized: \${decision.failures}", decision.allowed)
+        assertTrue(decision.changedFields == listOf("ownerStateSequence"))
+        assertTrue(decision.normalized?.activityInstanceId == 15154103)
+        assertTrue(decision.normalized?.processId == 15890)
+        assertTrue(decision.normalized?.lifecycleGeneration == 3L)
+        assertTrue(decision.normalized?.ownerStateSequence == 444L)
+        assertTrue(
+            AcceptanceActivityOwnerStateContract.focusFailures(decision.normalized!!, observed).isEmpty()
+        )
+    }
+
+    @Test
+    fun emulator1057PublicationRebaseRejectsOwnerTabModalAndInvalidFocusChanges() {
+        val captured = state(
+            activityInstanceId = 15154103,
+            processId = 15890,
+            processInstanceId = "318303b1-2909-4474-8907-fdf58055fe52",
+            lifecycleGeneration = 3L,
+            ownerStateSequence = 443L,
+            uiStateRevision = 262L,
+            activeTabId = "be95b7cc-9974-4915-b22b-fd4f6eb3f982",
+            activeTabNavigationGeneration = 6L,
+            focusOwnerKind = "webview",
+            focusOwnerInstanceId = 7812L
+        )
+        val rejected = listOf(
+            captured.copy(ownerStateSequence = 444L, processId = 15891),
+            captured.copy(ownerStateSequence = 444L, processInstanceId = "replaced-process"),
+            captured.copy(ownerStateSequence = 444L, activityInstanceId = 15154104),
+            captured.copy(ownerStateSequence = 444L, activeTabId = "replaced-tab"),
+            captured.copy(ownerStateSequence = 444L, activeTabNavigationGeneration = 7L),
+            captured.copy(
+                ownerStateSequence = 444L,
+                focusOwnerKind = "modal",
+                focusOwnerInstanceId = 9922L,
+                activityWindowHasFocus = false,
+                modalKinds = listOf("tabs"),
+                modalInstanceIds = listOf(9922L)
+            ),
+            captured.copy(ownerStateSequence = 444L, focusOwnerHasFocus = false),
+            captured.copy(ownerStateSequence = 444L, focusOwnerHasWindowFocus = false)
+        )
+        rejected.forEach { observed ->
+            val decision = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+                captured, observed, weakReferenceMatches = true
+            )
+            assertTrue(
+                "owner/focus/modal change must fail closed: observed=$observed decision=$decision",
+                !decision.allowed
+            )
+        }
+        val missingWeakReference = AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(
+            captured, captured.copy(ownerStateSequence = 444L), weakReferenceMatches = false
+        )
+        assertTrue(!missingWeakReference.allowed)
+    }
+
+    @Test
     fun genuineBackgroundFinishingAndDestroyedStatesRemainRejected() {
         assertTrue(failures(current = state(activityResumed = false, activityInBackground = true))
             .contains("activity-no-longer-foreground"))

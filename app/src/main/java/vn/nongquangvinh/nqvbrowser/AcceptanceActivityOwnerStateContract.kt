@@ -216,6 +216,86 @@ internal object AcceptanceActivityOwnerStateContract {
         )
     }
 
+    data class PublicationRebaseDecision(
+        val normalized: Snapshot?,
+        val changedFields: List<String>,
+        val failures: List<String>
+    ) {
+        val allowed: Boolean
+            get() = normalized != null && failures.isEmpty()
+    }
+
+    /**
+     * Describe every state dimension that can advance the immutable owner reference.
+     * observedAtElapsedRealtimeMs is intentionally excluded: sampling time alone is not
+     * an owner change. These names are also emitted in publish-race diagnostics.
+     */
+    fun changedFields(captured: Snapshot, current: Snapshot?): List<String> {
+        if (current == null) return listOf("ownerState")
+        val changed = ArrayList<String>()
+        if (captured.activityInstanceId != current.activityInstanceId) changed += "activityInstanceId"
+        if (captured.activityName != current.activityName) changed += "activityName"
+        if (captured.processId != current.processId) changed += "processId"
+        if (captured.processName != current.processName) changed += "processName"
+        if (captured.processInstanceId != current.processInstanceId) changed += "processInstanceId"
+        if (captured.lifecycleGeneration != current.lifecycleGeneration) changed += "lifecycleGeneration"
+        if (captured.ownerStateSequence != current.ownerStateSequence) changed += "ownerStateSequence"
+        if (captured.uiStateRevision != current.uiStateRevision) changed += "uiStateRevision"
+        if (captured.activityResumed != current.activityResumed) changed += "activityResumed"
+        if (captured.activityInBackground != current.activityInBackground) changed += "activityInBackground"
+        if (captured.activityFinishing != current.activityFinishing) changed += "activityFinishing"
+        if (captured.activityDestroyed != current.activityDestroyed) changed += "activityDestroyed"
+        if (captured.activityWindowHasFocus != current.activityWindowHasFocus) changed += "activityWindowHasFocus"
+        if (captured.activeTabId != current.activeTabId) changed += "activeTabId"
+        if (captured.activeTabNavigationGeneration != current.activeTabNavigationGeneration) {
+            changed += "activeTabNavigationGeneration"
+        }
+        if (captured.pageKind != current.pageKind) changed += "pageKind"
+        if (captured.pageUrl != current.pageUrl) changed += "pageUrl"
+        if (captured.pageTitle != current.pageTitle) changed += "pageTitle"
+        if (captured.webViewInstanceId != current.webViewInstanceId) changed += "webViewInstanceId"
+        if (captured.focusOwnerKind != current.focusOwnerKind) changed += "focusOwnerKind"
+        if (captured.focusOwnerInstanceId != current.focusOwnerInstanceId) changed += "focusOwnerInstanceId"
+        if (captured.focusOwnerHasFocus != current.focusOwnerHasFocus) changed += "focusOwnerHasFocus"
+        if (captured.focusOwnerHasWindowFocus != current.focusOwnerHasWindowFocus) changed += "focusOwnerHasWindowFocus"
+        if (captured.modalKinds != current.modalKinds) changed += "modalKinds"
+        if (captured.modalInstanceIds != current.modalInstanceIds) changed += "modalInstanceIds"
+        if (captured.imeVisible != current.imeVisible) changed += "imeVisible"
+        if (captured.addressInputHasFocus != current.addressInputHasFocus) changed += "addressInputHasFocus"
+        if (captured.suggestionPopupVisible != current.suggestionPopupVisible) changed += "suggestionPopupVisible"
+        if (captured.dockPageVisible != current.dockPageVisible) changed += "dockPageVisible"
+        return changed
+    }
+
+    /**
+     * Reconcile an owner-state publication that raced an AtomicFile write. A forward
+     * sequence alone is not OWNER_CHANGED: normalize it only through the existing strict
+     * same-Activity/process/tab/page/revision and focus-identity contract, then re-run
+     * focusFailures so transiently invalid focus flags are never hidden.
+     */
+    fun prepareForAtomicPublication(
+        captured: Snapshot,
+        current: Snapshot?,
+        weakReferenceMatches: Boolean
+    ): PublicationRebaseDecision {
+        val changed = changedFields(captured, current)
+        if (current == null) {
+            return PublicationRebaseDecision(
+                null, changed, listOf("owner-state-missing-after-atomic-write")
+            )
+        }
+        val normalized = rebaseSameResumedActivityLifecycle(
+            captured, current, weakReferenceMatches
+        ) ?: return PublicationRebaseDecision(
+            null, changed, listOf("owner-identity-or-focus-structure-changed")
+        )
+        val focusProblems = focusFailures(normalized, current)
+        if (focusProblems.isNotEmpty()) {
+            return PublicationRebaseDecision(null, changed, focusProblems)
+        }
+        return PublicationRebaseDecision(normalized, changed, emptyList())
+    }
+
     /**
      * OWNER_CHANGED is limited to Activity/process/lifecycle/tab/page/revision identity.
      * Focus, modal and IME differences are deliberately classified separately as

@@ -686,42 +686,37 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             needs_rebase = ""
 
     required_atomic_rebase = (
+        "fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot)",
+        "fun writeAndReadOwnerRebase(",
+        "fun persistedOwnerMatches(",
         "android.util.AtomicFile(snapshotFile)",
         "atomicRebase.startWrite()",
         "atomicRebase.finishWrite(rebaseOutput)",
         "snapshotFile.readText(Charsets.UTF_8)",
-        "val ownerStillSameReference = navigationAcceptanceOwnerState === ownerNow",
-        "val persistedOwnerMatches = persistedRebase != null",
-        'persistedRebase.optLong("activityLifecycleGeneration", -1L) ==',
-        'persistedRebase.optLong("activityOwnerStateSequence", -1L) ==',
-        'persistedRebase.optLong("uiStateRevision", -1L) ==',
-        'persistedRebase.optLong("activeTabNavigationGeneration", -1L) ==',
-        'persistedRebase.optInt("activityInstanceId", 0) ==',
-        'persistedRebase.optInt("processId", 0) ==',
-        'persistedRebase.optString("processInstanceId") ==',
-        'persistedRebase.optString("tabId") ==',
+        'persisted.optLong("activityLifecycleGeneration", -1L) == owner.lifecycleGeneration',
+        'persisted.optLong("activityOwnerStateSequence", -1L) == owner.ownerStateSequence',
+        'persisted.optLong("uiStateRevision", -1L) == owner.uiStateRevision',
+        'persisted.optLong("activeTabNavigationGeneration", -1L) ==',
+        'persisted.optInt("activityInstanceId", 0) == owner.activityInstanceId',
+        'persisted.optInt("processId", 0) == owner.processId',
+        'persisted.optString("processInstanceId") == owner.processInstanceId',
+        'persisted.optString("tabId") == owner.activeTabId',
+        "val ownerAtCommit = navigationAcceptanceOwnerState",
+        "AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(",
+        "if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner))",
+        "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED",
+        "SNAPSHOT_OWNER_CONFIRM_LINEARIZED",
     )
-    missing_atomic = [token for token in required_atomic_rebase if token not in needs_rebase]
+    missing_atomic = [token for token in required_atomic_rebase if token not in confirm]
     if missing_atomic:
-        violations.append("atomic rebase must persist and read back the normalized owner identity: " + repr(missing_atomic))
-
-    owner_race = re.search(
-        r"if\s*\(\s*!ownerStillSameReference\s*\|\|\s*!persistedOwnerMatches\s*\)\s*\{",
-        needs_rebase,
-    )
-    if owner_race is None:
-        violations.append("rebase must fail closed when the Activity owner reference or AtomicFile read-back changes")
-        owner_race_body = ""
-    else:
-        try:
-            owner_race_body = _kotlin_braced_region(
-                needs_rebase, owner_race.end() - 1, "owner/read-back race rejection"
-            )
-        except ValueError as error:
-            violations.append(str(error))
-            owner_race_body = ""
-    if "return@synchronized" not in owner_race_body or "ConfirmationState.OWNER_CHANGED" not in owner_race_body:
-        violations.append("owner/read-back race must terminate confirmation as OWNER_CHANGED")
+        violations.append(
+            "atomic publish must validate and bounded-rebase the same owner's post-write sequence: " +
+            repr(missing_atomic)
+        )
+    if "navigationAcceptanceOwnerState !== ownerNow" in confirm:
+        violations.append(
+            "post-write publication must use semantic same-owner rebase, not object-reference equality"
+        )
 
     marker = re.search(
         r'android\.util\.Log\.i\s*\(\s*'
@@ -751,13 +746,15 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         if published.start() < needs_rebase_end:
             violations.append("terminal published marker precedes completion of the normalized-owner AtomicFile path")
 
-    if "else if (navigationAcceptanceOwnerState !== ownerNow)" not in confirm or (
-        "ConfirmationState.OWNER_CHANGED" not in confirm[confirm.find("else if (navigationAcceptanceOwnerState !== ownerNow)"):]
-    ):
-        violations.append("non-rebased publish path must still reject an Activity owner reference change")
+    if "val ownerAtCommit = navigationAcceptanceOwnerState" not in confirm:
+        violations.append("non-rebased publication must also reconcile the latest immutable owner snapshot")
+    if "owner-advanced-again-after-bounded-sequence-rebase" not in confirm:
+        violations.append("a second race during the bounded repair write must still fail closed")
 
     required_fixtures = (
         "omniboxFocusAndImeShowHideRebaseOnlyTheCurrentInputFocusState",
+        "emulator1057SameOwnerSequenceAdvanceAfterAtomicWriteIsRebased",
+        "emulator1057PublicationRebaseRejectsOwnerTabModalAndInvalidFocusChanges",
         "inputFocusRebaseRejectsUnrelatedRevisionModalAndInvalidFocusSignals",
         "inputFocusRebaseStillRejectsActivityProcessAndTabIdentityChanges",
         "lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges",
@@ -827,6 +824,13 @@ def validate_owner_lifecycle_rebase_source() -> None:
         (
             "rebase against wrong owner",
             lambda: _replace_in_confirm(main, "current = ownerNow,", "current = capturedOwner,"),
+        ),
+        (
+            "post-write rebase against stale owner",
+            lambda: _replace_in_confirm(
+                main, "current = ownerAtCommit,", "current = normalizedOwner,",
+                after="val ownerAtCommit = navigationAcceptanceOwnerState",
+            ),
         ),
     )
     for label, mutate in negative_fixtures:
