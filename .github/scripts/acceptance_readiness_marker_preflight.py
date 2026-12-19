@@ -267,6 +267,26 @@ def require_reader_contract(wait_node, sequence_node):
         and _string(node.value, "readiness-write-sequence-regressed"),
         "sequence-regressed-diagnostic",
     )
+    sequence_tracking = _one(
+        wait_node,
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "last_seen_sequence") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and _name(node.value.func, "max")
+        and len(node.value.args) == 2
+        and _name(node.value.args[0], "last_seen_sequence")
+        and _name(node.value.args[1], "sequence")
+        and _containing_statement_suite(wait_node, node) is sequence_guard.orelse,
+        "sequence-tracking-update",
+    )
+    structural_validation = _one(
+        wait_node,
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "structural_validation") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and _name(node.value.func, "_validate_acceptance_snapshot_readiness"),
+        "sequence-structural-validation",
+    )
     terminal_branch = _one(
         sequence_guard,
         lambda node: isinstance(node, ast.If) and _state_equals(node.test, "sequence-regressed-state"),
@@ -291,6 +311,15 @@ def require_reader_contract(wait_node, sequence_node):
         )
     if terminal_break not in terminal_branch.body:
         raise AssertionError("Embedded readiness reader contract marker 'sequence-terminal-break' must directly break the poll loop")
+    sequence_suite = sequence_guard.orelse
+    if (
+        _containing_statement_suite(wait_node, structural_validation) is not sequence_suite
+        or sequence_suite.index(sequence_tracking) >= sequence_suite.index(structural_validation)
+    ):
+        raise AssertionError(
+            "Embedded readiness reader contract marker 'sequence-tracking-before-validation' "
+            "must advance last_seen_sequence before structural validation, uptime, or ready return"
+        )
 
     _one(
         wait_node,
@@ -383,6 +412,43 @@ def assert_contract_mutations_are_rejected(runtime):
                           and _string(n.value, "sequence-regressed-state"),
                           "mutation-target-sequence-state")
         assignment.value = ast.Constant(value="sequence-accepted")
+
+    def mutate_sequence_tracking_order(wait, helper):
+        guard = _one(
+            wait,
+            lambda n: isinstance(n, ast.If)
+            and isinstance(n.test, ast.Call)
+            and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+            "mutation-target-sequence-branch",
+        )
+        suite = guard.orelse
+        tracking = _one(
+            wait,
+            lambda n: isinstance(n, ast.Assign)
+            and any(_name(target, "last_seen_sequence") for target in n.targets)
+            and isinstance(n.value, ast.Call)
+            and _name(n.value.func, "max")
+            and len(n.value.args) == 2
+            and _name(n.value.args[0], "last_seen_sequence")
+            and _name(n.value.args[1], "sequence"),
+            "mutation-target-sequence-tracking",
+        )
+        validation = _one(
+            wait,
+            lambda n: isinstance(n, ast.Assign)
+            and any(_name(target, "structural_validation") for target in n.targets)
+            and isinstance(n.value, ast.Call)
+            and _name(n.value.func, "_validate_acceptance_snapshot_readiness"),
+            "mutation-target-structural-validation",
+        )
+        if (
+            _containing_statement_suite(wait, tracking) is not suite
+            or _containing_statement_suite(wait, validation) is not suite
+        ):
+            raise AssertionError("Sequence tracking mutation targets left the same live-source suite")
+        suite.remove(tracking)
+        suite.insert(suite.index(validation) + 1, tracking)
+
 
     def mutate_sequence_diagnostic(wait, helper):
         guard = _one(
@@ -497,6 +563,7 @@ def assert_contract_mutations_are_rejected(runtime):
         ("replace-retry-limit", mutate_retry_limit),
         ("sequence-monotonicity-guard", mutate_sequence_guard),
         ("sequence-regressed-state", mutate_sequence_state),
+        ("sequence-tracking-before-validation", mutate_sequence_tracking_order),
         ("sequence-regressed-diagnostic", mutate_sequence_diagnostic),
         ("uptime-fields-guard", mutate_uptime_fields_guard),
         ("sequence-terminal-branch", mutate_terminal_state),
@@ -660,6 +727,7 @@ def run_atomic_replacement(namespace, marker342):
 def run_expected_failure(
     namespace, fake_adb, expected_reason,
     expected_read_state=None, expected_last_error=None,
+    expected_validation_problem=None,
 ):
     previous_out = namespace.get("out")
     with tempfile.TemporaryDirectory(prefix="nqv-readiness-preflight-") as temp_dir:
@@ -699,6 +767,11 @@ def run_expected_failure(
                 raise AssertionError(
                     "Readiness failure lacks the expected lastError diagnostic " +
                     repr(expected_last_error) + ": " + error_text
+                ) from error
+            if expected_validation_problem is not None and expected_validation_problem not in error_text:
+                raise AssertionError(
+                    "Readiness failure lacks the expected validation problem " +
+                    repr(expected_validation_problem) + ": " + error_text
                 ) from error
         else:
             raise AssertionError("Readiness reader returned success for " + expected_reason)
@@ -892,8 +965,15 @@ def main():
     if accepted["accepted"] is not True or accepted["cacheRevision"] != 273:
         raise AssertionError("Same-owner seq342 focused replacement did not pass")
 
-    seq = [marker_fixture(342, dock_page_visible=True), marker_fixture(341)]
+    # Poll 1 observes sequence 342 but must not return ready yet. Its title
+    # validation failure is deliberately non-identity so the loop remains live,
+    # while last_seen_sequence must still advance to 342. Poll 2 then replays 341.
+    seq = [
+        marker_fixture(342, dock_page_visible=True, webViewTitle=""),
+        marker_fixture(341),
+    ]
     seq_reads = [0]
+    sequence_uptime_reads = [0]
 
     def sequence_adb(args, timeout=4.0, check=True, return_result=False):
         args = list(args)
@@ -903,6 +983,7 @@ def main():
             result = completed(args, 0, json.dumps(seq[index], separators=(",", ":")))
             return result if return_result else result.stdout
         if args[-2:] == ["cat", "/proc/uptime"]:
+            sequence_uptime_reads[0] += 1
             return "2713.8 0.0"
         return ""
 
@@ -910,9 +991,18 @@ def main():
         namespace, sequence_adb, "sequence-regressed-state",
         expected_read_state="sequence-regressed-state",
         expected_last_error="readiness-write-sequence-regressed",
+        expected_validation_problem="readiness-write-sequence-regressed",
     )
     if seq_reads[0] != 2:
-        raise AssertionError("Old sequence fixture did not reach the embedded regression guard")
+        raise AssertionError(
+            "Sequence regression fixture must read seq342 then seq341 exactly once: " +
+            repr(seq_reads)
+        )
+    if sequence_uptime_reads[0] != 0:
+        raise AssertionError(
+            "Sequence regression must be terminal before uptime validation: " +
+            repr(sequence_uptime_reads)
+        )
 
     for malformed_uptime in ("", "2713.8"):
         malformed_marker_reads = [0]
@@ -963,8 +1053,10 @@ def main():
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
         "seq341-polls48-50=passive-host-rejected; focused-dock-descendant=accepted; webview-visible-dock=accepted; "
-        "seq342-then341=sequence-regression-terminal-before-uptime; empty/short-uptime=controlled-clock-read-error; "
-        "AST-markers=14/14-unique; AST-mutations=12/12-changed-and-rejected-exactly; "
+        "seq342-validation-pending-then341=terminal-regression-before-uptime; "
+        "sequence-tracking-before-validation=AST-and-mutation-guarded; "
+        "empty/short-uptime=controlled-clock-read-error; "
+        "AST-markers=15/15-unique; AST-mutations=13/13-changed-and-rejected-exactly; "
         "runtime-global-dependencies=closed; missing-math-binding=detected; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
