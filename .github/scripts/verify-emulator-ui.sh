@@ -6198,10 +6198,10 @@ def _test_ui_observation_budget_1071():
         "Stale process owner",
     )
     require_mutation_rejected(mutated_stale_owner, stale_owner_contract, "Stale process owner")
-    activity_instance_contract = '    if activity_instance == 0:\\n        problems.append("activity-instance-invalid")'
+    activity_instance_contract = '    if activity_instance == 0:\n        problems.append("activity-instance-invalid")'
     mutated_activity_instance = mutate_exactly_once(
         readiness_member, activity_instance_contract,
-        '    if False:\\n        problems.append("activity-instance-invalid")',
+        '    if False:\n        problems.append("activity-instance-invalid")',
         "Activity instance",
     )
     require_mutation_rejected(mutated_activity_instance, activity_instance_contract, "Activity instance")
