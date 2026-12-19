@@ -1710,6 +1710,10 @@ open class MainActivity : android.app.Activity() {
                                         else -> owner.activityWindowHasFocus && owner.focusOwnerHasWindowFocus
                                     }
                                     return JSONObject(publishedSnapshot.toString())
+                                        .put("requestId", requestId)
+                                        .put("snapshotSource", "immutable-main-thread-cache")
+                                        .put("snapshotCacheRevision", candidate.revision)
+                                        .put("snapshotCacheAgeMs", cacheAgeForPublication)
                                         .put("activity", owner.activityName)
                                         .put("activityInstanceId", owner.activityInstanceId)
                                         .put("processId", owner.processId)

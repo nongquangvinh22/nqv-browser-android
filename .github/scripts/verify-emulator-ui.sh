@@ -4944,6 +4944,11 @@ def _validate_terminal_published_navigation_snapshot(
         problems.append("dispatch-receipt-not-accepted")
     elif dispatch_validation.get("published") is not True or dispatch_validation.get("queued") is True:
         problems.append("dispatch-receipt-not-terminal")
+    if isinstance(dispatch_validation, dict):
+        if dispatch_validation.get("requestId") != request_id:
+            problems.append("dispatch-receipt-request-id-mismatch")
+        if dispatch_validation.get("kind") != "navigation":
+            problems.append("dispatch-receipt-kind-mismatch")
 
     if snapshot.get("requestId") != request_id:
         problems.append("snapshot-request-id-mismatch")
@@ -5116,6 +5121,113 @@ def _test_terminal_published_receipt_snapshot_fixture():
             "same-nonce published receipt + valid snapshot must settle without progress: " +
             repr(problems)
         )
+
+    # #1066: the live cache and the acceptance request share the same owner/revision,
+    # but only the acceptance nonce may be persisted as terminal proof.
+    request_1066 = "931386940-a1"
+    live_cache_nonce = "nqv-live-navigation-cache"
+    tab_1066 = "a0eba1c7-5b47-4866-a7b1-06641ca7f96d"
+    process_instance_1066 = "ae885ae2-cc8d-4d1e-9f46-fc3c335a3e59"
+    receipt_1066 = {
+        "accepted": True, "queued": False, "published": True,
+        "requestId": request_1066, "kind": "navigation", "outcome": "published",
+        "activity": "MainActivity", "process": package,
+        "processInstanceId": process_instance_1066, "pid": 4214, "instance": 50694559,
+    }
+    readiness_1066 = {
+        "pid": 4214, "processInstanceId": process_instance_1066,
+        "activityInstanceId": 50694559, "cacheRevision": 65,
+        "uiStateRevision": 58, "tabId": tab_1066, "pageKind": "website",
+    }
+    live_cache_snapshot_1066 = dict(
+        snapshot,
+        requestId=live_cache_nonce,
+        activity="MainActivity",
+        activityInstanceId=50694559,
+        processId=4214,
+        processName=package,
+        processInstanceId=process_instance_1066,
+        activityResumed=True,
+        activityForeground=True,
+        activityInBackground=False,
+        activityFinishing=False,
+        activityDestroyed=False,
+        privateMode=False,
+        tabId=tab_1066,
+        pageKind="website",
+        snapshotCacheRevision=65,
+        uiStateRevision=58,
+        snapshotCapturedAtElapsedRealtimeMs=335568,
+        snapshotCacheAgeMs=419,
+        webViewUrl="https://nqv-fixture.test/browser-fixture.html?acceptance_id=nqv20261208localhttpsfixture",
+        webViewTitle="NQV Browser Acceptance Fixture",
+    )
+    live_nonce_problems = _validate_terminal_published_navigation_snapshot(
+        live_cache_snapshot_1066, request_1066, "MainActivity", package,
+        receipt_1066, readiness_1066,
+    )
+    if live_nonce_problems != ["snapshot-request-id-mismatch"]:
+        raise AssertionError(
+            "#1066 live-cache nonce must fail for request binding only: " + repr(live_nonce_problems)
+        )
+
+    # This models ownerRebasedPayload(): clone the live cache content, but restore
+    # the request nonce and the cache metadata owned by this accepted request.
+    request_bound_snapshot_1066 = dict(
+        live_cache_snapshot_1066,
+        requestId=request_1066,
+        snapshotSource="immutable-main-thread-cache",
+        snapshotCacheRevision=65,
+        snapshotCacheAgeMs=419,
+    )
+    request_bound_problems = _validate_terminal_published_navigation_snapshot(
+        request_bound_snapshot_1066, request_1066, "MainActivity", package,
+        receipt_1066, readiness_1066,
+    )
+    if request_bound_problems:
+        raise AssertionError(
+            "#1066 same-owner request-bound post-rebase payload should pass: " +
+            repr(request_bound_problems)
+        )
+
+    progress_1066 = {
+        "requestId": request_1066, "kind": "navigation", "state": "published",
+        "activity": "MainActivity", "processName": package,
+        "activityInstanceId": 50694559, "processId": 4214,
+        "processInstanceId": process_instance_1066,
+        "activityResumed": True, "activityForeground": True,
+    }
+    progress_problems = _validate_snapshot_progress_owner(
+        progress_1066, request_1066, "navigation", "MainActivity", package, receipt_1066
+    )
+    if progress_problems:
+        raise AssertionError("#1066 same-request progress owner should pass: " + repr(progress_problems))
+    wrong_progress = dict(progress_1066, requestId=live_cache_nonce)
+    wrong_progress_problems = _validate_snapshot_progress_owner(
+        wrong_progress, request_1066, "navigation", "MainActivity", package, receipt_1066
+    )
+    if "progress-request-nonce-mismatch" not in wrong_progress_problems:
+        raise AssertionError("#1066 live-cache progress nonce must remain fail-closed")
+
+    wrong_receipt = dict(receipt_1066, requestId=live_cache_nonce)
+    wrong_receipt_problems = _validate_terminal_published_navigation_snapshot(
+        request_bound_snapshot_1066, request_1066, "MainActivity", package,
+        wrong_receipt, readiness_1066,
+    )
+    if "dispatch-receipt-request-id-mismatch" not in wrong_receipt_problems:
+        raise AssertionError("#1066 wrong receipt nonce must remain fail-closed")
+
+    for bad_owner, expected_problem in (
+        (dict(request_bound_snapshot_1066, processId=4215), "snapshot-pid-mismatch"),
+        (dict(request_bound_snapshot_1066, tabId="other-tab"), "snapshot-active-tab-mismatch"),
+        (dict(request_bound_snapshot_1066, modalCount=1), "snapshot-modal-state-invalid"),
+        (dict(request_bound_snapshot_1066, focusOwnerHasWindowFocus=False), "focus-owner-window-not-focused"),
+    ):
+        rejected = _validate_terminal_published_navigation_snapshot(
+            bad_owner, request_1066, "MainActivity", package, receipt_1066, readiness_1066
+        )
+        if expected_problem not in rejected:
+            raise AssertionError("#1066 wrong owner/focus mutation was not rejected: " + repr(rejected))
 
     mutations = (
         ({**snapshot, "requestId": "other-nonce"}, "snapshot-request-id-mismatch"),

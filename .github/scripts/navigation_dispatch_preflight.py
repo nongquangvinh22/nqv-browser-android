@@ -572,6 +572,9 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             raise ValueError("navigation snapshot confirmation lambda missing")
         confirm_open = publish.find("{", confirm_start + len("confirm = "))
         confirm = _kotlin_braced_region(publish, confirm_open, "navigation snapshot confirmation")
+        owner_payload = _kotlin_block_after(
+            confirm, "fun ownerRebasedPayload(", "request-scoped AtomicFile owner rebase payload"
+        )
     except ValueError as error:
         return [str(error)]
 
@@ -719,6 +722,21 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         violations.append(
             "atomic publish must validate and bounded-rebase the same owner's post-write sequence: " +
             repr(missing_atomic)
+        )
+
+    required_owner_payload_identity = (
+        '.put("requestId", requestId)',
+        '.put("snapshotSource", "immutable-main-thread-cache")',
+        '.put("snapshotCacheRevision", candidate.revision)',
+        '.put("snapshotCacheAgeMs", cacheAgeForPublication)',
+    )
+    missing_owner_payload_identity = [
+        token for token in required_owner_payload_identity if token not in owner_payload
+    ]
+    if missing_owner_payload_identity:
+        violations.append(
+            "owner rebase payload must restore the exact acceptance requestId and immutable-cache revision: " +
+            repr(missing_owner_payload_identity)
         )
 
     # The post-write decision must use the fresh immutable owner reference, not
@@ -968,6 +986,16 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 after="val ownerAtCommit = navigationAcceptanceOwnerState",
             ),
             "post-write publication must use the latest owner snapshot as current",
+        ),
+        (
+            "owner rebase payload uses shared live-cache nonce",
+            lambda: _replace_in_confirm(
+                main,
+                '.put("requestId", requestId)',
+                '.put("requestId", NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID)',
+                after="fun ownerRebasedPayload(",
+            ),
+            "owner rebase payload must restore the exact acceptance requestId and immutable-cache revision",
         ),
         (
             "missing AtomicFile owner race guard",
