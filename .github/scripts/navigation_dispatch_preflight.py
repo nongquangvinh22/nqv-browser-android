@@ -773,16 +773,16 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     # The last successful pass must explicitly linearize the latest normalized owner;
     # this replaces the brittle requirement for a particular object-reference marker.
     if not re.search(
-        r"finalOwner\\s*=\\s*normalizedAtConfirm\\s+ownerConfirmed\\s*=\\s*true",
+        r"finalOwner\s*=\s*normalizedAtConfirm\s+ownerConfirmed\s*=\s*true",
         confirm,
     ):
         violations.append(
             "bounded owner reconcile loop must retain a final stable-owner confirmation"
         )
     if not re.search(
-        r"confirmationPasses\\s*>=\\s*"
-        r"AcceptanceActivityOwnerStateContract\\.MAX_ATOMIC_PUBLICATION_REBASE_WRITES"
-        r"\\s*\\+\\s*1",
+        r"confirmationPasses\s*>=\s*"
+        r"AcceptanceActivityOwnerStateContract\.MAX_ATOMIC_PUBLICATION_REBASE_WRITES"
+        r"\s*\+\s*1",
         confirm,
     ) or "confirmationPasses += 1" not in confirm:
         violations.append(
