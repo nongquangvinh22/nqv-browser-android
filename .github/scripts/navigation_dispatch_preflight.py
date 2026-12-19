@@ -703,6 +703,8 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         'persisted.optString("tabId") == owner.activeTabId',
         "val ownerAtCommit = navigationAcceptanceOwnerState",
         "AcceptanceActivityOwnerStateContract.prepareForAtomicPublication(",
+        "var finalOwner = ownerAtCommitDecision.normalized ?: run",
+        "owner-normalization-missing-before-bounded-sequence-rebase",
         "val verifiedRepairSnapshot = repairedSnapshot ?: run",
         "atomic-owner-sequence-rebase-readback-missing",
         "val confirmedAfterRepair = afterRepairDecision.normalized ?: run",
@@ -767,6 +769,27 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             violations.append(
                 "AtomicFile read-back race guard must remain fail-closed: " + repr(missing_owner_race_body)
             )
+
+    final_owner_guard = re.search(
+        r"\\bvar\\s+finalOwner\\s*=\\s*ownerAtCommitDecision\\.normalized\\s*\\?:\\s*run\\s*\\{",
+        confirm,
+    )
+    if final_owner_guard is None:
+        violations.append("initial post-write owner normalization must fail closed when absent")
+    else:
+        try:
+            final_owner_guard_body = _kotlin_braced_region(
+                confirm, final_owner_guard.end() - 1, "nullable initial publication owner guard"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            final_owner_guard_body = ""
+        if (
+            "owner-normalization-missing-before-bounded-sequence-rebase" not in final_owner_guard_body
+            or "NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED" not in final_owner_guard_body
+            or "return@synchronized" not in final_owner_guard_body
+        ):
+            violations.append("missing initial publication owner must remain fail-closed as OWNER_CHANGED")
 
     repair_snapshot_guard = re.search(
         r"\bval\s+verifiedRepairSnapshot\s*=\s*repairedSnapshot\s*\?:\s*run\s*\{",
@@ -975,6 +998,15 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 after="val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)",
             ),
             "repair snapshot must be null-checked before JSONObject field access and fail closed",
+        ),
+        (
+            "nullable initial publication owner",
+            lambda: _replace_in_confirm(
+                main,
+                "var finalOwner = ownerAtCommitDecision.normalized ?: run {",
+                "var finalOwner = ownerAtCommitDecision.normalized!!",
+            ),
+            "initial post-write owner normalization must fail closed when absent",
         ),
     )
     for label, mutate, expected_diagnostic in negative_fixtures:
