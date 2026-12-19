@@ -135,16 +135,18 @@ internal object AcceptanceActivityOwnerStateContract {
             captured.addressInputHasFocus != current.addressInputHasFocus
     }
 
+    /**
+     * Rebase compares focus-owner identity, not transient validity signals.
+     * Android may report the same focused View as unfocused while its identity
+     * remains current. focusFailures() validates those signals after sequence
+     * normalization; window, modal, suggestion and dock changes remain distinct.
+     */
     private fun hasSameFocusState(first: Snapshot, second: Snapshot): Boolean =
         first.activityWindowHasFocus == second.activityWindowHasFocus &&
             first.focusOwnerKind == second.focusOwnerKind &&
             first.focusOwnerInstanceId == second.focusOwnerInstanceId &&
-            first.focusOwnerHasFocus == second.focusOwnerHasFocus &&
-            first.focusOwnerHasWindowFocus == second.focusOwnerHasWindowFocus &&
             first.modalKinds == second.modalKinds &&
             first.modalInstanceIds == second.modalInstanceIds &&
-            first.imeVisible == second.imeVisible &&
-            first.addressInputHasFocus == second.addressInputHasFocus &&
             first.suggestionPopupVisible == second.suggestionPopupVisible &&
             first.dockPageVisible == second.dockPageVisible
 
@@ -192,21 +194,25 @@ internal object AcceptanceActivityOwnerStateContract {
         ) return null
 
         if (!lifecycleAdvanced && !ownerSequenceAdvanced) return captured
+        // A valid address/IME transition adopts its new focus owner. For an unchanged
+        // owner whose focus flags changed, retain the captured flags so the dedicated
+        // focus validator reports the real snapshot failure instead of hiding it.
+        val normalizedFocusState = if (inputFocusTransition) current else captured
         return captured.copy(
             lifecycleGeneration = current.lifecycleGeneration,
             ownerStateSequence = current.ownerStateSequence,
             uiStateRevision = current.uiStateRevision,
-            activityWindowHasFocus = current.activityWindowHasFocus,
-            focusOwnerKind = current.focusOwnerKind,
-            focusOwnerInstanceId = current.focusOwnerInstanceId,
-            focusOwnerHasFocus = current.focusOwnerHasFocus,
-            focusOwnerHasWindowFocus = current.focusOwnerHasWindowFocus,
-            modalKinds = current.modalKinds,
-            modalInstanceIds = current.modalInstanceIds,
-            imeVisible = current.imeVisible,
-            addressInputHasFocus = current.addressInputHasFocus,
-            suggestionPopupVisible = current.suggestionPopupVisible,
-            dockPageVisible = current.dockPageVisible
+            activityWindowHasFocus = normalizedFocusState.activityWindowHasFocus,
+            focusOwnerKind = normalizedFocusState.focusOwnerKind,
+            focusOwnerInstanceId = normalizedFocusState.focusOwnerInstanceId,
+            focusOwnerHasFocus = normalizedFocusState.focusOwnerHasFocus,
+            focusOwnerHasWindowFocus = normalizedFocusState.focusOwnerHasWindowFocus,
+            modalKinds = normalizedFocusState.modalKinds,
+            modalInstanceIds = normalizedFocusState.modalInstanceIds,
+            imeVisible = normalizedFocusState.imeVisible,
+            addressInputHasFocus = normalizedFocusState.addressInputHasFocus,
+            suggestionPopupVisible = normalizedFocusState.suggestionPopupVisible,
+            dockPageVisible = normalizedFocusState.dockPageVisible
         )
     }
 
