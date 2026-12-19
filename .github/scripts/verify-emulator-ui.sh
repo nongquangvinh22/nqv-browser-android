@@ -6252,6 +6252,11 @@ def _test_ui_observation_budget_1071():
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
+    section_member = member(source, "def section(name, timeout=360.0):", "\ndef section_done(")
+    section_done_member = member(source, "def section_done(", "\ndef _write_watchdog_evidence(")
+    progress_recorder_member = member(source, "def record_ui_observation_progress(", "\ndef reserve_ui_observation_budget(")
+    scroll_member = member(source, "def scroll_until_visible(", "\ndef scroll_menu_until_visible(")
+    menu_scroll_member = member(source, "def scroll_menu_until_visible(", "\ndef dismiss_system_anr(")
     route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
@@ -6425,38 +6430,120 @@ def _test_ui_observation_budget_1071():
         if len(matches) != 1:
             raise AssertionError("app-view marker budget must require the full 2.75s minimum")
 
-    def require_allocator_one_shot_contract(actual):
-        tree = parse_live_member(actual, "one-shot observation allocator")
-        gates = [
-            keyword.value
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "ui_observation_plan"
-            for keyword in node.keywords
-            if keyword.arg == "grace_available"
-        ]
-        expected_gate = ast.parse(
-            "not active_section_observation_grace_used", mode="eval"
-        ).body
-        if len(gates) != 1 or ast.dump(gates[0], include_attributes=False) != ast.dump(expected_gate, include_attributes=False):
-            raise AssertionError(
-                "UIAutomator grace must be disabled after the section has consumed its one-shot allowance"
-            )
-        consumed = [
-            node
-            for node in ast.walk(tree)
+    def require_allocator_progress_contract(actual):
+        tree = parse_live_member(actual, "progress-aware observation allocator")
+        progress_gate = [
+            node.value for node in ast.walk(tree)
             if isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "progress_grace_available"
+        ]
+        if (len(progress_gate) != 1 or not isinstance(progress_gate[0], ast.Call)
+                or not isinstance(progress_gate[0].func, ast.Name)
+                or progress_gate[0].func.id != "ui_observation_progress_grace_available"):
+            raise AssertionError("section grace must require a new observed progress generation and a bounded grant cap")
+        gates = [
+            keyword.value for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "ui_observation_plan"
+            for keyword in node.keywords if keyword.arg == "grace_available"
+        ]
+        if len(gates) != 1 or not isinstance(gates[0], ast.Name) or gates[0].id != "progress_grace_available":
+            raise AssertionError("section grace must route only through the progress-evidence gate")
+        consumed = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "active_section_observation_grace_used"
-            and isinstance(node.value, ast.Constant)
-            and node.value.value is True
+            and isinstance(node.value, ast.Constant) and node.value.value is True
+        ]
+        baseline = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "active_section_observation_grace_progress_count"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "active_section_observation_progress_count"
+        ]
+        increments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "active_section_observation_grace_grants"
+            and isinstance(node.op, ast.Add)
+            and isinstance(node.value, ast.Constant) and node.value.value == 1
         ]
         if len(consumed) != 1:
-            raise AssertionError(
-                "granting UIAutomator grace must consume the section's one-shot allowance"
+            raise AssertionError("granting UIAutomator grace must mark the section's grace state as used")
+        if len(baseline) != 1 or len(increments) != 1:
+            raise AssertionError("grace grant must capture the current progress generation and increment its bounded grant count")
+
+    def _require_progress_call_in_if(actual, condition, reason):
+        tree = parse_live_member(actual, reason)
+        expected = ast.parse(condition, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
+            and any(
+                isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                and child.func.id == "record_ui_observation_progress"
+                for statement in node.body for child in ast.walk(statement)
             )
+        ]
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_scroll_progress_contract(actual):
+        tree = parse_live_member(actual, "measured scroll progress")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "record_ui_observation_progress"
+        ]
+        if len(calls) != 2:
+            raise AssertionError("generic scroll must record target visibility and measured viewport changes exactly once each")
+        _require_progress_call_in_if(actual, "point is not None", "generic scroll must credit only a visible target")
+        _require_progress_call_in_if(actual, "changed", "generic scroll must credit viewport progress only when the measured signature changed")
+
+    def require_menu_scroll_progress_contract(actual):
+        tree = parse_live_member(actual, "measured menu scroll progress")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "record_ui_observation_progress"
+        ]
+        if len(calls) != 2:
+            raise AssertionError("menu scroll must record target visibility and measured viewport changes exactly once each")
+        _require_progress_call_in_if(actual, "point is not None", "menu scroll must credit only a visible target")
+        _require_progress_call_in_if(actual, "previous_signature is not None", "menu scroll must credit viewport progress only after an earlier signature exists")
+
+    def require_progress_recorder_contract(actual):
+        tree = parse_live_member(actual, "observation progress recorder")
+        increments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+            and node.target.id == "active_section_observation_progress_count"
+            and isinstance(node.op, ast.Add) and isinstance(node.value, ast.Constant)
+            and node.value.value == 1
+        ]
+        if len(increments) != 1:
+            raise AssertionError("only the live progress recorder may advance one section progress generation")
+
+    def require_section_progress_reset_contract(actual, label):
+        tree = parse_live_member(actual, label)
+        for name in ("active_section_observation_progress_count",
+                     "active_section_observation_grace_progress_count",
+                     "active_section_observation_grace_grants"):
+            resets = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name
+                and isinstance(node.value, ast.Constant) and node.value.value == 0
+            ]
+            if len(resets) != 1:
+                raise AssertionError("section progress and grace grant state must reset independently at every section boundary")
 
     def require_call_count(actual, function_name, expected_count, reason):
         tree = parse_live_member(actual, function_name)
@@ -6792,7 +6879,12 @@ def _test_ui_observation_budget_1071():
         "app-view fallback must preserve a full marker window after owner probing",
     )
     require_marker_minimum_contract(marker_policy)
-    require_allocator_one_shot_contract(allocator)
+    require_allocator_progress_contract(allocator)
+    require_scroll_progress_contract(scroll_member)
+    require_menu_scroll_progress_contract(menu_scroll_member)
+    require_progress_recorder_contract(progress_recorder_member)
+    require_section_progress_reset_contract(section_member, "section start progress reset")
+    require_section_progress_reset_contract(section_done_member, "section completion progress reset")
     require_if_returns(
         planner_policy,
         "remaining >= UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS",
@@ -6943,14 +7035,16 @@ def _test_ui_observation_budget_1071():
     )
 
     # Mutations 10-11: allow grace to repeat or fail to consume the one-shot.
-    one_shot_gate = "grace_available=not active_section_observation_grace_used"
+    progress_gate_assignment = "progress_grace_available = ui_observation_progress_grace_available("
     mutated_one_shot_gate = mutate_exactly_once(
-        allocator, one_shot_gate, "grace_available=True", "One-shot grace gate",
+        allocator, progress_gate_assignment,
+        "progress_grace_available = True or ui_observation_progress_grace_available(",
+        "One-shot grace gate",
     )
     require_mutation_rejected_by(
-        mutated_one_shot_gate, require_allocator_one_shot_contract,
+        mutated_one_shot_gate, require_allocator_progress_contract,
         "One-shot grace gate",
-        "UIAutomator grace must be disabled after the section has consumed its one-shot allowance",
+        "section grace must require a new observed progress generation and a bounded grant cap",
     )
     one_shot_consume = "active_section_observation_grace_used = True"
     mutated_one_shot_consume = mutate_exactly_once(
@@ -6958,9 +7052,40 @@ def _test_ui_observation_budget_1071():
         "One-shot grace consumption",
     )
     require_mutation_rejected_by(
-        mutated_one_shot_consume, require_allocator_one_shot_contract,
+        mutated_one_shot_consume, require_allocator_progress_contract,
         "One-shot grace consumption",
-        "granting UIAutomator grace must consume the section's one-shot allowance",
+        "granting UIAutomator grace must mark the section's grace state as used",
+    )
+
+    progress_baseline_assignment = "active_section_observation_grace_progress_count = active_section_observation_progress_count"
+    mutated_progress_baseline = mutate_exactly_once(
+        allocator, progress_baseline_assignment,
+        "active_section_observation_grace_progress_count = 0",
+        "Progress baseline capture",
+    )
+    require_mutation_rejected_by(
+        mutated_progress_baseline, require_allocator_progress_contract,
+        "Progress baseline capture",
+        "grace grant must capture the current progress generation and increment its bounded grant count",
+    )
+
+    mutated_scroll_progress = mutate_exactly_once(
+        scroll_member, "if changed:", "if False:", "Measured scroll progress",
+    )
+    require_mutation_rejected_by(
+        mutated_scroll_progress, require_scroll_progress_contract,
+        "Measured scroll progress",
+        "generic scroll must credit viewport progress only when the measured signature changed",
+    )
+
+    mutated_menu_progress = mutate_exactly_once(
+        menu_scroll_member, "if previous_signature is not None:", "if False:",
+        "Measured menu scroll progress",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_progress, require_menu_scroll_progress_contract,
+        "Measured menu scroll progress",
+        "menu scroll must credit viewport progress only after an earlier signature exists",
     )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
@@ -7085,6 +7210,27 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("#1086 direct route lost the separate marker reserve")
     if ui_observation_plan(5.499, grace_available=False)[0] != "unavailable":
         raise AssertionError("5.499s must remain a fail-closed observation timeout")
+    if not ui_observation_progress_grace_available(False, 0, 0, 0):
+        raise AssertionError("A section's first bounded observation grace must remain available")
+    if ui_observation_progress_grace_available(True, 0, 0, 1):
+        raise AssertionError("A repeated section grace must not be available without new progress")
+    if not ui_observation_progress_grace_available(True, 6, 0, 1):
+        raise AssertionError("Six confirmed prior scroll advances must authorize one fresh observation grace")
+    if ui_observation_progress_grace_available(True, 21, 20, MAX_PROGRESS_GRACE_GRANTS_PER_SECTION):
+        raise AssertionError("Progress observation grace must stop at the per-section cap")
+    exact_1104_extension = ui_observation_grace_seconds(5.107, grace_available=True)
+    if exact_1104_extension is None or abs(exact_1104_extension - 3.643) > 0.001:
+        raise AssertionError("Emulator #1104 exact 5.107s progress-backed grace must add 3.643s")
+    if ui_observation_plan(5.107, grace_available=False)[0] != "unavailable":
+        raise AssertionError("Emulator #1104 must still fail closed at 5.107s without progress proof")
+    if ui_observation_plan(5.107 + exact_1104_extension, grace_available=False) != ("uiautomator", 0.0):
+        raise AssertionError("Emulator #1104 progress-backed grace must restore the complete 8.75s cycle")
+    if ui_observation_plan(5.50, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("5.50s must remain the direct app-view route boundary")
+    if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
+        raise AssertionError("8.75s must remain the complete UIAutomator route boundary")
+    if ui_observation_plan(8.749, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("8.749s must remain below the UIAutomator route boundary")
 
     # Behavioural checks on the actual imported functions, not copied arithmetic.
     extension = ui_observation_grace_seconds(3.324)
@@ -7152,6 +7298,9 @@ def _test_ui_observation_budget_1071():
         "Marker minimum",
         "One-shot grace gate",
         "One-shot grace consumption",
+        "Progress baseline capture",
+        "Measured scroll progress",
+        "Measured menu scroll progress",
         "Stale process owner",
         "Activity instance",
         "Stale active tab",
@@ -7160,9 +7309,9 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "Empty hierarchy",
     }
-    if len(harness_mutations_rejected) != 20 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 23 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 20 unique live-source mutations: "
+            "Harness mutation matrix must reject all 23 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -7176,10 +7325,12 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=20; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=23; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
-        "process/tab/modal/focus; fallback-exception-scope; bounded-one-shot-grace; "
+        "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
+        "#1104-5.107s-no-progress=fail-closed/progress=3.643s; "
+        f"progress-grace-grants<={MAX_PROGRESS_GRACE_GRANTS_PER_SECTION}; "
         "fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
@@ -12342,6 +12493,7 @@ def scroll_until_visible(
             pending_root = None
             last_visible_text, last_xml_text = visible_text, xml_text
             if point is not None:
+                record_ui_observation_progress("scroll-target-visible:" + needle)
                 trace.append(
                     f"PASS target={needle!r} point={point} total_swipes={total_swipes} "
                     f"direction={direction} direction_attempt={attempt}"
@@ -12462,6 +12614,11 @@ def scroll_until_visible(
                 before_state["sha256"], after_state["sha256"], stagnant_count,
                 threshold=stagnant_threshold,
             )
+            if changed:
+                record_ui_observation_progress(
+                    "measured-scroll-changed:" + needle + ":" + direction
+                    + ":" + str(total_swipes)
+                )
             direction_last_signature = after_state["sha256"]
             direction_last_before = before_state
             direction_last_after = after_state
@@ -12591,6 +12748,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
             )
         point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
         if point is not None:
+            record_ui_observation_progress("menu-target-visible:" + needle)
             (out / "settings-menu-scroll-trace.txt").write_text(
                 "\n".join(trace) + f"\nPASS target={needle!r} point={point} swipes={attempt}\n",
                 encoding="utf-8"
@@ -12648,6 +12806,8 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
             if stagnant == 1:
                 direction *= -1
         else:
+            if previous_signature is not None:
+                record_ui_observation_progress("measured-menu-scroll-changed:" + needle + ":" + str(attempt))
             stagnant = 0
         previous_signature = signature
 
