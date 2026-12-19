@@ -856,7 +856,7 @@ def validate_terminal_publication_reader_contract(source: str) -> None:
         "progress_optional_from_terminal_snapshot",
         'dispatch_validation.get("accepted") is True',
         "navigation-terminal-proof",
-        "if progress is not None:",
+        "if progress is not None and not progress_optional_from_terminal_snapshot:",
     )
     missing = [item for item in required if item not in request_source]
     if missing:

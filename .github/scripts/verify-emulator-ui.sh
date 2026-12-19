@@ -13847,7 +13847,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                         "could not complete; " + progress_detail
                     )
                 fail_navigation_publish(progress_detail)
-        if progress is not None:
+        if progress is not None and not progress_optional_from_terminal_snapshot:
             if progress is not None and progress_state == "stale-progress-nonce":
                 raise RuntimeError(
                     "navigation-progress-stale-nonce-deadline: progress did not advance to the current request nonce; "
