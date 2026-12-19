@@ -771,7 +771,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             )
 
     final_owner_guard = re.search(
-        r"\\bvar\\s+finalOwner\\s*=\\s*ownerAtCommitDecision\\.normalized\\s*\\?:\\s*run\\s*\\{",
+        r"\bvar\s+finalOwner\s*=\s*ownerAtCommitDecision\.normalized\s*\?:\s*run\s*\{",
         confirm,
     )
     if final_owner_guard is None:
@@ -1005,6 +1005,15 @@ def validate_owner_lifecycle_rebase_source() -> None:
                 main,
                 "var finalOwner = ownerAtCommitDecision.normalized ?: run {",
                 "var finalOwner = ownerAtCommitDecision.normalized!!",
+            ),
+            "initial post-write owner normalization must fail closed when absent",
+        ),
+        (
+            "missing initial owner null guard",
+            lambda: _replace_in_confirm(
+                main,
+                "var finalOwner = ownerAtCommitDecision.normalized ?: run {",
+                "var finalOwner = ownerAtCommitDecision.normalized",
             ),
             "initial post-write owner normalization must fail closed when absent",
         ),
