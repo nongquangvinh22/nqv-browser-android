@@ -71,12 +71,16 @@ def ui_observation_grace_seconds(
         raise ValueError("UI observation attempt/fallback budgets must be positive")
     if remaining_seconds < 0 or cushion_seconds < 0 or maximum_grace_seconds < 0:
         raise ValueError("UI observation remaining/grace budgets cannot be negative")
-    required = float(minimum_attempt_seconds) + float(fallback_seconds)
+    required = (
+        float(minimum_attempt_seconds)
+        + float(fallback_seconds)
+        + float(cushion_seconds)
+    )
     if remaining_seconds >= required:
         return 0.0
     if not grace_available:
         return None
-    extension = required + float(cushion_seconds) - float(remaining_seconds)
+    extension = required - float(remaining_seconds)
     if extension <= 0:
         return 0.0
     if extension > float(maximum_grace_seconds):
@@ -93,6 +97,19 @@ def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     if owner_budget <= 0.05:
         return None
     return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
+
+
+def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
+    """Require the complete owner-probe and marker window before starting app-view fallback."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view fallback budgets must be finite")
+    if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+        return False
+    owner_timeout = app_view_owner_probe_timeout(remaining)
+    if owner_timeout is None:
+        return False
+    return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
 
 
 def classify_ui_observation_outcome(
@@ -220,17 +237,64 @@ def run_fixtures() -> int:
         assert extension is not None
         assert extension <= UI_OBSERVATION_GRACE_MAX_SECONDS
         granted = observed_remaining + extension
-        primary_budget = granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS
-        attempt = ui_attempt_timeout(
+        primary_budget = (\n            granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS\n            - UI_OBSERVATION_GRACE_CUSHION_SECONDS\n        )\n        attempt = ui_attempt_timeout(
             primary_budget, 10, 14.0,
             minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
         )
         assert attempt is not None and attempt >= UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
-        assert granted - primary_budget >= APP_VIEW_FALLBACK_MINIMUM_SECONDS
-        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
+        assert granted - primary_budget >= (\n            APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n        )\n        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
         assert APP_VIEW_FALLBACK_MINIMUM_SECONDS - APP_VIEW_OWNER_PROBE_MAX_SECONDS >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
         assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
         assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
+
+    # Exact Emulator #1071 arithmetic: grace begins at 3.324s, but the
+    # section has only 5.2s left when the dump decision is reached.
+    remaining_before_1071 = 3.324
+    extension_1071 = ui_observation_grace_seconds(remaining_before_1071)
+    assert extension_1071 is not None and abs(extension_1071 - 5.426) < 0.001
+    granted_1071 = remaining_before_1071 + extension_1071
+    assert abs(granted_1071 - 8.75) < 0.001
+    reserved_after_1071 = (
+        APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+    )
+    full_dump_window_1071 = granted_1071 - reserved_after_1071
+    full_dump_timeout_1071 = ui_attempt_timeout(
+        full_dump_window_1071, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    assert abs(full_dump_window_1071 - 3.25) < 0.001
+    assert abs((full_dump_timeout_1071 or 0.0) - 3.25) < 0.001
+
+    # Reproduce the observed old failure exactly: a 3.749s dump timeout left
+    # 4.866s, below the required 5.0s owner+marker fallback window.
+    old_dump_timeout_1071 = 3.749
+    old_fallback_remaining_1071 = 4.866
+    assert abs(old_dump_timeout_1071 - 3.749) < 0.001
+    assert not app_view_fallback_budget_ready(old_fallback_remaining_1071)
+
+    # At the measured late entry (5.2s), the 5.5s reserve withholds UIA before
+    # spawn and immediately preserves enough time for a fresh app-owned snapshot.
+    dump_start_remaining_1071 = 5.2
+    delayed_primary_budget_1071 = max(
+        0.0, dump_start_remaining_1071 - reserved_after_1071
+    )
+    delayed_dump_timeout_1071 = ui_attempt_timeout(
+        delayed_primary_budget_1071, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    assert delayed_dump_timeout_1071 is None
+    assert app_view_fallback_budget_ready(dump_start_remaining_1071)
+    delayed_owner_probe_1071 = app_view_owner_probe_timeout(dump_start_remaining_1071)
+    assert delayed_owner_probe_1071 == APP_VIEW_OWNER_PROBE_MAX_SECONDS
+    assert dump_start_remaining_1071 - delayed_owner_probe_1071 >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+    # If the dump starts immediately, it is capped at 3.25s and leaves 5.5s;
+    # even the measured 134ms overhead leaves 5.366s for the fallback.
+    fallback_after_overhead_1071 = granted_1071 - full_dump_timeout_1071 - 0.134
+    assert abs(fallback_after_overhead_1071 - 5.366) < 0.001
+    assert app_view_fallback_budget_ready(fallback_after_overhead_1071)
+    assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
+    assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
 
     # A section may spend its one observation grace only once. If unavailable,
     # a no-hierarchy result remains an observation timeout, never FAIL_ASSERT.
@@ -393,7 +457,7 @@ def run_fixtures() -> int:
     assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
 
     print(
-        "PASS: UI observations allocate only attempts that fit; #1042 budgets 2.089s/0.223s/0.036s "
+        "PASS: UI observations allocate only attempts that fit; #1042 budgets 2.089s/0.223s/0.036s; #1071 reserves 3.25s UIA + 5s app-view + 0.5s cushion "
         "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
         "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "

@@ -284,6 +284,7 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 PYTHONUNBUFFERED=1 python3 -u - <<'PY'
 import hashlib
+import inspect
 import json
 import base64
 import csv
@@ -310,9 +311,11 @@ from ui_observation_recovery import (
     LAUNCHER_OBSERVATION_ATTEMPTS,
     LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
     LAUNCHER_MAX_GESTURES,
+    UI_OBSERVATION_GRACE_CUSHION_SECONDS,
     UI_OBSERVATION_GRACE_MAX_SECONDS,
     UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
     app_owned_fallback_allowed,
+    app_view_fallback_budget_ready,
     app_view_owner_probe_timeout,
     classify_launcher_hierarchy,
     classify_postmortem,
@@ -681,7 +684,11 @@ def reserve_ui_observation_budget(operation):
     """Reserve one bounded hierarchy attempt plus a separate app-view marker window."""
     global active_section_deadline, active_section_observation_grace_used
     remaining = check_acceptance_deadline(operation + ":before-grace")
-    required = UI_SNAPSHOT_MIN_ATTEMPT_SECONDS + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+    required = (
+        UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
+        + APP_VIEW_FALLBACK_MINIMUM_SECONDS
+        + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+    )
     if remaining >= required:
         return remaining
     if active_section_deadline is None:
@@ -4211,7 +4218,7 @@ _test_acceptance_channel_readiness_retry_fixtures()
 def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, require_web_dom=False):
     """Read a nonce-bound app-owned View/DOM snapshot after UiAutomator fails."""
     effective_timeout = min(float(timeout), check_acceptance_deadline("app-view-fallback-budget:" + str(reason)))
-    if effective_timeout < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+    if not app_view_fallback_budget_ready(effective_timeout):
         raise UiObservationUnavailableError(
             "app-view fallback withheld: independent owner/marker budget is unavailable; "
             f"remaining={effective_timeout:.3f}s required={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.3f}s"
@@ -5978,6 +5985,84 @@ def _test_snapshot_dispatch_receipt_contract():
         "[acceptance][dispatch-receipt-contract] PASS sidecar/result/ingress timeout lifecycle; " 
         "distinguishes receiver-not-entered, receiver-processing, snapshot-published-awaiting-receipt, " 
         "receiver-process-dead, not-resumed, late-receipt and duplicate-nonce",
+        flush=True,
+    )
+
+
+def _test_ui_observation_budget_1071():
+    """Bind #1071's measured arithmetic to the actual bounded fallback and strict validators."""
+    source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+    policy_source = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
+
+    def member(start, end):
+        begin = source.find(start)
+        finish = source.find(end, begin + len(start))
+        if begin < 0 or finish < 0:
+            raise AssertionError("Missing #1071 contract member: " + start)
+        return source[begin:finish]
+
+    allocator = member("def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
+    ui_tree_member = member("def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
+    fallback_member = member("def application_ui_tree_snapshot(", "\ndef _capture_ui_tree_recovery_diagnostics(")
+    readiness_member = member("def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
+    snapshot_readiness_member = member("def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
+    focus_member = member("def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
+
+    required = (
+        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "grace allocator cushion"),
+        (ui_tree_member, "reserved_after_seconds=(\n                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "UIA post-attempt cushion"),
+        (ui_tree_member, "if not app_view_fallback_budget_ready(fallback_remaining):", "fallback minimum gate"),
+        (ui_tree_member, "require_web_dom=require_web_dom", "caller DOM requirement"),
+        (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
+        (fallback_member, "_validate_dispatch_against_readiness(receipt_validation, readiness)", "dispatch/readiness identity"),
+        (fallback_member, "_validate_ui_tree_metadata(", "nonce-bound process/Activity metadata"),
+        (fallback_member, "if len(root) == 0:", "empty hierarchy rejection"),
+        (readiness_member, "process-instance-mismatch", "process-generation rejection"),
+        (readiness_member, "activity-instance-invalid", "Activity-instance rejection"),
+        (snapshot_readiness_member, "active-tab-mismatch", "active-tab rejection"),
+        (snapshot_readiness_member, "modal-state-invalid", "modal-state rejection"),
+        (focus_member, "focus-owner-modal-instance-mismatch", "modal-instance rejection"),
+        (focus_member, "webview-not-focused", "focus rejection"),
+        (policy_source, "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "separate marker reserve"),
+    )
+    for actual, token, label in required:
+        if token not in actual:
+            raise AssertionError("#1071 fallback contract missing " + label + ": " + token)
+
+    # Mutation guards: deleting either reserve must make the corresponding
+    # production member fail its static contract check, not pass on prose/tests.
+    if "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS" in ui_tree_member.replace(
+        "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "", 1
+    ):
+        raise AssertionError("Fallback-cushion mutation fixture did not remove the reserve")
+    if "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS" in policy_source.replace(
+        "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "", 1
+    ):
+        raise AssertionError("Marker-window mutation fixture did not remove its reserve")
+
+    extension = ui_observation_grace_seconds(3.324)
+    if extension is None or abs(extension - 5.426) > 0.001:
+        raise AssertionError("Emulator #1071 grace arithmetic drifted: " + repr(extension))
+    reserve_after = APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+    if ui_attempt_timeout(
+        max(0.0, 5.2 - reserve_after), 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    ) is not None:
+        raise AssertionError("Late #1071 UIAutomator attempt must be withheld before spawn")
+    if not app_view_fallback_budget_ready(5.2):
+        raise AssertionError("Fresh app-view fallback must start with 5.2s remaining")
+    if app_view_fallback_budget_ready(4.866):
+        raise AssertionError("Fallback must reject the old 4.866s remainder")
+    if classify_ui_observation_outcome(False, False) != "TIMEOUT_UI_OBSERVATION":
+        raise AssertionError("No valid hierarchy must remain TIMEOUT_UI_OBSERVATION")
+    if classify_ui_observation_outcome(True, True) != "FAIL_ASSERT":
+        raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
+
+    print(
+        "[acceptance][ui-observation-budget-1071] PASS grace=5.426s; "
+        "late-entry=5.2s-withholds-UIA-and-starts-live-app-view; "
+        "4.866s-fallback-rejected; owner/process/Activity/tab/modal/focus "
+        "validators-preserved; DOM-requirement-preserved; invalid-hierarchy=TIMEOUT_UI_OBSERVATION",
         flush=True,
     )
 
@@ -9135,6 +9220,7 @@ _test_cold_start_snapshot_readiness_fixtures()
 _test_acceptance_readiness_marker_reader_fixtures()
 _test_cold_start_navigation_main_looper_contract()
 _test_app_owned_ui_snapshot_recovery_contract()
+_test_ui_observation_budget_1071()
 
 
 def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
@@ -9768,13 +9854,15 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             "nqv-window", attempts=attempts, command_timeout=command_timeout,
             total_timeout=90.0,
             minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
-            reserved_after_seconds=APP_VIEW_FALLBACK_MINIMUM_SECONDS,
+            reserved_after_seconds=(
+                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+            ),
         )
     except Exception as error:
         last_error = repr(error)
         try:
             fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
-            if fallback_remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+            if not app_view_fallback_budget_ready(fallback_remaining):
                 raise UiObservationUnavailableError(
                     "app-view fallback not started: marker reserve unavailable; "
                     f"remaining={fallback_remaining:.3f}s "
@@ -9787,6 +9875,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             return application_ui_tree_snapshot(
                 reason=last_error[-900:],
                 timeout=min(12.0, fallback_remaining),
+                require_web_dom=require_web_dom,
             )
         except Exception as fallback_error:
             combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
