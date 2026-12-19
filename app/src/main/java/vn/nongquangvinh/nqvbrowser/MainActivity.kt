@@ -1921,7 +1921,22 @@ open class MainActivity : android.app.Activity() {
                                 if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
                                     val sequenceBeforeRepair = normalizedOwner.ownerStateSequence
                                     val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)
-                                    if (!persistedOwnerMatches(repairedSnapshot, finalOwner)) {
+                                    val verifiedRepairSnapshot = repairedSnapshot ?: run {
+                                        ownerChangeDiagnostic =
+                                            "atomic-owner-sequence-rebase-readback-missing" +
+                                                "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
+                                                "|ownerStateSequence=" + finalOwner.ownerStateSequence
+                                        android.util.Log.w(
+                                            "NQV-NavigationState",
+                                            "SNAPSHOT_OWNER_STATE_REBASE_READBACK_REJECTED|requestId=" +
+                                                requestId + "|" + ownerChangeDiagnostic
+                                        )
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                            revisionAfter
+                                        )
+                                    }
+                                    if (!persistedOwnerMatches(verifiedRepairSnapshot, finalOwner)) {
                                         ownerChangeDiagnostic =
                                             "atomic-owner-sequence-rebase-readback-failed" +
                                                 "|changedFields=" + ownerAtCommitDecision.changedFields.joinToString(",") +
@@ -1953,21 +1968,29 @@ open class MainActivity : android.app.Activity() {
                                             revisionAfter
                                         )
                                     }
-                                    val confirmedAfterRepair = afterRepairDecision.normalized!!
-                                    if (!persistedOwnerMatches(repairedSnapshot, confirmedAfterRepair)) {
+                                    val confirmedAfterRepair = afterRepairDecision.normalized ?: run {
+                                        ownerChangeDiagnostic =
+                                            "owner-normalization-missing-after-bounded-sequence-rebase" +
+                                                "|failures=" + afterRepairDecision.failures.joinToString(",")
+                                        return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                            NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                            revisionAfter
+                                        )
+                                    }
+                                    if (!persistedOwnerMatches(verifiedRepairSnapshot, confirmedAfterRepair)) {
                                         ownerChangeDiagnostic =
                                             "owner-advanced-again-after-bounded-sequence-rebase" +
                                                 "|changedFields=" + afterRepairDecision.changedFields.joinToString(",") +
                                                 "|expectedOwnerStateSequence=" + confirmedAfterRepair.ownerStateSequence +
                                                 "|persistedOwnerStateSequence=" +
-                                                    repairedSnapshot.optLong("activityOwnerStateSequence", -1L)
+                                                    verifiedRepairSnapshot.optLong("activityOwnerStateSequence", -1L)
                                         return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
                                             NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
                                             revisionAfter
                                         )
                                     }
                                     finalOwner = confirmedAfterRepair
-                                    persistedOwnerSnapshot = repairedSnapshot
+                                    persistedOwnerSnapshot = verifiedRepairSnapshot
                                     android.util.Log.i(
                                         "NQV-NavigationState",
                                         "SNAPSHOT_OWNER_SEQUENCE_ADVANCE_REBASED|requestId=" + requestId +
