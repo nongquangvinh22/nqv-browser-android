@@ -169,7 +169,7 @@ jobs:
               ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
               "cacheOnly: Boolean = false",
               "revisionAfter != candidate.revision",
-              "navigationAcceptanceSnapshotCache === candidate.value",
+              "navigationAcceptanceSnapshotCache === sourceCacheText",
               "SNAPSHOT_CACHE_REFRESH|reason=",
               "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
               "MAIN_PHASE|phase=",
