@@ -769,7 +769,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             )
 
     repair_snapshot_guard = re.search(
-        r"\\bval\\s+verifiedRepairSnapshot\\s*=\\s*repairedSnapshot\\s*\\?\\:\\s*run\\s*\\{",
+        r"\bval\s+verifiedRepairSnapshot\s*=\s*repairedSnapshot\s*\?:\s*run\s*\{",
         confirm,
     )
     if repair_snapshot_guard is None:
@@ -803,7 +803,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         )
 
     normalized_repair_guard = re.search(
-        r"\\bval\\s+confirmedAfterRepair\\s*=\\s*afterRepairDecision\\.normalized\\s*\\?\\:\\s*run\\s*\\{",
+        r"\bval\s+confirmedAfterRepair\s*=\s*afterRepairDecision\.normalized\s*\?:\s*run\s*\{",
         confirm,
     )
     if normalized_repair_guard is None:
