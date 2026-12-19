@@ -6,6 +6,7 @@ import ast
 import json
 import math
 import re
+import symtable
 import tempfile
 import time
 from pathlib import Path
@@ -85,11 +86,90 @@ def _loaded_names(node: ast.AST) -> set[str]:
     }
 
 
+def _index_symbol_tables(source: str) -> dict[tuple[str, int], object]:
+    """Index lexical scopes so local/closure names are not mistaken for module globals."""
+    try:
+        root = symtable.symtable(source, str(HARNESS), "exec")
+    except SyntaxError as error:
+        fail(f"cannot construct Python symbol table: {error}")
+    result: dict[tuple[str, int], object] = {}
+
+    def visit(table) -> None:
+        result[(table.get_name(), table.get_lineno())] = table
+        for child in table.get_children():
+            visit(child)
+
+    visit(root)
+    return result
+
+
+def _global_symbols_in_scope(table) -> set[str]:
+    names = {
+        symbol.get_name()
+        for symbol in table.get_symbols()
+        if symbol.is_global()
+    }
+    # Nested closures may access module globals too; free/local names remain excluded.
+    for child in table.get_children():
+        names.update(_global_symbols_in_scope(child))
+    return names
+
+
+def _definition_time_names(node: ast.AST) -> set[str]:
+    """Names evaluated in the enclosing module while a class/function is defined."""
+    expressions: list[ast.AST] = []
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        expressions.extend(node.decorator_list)
+        expressions.extend(node.args.defaults)
+        expressions.extend(item for item in node.args.kw_defaults if item is not None)
+        arguments = (
+            list(node.args.posonlyargs) + list(node.args.args)
+            + list(node.args.kwonlyargs)
+        )
+        if node.args.vararg is not None:
+            arguments.append(node.args.vararg)
+        if node.args.kwarg is not None:
+            arguments.append(node.args.kwarg)
+        expressions.extend(arg.annotation for arg in arguments if arg.annotation is not None)
+        if node.returns is not None:
+            expressions.append(node.returns)
+    elif isinstance(node, ast.ClassDef):
+        expressions.extend(node.decorator_list)
+        expressions.extend(node.bases)
+        expressions.extend(keyword.value for keyword in node.keywords)
+    return set().union(*(_loaded_names(expression) for expression in expressions)) if expressions else set()
+
+
+def _dependency_names(
+    node: ast.stmt,
+    symbol_tables: dict[tuple[str, int], object],
+) -> set[str]:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        key = (node.name, node.lineno)
+        table = symbol_tables.get(key)
+        if table is None:
+            fail(f"missing lexical symbol table for {node.name} at line {node.lineno}")
+        return _global_symbols_in_scope(table) | _definition_time_names(node)
+    # Module-level assignments/imports execute at module scope. Their RHS loads are
+    # genuinely module lookups; no nested function locals are folded into this path.
+    if isinstance(node, ast.Assign):
+        return _loaded_names(node.value)
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        value_names = _loaded_names(node.value) if node.value is not None else set()
+        return value_names | _loaded_names(node.target)
+    if isinstance(node, ast.Import):
+        return set()
+    if isinstance(node, ast.ImportFrom):
+        return set()
+    return _loaded_names(node)
+
+
 def selected_fixture_module(source: str) -> ast.Module:
     try:
         parsed = ast.parse(source, filename=str(HARNESS))
     except SyntaxError as error:
         fail(f"main harness Python is not parseable: {error}")
+    symbol_tables = _index_symbol_tables(source)
 
     bindings: dict[str, list[ast.stmt]] = {}
     for node in parsed.body:
@@ -147,49 +227,132 @@ def selected_fixture_module(source: str) -> ast.Module:
             chosen = max(before_call, key=lambda candidate: candidate.lineno)
             if id(chosen) not in selected:
                 selected[id(chosen)] = chosen
-                pending.extend(_loaded_names(chosen) - visited)
+                pending.extend(_dependency_names(chosen, symbol_tables) - visited)
 
         selected[id(calls[0])] = calls[0]
 
-    # The source-ordered module contains the exact eager call expressions from runtime.
+    # Source order preserves runtime definition-before-eager-call semantics.
     ordered = sorted(selected.values(), key=lambda node: node.lineno)
     return ast.Module(body=ordered, type_ignores=[])
 
 
-def validate_missing_dependency_mutations(source: str) -> None:
-    mutations = (
-        (
-            "cat budget helper",
-            "def _navigation_cat_next_budget_ms(",
-            "def _navigation_cat_next_budget_ms_removed(",
-            "_navigation_cat_next_budget_ms",
-        ),
-        (
-            "cat timeout sample state",
-            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []",
-            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS_REMOVED = []",
-            "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
-        ),
+def _move_top_level_binding_after_fixture_call(
+    source: str, binding_name: str, fixture_name: str
+) -> str:
+    parsed = ast.parse(source, filename=str(HARNESS))
+    binding_nodes = [
+        node for node in parsed.body
+        if binding_name in _top_level_bindings(node)
+    ]
+    call_nodes = [
+        node for node in parsed.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == fixture_name
+    ]
+    if len(binding_nodes) != 1 or len(call_nodes) != 1:
+        raise ValueError(
+            f"expected one top-level binding and eager call for {binding_name}; "
+            f"bindings={len(binding_nodes)} calls={len(call_nodes)}"
+        )
+    binding = binding_nodes[0]
+    call = call_nodes[0]
+    if binding.lineno >= call.lineno:
+        raise ValueError(f"{binding_name} is not currently before {fixture_name}")
+
+    lines = source.splitlines(keepends=True)
+    block = lines[binding.lineno - 1:binding.end_lineno]
+    del lines[binding.lineno - 1:binding.end_lineno]
+    mutated = "".join(lines)
+    reparsed = ast.parse(mutated, filename=str(HARNESS))
+    moved_call = next(
+        node for node in reparsed.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == fixture_name
     )
-    for label, original, replacement, expected_symbol in mutations:
-        if source.count(original) != 1:
-            fail(f"cannot construct missing-dependency mutation for {label}")
-        mutated = source.replace(original, replacement, 1)
-        try:
-            selected_fixture_module(mutated)
-        except SystemExit as error:
-            if expected_symbol not in str(error):
-                fail(
-                    f"missing-dependency mutation for {label} failed for the wrong reason: "
-                    + str(error)
-                )
-        else:
-            fail(f"missing-dependency mutation escaped preflight: {label}")
+    lines = mutated.splitlines(keepends=True)
+    insert_at = moved_call.end_lineno
+    lines[insert_at:insert_at] = block
+    return "".join(lines)
+
+
+def _expect_dependency_rejection(
+    label: str, source: str, expected: str
+) -> None:
+    try:
+        selected_fixture_module(source)
+    except SystemExit as error:
+        message = str(error)
+        if expected not in message:
+            fail(f"{label} failed for the wrong reason: {message}")
+        return
+    fail(f"{label} escaped dependency/order validation")
+
+
+def validate_missing_dependency_mutations(source: str) -> None:
+    # First prove the unmodified source has a valid dependency closure and eager-call order.
+    selected_fixture_module(source)
+
+    missing_helper = source.replace(
+        "def _navigation_cat_next_budget_ms(",
+        "def _navigation_cat_next_budget_ms_removed(",
+        1,
+    )
+    if missing_helper == source:
+        fail("cannot construct missing cat budget helper mutation")
+    _expect_dependency_rejection(
+        "missing cat budget helper",
+        missing_helper,
+        "runtime fixture dependency is missing: _navigation_cat_next_budget_ms",
+    )
+
+    missing_state = source.replace(
+        "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS = []",
+        "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS_REMOVED = []",
+        1,
+    )
+    if missing_state == source:
+        fail("cannot construct missing cat timeout-sample state mutation")
+    _expect_dependency_rejection(
+        "missing cat timeout-sample state",
+        missing_state,
+        "runtime fixture dependency is missing: _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
+    )
+
+    late_helper = _move_top_level_binding_after_fixture_call(
+        source,
+        "_navigation_cat_next_budget_ms",
+        "_test_navigation_dispatch_timeout_recovery_fixtures",
+    )
+    _expect_dependency_rejection(
+        "late cat budget helper",
+        late_helper,
+        "runtime fixture dependency _navigation_cat_next_budget_ms is defined after its eager call",
+    )
+
+    late_state = _move_top_level_binding_after_fixture_call(
+        source,
+        "_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS",
+        "_test_navigation_dispatch_timeout_recovery_fixtures",
+    )
+    _expect_dependency_rejection(
+        "late cat timeout-sample state",
+        late_state,
+        "runtime fixture dependency _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS is defined after its eager call",
+    )
+
     print(
         "[preflight][navigation-dispatch-dependency-mutations] PASS "
-        "missing-cat-helper=FAIL missing-timeout-sample-state=FAIL",
+        "missing-cat-helper=FAIL-correct-symbol "
+        "missing-timeout-state=FAIL-correct-symbol "
+        "late-cat-helper=FAIL-order "
+        "late-timeout-state=FAIL-order baseline=PASS",
         flush=True,
     )
+
 
 
 def run_fixtures(module: ast.Module) -> None:
