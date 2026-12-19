@@ -284,7 +284,6 @@ adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 PYTHONUNBUFFERED=1 python3 -u - <<'PY'
 import hashlib
-import inspect
 import json
 import base64
 import csv
@@ -6025,20 +6024,36 @@ def _test_ui_observation_budget_1071():
         (focus_member, "webview-not-focused", "focus rejection"),
         (policy_source, "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "separate marker reserve"),
     )
-    for actual, token, label in required:
+    def require_contract(actual, token, label):
         if token not in actual:
             raise AssertionError("#1071 fallback contract missing " + label + ": " + token)
 
-    # Mutation guards: deleting either reserve must make the corresponding
-    # production member fail its static contract check, not pass on prose/tests.
-    if "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS" in ui_tree_member.replace(
-        "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "", 1
-    ):
-        raise AssertionError("Fallback-cushion mutation fixture did not remove the reserve")
-    if "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS" in policy_source.replace(
-        "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "", 1
-    ):
-        raise AssertionError("Marker-window mutation fixture did not remove its reserve")
+    for actual, token, label in required:
+        require_contract(actual, token, label)
+
+    # Mutation guards execute the same checker against deliberately broken
+    # production-member text. Removing either reserve must be rejected.
+    cushion_token = "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS"
+    mutated_ui_tree = ui_tree_member.replace(cushion_token, "", 1)
+    if mutated_ui_tree == ui_tree_member:
+        raise AssertionError("Fallback-cushion mutation fixture could not mutate its production member")
+    try:
+        require_contract(mutated_ui_tree, cushion_token, "UIA post-attempt cushion")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Fallback-cushion mutation was not rejected by the contract checker")
+
+    marker_token = "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
+    mutated_policy = policy_source.replace(marker_token, "", 1)
+    if mutated_policy == policy_source:
+        raise AssertionError("Marker-window mutation fixture could not mutate its production member")
+    try:
+        require_contract(mutated_policy, marker_token, "separate marker reserve")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Marker-window mutation was not rejected by the contract checker")
 
     extension = ui_observation_grace_seconds(3.324)
     if extension is None or abs(extension - 5.426) > 0.001:
