@@ -7148,8 +7148,8 @@ def _test_ui_observation_budget_1071():
 
     mutated_menu_recovery = mutate_exactly_once(
         menu_scroll_member,
-        "direction, disposition = menu_scroll_next_direction(direction, no_progress_by_direction)",
-        'direction, disposition = direction, "retry-current-direction"',
+        "next_direction, disposition = menu_scroll_next_direction(\n                    last_swipe_direction, no_progress_by_direction,\n                )",
+        'next_direction, disposition = last_swipe_direction, "retry-current-direction"',
         "Menu unbounded no-progress retry",
     )
     require_mutation_rejected_by(
