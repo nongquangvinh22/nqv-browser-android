@@ -101,7 +101,8 @@ internal object AcceptanceActivityOwnerStateContract {
         ) return false
         return when (state.focusOwnerKind) {
             "webview" -> !state.addressInputHasFocus && !state.imeVisible &&
-                state.focusOwnerInstanceId == state.webViewInstanceId.toLong()
+                state.focusOwnerInstanceId ==
+                    (state.webViewInstanceId.toLong() and 0xffffffffL).coerceAtLeast(1L)
             "address" -> state.addressInputHasFocus && !state.imeVisible
             "ime" -> state.addressInputHasFocus && state.imeVisible
             else -> false
