@@ -250,6 +250,333 @@ def validate_network_final_gate(source: str) -> None:
         fail("repeated network skips were incorrectly treated as PASS")
 
 
+def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
+    """Return one Kotlin brace-delimited region while ignoring comments and literals."""
+    if open_index < 0 or open_index >= len(source) or source[open_index] != "{":
+        raise ValueError(f"{label}: opening brace not found")
+    depth = 0
+    state = "code"
+    block_comment_depth = 0
+    index = open_index
+    while index < len(source):
+        if state == "line-comment":
+            if source[index] == "\\n":
+                state = "code"
+            index += 1
+            continue
+        if state == "block-comment":
+            if source.startswith("/*", index):
+                block_comment_depth += 1
+                index += 2
+            elif source.startswith("*/", index):
+                block_comment_depth -= 1
+                index += 2
+                if block_comment_depth == 0:
+                    state = "code"
+            else:
+                index += 1
+            continue
+        if state == "string":
+            if source[index] == "\\\\":
+                index += 2
+            elif source[index] == '"':
+                state = "code"
+                index += 1
+            else:
+                index += 1
+            continue
+        if state == "triple-string":
+            if source.startswith('"""', index):
+                state = "code"
+                index += 3
+            else:
+                index += 1
+            continue
+        if state == "char":
+            if source[index] == "\\\\":
+                index += 2
+            elif source[index] == "'":
+                state = "code"
+                index += 1
+            else:
+                index += 1
+            continue
+        if state == "backtick":
+            if source[index] == "`":
+                state = "code"
+            index += 1
+            continue
+
+        if source.startswith("//", index):
+            state = "line-comment"
+            index += 2
+        elif source.startswith("/*", index):
+            state = "block-comment"
+            block_comment_depth = 1
+            index += 2
+        elif source.startswith('"""', index):
+            state = "triple-string"
+            index += 3
+        elif source[index] == '"':
+            state = "string"
+            index += 1
+        elif source[index] == "'":
+            state = "char"
+            index += 1
+        elif source[index] == "`":
+            state = "backtick"
+            index += 1
+        elif source[index] == "{":
+            depth += 1
+            index += 1
+        elif source[index] == "}":
+            depth -= 1
+            index += 1
+            if depth == 0:
+                return source[open_index:index]
+        else:
+            index += 1
+    raise ValueError(f"{label}: unterminated Kotlin block")
+
+
+def _kotlin_block_after(source: str, declaration: str, label: str) -> str:
+    start = source.find(declaration)
+    if start < 0:
+        raise ValueError(f"{label}: declaration missing")
+    opening = source.find("{", start + len(declaration))
+    if opening < 0:
+        raise ValueError(f"{label}: body missing")
+    return _kotlin_braced_region(source, opening, label)
+
+
+def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
+    """Validate the actual rebase contract and its nonce AtomicFile publish path."""
+    violations: list[str] = []
+    try:
+        rebase = _kotlin_block_after(
+            owner, "fun rebaseSameResumedActivityLifecycle(", "owner rebase contract"
+        )
+        valid_focus = _kotlin_block_after(
+            owner, "private fun isValidInputFocusState(", "input-focus state validator"
+        )
+        allowed_focus = _kotlin_block_after(
+            owner, "private fun isAllowedInputFocusTransition(", "input-focus transition validator"
+        )
+        publish = _kotlin_block_after(
+            main, "private fun publishCachedNavigationSnapshot(", "navigation snapshot publisher"
+        )
+        confirm_token = "confirm = { candidate, attempt ->"
+        confirm_start = publish.find(confirm_token)
+        if confirm_start < 0:
+            raise ValueError("navigation snapshot confirmation lambda missing")
+        confirm_open = publish.find("{", confirm_start + len("confirm = "))
+        confirm = _kotlin_braced_region(publish, confirm_open, "navigation snapshot confirmation")
+    except ValueError as error:
+        return [str(error)]
+
+    required_rebase = (
+        "if (current == null || !weakReferenceMatches) return null",
+        "captured.activityInstanceId <= 0",
+        "current.activityInstanceId != captured.activityInstanceId",
+        "current.activityName != captured.activityName",
+        "captured.processId <= 0",
+        "current.processId != captured.processId",
+        "current.processName != captured.processName",
+        "captured.processInstanceId.isBlank()",
+        "current.processInstanceId != captured.processInstanceId",
+        "if (!captured.activityForeground || !current.activityForeground) return null",
+        "captured.uiStateRevision <= 0L",
+        "current.uiStateRevision != captured.uiStateRevision",
+        "captured.activeTabId.isBlank()",
+        "current.activeTabId != captured.activeTabId",
+        "captured.activeTabNavigationGeneration < 0L",
+        "current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration",
+        "current.pageKind != captured.pageKind",
+        "current.pageUrl != captured.pageUrl",
+        "current.pageTitle != captured.pageTitle",
+        "current.webViewInstanceId != captured.webViewInstanceId",
+        "val inputFocusTransition = isAllowedInputFocusTransition(captured, current)",
+        "if (!hasSameFocusState(captured, current) && !inputFocusTransition) return null",
+        "if ((lifecycleAdvanced || inputFocusTransition) && !ownerSequenceAdvanced) return null",
+    )
+    missing_rebase = [token for token in required_rebase if token not in rebase]
+    if missing_rebase:
+        violations.append("rebase contract no longer fails closed on same-owner Activity/process/tab/foreground/revision: " + repr(missing_rebase))
+
+    required_valid_focus = (
+        "!state.activityForeground || !state.activityWindowHasFocus",
+        "state.focusOwnerInstanceId <= 0L",
+        "!state.focusOwnerHasFocus",
+        "!state.focusOwnerHasWindowFocus",
+        "state.modalKinds.isNotEmpty()",
+        "state.modalInstanceIds.isNotEmpty()",
+        "state.suggestionPopupVisible",
+        "state.dockPageVisible",
+        '"webview"',
+        '"address"',
+        '"ime"',
+        "state.addressInputHasFocus",
+        "state.imeVisible",
+    )
+    missing_valid_focus = [token for token in required_valid_focus if token not in valid_focus]
+    if missing_valid_focus:
+        violations.append("focus-state validator lost foreground/window/modal/IME constraints: " + repr(missing_valid_focus))
+
+    required_allowed_focus = (
+        'captured.focusOwnerKind == "address"',
+        'captured.focusOwnerKind == "ime"',
+        'current.focusOwnerKind == "address"',
+        'current.focusOwnerKind == "ime"',
+        "isValidInputFocusState(captured)",
+        "isValidInputFocusState(current)",
+        "captured.activityWindowHasFocus != current.activityWindowHasFocus",
+        "captured.uiStateRevision != current.uiStateRevision",
+        "captured.focusOwnerInstanceId != current.focusOwnerInstanceId",
+    )
+    missing_allowed_focus = [token for token in required_allowed_focus if token not in allowed_focus]
+    if missing_allowed_focus:
+        violations.append("approved input-focus transition constraints are incomplete: " + repr(missing_allowed_focus))
+
+    required_confirm_setup = (
+        "val currentOwner = navigationAcceptanceOwnerState",
+        "val ownerNow = currentOwner",
+        "val capturedOwner = acceptanceOwnerSnapshotFromJson(publishedSnapshot)",
+        "navigationAcceptanceActivity?.get() === activity",
+    )
+    missing_setup = [token for token in required_confirm_setup if token not in confirm]
+    if missing_setup:
+        violations.append("confirmation must capture the latest Activity owner and snapshot: " + repr(missing_setup))
+
+    normalized_call = re.search(
+        r"val\\s+normalizedOwner\\s*=\\s*"
+        r"AcceptanceActivityOwnerStateContract\\.rebaseSameResumedActivityLifecycle\\s*"
+        r"\\(\\s*captured\\s*=\\s*capturedOwner\\s*,\\s*"
+        r"current\\s*=\\s*ownerNow\\s*,\\s*"
+        r"weakReferenceMatches\\s*=\\s*navigationAcceptanceActivity\\?\\.\\s*get\\(\\)\\s*===\\s*activity"
+        r"\\s*\\)\\s*\\?:\\s*return@synchronized\\s*"
+        r"NavigationSnapshotRevisionPublisher\\.Confirmation\\s*\\(\\s*"
+        r"NavigationSnapshotRevisionPublisher\\.ConfirmationState\\.OWNER_CHANGED",
+        confirm,
+        re.DOTALL,
+    )
+    if normalized_call is None:
+        violations.append(
+            "normalizedOwner must be the fail-closed rebase of capturedOwner against ownerNow "
+            "with the exact current Activity weak-reference identity"
+        )
+
+    rebase_if = re.search(r"\\bif\\s*\\(\\s*needsOwnerStateRebase\\s*\\)\\s*\\{", confirm)
+    if rebase_if is None:
+        violations.append("normalized owner must flow through the guarded needsOwnerStateRebase publish branch")
+        needs_rebase = ""
+    else:
+        try:
+            needs_rebase = _kotlin_braced_region(
+                confirm, rebase_if.end() - 1, "needsOwnerStateRebase publish branch"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            needs_rebase = ""
+
+    required_atomic_rebase = (
+        "android.util.AtomicFile(snapshotFile)",
+        "atomicRebase.startWrite()",
+        "atomicRebase.finishWrite(rebaseOutput)",
+        "snapshotFile.readText(Charsets.UTF_8)",
+        "val ownerStillSameReference = navigationAcceptanceOwnerState === ownerNow",
+        "val persistedOwnerMatches = persistedRebase != null",
+        'persistedRebase.optLong("activityLifecycleGeneration", -1L) ==',
+        'persistedRebase.optLong("activityOwnerStateSequence", -1L) ==',
+        'persistedRebase.optLong("uiStateRevision", -1L) ==',
+        'persistedRebase.optLong("activeTabNavigationGeneration", -1L) ==',
+        'persistedRebase.optInt("activityInstanceId", 0) ==',
+        'persistedRebase.optInt("processId", 0) ==',
+        'persistedRebase.optString("processInstanceId") ==',
+        'persistedRebase.optString("tabId") ==',
+    )
+    missing_atomic = [token for token in required_atomic_rebase if token not in needs_rebase]
+    if missing_atomic:
+        violations.append("atomic rebase must persist and read back the normalized owner identity: " + repr(missing_atomic))
+
+    owner_race = re.search(
+        r"if\\s*\\(\\s*!ownerStillSameReference\\s*\\|\\|\\s*!persistedOwnerMatches\\s*\\)\\s*\\{",
+        needs_rebase,
+    )
+    if owner_race is None:
+        violations.append("rebase must fail closed when the Activity owner reference or AtomicFile read-back changes")
+        owner_race_body = ""
+    else:
+        try:
+            owner_race_body = _kotlin_braced_region(
+                needs_rebase, owner_race.end() - 1, "owner/read-back race rejection"
+            )
+        except ValueError as error:
+            violations.append(str(error))
+            owner_race_body = ""
+    if "return@synchronized" not in owner_race_body or "ConfirmationState.OWNER_CHANGED" not in owner_race_body:
+        violations.append("owner/read-back race must terminate confirmation as OWNER_CHANGED")
+
+    marker = re.search(
+        r"android\\.util\\.Log\\.i\\s*\\(\\s*"
+        r""NQV-NavigationState"\\s*,\\s*"
+        r""SNAPSHOT_OWNER_STATE_REBASED\\|",
+        needs_rebase,
+    )
+    if marker is None or "SNAPSHOT_OWNER_LIFECYCLE_REBASED" in main:
+        violations.append(
+            "publish marker must be SNAPSHOT_OWNER_STATE_REBASED in the validated AtomicFile rebase path"
+        )
+    elif owner_race is not None and marker.start() < owner_race.end():
+        violations.append("SNAPSHOT_OWNER_STATE_REBASED must be emitted only after the owner/read-back race guard")
+    elif owner_race_body and marker.start() < needs_rebase.find(owner_race_body):
+        violations.append("publish marker precedes successful current-owner read-back")
+
+    # The terminal 'published' progress state must follow the complete rebase/read-back path.
+    published = re.search(
+        r"writeAcceptanceSnapshotProgress\\s*\\(\\s*activity\\s*,\\s*"
+        r""navigation"\\s*,\\s*requestId\\s*,\\s*"published"",
+        confirm,
+    )
+    if published is None or (rebase_if is not None and published.start() < rebase_if.end()):
+        violations.append("terminal published marker must follow the validated normalized-owner AtomicFile path")
+    elif marker is not None and marker.start() >= 0 and marker.start() >= len(needs_rebase):
+        violations.append("owner-state rebase marker is outside the needsOwnerStateRebase branch")
+
+    if "else if (navigationAcceptanceOwnerState !== ownerNow)" not in confirm or (
+        "ConfirmationState.OWNER_CHANGED" not in confirm[confirm.find("else if (navigationAcceptanceOwnerState !== ownerNow)"):]
+    ):
+        violations.append("non-rebased publish path must still reject an Activity owner reference change")
+
+    required_fixtures = (
+        "omniboxFocusAndImeShowHideRebaseOnlyTheCurrentInputFocusState",
+        "inputFocusRebaseRejectsUnrelatedRevisionModalAndInvalidFocusSignals",
+        "inputFocusRebaseStillRejectsActivityProcessAndTabIdentityChanges",
+        "lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges",
+        "wrong-process-instance",
+    )
+    missing_fixtures = [token for token in required_fixtures if token not in tests]
+    if missing_fixtures:
+        violations.append("Kotlin owner/input-focus negative fixtures are incomplete: " + repr(missing_fixtures))
+    return violations
+
+
+def _replace_in_confirm(main: str, old: str, new: str, *, after: str | None = None) -> str:
+    declaration = "private fun publishCachedNavigationSnapshot("
+    function = _kotlin_block_after(main, declaration, "navigation snapshot publisher")
+    token = "confirm = { candidate, attempt ->"
+    start = function.find(token)
+    if start < 0:
+        raise ValueError("confirmation lambda missing in negative fixture")
+    opening = function.find("{", start + len("confirm = "))
+    block = _kotlin_braced_region(function, opening, "navigation snapshot confirmation")
+    search_from = block.find(after) + len(after) if after is not None and after in block else 0
+    index = block.find(old, search_from)
+    if index < 0:
+        raise ValueError(f"negative fixture target missing: {old}")
+    mutated = block[:index] + new + block[index + len(old):]
+    return function[:opening] + mutated + function[opening + len(block):]
+
+
 def validate_owner_lifecycle_rebase_source() -> None:
     owner_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt"
     main_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
@@ -260,46 +587,39 @@ def validate_owner_lifecycle_rebase_source() -> None:
         tests = test_path.read_text(encoding="utf-8")
     except OSError as error:
         fail(f"cannot read owner lifecycle contract sources: {error}")
-    required_owner = (
-        "fun rebaseSameResumedActivityLifecycle(",
-        "current.lifecycleGeneration < captured.lifecycleGeneration",
-        "current.activityForeground",
-        "captured.activeTabNavigationGeneration < 0L",
-        "current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration",
-        "current.processInstanceId != captured.processInstanceId",
-    )
-    missing_owner = [token for token in required_owner if token not in owner]
-    if missing_owner:
-        fail("owner rebase must validate same live Activity/process/tab generation: " + repr(missing_owner))
-    required_main = (
-        'put("activityLifecycleGeneration", ownerNow.lifecycleGeneration)',
-        'put("activityOwnerStateSequence", ownerNow.ownerStateSequence)',
-        '"activeTabNavigationGeneration",',
-        "ownerNow.activeTabNavigationGeneration",
-        "navigationAcceptanceOwnerState === ownerNow",
-        "SNAPSHOT_OWNER_LIFECYCLE_REBASED",
-        "activeTabNavigationGeneration = tab?.navigationGeneration ?: -1L",
-    )
-    missing_main = [token for token in required_main if token not in main]
-    if missing_main:
-        fail("MainActivity must atomically publish the current owner generation: " + repr(missing_main))
-    required_fixtures = (
-        "lifecycleGeneration = 10L",
-        "ownerStateSequence = 21L",
-        "activeTabNavigationGeneration = 10L",
-        "lifecycleGeneration = 11L",
-        "ownerStateSequence = 22L",
-        "activeTabNavigationGeneration = 11L",
-        "wrong-process-instance",
-    )
-    missing_fixtures = [token for token in required_fixtures if token not in tests]
-    if missing_fixtures:
-        fail("Kotlin lifecycle rebase fixture coverage is incomplete: " + repr(missing_fixtures))
-    if "lifecycleRebaseRejectsOwnerProcessTabBackgroundAndPublishChanges" not in tests or (
-        "sameResumedActivityGenerationCanAdvanceWhileTabNavigationRemainsStable" not in tests
-    ):
-        fail("Kotlin lifecycle rebase fixtures for valid generation movement and invalid owners are missing")
 
+    violations = _owner_source_violations(owner, main, tests)
+    if violations:
+        fail("owner lifecycle/input-focus publish contract is incomplete: " + repr(violations))
+
+    # Negative preflight fixtures prove that the old marker, missing normalizedOwner,
+    # and a rebase against the wrong owner cannot pass merely because related tokens exist.
+    negative_fixtures = (
+        (
+            "legacy marker",
+            lambda: _replace_in_confirm(
+                main, "SNAPSHOT_OWNER_STATE_REBASED|", "SNAPSHOT_OWNER_LIFECYCLE_REBASED|"
+            ),
+        ),
+        (
+            "missing normalizedOwner",
+            lambda: _replace_in_confirm(
+                main, "val normalizedOwner =", "val normalizedOwnerMissing =",
+                after="val ownerNow = currentOwner",
+            ),
+        ),
+        (
+            "rebase against wrong owner",
+            lambda: _replace_in_confirm(main, "current = ownerNow,", "current = capturedOwner,"),
+        ),
+    )
+    for label, mutate in negative_fixtures:
+        try:
+            broken_main = mutate()
+        except ValueError as error:
+            fail(f"owner preflight negative fixture {label} could not be constructed: {error}")
+        if not _owner_source_violations(owner, broken_main, tests):
+            fail(f"owner preflight negative fixture escaped validation: {label}")
 
 def main() -> None:
     source = embedded_python_source()
