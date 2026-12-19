@@ -517,30 +517,34 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         violations.append("owner/read-back race must terminate confirmation as OWNER_CHANGED")
 
     marker = re.search(
-        r"android\\.util\\.Log\\.i\\s*\\(\\s*"
-        r""NQV-NavigationState"\\s*,\\s*"
-        r""SNAPSHOT_OWNER_STATE_REBASED\\|",
+        r'android\\.util\\.Log\\.i\\s*\\(\\s*'
+        r'"NQV-NavigationState"\\s*,\\s*'
+        r'"SNAPSHOT_OWNER_STATE_REBASED\\|"',
         needs_rebase,
     )
     if marker is None or "SNAPSHOT_OWNER_LIFECYCLE_REBASED" in main:
         violations.append(
             "publish marker must be SNAPSHOT_OWNER_STATE_REBASED in the validated AtomicFile rebase path"
         )
-    elif owner_race is not None and marker.start() < owner_race.end():
-        violations.append("SNAPSHOT_OWNER_STATE_REBASED must be emitted only after the owner/read-back race guard")
-    elif owner_race_body and marker.start() < needs_rebase.find(owner_race_body):
-        violations.append("publish marker precedes successful current-owner read-back")
-
+    elif owner_race is not None and owner_race_body:
+        owner_race_close = owner_race.end() - 1 + len(owner_race_body)
+        if marker.start() < owner_race_close:
+            violations.append("SNAPSHOT_OWNER_STATE_REBASED must follow the complete owner/read-back race guard")
     # The terminal 'published' progress state must follow the complete rebase/read-back path.
     published = re.search(
-        r"writeAcceptanceSnapshotProgress\\s*\\(\\s*activity\\s*,\\s*"
-        r""navigation"\\s*,\\s*requestId\\s*,\\s*"published"",
+        r'writeAcceptanceSnapshotProgress\\s*\\(\\s*activity\\s*,\\s*'
+        r'"navigation"\\s*,\\s*requestId\\s*,\\s*"published"',
         confirm,
     )
-    if published is None or (rebase_if is not None and published.start() < rebase_if.end()):
+    if published is None or rebase_if is None or not needs_rebase:
         violations.append("terminal published marker must follow the validated normalized-owner AtomicFile path")
-    elif marker is not None and marker.start() >= 0 and marker.start() >= len(needs_rebase):
-        violations.append("owner-state rebase marker is outside the needsOwnerStateRebase branch")
+    else:
+        needs_rebase_end = rebase_if.end() - 1 + len(needs_rebase)
+        if published.start() < needs_rebase_end:
+            violations.append("terminal published marker precedes completion of the normalized-owner AtomicFile path")
+
+    if marker is not None and marker.start() < 0:
+        violations.append("owner-state rebase marker position is invalid")
 
     if "else if (navigationAcceptanceOwnerState !== ownerNow)" not in confirm or (
         "ConfirmationState.OWNER_CHANGED" not in confirm[confirm.find("else if (navigationAcceptanceOwnerState !== ownerNow)"):]
