@@ -1917,7 +1917,15 @@ open class MainActivity : android.app.Activity() {
                                     )
                                 }
 
-                                var finalOwner = ownerAtCommitDecision.normalized!!
+                                var finalOwner = ownerAtCommitDecision.normalized ?: run {
+                                    ownerChangeDiagnostic =
+                                        "owner-normalization-missing-before-bounded-sequence-rebase" +
+                                            "|failures=" + ownerAtCommitDecision.failures.joinToString(",")
+                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED,
+                                        revisionAfter
+                                    )
+                                }
                                 if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
                                     val sequenceBeforeRepair = normalizedOwner.ownerStateSequence
                                     val repairedSnapshot = writeAndReadOwnerRebase(finalOwner)
