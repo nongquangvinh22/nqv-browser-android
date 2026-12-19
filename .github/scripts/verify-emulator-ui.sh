@@ -302,6 +302,8 @@ sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from private_profile_restore import RestoreStabilityTracker, normal_profile_restore_rejection_reasons, restore_stability_signature
 from home_input_contract import home_input_rejection_reasons, native_omnibox_rejection_reasons
 from ui_observation_recovery import (
+    APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS,
+    UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS,
     APP_VIEW_FALLBACK_MINIMUM_SECONDS,
     APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
     APP_VIEW_OWNER_PROBE_MAX_SECONDS,
