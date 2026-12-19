@@ -516,7 +516,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     marker = re.search(
         r'android\.util\.Log\.i\s*\(\s*'
         r'"NQV-NavigationState"\s*,\s*'
-        r'"SNAPSHOT_OWNER_STATE_REBASED\|"',
+        r'"SNAPSHOT_OWNER_STATE_REBASED\|',
         needs_rebase,
     )
     if marker is None or "SNAPSHOT_OWNER_LIFECYCLE_REBASED" in main:
