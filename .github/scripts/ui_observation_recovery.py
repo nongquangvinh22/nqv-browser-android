@@ -26,6 +26,7 @@ UI_OBSERVATION_GRACE_MAX_SECONDS = (
     + APP_VIEW_FALLBACK_MINIMUM_SECONDS
     + UI_OBSERVATION_GRACE_CUSHION_SECONDS
 )
+MAX_PROGRESS_GRACE_GRANTS_PER_SECTION = 20
 UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS = (
     UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
     + APP_VIEW_FALLBACK_MINIMUM_SECONDS
@@ -35,6 +36,32 @@ APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
     APP_VIEW_FALLBACK_MINIMUM_SECONDS
     + UI_OBSERVATION_GRACE_CUSHION_SECONDS
 )
+
+
+def ui_observation_progress_grace_available(
+    grace_used: bool,
+    progress_count: int,
+    progress_count_at_last_grant: int,
+    progress_grants_used: int,
+    max_progress_grants: int = MAX_PROGRESS_GRACE_GRANTS_PER_SECTION,
+) -> bool:
+    """Permit the first grace, then require fresh measured progress for each bounded grant."""
+    values = (
+        progress_count, progress_count_at_last_grant,
+        progress_grants_used, max_progress_grants,
+    )
+    if any(type(value) is not int for value in values):
+        raise TypeError("observation progress counters must be integers")
+    if min(values) < 0 or max_progress_grants <= 0:
+        raise ValueError("observation progress counters/grant cap must be non-negative and capped")
+    if progress_count < progress_count_at_last_grant:
+        raise ValueError("observation progress generation cannot move backwards")
+    if not grace_used:
+        return True
+    return (
+        progress_grants_used < max_progress_grants
+        and progress_count > progress_count_at_last_grant
+    )
 
 
 def ui_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
@@ -270,6 +297,15 @@ def run_fixtures() -> int:
     assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
     assert ui_attempt_timeout(0.0, 1, 14.0) is None
 
+    # First grace is available; every later section grace requires fresh measured progress.
+    assert ui_observation_progress_grace_available(False, 0, 0, 0)
+    assert not ui_observation_progress_grace_available(True, 0, 0, 1)
+    assert ui_observation_progress_grace_available(True, 7, 0, 1)
+    assert not ui_observation_progress_grace_available(True, 7, 7, 2)
+    assert not ui_observation_progress_grace_available(
+        True, 21, 20, MAX_PROGRESS_GRACE_GRANTS_PER_SECTION
+    )
+
     # Regression fixtures for Emulator #1042: one finite section grace reserves
     # a real dump/pull/parse attempt and an independent app-view marker window.
     for observed_remaining in (2.089, 0.223, 0.036):
@@ -363,6 +399,17 @@ def run_fixtures() -> int:
     assert ui_observation_plan(9.0, grace_available=False) == ("uiautomator", 0.0)
     assert ui_observation_plan(3.324, grace_available=True) == ("uiautomator-grace", 5.426)
     assert ui_observation_plan(3.324, grace_available=False) == ("unavailable", 0.0)
+
+    # Exact Emulator #1104: section reaches 5.107s after its first grant.
+    # No progress stays fail-closed; six confirmed advances earn one complete cycle.
+    assert ui_observation_plan(5.107, grace_available=False) == ("unavailable", 0.0)
+    extension_1104 = ui_observation_grace_seconds(5.107, grace_available=True)
+    assert extension_1104 is not None and abs(extension_1104 - 3.643) < 0.001
+    assert ui_observation_plan(5.107 + extension_1104, grace_available=False) == ("uiautomator", 0.0)
+    assert ui_observation_plan(5.50, grace_available=False) == ("app-view", 0.0)
+    assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
+    assert ui_observation_plan(8.75, grace_available=False) == ("uiautomator", 0.0)
+    assert ui_observation_plan(8.749, grace_available=False) == ("app-view", 0.0)
 
     # Mutations execute only the production policy definitions. Fixture literals and
     # comments are intentionally outside this source region, so anchors identify
@@ -514,11 +561,41 @@ def run_fixtures() -> int:
         marker_reason,
     )
 
+    mutated_progress_evidence = policy_mutation(
+        "progress_count > progress_count_at_last_grant",
+        "progress_count >= progress_count_at_last_grant",
+        "progress-evidence",
+    )
+    progress_evidence_reason = "a repeated section grace must require a new observed progress generation"
+    expect_policy_rejection(
+        "progress-evidence", mutated_progress_evidence,
+        lambda policy: require_policy(
+            not policy["ui_observation_progress_grace_available"](True, 0, 0, 1),
+            progress_evidence_reason,
+        ), progress_evidence_reason,
+    )
+
+    mutated_progress_cap = policy_mutation(
+        "progress_grants_used < max_progress_grants",
+        "progress_grants_used <= max_progress_grants",
+        "progress-grant-cap",
+    )
+    progress_cap_reason = "progress-based observation grace must stop at its per-section grant cap"
+    expect_policy_rejection(
+        "progress-grant-cap", mutated_progress_cap,
+        lambda policy: require_policy(
+            not policy["ui_observation_progress_grace_available"](
+                True, 21, 20, policy["MAX_PROGRESS_GRACE_GRANTS_PER_SECTION"]
+            ), progress_cap_reason,
+        ), progress_cap_reason,
+    )
+
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
+        "progress-evidence", "progress-grant-cap",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 6:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 8:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -683,7 +760,8 @@ def run_fixtures() -> int:
         "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=6/6 exact-live-policy-match/correct-contract-rejection",
+        "policy-mutations=8/8 exact-live-policy-match/correct-contract-rejection; "
+        "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
     return 0
