@@ -36,6 +36,8 @@ FUNCTIONS = {
     "_run_navigation_broadcast_once",
     "_classify_navigation_dispatch_observation",
     "_navigation_broadcast_command_timeout_seconds",
+    "_navigation_cat_percentile",
+    "_navigation_cat_next_budget_ms",
     "_navigation_lifecycle_observation_budget_ms",
     "_navigation_dispatch_observation_flags",
     "_navigation_dispatch_retry_allowed",
