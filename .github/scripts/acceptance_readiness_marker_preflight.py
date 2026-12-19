@@ -108,20 +108,9 @@ def _containing_statement_suite(root, target):
 
 
 def _sequence_terminal_branch(node, expected_state="sequence-regressed-state"):
-    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-        return False
-    test = node.test
-    if (
-        not _name(test.left, "last_read_state")
-        or len(test.ops) != 1 or not isinstance(test.ops[0], ast.In)
-        or len(test.comparators) != 1 or not isinstance(test.comparators[0], ast.Tuple)
-    ):
-        return False
-    values = test.comparators[0].elts
     return (
-        len(values) == 2
-        and _string(values[0], expected_state)
-        and _string(values[1], "wrong-owner")
+        isinstance(node, ast.If)
+        and _state_equals(node.test, expected_state)
     )
 
 
@@ -193,10 +182,9 @@ def require_reader_contract(wait_node, sequence_node):
         and _string(node.value, "sequence-regressed-state"),
         "sequence-regressed-state",
     )
-
     terminal_branch = _one(
-        wait_node,
-        lambda node: _sequence_terminal_branch(node),
+        sequence_guard,
+        lambda node: isinstance(node, ast.If) and _state_equals(node.test, "sequence-regressed-state"),
         "sequence-terminal-branch",
     )
     terminal_break = _one(
@@ -204,16 +192,15 @@ def require_reader_contract(wait_node, sequence_node):
         lambda node: isinstance(node, ast.Break) and node in terminal_branch.body,
         "sequence-terminal-break",
     )
-    sequence_suite = _containing_statement_suite(wait_node, sequence_guard)
-    terminal_suite = _containing_statement_suite(wait_node, terminal_branch)
+    sequence_suite = sequence_guard.body
     if (
-        sequence_suite is None
-        or terminal_suite is not sequence_suite
-        or sequence_suite.index(sequence_guard) >= sequence_suite.index(terminal_branch)
+        regression_state not in sequence_suite
+        or terminal_branch not in sequence_suite
+        or sequence_suite.index(regression_state) >= sequence_suite.index(terminal_branch)
     ):
         raise AssertionError(
             "Embedded readiness reader contract marker 'sequence-terminal-order' "
-            "must test regression and assign state before the terminal break branch"
+            "must test sequence, assign sequence-regressed-state, then check that state in the same suite"
         )
     if terminal_break not in terminal_branch.body:
         raise AssertionError("Embedded readiness reader contract marker 'sequence-terminal-break' must directly break the poll loop")
@@ -279,13 +266,21 @@ def assert_contract_mutations_are_rejected(runtime):
         assignment.value = ast.Constant(value="sequence-accepted")
 
     def mutate_terminal_state(wait, helper):
-        branch = _one(wait, lambda n: _sequence_terminal_branch(n),
+        guard = _one(wait, lambda n: isinstance(n, ast.If)
+                     and isinstance(n.test, ast.Call)
+                     and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+                     "mutation-target-sequence-guard")
+        branch = _one(guard, lambda n: _sequence_terminal_branch(n),
                       "mutation-target-sequence-terminal-branch")
-        branch.test.comparators[0].elts[0] = ast.Constant(value="sequence-regressed")
+        branch.test.comparators[0] = ast.Constant(value="sequence-regressed")
 
 
     def mutate_terminal_break(wait, helper):
-        branch = _one(wait, lambda n: _sequence_terminal_branch(n),
+        guard = _one(wait, lambda n: isinstance(n, ast.If)
+                     and isinstance(n.test, ast.Call)
+                     and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+                     "mutation-target-sequence-guard")
+        branch = _one(guard, lambda n: _sequence_terminal_branch(n),
                       "mutation-target-sequence-terminal-branch")
         terminal_break = _one(
             branch,
@@ -293,6 +288,24 @@ def assert_contract_mutations_are_rejected(runtime):
             "mutation-target-sequence-terminal-break",
         )
         branch.body.remove(terminal_break)
+
+
+    def mutate_terminal_order(wait, helper):
+        guard = _one(wait, lambda n: isinstance(n, ast.If)
+                     and isinstance(n.test, ast.Call)
+                     and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+                     "mutation-target-sequence-guard")
+        state_assignment = _one(
+            guard,
+            lambda n: isinstance(n, ast.Assign)
+            and any(_name(t, "last_read_state") for t in n.targets)
+            and _string(n.value, "sequence-regressed-state"),
+            "mutation-target-sequence-state",
+        )
+        terminal = _one(guard, lambda n: _sequence_terminal_branch(n),
+                        "mutation-target-sequence-terminal-branch")
+        guard.body.remove(terminal)
+        guard.body.insert(guard.body.index(state_assignment), terminal)
 
 
     def mutate_budget(wait, helper):
@@ -318,6 +331,7 @@ def assert_contract_mutations_are_rejected(runtime):
         ("sequence-regressed-state", mutate_sequence_state),
         ("sequence-terminal-branch", mutate_terminal_state),
         ("sequence-terminal-break", mutate_terminal_break),
+        ("sequence-terminal-order", mutate_terminal_order),
         ("read-budget-gate", mutate_budget),
         ("marker-result-classifier", mutate_classifier),
     )
@@ -669,7 +683,7 @@ def main():
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
         "seq341-polls48-50=dock-focus-rejected; "
-        "AST-markers=9/9-unique; AST-mutations=9/9-rejected; "
+        "AST-markers=10/10-unique; AST-mutations=10/10-rejected; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
         "permission-transport-invalid-json=distinct; deadline-47ms=no-read",
