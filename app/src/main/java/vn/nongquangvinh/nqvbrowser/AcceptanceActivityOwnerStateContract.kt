@@ -100,7 +100,8 @@ internal object AcceptanceActivityOwnerStateContract {
             state.suggestionPopupVisible || state.dockPageVisible
         ) return false
         return when (state.focusOwnerKind) {
-            "webview" -> !state.addressInputHasFocus && !state.imeVisible
+            "webview" -> !state.addressInputHasFocus && !state.imeVisible &&
+                state.focusOwnerInstanceId == state.webViewInstanceId.toLong()
             "address" -> state.addressInputHasFocus && !state.imeVisible
             "ime" -> state.addressInputHasFocus && state.imeVisible
             else -> false
@@ -160,9 +161,6 @@ internal object AcceptanceActivityOwnerStateContract {
         ) return null
         val lifecycleAdvanced = current.lifecycleGeneration > captured.lifecycleGeneration
         val ownerSequenceAdvanced = current.ownerStateSequence > captured.ownerStateSequence
-        // A lifecycle transition must publish a newer owner sequence as part of the same
-        // immutable state swap. Same-epoch owner-only updates may also advance the sequence.
-        if ((lifecycleAdvanced || inputFocusTransition) && !ownerSequenceAdvanced) return null
 
         if (captured.activityInstanceId <= 0 ||
             current.activityInstanceId != captured.activityInstanceId ||
@@ -179,6 +177,9 @@ internal object AcceptanceActivityOwnerStateContract {
         ) return null
         val inputFocusTransition = isAllowedInputFocusTransition(captured, current)
         if (!hasSameFocusState(captured, current) && !inputFocusTransition) return null
+        // A lifecycle or approved input-focus transition must publish a newer owner
+        // sequence in the same immutable owner snapshot.
+        if ((lifecycleAdvanced || inputFocusTransition) && !ownerSequenceAdvanced) return null
         if (captured.activeTabId.isBlank() || current.activeTabId != captured.activeTabId) return null
         if (captured.activeTabNavigationGeneration < 0L ||
             current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration
