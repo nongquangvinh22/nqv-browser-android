@@ -237,12 +237,19 @@ def run_fixtures() -> int:
         assert extension is not None
         assert extension <= UI_OBSERVATION_GRACE_MAX_SECONDS
         granted = observed_remaining + extension
-        primary_budget = (\n            granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS\n            - UI_OBSERVATION_GRACE_CUSHION_SECONDS\n        )\n        attempt = ui_attempt_timeout(
+        primary_budget = (
+            granted - APP_VIEW_FALLBACK_MINIMUM_SECONDS
+            - UI_OBSERVATION_GRACE_CUSHION_SECONDS
+        )
+        attempt = ui_attempt_timeout(
             primary_budget, 10, 14.0,
             minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
         )
         assert attempt is not None and attempt >= UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
-        assert granted - primary_budget >= (\n            APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n        )\n        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
+        assert granted - primary_budget >= (
+            APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+        )
+        assert app_view_owner_probe_timeout(APP_VIEW_FALLBACK_MINIMUM_SECONDS) == 2.0
         assert APP_VIEW_FALLBACK_MINIMUM_SECONDS - APP_VIEW_OWNER_PROBE_MAX_SECONDS >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
         assert classify_ui_observation_outcome(False, False) == "TIMEOUT_UI_OBSERVATION"
         assert classify_ui_observation_outcome(True, True) == "FAIL_ASSERT"
