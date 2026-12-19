@@ -5990,13 +5990,13 @@ def _test_snapshot_dispatch_receipt_contract():
 
 
 def _test_ui_observation_budget_1071():
-    """Bind #1071 timing to executable policy and the actual source functions."""
+    """Bind #1071 timing and negative mutations to exact executable source functions."""
     source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
     policy_source = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
 
     def member(text, start_marker, end_marker):
-        # Match real top-level definitions only. Plain str.find() previously
-        # selected this fixture's own string literal for def ui_tree(...).
+        # Only top-level definition boundaries are valid. This prevents a test's
+        # own string literal from being mistaken for a production function.
         start_match = re.search(r"(?m)^" + re.escape(start_marker.lstrip("\n")), text)
         if start_match is None:
             raise AssertionError("Missing #1071 contract member: " + start_marker)
@@ -6008,7 +6008,9 @@ def _test_ui_observation_budget_1071():
 
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
-    fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _capture_ui_tree_recovery_diagnostics(")
+    # Stop at the very next production definition. The previous end marker
+    # spanned thousands of lines and included this fixture, duplicating tokens.
+    fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
     focus_member = member(source, "def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
@@ -6032,8 +6034,29 @@ def _test_ui_observation_budget_1071():
     fallback_gate_contract = "if not app_view_fallback_budget_ready(fallback_remaining):"
     marker_gate_contract = "if not app_view_marker_budget_ready(marker_remaining):"
 
+    stale_owner_contract = (
+        '    if not process_instance or process_instance != str(activity.get("processInstanceId") or ""):\n'
+        '        problems.append("process-instance-mismatch")'
+    )
+    stale_tab_contract = (
+        '    if not expected_tab_id or str(marker.get("tabId") or "") != expected_tab_id:\n'
+        '        problems.append("active-tab-mismatch")'
+    )
+    invalid_modal_contract = (
+        '    if not isinstance(modal_kinds, list) or modal_count < 0 or len(modal_kinds) != modal_count:\n'
+        '        problems.append("modal-state-invalid")'
+    )
+    invalid_modal_focus_contract = (
+        '        if owner_instance <= 0 or not modal_instances or owner_instance != modal_instances[-1]:\n'
+        '            problems.append("focus-owner-modal-instance-mismatch")'
+    )
+    invalid_webview_focus_contract = (
+        '            if marker.get("webViewHasFocus") is not True:\n'
+        '                problems.append("webview-not-focused")'
+    )
+
     required = (
-        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "8.75s grace cycle: attempt + fallback + cushion"),
+        (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "8.75s grace cycle attempt+fallback+cushion"),
         (allocator, "grace_available=not active_section_observation_grace_used", "one-shot grace gate"),
         (allocator, "active_section_observation_grace_used = True", "one-shot grace consumption"),
         (ui_tree_member, attempt_call_contract, "UIAutomator attempt minimum"),
@@ -6045,127 +6068,166 @@ def _test_ui_observation_budget_1071():
         (grace_policy, "if extension > float(maximum_grace_seconds):", "bounded grace ceiling"),
         (fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:", "fallback minimum"),
         (fallback_policy, "return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "fallback preserves marker reserve after owner probe"),
-        (fallback_member, "if not app_view_marker_budget_ready(marker_remaining):", "separate marker reserve gate in fallback path"),
-        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fails closed"),
-        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker threshold"),
+        (fallback_member, marker_gate_contract, "live marker gate before receiver/Activity reads"),
+        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fail-closed diagnostic"),
+        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker minimum"),
         (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
         (fallback_member, "_validate_dispatch_against_readiness(receipt_validation, readiness)", "dispatch/readiness identity"),
         (fallback_member, "_validate_ui_tree_metadata(", "nonce-bound process/Activity metadata"),
         (fallback_member, "if len(root) == 0:", "empty hierarchy rejection"),
-        (readiness_member, "process-instance-mismatch", "process-generation rejection"),
+        (fallback_member, "uiautomator-app-snapshot-had-no-measured-bounds:", "invalid hierarchy error reason"),
+        (readiness_member, stale_owner_contract, "stale process-generation rejection"),
         (readiness_member, "activity-instance-invalid", "Activity-instance rejection"),
-        (snapshot_readiness_member, "active-tab-mismatch", "active-tab rejection"),
-        (snapshot_readiness_member, "modal-state-invalid", "modal-state rejection"),
-        (focus_member, "focus-owner-modal-instance-mismatch", "modal-instance rejection"),
-        (focus_member, "webview-not-focused", "focus rejection"),
+        (snapshot_readiness_member, stale_tab_contract, "stale active-tab rejection"),
+        (snapshot_readiness_member, invalid_modal_contract, "invalid modal-state rejection"),
+        (focus_member, invalid_modal_focus_contract, "modal focus-owner identity rejection"),
+        (focus_member, invalid_webview_focus_contract, "WebView focus rejection"),
     )
 
     def require_contract(actual, token, label):
         if token not in actual:
-            raise AssertionError("#1071 fallback contract missing " + label + ": " + token)
+            raise AssertionError("#1071 contract missing " + label + ": " + token)
+
+    def mutate_exactly_once(actual, token, replacement, label):
+        count = actual.count(token)
+        if count != 1:
+            raise AssertionError(
+                label + " mutation did not apply: expected exactly one match in the live "
+                "extracted code path, found " + str(count)
+            )
+        mutated = actual.replace(token, replacement, 1)
+        if mutated == actual or token in mutated:
+            raise AssertionError(label + " mutation did not apply completely at its intended source location")
+        return mutated
 
     def require_mutation_rejected(mutated, token, label):
         if token in mutated:
-            raise AssertionError(label + " mutation was not rejected by the contract checker")
+            raise AssertionError(label + " mutation was not rejected: required source contract still exists")
 
     for actual, token, label in required:
         require_contract(actual, token, label)
 
-    # Remove the executable reserve expression, not a repeated fragment in this
-    # test's own source. The checker must reject the exact mutated live function.
-    mutated_ui_tree = ui_tree_member.replace(
-        cushion_call_contract,
+    # Mutation 1: remove the entire dump reserve. The marker-only replacement
+    # intentionally lets a dump consume the 5.00s fallback that should be reserved.
+    mutated_dump_eats_fallback = mutate_exactly_once(
+        ui_tree_member, cushion_call_contract,
+        "reserved_after_seconds=APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "Dump eats fallback/marker reserve",
+    )
+    require_mutation_rejected(mutated_dump_eats_fallback, cushion_call_contract, "Dump eats fallback/marker reserve")
+
+    # Mutation 2: keep the fallback but remove its 0.50s cushion.
+    mutated_dump_no_cushion = mutate_exactly_once(
+        ui_tree_member, cushion_call_contract,
         "reserved_after_seconds=APP_VIEW_FALLBACK_MINIMUM_SECONDS",
-        1,
+        "Dump cushion reserve",
     )
-    if mutated_ui_tree == ui_tree_member:
-        raise AssertionError("Fallback-cushion mutation fixture could not mutate live ui_tree()")
-    require_mutation_rejected(mutated_ui_tree, cushion_call_contract, "Fallback-cushion")
+    require_mutation_rejected(mutated_dump_no_cushion, cushion_call_contract, "Dump cushion reserve")
 
-    mutated_attempt = ui_tree_member.replace(
-        attempt_call_contract,
+    # Mutation 3: lower the minimum complete UIAutomator attempt.
+    mutated_attempt_call = mutate_exactly_once(
+        ui_tree_member, attempt_call_contract,
         "minimum_attempt_seconds=MIN_UI_ATTEMPT_SECONDS",
-        1,
+        "UIAutomator attempt minimum",
     )
-    if mutated_attempt == ui_tree_member:
-        raise AssertionError("Attempt-minimum mutation fixture could not mutate live ui_tree()")
-    require_mutation_rejected(mutated_attempt, attempt_call_contract, "Attempt-minimum")
+    require_mutation_rejected(mutated_attempt_call, attempt_call_contract, "UIAutomator attempt minimum")
 
-    mutated_grace_formula_cushion = grace_policy.replace(
-        "        + float(cushion_seconds)\n", "", 1
+    # Mutations 4-6: alter each independent operand of the executable grace sum.
+    mutated_grace_cushion = mutate_exactly_once(
+        grace_policy, "        + float(cushion_seconds)\n", "",
+        "Grace cushion operand",
     )
-    if mutated_grace_formula_cushion == grace_policy:
-        raise AssertionError("Grace-cushion mutation fixture could not mutate executable formula")
-    require_mutation_rejected(mutated_grace_formula_cushion, grace_formula, "Grace-cushion")
-
-    mutated_grace_formula_attempt = grace_policy.replace(
-        "        float(minimum_attempt_seconds)\n", "        0.0\n", 1
+    require_mutation_rejected(mutated_grace_cushion, grace_formula, "Grace cushion operand")
+    mutated_grace_attempt = mutate_exactly_once(
+        grace_policy, "        float(minimum_attempt_seconds)\n", "        0.0\n",
+        "Grace attempt operand",
     )
-    if mutated_grace_formula_attempt == grace_policy:
-        raise AssertionError("Attempt-minimum grace mutation fixture could not mutate executable formula")
-    require_mutation_rejected(mutated_grace_formula_attempt, grace_formula, "Attempt-minimum grace")
-
-    mutated_grace_formula_fallback = grace_policy.replace(
-        "        + float(fallback_seconds)\n", "", 1
+    require_mutation_rejected(mutated_grace_attempt, grace_formula, "Grace attempt operand")
+    mutated_grace_fallback = mutate_exactly_once(
+        grace_policy, "        + float(fallback_seconds)\n", "",
+        "Grace fallback operand",
     )
-    if mutated_grace_formula_fallback == grace_policy:
-        raise AssertionError("Fallback-minimum mutation fixture could not mutate executable formula")
-    require_mutation_rejected(mutated_grace_formula_fallback, grace_formula, "Fallback-minimum grace")
+    require_mutation_rejected(mutated_grace_fallback, grace_formula, "Grace fallback operand")
 
-    mutated_fallback_minimum = fallback_policy.replace(
-        "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
-        "if remaining < 4.0:",
-        1,
+    # Mutation 7: lower the executable fallback minimum.
+    mutated_fallback_minimum = mutate_exactly_once(
+        fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
+        "if remaining < 4.0:", "Fallback minimum",
     )
     require_mutation_rejected(
         mutated_fallback_minimum,
         "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
-        "Fallback-minimum threshold",
+        "Fallback minimum",
     )
 
-    mutated_marker_gate = fallback_member.replace(marker_gate_contract, "if True:", 1)
-    require_mutation_rejected(mutated_marker_gate, marker_gate_contract, "Marker-gate")
-    mutated_marker_threshold = marker_policy.replace(
-        "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
-        "return True",
-        1,
+    # Mutations 8-9: bypass the live marker gate or accept every marker remainder.
+    mutated_marker_gate = mutate_exactly_once(
+        fallback_member, marker_gate_contract, "if True:", "Marker gate",
     )
-    require_mutation_rejected(
-        mutated_marker_threshold,
-        "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
-        "Marker-minimum threshold",
+    require_mutation_rejected(mutated_marker_gate, marker_gate_contract, "Marker gate")
+    marker_minimum_contract = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
+    mutated_marker_minimum = mutate_exactly_once(
+        marker_policy, marker_minimum_contract, "return True", "Marker minimum",
     )
+    require_mutation_rejected(mutated_marker_minimum, marker_minimum_contract, "Marker minimum")
 
-    mutated_one_shot_gate = allocator.replace(
-        "grace_available=not active_section_observation_grace_used",
-        "grace_available=True",
-        1,
+    # Mutations 10-11: allow grace to repeat or fail to consume the one-shot.
+    one_shot_gate = "grace_available=not active_section_observation_grace_used"
+    mutated_one_shot_gate = mutate_exactly_once(
+        allocator, one_shot_gate, "grace_available=True", "One-shot grace gate",
     )
-    require_mutation_rejected(
-        mutated_one_shot_gate,
-        "grace_available=not active_section_observation_grace_used",
-        "One-shot grace gate",
-    )
-    mutated_one_shot_consumption = allocator.replace(
-        "active_section_observation_grace_used = True",
-        "active_section_observation_grace_used = False",
-        1,
-    )
-    require_mutation_rejected(
-        mutated_one_shot_consumption,
-        "active_section_observation_grace_used = True",
+    require_mutation_rejected(mutated_one_shot_gate, one_shot_gate, "One-shot grace gate")
+    one_shot_consume = "active_section_observation_grace_used = True"
+    mutated_one_shot_consume = mutate_exactly_once(
+        allocator, one_shot_consume, "active_section_observation_grace_used = False",
         "One-shot grace consumption",
     )
+    require_mutation_rejected(mutated_one_shot_consume, one_shot_consume, "One-shot grace consumption")
 
-    # Behavioural checks against the actual imported policy functions. Each
-    # component must change the computed grace; a report/comment alone cannot pass.
+    # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
+    # checks. Each mutation must change exactly one code block and preserve its error tag.
+    mutated_stale_owner = mutate_exactly_once(
+        readiness_member, stale_owner_contract,
+        '    if True:\n        problems.append("process-instance-mismatch")',
+        "Stale process owner",
+    )
+    require_mutation_rejected(mutated_stale_owner, stale_owner_contract, "Stale process owner")
+    mutated_stale_tab = mutate_exactly_once(
+        snapshot_readiness_member, stale_tab_contract,
+        '    if True:\n        problems.append("active-tab-mismatch")',
+        "Stale active tab",
+    )
+    require_mutation_rejected(mutated_stale_tab, stale_tab_contract, "Stale active tab")
+    mutated_modal = mutate_exactly_once(
+        snapshot_readiness_member, invalid_modal_contract,
+        '    if True:\n        problems.append("modal-state-invalid")',
+        "Modal state",
+    )
+    require_mutation_rejected(mutated_modal, invalid_modal_contract, "Modal state")
+    mutated_modal_focus = mutate_exactly_once(
+        focus_member, invalid_modal_focus_contract,
+        '        if True:\n            problems.append("focus-owner-modal-instance-mismatch")',
+        "Modal focus owner",
+    )
+    require_mutation_rejected(mutated_modal_focus, invalid_modal_focus_contract, "Modal focus owner")
+    mutated_webview_focus = mutate_exactly_once(
+        focus_member, invalid_webview_focus_contract,
+        '            if True:\n                problems.append("webview-not-focused")',
+        "WebView focus",
+    )
+    require_mutation_rejected(mutated_webview_focus, invalid_webview_focus_contract, "WebView focus")
+    mutated_empty_hierarchy = mutate_exactly_once(
+        fallback_member, "if len(root) == 0:", "if False:", "Empty hierarchy",
+    )
+    require_mutation_rejected(mutated_empty_hierarchy, "if len(root) == 0:", "Empty hierarchy")
+
+    # Behavioural checks on the actual imported functions, not copied arithmetic.
     extension = ui_observation_grace_seconds(3.324)
     if extension is None or abs(extension - 5.426) > 0.001:
         raise AssertionError("Emulator #1071 grace arithmetic drifted: " + repr(extension))
     granted = 3.324 + extension
     if abs(granted - 8.75) > 0.001:
         raise AssertionError("Emulator #1071 total cycle must be exactly 8.75s: " + repr(granted))
-
     no_cushion_extension = ui_observation_grace_seconds(3.324, cushion_seconds=0.0)
     if no_cushion_extension is None or abs(no_cushion_extension - 4.926) > 0.001:
         raise AssertionError("Removing 0.50s cushion did not change grace arithmetic: " + repr(no_cushion_extension))
@@ -6179,9 +6241,9 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("One-shot grace must fail closed after the section has used it")
 
     if not app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS):
-        raise AssertionError("Exact marker minimum must be accepted")
+        raise AssertionError("Marker remainder 2.75s must be accepted")
     if app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS - 0.001):
-        raise AssertionError("Marker budget below minimum must fail closed")
+        raise AssertionError("Marker remainder 2.749s must fail closed")
     if not app_view_fallback_budget_ready(5.2):
         raise AssertionError("Fresh app-view fallback must start with 5.2s remaining")
     if app_view_fallback_budget_ready(4.866):
@@ -6212,11 +6274,9 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     print(
-        "[acceptance][ui-observation-budget-1071] PASS grace=5.426s total=8.75s "
-        "attempt=3.25s fallback=5.00s cushion=0.50s; late-entry=5.2s-withholds-UIA; "
-        "one-shot-grace; fallback+marker-underflow-fail-closed; "
-        "owner/process/Activity/tab/modal/focus validators preserved; "
-        "invalid-hierarchy=TIMEOUT_UI_OBSERVATION",
+        "[acceptance][ui-observation-budget-1071] PASS mutations=17; grace=5.426s total=8.75s "
+        "attempt=3.25s fallback=5.00s cushion=0.50s; 2.75s-marker-pass/2.749s-marker-fail; "
+        "late-entry=5.2s-withholds-UIA; one-shot-grace; fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
     )
 
