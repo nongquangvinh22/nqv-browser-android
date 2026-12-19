@@ -14745,8 +14745,27 @@ def dismiss_navigation_modal_if_known(root, snapshot):
     )
 
 
-def safe_page_tap_point(root):
-    """Choose a real point inside visible WebView content that avoids clickable controls."""
+def _page_tap_target_rejection(x, y, bounds, safe_y, clickable_bounds, modal_kinds=()):
+    """Reject page taps outside the page/reveal strip or on a modal/native clickable."""
+    if modal_kinds:
+        return "modal-open"
+    left, top, right, bottom = bounds
+    if not (left <= x < right and top <= y < bottom):
+        return "outside-webview"
+    if not (safe_y[0] <= y <= safe_y[1]):
+        return "outside-reveal-strip"
+    if any(
+        x >= x1 - 16 and x <= x2 + 16 and y >= y1 - 16 and y <= y2 + 16
+        for x1, y1, x2, y2 in clickable_bounds
+    ):
+        return "native-clickable-overlay"
+    return None
+
+
+def safe_page_tap_point(root, modal_kinds=()):
+    """Choose a real non-clickable point inside the visible top-edge WebView reveal strip."""
+    if modal_kinds:
+        raise RuntimeError("Refusing page-tap probe while a native modal is open: " + repr(list(modal_kinds)))
     left, top, right, bottom = webview_bounds(root)
     wm_output = adb("shell", "wm", "size")
     screen_size = parse_wm_size(wm_output)
@@ -14800,13 +14819,10 @@ def safe_page_tap_point(root):
         y = int(safe_top + (safe_bottom - safe_top) * y_fraction)
         for x_fraction in x_fractions:
             x = int(left + (right-left) * x_fraction)
-            if not (left + 18 <= x < right - 18 and safe_top <= y <= safe_bottom):
-                continue
-            overlaps = any(
-                x >= x1 - 16 and x <= x2 + 16 and y >= y1 - 16 and y <= y2 + 16
-                for x1, y1, x2, y2 in clickables
-            )
-            if not overlaps:
+            if _page_tap_target_rejection(
+                x, y, (left, top, right, bottom), (safe_top, safe_bottom),
+                clickables, modal_kinds
+            ) is None and left + 18 <= x < right - 18:
                 tap_geometry = {
                     "density_dpi": density,
                     "status_bar_clearance_dp": status_bar_clearance_dp,
@@ -14832,6 +14848,85 @@ def _last_logcat_data_line(snapshot):
     return records[-1] if records else None
 
 
+def _chrome_state_after_boundary(snapshot, boundary_line):
+    """Return the latest fresh chrome state after a captured pre-gesture log boundary."""
+    records = [
+        line for line in str(snapshot or "").splitlines()
+        if line.strip() and not line.startswith("--------- beginning of ")
+    ]
+    if boundary_line is None:
+        return {"state": "missing-boundary", "observed": []}
+    boundary_positions = [index for index, line in enumerate(records) if line == boundary_line]
+    if not boundary_positions:
+        return {"state": "boundary-evicted", "boundary": boundary_line, "observed": []}
+    post_boundary = records[boundary_positions[-1] + 1:]
+    chrome_events = [
+        (index, "hidden" if "CHROME_HIDDEN" in line else "shown", line)
+        for index, line in enumerate(post_boundary)
+        if "CHROME_HIDDEN" in line or "CHROME_SHOWN" in line
+    ]
+    if not chrome_events:
+        return {"state": "no-fresh-transition", "boundary": boundary_line, "observed": []}
+    event_index, state, event_line = chrome_events[-1]
+    overlay_events = [
+        (index, match.group(1), line)
+        for index, line in enumerate(post_boundary[:event_index + 1])
+        for match in [re.search(r"FULL_BLEED_OVERLAY chromeVisible=(true|false)", line)]
+        if match
+    ]
+    expected_overlay = "false" if state == "hidden" else "true"
+    if not overlay_events or overlay_events[-1][1] != expected_overlay:
+        return {
+            "state": "inconsistent-overlay",
+            "chromeState": state,
+            "event": event_line,
+            "overlay": overlay_events[-1][2] if overlay_events else None,
+        }
+    return {
+        "state": state,
+        "event": event_line,
+        "overlay": overlay_events[-1][2],
+        "postBoundaryLines": len(post_boundary),
+    }
+
+
+def _test_chrome_visibility_boundary_contract():
+    """A historical CHROME_HIDDEN marker cannot prove the page is hidden now."""
+    old_hidden = "12-19 13:13:04.884 D/NQV-BrowserChrome(1): CHROME_HIDDEN"
+    latest_shown = "12-19 13:13:09.911 D/NQV-BrowserChrome(1): CHROME_SHOWN"
+    baseline = "\n".join((
+        old_hidden,
+        "12-19 13:13:08.185 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true topMarginPx=0 bottomMarginPx=0 webHeightPx=2400",
+        latest_shown,
+        "12-19 13:13:14.286 D/NQV-BrowserChrome(1): SCROLL_UP scrollY=0",
+    ))
+    boundary = _last_logcat_data_line(baseline)
+    stale = _chrome_state_after_boundary(baseline, boundary)
+    if stale["state"] != "no-fresh-transition":
+        raise AssertionError("Historical hidden marker was accepted after the shown-state boundary: " + repr(stale))
+
+    fresh_hidden = baseline + (
+        "\n12-19 13:13:20.001 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=false topMarginPx=0 bottomMarginPx=0 webHeightPx=2400"
+        "\n12-19 13:13:20.002 D/NQV-BrowserChrome(1): CHROME_HIDDEN"
+    )
+    hidden = _chrome_state_after_boundary(fresh_hidden, boundary)
+    if hidden["state"] != "hidden":
+        raise AssertionError("Fresh hide after the baseline was not accepted: " + repr(hidden))
+
+    fresh_shown = baseline + (
+        "\n12-19 13:13:20.001 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true topMarginPx=0 bottomMarginPx=0 webHeightPx=2400"
+        "\n12-19 13:13:20.002 D/NQV-BrowserChrome(1): CHROME_SHOWN"
+    )
+    shown = _chrome_state_after_boundary(fresh_shown, boundary)
+    if shown["state"] != "shown":
+        raise AssertionError("Fresh shown state was not distinguished from stale hidden state: " + repr(shown))
+
+    print(
+        "[acceptance][chrome-visibility-boundary] PASS stale-hidden rejected; fresh hidden/shown correlated",
+        flush=True
+    )
+
+
 def _touch_reveal_transition(snapshot, boundary_line, tap_x, tap_y):
     """Find one fresh coordinate-bound touch -> reveal -> full-bleed -> chrome sequence."""
     records = str(snapshot or "").splitlines()
@@ -14852,7 +14947,8 @@ def _touch_reveal_transition(snapshot, boundary_line, tap_x, tap_y):
 
     expected = (int(tap_x), int(tap_y))
     touch_up_pattern = re.compile(
-        r"TOUCH_UP_OBSERVED source=activity-window x=(-?\d+) y=(-?\d+)"
+        r"TOUCH_UP_OBSERVED source=activity-window x=(-?\d+) y=(-?\d+) "
+        r"insideWeb=(true|false) web=(-?\d+),(-?\d+),(-?\d+),(-?\d+)"
     )
     touch_reveal_pattern = re.compile(
         r"TOUCH_REVEAL source=top-edge x=(-?\d+) y=(-?\d+)"
@@ -14861,6 +14957,14 @@ def _touch_reveal_transition(snapshot, boundary_line, tap_x, tap_y):
     for up_index, line in enumerate(post_boundary):
         up_match = touch_up_pattern.search(line)
         if not up_match or (int(up_match.group(1)), int(up_match.group(2))) != expected:
+            continue
+        if up_match.group(3) != "true":
+            continue
+        web_bounds = tuple(int(up_match.group(index)) for index in range(4, 8))
+        if not (
+            web_bounds[0] <= expected[0] < web_bounds[2]
+            and web_bounds[1] <= expected[1] < web_bounds[3]
+        ):
             continue
         observed.append(("TOUCH_UP_OBSERVED", line))
         for reveal_index in range(up_index + 1, len(post_boundary)):
@@ -14916,7 +15020,7 @@ def _touch_reveal_transition(snapshot, boundary_line, tap_x, tap_y):
 def _test_touch_reveal_transition_contract():
     """Regression fixtures for stale markers, delayed events and event ordering."""
     stale = "\n".join((
-        "12-16 21:00:00.001 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75",
+        "12-16 21:00:00.001 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75 insideWeb=true web=0,0,1080,2400",
         "12-16 21:00:00.002 D/NQV-BrowserChrome(1): TOUCH_REVEAL source=top-edge x=1015 y=75",
         "12-16 21:00:00.003 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true",
         "12-16 21:00:00.004 D/NQV-BrowserChrome(1): CHROME_SHOWN",
@@ -14930,7 +15034,7 @@ def _test_touch_reveal_transition_contract():
 
     post_up = stale + (
         "\n12-16 21:00:02.001 D/NQV-BrowserChrome(1): "
-        "TOUCH_UP_OBSERVED source=activity-window x=1015 y=75"
+        "TOUCH_UP_OBSERVED source=activity-window x=1015 y=75 insideWeb=true web=0,0,1080,2400"
     )
     state = _touch_reveal_transition(post_up, boundary, 1015, 75)
     if state["state"] != "waiting-touch-reveal":
@@ -14959,7 +15063,7 @@ def _test_touch_reveal_transition_contract():
 
     wrong_order = (
         stale + "\n12-16 21:00:03.001 D/NQV-BrowserChrome(1): CHROME_SHOWN"
-        "\n12-16 21:00:03.002 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75"
+        "\n12-16 21:00:03.002 D/NQV-BrowserChrome(1): TOUCH_UP_OBSERVED source=activity-window x=1015 y=75 insideWeb=true web=0,0,1080,2400"
         "\n12-16 21:00:03.003 D/NQV-BrowserChrome(1): TOUCH_REVEAL source=top-edge x=1015 y=75"
         "\n12-16 21:00:03.004 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true"
     )
@@ -14968,19 +15072,73 @@ def _test_touch_reveal_transition_contract():
 
     if _touch_reveal_transition(complete, "boundary-that-was-evicted", 1015, 75)["state"] != "boundary-evicted":
         raise AssertionError("Evicted log boundary must be an explicit non-pass state")
+
+    # Exact #1080 shape: prior scroll/chrome-shown history, no fresh page ACTION_UP.
+    case_1080 = "\n".join((
+        "12-19 13:13:08.185 D/NQV-BrowserChrome(1): SCROLL_UP scrollY=196 delta=-414",
+        "12-19 13:13:08.185 D/NQV-BrowserChrome(1): FULL_BLEED_OVERLAY chromeVisible=true topMarginPx=0 bottomMarginPx=0 webHeightPx=2400",
+        "12-19 13:13:09.911 D/NQV-BrowserChrome(1): CHROME_SHOWN",
+        "12-19 13:13:14.286 D/NQV-BrowserChrome(1): SCROLL_UP scrollY=0",
+        "12-19 13:13:20.000 D/NQV-BrowserChrome(1): PRE_TAP_BOUNDARY",
+    ))
+    case_1080_boundary = _last_logcat_data_line(case_1080)
+    case_1080_state = _touch_reveal_transition(case_1080, case_1080_boundary, 1015, 75)
+    if case_1080_state["state"] != "waiting-touch-up":
+        raise AssertionError("Exact #1080 scroll/chrome-only evidence must remain waiting-touch-up: " + repr(case_1080_state))
+    if _chrome_state_after_boundary(case_1080, case_1080_boundary)["state"] != "no-fresh-transition":
+        raise AssertionError("The #1080 stale visibility history must not establish a fresh hidden state")
+
+    outside_web = complete.replace(
+        "insideWeb=true web=0,0,1080,2400",
+        "insideWeb=false web=0,0,1000,2400"
+    )
+    if _touch_reveal_transition(outside_web, boundary, 1015, 75)["state"] != "waiting-touch-up":
+        raise AssertionError("A coordinate outside the Activity WebView was accepted as a page tap")
+
+    valid_bounds = (0, 0, 1080, 2400)
+    if _page_tap_target_rejection(1015, 75, valid_bounds, (74, 156), [], ()) is not None:
+        raise AssertionError("Known safe #1080 top-edge page point was rejected")
+    if _page_tap_target_rejection(1100, 75, valid_bounds, (74, 156), [], ()) != "outside-webview":
+        raise AssertionError("Tap outside WebView bounds was accepted")
+    if _page_tap_target_rejection(1015, 75, valid_bounds, (74, 156), [], ("tabs",)) != "modal-open":
+        raise AssertionError("Page tap was accepted while a native modal was open")
+    if _page_tap_target_rejection(
+        1015, 2200, valid_bounds, (74, 2300), [(900, 2150, 1080, 2350)], ()
+    ) != "native-clickable-overlay":
+        raise AssertionError("Tap overlapping a native dock/control was accepted")
+
+    print(
+        "[acceptance][page-tap-geometry] PASS in-WebView safe point; outside/modal/dock targets rejected",
+        flush=True
+    )
     print(
         "[acceptance][touch-reveal-contract] PASS stale/delayed/wrong-coordinate/order/boundary fixtures",
         flush=True
     )
 
 
+_test_chrome_visibility_boundary_contract()
 _test_touch_reveal_transition_contract()
 
 
 def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
-    """Exercise a real page tap and correlate fresh log records after a bounded baseline."""
+    """Exercise a real non-clickable page tap only while chrome is verified hidden."""
+    live_before = request_app_navigation_snapshot(timeout=4.0)
+    modal_kinds = live_before.get("modalKinds") or []
+    if modal_kinds:
+        raise AssertionError("Refusing page-tap reveal while native modal is open: " + repr(modal_kinds))
+    if live_before.get("chromeVisible") is not False:
+        raise AssertionError(
+            "Page-tap reveal precondition requires live chromeVisible=false; historical CHROME_HIDDEN "
+            "log records are not state evidence: " + repr({
+                "chromeVisible": live_before.get("chromeVisible"),
+                "modalKinds": modal_kinds,
+                "activity": live_before.get("activity"),
+                "tabId": live_before.get("tabId"),
+            })
+        )
     root_before = ui_tree()
-    x, y, bounds, wm_output, tap_geometry = safe_page_tap_point(root_before)
+    x, y, bounds, wm_output, tap_geometry = safe_page_tap_point(root_before, modal_kinds)
 
     # Baseline and all polls deliberately use the same bounded command. The old
     # unbounded-baseline-vs-1000-line-tail count comparison caused false failures
@@ -18889,13 +19047,30 @@ capture("14-fullscreen-hidden.png")
 # UIAutomator can retain accessibility descendants of GONE Android containers;
 # the screenshot is the visual acceptance evidence while CHROME_HIDDEN is the
 # runtime transition assertion. Do not fail solely on stale hidden descendants.
-# Wait for fling/scroll callbacks to settle before testing a deliberate touch reveal.
+# Let the original hide gesture settle, then trust live Activity state,
+# never the historical presence of a CHROME_HIDDEN substring in logcat.
 time.sleep(0.8)
-adb("shell", "input", "swipe", "540", "1450", "540", "700", "900")
-time.sleep(0.25)
-pre_touch_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
-if "CHROME_HIDDEN" not in pre_touch_log:
-    raise AssertionError("Could not re-hide browser chrome before touch-reveal test: " + pre_touch_log[-1500:])
+settled_before_touch = request_app_navigation_snapshot(timeout=4.0)
+if settled_before_touch.get("chromeVisible") is not False:
+    hide_baseline = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
+    hide_boundary = _last_logcat_data_line(hide_baseline)
+    if hide_boundary is None:
+        raise AssertionError("Cannot establish a fresh log boundary before the single corrective hide gesture")
+    adb("shell", "input", "swipe", "540", "1450", "540", "700", "1100")
+    hide_after = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
+    hide_transition = _chrome_state_after_boundary(hide_after, hide_boundary)
+    if hide_transition["state"] != "hidden":
+        raise AssertionError(
+            "Corrective page scroll did not produce a fresh FULL_BLEED_OVERLAY(false) -> CHROME_HIDDEN "
+            "transition; refusing to run the page-tap assertion from an already-shown state: " +
+            repr(hide_transition)
+        )
+    settled_before_touch = request_app_navigation_snapshot(timeout=4.0)
+    if settled_before_touch.get("chromeVisible") is not False:
+        raise AssertionError(
+            "Fresh CHROME_HIDDEN log does not match the live Activity snapshot: " +
+            repr(settled_before_touch)
+        )
 tap_webview_gutter_to_reveal(
     "15-fullscreen-restored-by-page-tap",
     required_label="Menu NQV Browser"
