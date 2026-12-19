@@ -617,11 +617,23 @@ def main():
     )
     assert_contract_mutations_are_rejected(runtime)
 
-    marker341_blocked = marker_fixture(341, dock_page_visible=True)
+    marker341_passive_host = marker_fixture(
+        341,
+        dock_page_visible=True,
+        focusOwnerKind="dock-page",
+        focusOwnerInstanceId=54112301,
+        focusOwnerHasFocus=False,
+        focusOwnerHasWindowFocus=False,
+        dockPageHostInstanceId=54112301,
+        dockPageFocusedDescendantInstanceId=0,
+        dockPageFocusedDescendantHasFocus=False,
+        webViewHasFocus=False,
+        webViewHasWindowFocus=False,
+    )
     for poll in (48, 49, 50):
         observed = namespace["_classify_acceptance_readiness_marker_result"](
             READY_PATH,
-            completed(["adb", "cat", READY_PATH], 0, json.dumps(marker341_blocked)),
+            completed(["adb", "cat", READY_PATH], 0, json.dumps(marker341_passive_host)),
         )
         validation = namespace["_validate_acceptance_snapshot_readiness"](
             observed["marker"], readiness_fixture(), "MainActivity", PACKAGE, 2713800
@@ -629,9 +641,46 @@ def main():
         if (
             observed.get("sequence") != 341
             or validation["accepted"]
-            or "dock-page-focus-owner-mismatch" not in validation["problems"]
+            or "passive-dock-page-cannot-own-focus" not in validation["problems"]
+            or "focus-owner-not-focused" not in validation["problems"]
+            or "focus-owner-window-not-focused" not in validation["problems"]
         ):
-            raise AssertionError("seq341 poll " + str(poll) + " must retain dock-page focus rejection")
+            raise AssertionError(
+                "seq341 poll " + str(poll) +
+                " must reject the passive, unfocused dock-page host: " + repr(validation)
+            )
+
+    dock_descendant = marker_fixture(
+        341,
+        dock_page_visible=True,
+        focusOwnerKind="dock-page-content",
+        focusOwnerInstanceId=54112302,
+        focusOwnerHasFocus=True,
+        focusOwnerHasWindowFocus=True,
+        dockPageHostInstanceId=54112301,
+        dockPageFocusedDescendantInstanceId=54112302,
+        dockPageFocusedDescendantHasFocus=True,
+        webViewHasFocus=False,
+        webViewHasWindowFocus=False,
+    )
+    descendant_validation = namespace["_validate_acceptance_snapshot_readiness"](
+        dock_descendant, readiness_fixture(), "MainActivity", PACKAGE, 2713800
+    )
+    if not descendant_validation["accepted"]:
+        raise AssertionError(
+            "A genuinely focused dock-page descendant must be accepted: " +
+            repr(descendant_validation)
+        )
+
+    webview_with_visible_dock = marker_fixture(341, dock_page_visible=True)
+    webview_validation = namespace["_validate_acceptance_snapshot_readiness"](
+        webview_with_visible_dock, readiness_fixture(), "MainActivity", PACKAGE, 2713800
+    )
+    if not webview_validation["accepted"]:
+        raise AssertionError(
+            "A focused WebView must remain valid while the dock page is visible: " +
+            repr(webview_validation)
+        )
 
     if namespace["_acceptance_readiness_read_budget_available"](0.047):
         raise AssertionError("47ms remaining must remain deadline-no-read")
@@ -721,7 +770,7 @@ def main():
     print(
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
-        "seq341-polls48-50=dock-focus-rejected; "
+        "seq341-polls48-50=passive-host-rejected; focused-dock-descendant=accepted; webview-visible-dock=accepted; "
         "AST-markers=12/12-unique; AST-mutations=10/10-changed-and-rejected-exactly; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
