@@ -10,6 +10,8 @@ POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/DockPageHostInter
 TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicyTest.kt"
 DOCK_LAYOUT = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt"
 DOCK_LAYOUT_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicyTest.kt"
+FOCUS_OWNER = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt"
+FOCUS_OWNER_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContractTest.kt"
 
 HOST_BINDINGS = (
     "isClickable = DockPageHostInteractionPolicy.HOST_CLICKABLE",
@@ -47,8 +49,25 @@ def child_can_receive_focus(host: dict[str, bool], child: dict[str, bool]) -> bo
     )
 
 
+def resolve_focus_owner(
+    *, modal: bool = False, suggestion: bool = False, address: bool = False,
+    ime: bool = False, dock_visible: bool = False, dock_descendant_focused: bool = False,
+) -> str:
+    if modal:
+        return "modal"
+    if suggestion:
+        return "suggestion"
+    if address and ime:
+        return "ime"
+    if address:
+        return "address"
+    if dock_visible and dock_descendant_focused:
+        return "dock-page-content"
+    return "webview"
+
+
 def main() -> None:
-    for path in (MAIN, POLICY, TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST):
+    for path in (MAIN, POLICY, TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST, FOCUS_OWNER, FOCUS_OWNER_TEST):
         if not path.is_file():
             fail("required contract source is missing: " + str(path))
     source = MAIN.read_text(encoding="utf-8")
@@ -56,6 +75,8 @@ def main() -> None:
     tests = TEST.read_text(encoding="utf-8")
     dock_layout = DOCK_LAYOUT.read_text(encoding="utf-8")
     dock_layout_tests = DOCK_LAYOUT_TEST.read_text(encoding="utf-8")
+    focus_owner_source = FOCUS_OWNER.read_text(encoding="utf-8")
+    focus_owner_tests = FOCUS_OWNER_TEST.read_text(encoding="utf-8")
 
     required_policy = (
         "const val HOST_CLICKABLE = false",
@@ -106,6 +127,29 @@ def main() -> None:
     if missing_snapshot:
         fail("live snapshot cannot distinguish host focus from descendant focus: " + repr(missing_snapshot))
 
+    required_runtime_owner = (
+        'dockPageVisible && dockPageFocusedDescendantHasFocus -> "dock-page-content"',
+        'if (ownerKind == "dock-page") failures += "passive-dock-page-cannot-own-focus"',
+        'ownerKind == "dock-page-content" -> {',
+        'ownerInstanceId != dockPageFocusedDescendantInstanceId',
+        'ownerInstanceId == dockPageHostInstanceId',
+    )
+    missing_runtime_owner = [item for item in required_runtime_owner if item not in focus_owner_source]
+    if missing_runtime_owner:
+        fail("passive-host/focused-descendant policy is incomplete: " + repr(missing_runtime_owner))
+
+    required_runtime_wiring = (
+        "private fun dockPageFocusedDescendant(): View?",
+        "dockPageHost.findFocus()",
+        '"dockPageFocusedDescendantHasFocus"',
+        '"dockPageFocusedDescendantInstanceId"',
+        '"dockPageHostInstanceId"',
+        '"dock-page-content" ->',
+    )
+    missing_runtime_wiring = [item for item in required_runtime_wiring if item not in source]
+    if missing_runtime_wiring:
+        fail("MainActivity lacks the focused-descendant witness: " + repr(missing_runtime_wiring))
+
     forbidden = (
         "dockPageHost.isClickable = true",
         "dockPageHost.isFocusable = true",
@@ -115,6 +159,28 @@ def main() -> None:
     present = [item for item in forbidden if item in source]
     if present:
         fail("DockPageHost still takes click/focus ownership: " + repr(present))
+    close_start = source.find("    private fun closeDockPage(): Boolean")
+    close_end = source.find("\n    private fun showSettings()", close_start)
+    if close_start < 0 or close_end <= close_start:
+        fail("closeDockPage() could not be isolated")
+    close_method = source[close_start:close_end]
+    focus_restore = close_method.find("restoredWebView.requestFocus()")
+    focus_refresh = close_method.find('scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")')
+    if focus_restore < 0 or focus_refresh <= focus_restore:
+        fail("final dock close must request WebView focus before scheduling the new cache")
+
+    required_focus_tests = (
+        "passiveDockPageHostIsNeverResolvedAsFocusOwner",
+        "focusedDockPageDescendantUsesItsOwnIdentityInsteadOfPassiveHost",
+        "legacyPassiveDockPageOwnerAndUnfocusedDockChildFailClosed",
+        "dockPageDescendantCannotBorrowHostIdentityOrPassWhenHidden",
+        "closingDockPageRestoresWebViewOrAddressAsRealOwner",
+        "focusedModalChildRemainsOwnerAboveVisibleDockPage",
+        "addressAndImeTransitionsRemainValidWhenDockPageIsVisible",
+    )
+    missing_focus_tests = [item for item in required_focus_tests if item not in focus_owner_tests]
+    if missing_focus_tests:
+        fail("dock-page focus-owner fixtures are missing: " + repr(missing_focus_tests))
 
     required_tests = (
         "focusableNonClickableHostFailsPassiveContractButDoesNotClaimToBlockTouch",
@@ -156,6 +222,25 @@ def main() -> None:
         fail("passive host fixture did not route child touch")
     if not child_can_receive_focus(passive_host, control):
         fail("passive host fixture did not route child focus")
+
+    # Resolver fixtures model real focus ownership, not visibility-only ownership.
+    if resolve_focus_owner(dock_visible=True, dock_descendant_focused=False) != "webview":
+        fail("unfocused passive DockPageHost incorrectly became a focus owner")
+    if resolve_focus_owner(dock_visible=True, dock_descendant_focused=True) != "dock-page-content":
+        fail("focused dock descendant did not use its own owner kind")
+    if resolve_focus_owner(dock_visible=False) != "webview":
+        fail("closed dock page did not return to WebView")
+    if resolve_focus_owner(dock_visible=True, address=True) != "address":
+        fail("address focus lost precedence")
+    if resolve_focus_owner(dock_visible=True, address=True, ime=True) != "ime":
+        fail("IME focus lost precedence")
+    if resolve_focus_owner(dock_visible=True, modal=True, dock_descendant_focused=True) != "modal":
+        fail("modal lost precedence over dock content")
+    print(
+        "[preflight][dock-page-focus] PASS passive-host-never-owner; descendant-identity; "
+        "close-to-webview; modal/address/IME precedence; unfocused host FAIL",
+        flush=True,
+    )
 
     # The dock is laid out edge-to-edge behind the transparent navigation bar.
     # Its physical root-edge gap is 16dp + one system inset; the user-visible

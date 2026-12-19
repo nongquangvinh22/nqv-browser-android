@@ -110,7 +110,10 @@ open class MainActivity : android.app.Activity() {
                 addressInputHasFocus = snapshot.optBoolean("addressInputHasFocus", false),
                 imeVisible = snapshot.optBoolean("imeVisible", false),
                 suggestionPopupVisible = snapshot.optBoolean("suggestionPopupVisible", false),
-                dockPageVisible = snapshot.optBoolean("dockPageVisible", false)
+                dockPageVisible = snapshot.optBoolean("dockPageVisible", false),
+                dockPageHostInstanceId = snapshot.optLong("dockPageHostInstanceId", 0L),
+                dockPageFocusedDescendantInstanceId = snapshot.optLong("dockPageFocusedDescendantInstanceId", 0L),
+                dockPageFocusedDescendantHasFocus = snapshot.optBoolean("dockPageFocusedDescendantHasFocus", false)
             )
         }
 
@@ -569,6 +572,10 @@ open class MainActivity : android.app.Activity() {
             val liveSuggestionPopupVisible = liveSuggestionPopup != null
             val liveDockPageVisible = activity::dockPageHost.isInitialized &&
                 activity.dockPageHost.visibility == View.VISIBLE && activity.dockPageHost.isShown
+            val liveDockPageFocusedDescendant = if (liveDockPageVisible) {
+                activity.dockPageFocusedDescendant()
+            } else null
+            val liveDockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendant?.hasFocus() == true
             val liveFocusedView = livePopupContent?.findFocus()
                 ?: activity.window.decorView.findFocus()
                 ?: if (activity::root.isInitialized) activity.root.findFocus() else null
@@ -577,14 +584,15 @@ open class MainActivity : android.app.Activity() {
                 suggestionPopupVisible = liveSuggestionPopupVisible,
                 addressInputHasFocus = liveAddressInputHasFocus,
                 imeVisible = liveImeVisible,
-                dockPageVisible = liveDockPageVisible
+                dockPageVisible = liveDockPageVisible,
+                dockPageFocusedDescendantHasFocus = liveDockPageFocusedDescendantHasFocus
             )
             fun identityOf(value: Any?): Long =
                 value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
             val liveFocusOwnerInstanceId = when (liveFocusOwnerKind) {
                 "modal" -> identityOf(liveActiveModal?.key)
                 "ime" -> identityOf(liveAddressInput)
-                "dock-page" -> if (activity::dockPageHost.isInitialized) identityOf(activity.dockPageHost) else 0L
+                "dock-page-content" -> identityOf(liveDockPageFocusedDescendant)
                 "suggestion" -> identityOf(liveSuggestionPopup)
                 "address" -> identityOf(liveAddressInput)
                 else -> identityOf(liveWebView)
@@ -592,7 +600,7 @@ open class MainActivity : android.app.Activity() {
             val liveFocusOwnerHasWindowFocus = when (liveFocusOwnerKind) {
                 "modal" -> liveModalWindowHasFocus
                 "ime" -> liveAddressInput?.hasWindowFocus() == true && liveActivityWindowHasFocus
-                "dock-page" -> activity::dockPageHost.isInitialized && activity.dockPageHost.hasWindowFocus()
+                "dock-page-content" -> liveDockPageFocusedDescendant?.hasWindowFocus() == true
                 "suggestion" -> livePopupContent?.hasWindowFocus() == true
                 "address" -> liveAddressInput?.hasWindowFocus() == true
                 else -> liveWebView?.hasWindowFocus() == true
@@ -602,7 +610,7 @@ open class MainActivity : android.app.Activity() {
                 // window focus are verified independently in AcceptanceSnapshotFocusOwnerContract.
                 "modal" -> liveModalWindowHasFocus
                 "ime" -> liveAddressInputHasFocus && liveImeVisible
-                "dock-page" -> activity::dockPageHost.isInitialized && activity.dockPageHost.hasFocus()
+                "dock-page-content" -> liveDockPageFocusedDescendantHasFocus
                 "suggestion" -> livePopupContent?.hasWindowFocus() == true
                 "address" -> liveAddressInputHasFocus
                 else -> liveWebView?.hasFocus() == true
@@ -2791,6 +2799,8 @@ open class MainActivity : android.app.Activity() {
         val popupContent = suggestion?.contentView
         val dockVisible = ::dockPageHost.isInitialized &&
             dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
+        val dockPageFocusedDescendant = if (dockVisible) dockPageFocusedDescendant() else null
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
         val activityWindowFocus = activityWindowHasFocusOverride
             ?: if (!navigationAcceptanceActivityResumed || activityInBackground || finishingOverride || destroyedOverride) {
                 false
@@ -2803,7 +2813,8 @@ open class MainActivity : android.app.Activity() {
             suggestionPopupVisible = suggestion != null,
             addressInputHasFocus = addressFocused,
             imeVisible = imeVisible,
-            dockPageVisible = dockVisible
+            dockPageVisible = dockVisible,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
         )
         val focusOwnerInstanceId = when (focusOwnerKind) {
             "modal" -> activeModal?.key?.let {
@@ -2812,9 +2823,9 @@ open class MainActivity : android.app.Activity() {
             "ime", "address" -> if (::addressInput.isInitialized) {
                 (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
             } else 0L
-            "dock-page" -> if (::dockPageHost.isInitialized) {
-                (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
-            } else 0L
+            "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
             "suggestion" -> suggestion?.let {
                 (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
             } ?: 0L
@@ -2825,7 +2836,7 @@ open class MainActivity : android.app.Activity() {
         val focusOwnerHasWindowFocus = when (focusOwnerKind) {
             "modal" -> modalWindowFocus
             "ime" -> ::addressInput.isInitialized && addressInput.hasWindowFocus() && activityWindowFocus
-            "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasWindowFocus()
+            "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
             "suggestion" -> popupContent?.hasWindowFocus() == true
             "address" -> ::addressInput.isInitialized && addressInput.hasWindowFocus()
             else -> web?.hasWindowFocus() == true
@@ -2833,7 +2844,7 @@ open class MainActivity : android.app.Activity() {
         val focusOwnerHasFocus = when (focusOwnerKind) {
             "modal" -> modalWindowFocus
             "ime" -> addressFocused && imeVisible
-            "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasFocus()
+            "dock-page-content" -> dockPageFocusedDescendantHasFocus
             "suggestion" -> popupContent?.hasWindowFocus() == true
             "address" -> addressFocused
             else -> web?.hasFocus() == true
@@ -3720,17 +3731,22 @@ open class MainActivity : android.app.Activity() {
         val addressInputHasFocus = addressInput.hasFocus()
         val dockPageVisible = ::dockPageHost.isInitialized &&
             dockPageHost.visibility == View.VISIBLE && dockPageHost.isShown
+        val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
+        val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
         val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
             modalVisible = activeModalEntry != null,
             suggestionPopupVisible = suggestionPopupVisible,
             addressInputHasFocus = addressInputHasFocus,
             imeVisible = imeVisible,
-            dockPageVisible = dockPageVisible
+            dockPageVisible = dockPageVisible,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
         )
         val focusOwnerInstanceId = when (focusOwnerKind) {
             "modal" -> (System.identityHashCode(activeModalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
             "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
-            "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
             "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
             "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
             else -> (System.identityHashCode(web).toLong() and 0xffffffffL).coerceAtLeast(1L)
@@ -3738,7 +3754,7 @@ open class MainActivity : android.app.Activity() {
         val focusOwnerHasFocus = when (focusOwnerKind) {
             "modal" -> modalWindowHasFocus
             "ime" -> addressInputHasFocus && imeVisible
-            "dock-page" -> dockPageHost.hasFocus()
+            "dock-page-content" -> dockPageFocusedDescendantHasFocus
             "suggestion" -> popupContent?.hasWindowFocus() == true
             "address" -> addressInputHasFocus
             else -> web.hasFocus()
@@ -3746,7 +3762,7 @@ open class MainActivity : android.app.Activity() {
         val focusOwnerHasWindowFocus = when (focusOwnerKind) {
             "modal" -> modalWindowHasFocus
             "ime" -> addressInput.hasWindowFocus() && activityWindowHasFocus
-            "dock-page" -> dockPageHost.hasWindowFocus()
+            "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
             "suggestion" -> popupContent?.hasWindowFocus() == true
             "address" -> addressInput.hasWindowFocus()
             else -> web.hasWindowFocus()
@@ -3822,7 +3838,14 @@ open class MainActivity : android.app.Activity() {
             addressInputHasFocus = addressInputHasFocus,
             imeVisible = imeVisible,
             suggestionPopupVisible = suggestionPopupVisible,
-            dockPageVisible = dockPageVisible
+            dockPageVisible = dockPageVisible,
+            dockPageHostInstanceId = if (::dockPageHost.isInitialized) {
+                (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } else 0L,
+            dockPageFocusedDescendantInstanceId = dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L,
+            dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
         )
         val snapshotCapturedAt = android.os.SystemClock.elapsedRealtime()
         // Only the live readiness cache owns a cache revision. Request-scoped
@@ -3868,6 +3891,13 @@ open class MainActivity : android.app.Activity() {
             .put("addressInputHasFocus", addressInputHasFocus)
             .put("suggestionPopupVisible", suggestionPopupVisible)
             .put("dockPageVisible", dockPageVisible)
+            .put("dockPageHostInstanceId", if (::dockPageHost.isInitialized) {
+                (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } else 0L)
+            .put("dockPageFocusedDescendantInstanceId", dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L)
+            .put("dockPageFocusedDescendantHasFocus", dockPageFocusedDescendantHasFocus)
             .put("webViewHasFocus", web.hasFocus())
             .put("webViewHasWindowFocus", web.hasWindowFocus())
             .put("windowCurrentFocusClass", focusedViewName)
@@ -9456,12 +9486,15 @@ open class MainActivity : android.app.Activity() {
         val identitySuggestion = omniboxSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
             ?: homeSuggestionsPopup?.takeIf { it.isShowing && it.isFocusable }
         val identityDock = dockPageIsVisible()
+        val identityDockFocusedDescendant = if (identityDock) dockPageFocusedDescendant() else null
+        val identityDockFocusedDescendantHasFocus = identityDockFocusedDescendant?.hasFocus() == true
         val identityOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
             modalVisible = identityModal != null,
             suggestionPopupVisible = identitySuggestion != null,
             addressInputHasFocus = identityAddressFocus,
             imeVisible = identityIme,
-            dockPageVisible = identityDock
+            dockPageVisible = identityDock,
+            dockPageFocusedDescendantHasFocus = identityDockFocusedDescendantHasFocus
         )
         fun identityOf(value: Any?): Long =
             value?.let { (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L) } ?: 0L
@@ -9472,7 +9505,7 @@ open class MainActivity : android.app.Activity() {
             "modal" -> identityOf(identityModal?.key)
             "suggestion" -> identityOf(identitySuggestion)
             "ime" -> identityOf(addressInput)
-            "dock-page" -> if (::dockPageHost.isInitialized) identityOf(dockPageHost) else 0L
+            "dock-page-content" -> identityOf(identityDockFocusedDescendant)
             "address" -> if (::addressInput.isInitialized) identityOf(addressInput) else 0L
             else -> identityOf(identityWeb)
         }
@@ -9493,7 +9526,7 @@ open class MainActivity : android.app.Activity() {
                 "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
                 "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
                 "ime" -> identityAddressFocus && identityIme
-                "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasFocus()
+                "dock-page-content" -> identityDockFocusedDescendantHasFocus
                 "address" -> identityAddressFocus
                 else -> identityWeb?.hasFocus() == true
             },
@@ -9501,7 +9534,7 @@ open class MainActivity : android.app.Activity() {
                 "modal" -> identityModal?.key?.window?.decorView?.hasWindowFocus() == true
                 "suggestion" -> identitySuggestion?.contentView?.hasWindowFocus() == true
                 "ime" -> ::addressInput.isInitialized && addressInput.hasWindowFocus() && identityWindowFocus
-                "dock-page" -> ::dockPageHost.isInitialized && dockPageHost.hasWindowFocus()
+                "dock-page-content" -> identityDockFocusedDescendant?.hasWindowFocus() == true
                 "address" -> ::addressInput.isInitialized && addressInput.hasWindowFocus()
                 else -> identityWeb?.hasWindowFocus() == true
             },
@@ -9591,18 +9624,23 @@ open class MainActivity : android.app.Activity() {
                 }
                 val popupContent = suggestionPopup?.contentView
                 val focusedView = popupContent?.findFocus() ?: decorView.findFocus() ?: root.findFocus()
+                val dockPageFocusedDescendant = if (dockPageVisible) dockPageFocusedDescendant() else null
+                val dockPageFocusedDescendantHasFocus = dockPageFocusedDescendant?.hasFocus() == true
                 val popupWindowFocus = popupContent?.hasWindowFocus() == true
                 val focusOwnerKind = AcceptanceSnapshotFocusOwnerContract.resolveOwnerKind(
                     modalVisible = modalEntry != null,
                     suggestionPopupVisible = suggestionsVisible,
                     addressInputHasFocus = addressFocused,
                     imeVisible = imeVisible,
-                    dockPageVisible = dockPageVisible
+                    dockPageVisible = dockPageVisible,
+                    dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
                 )
                 val focusOwnerInstanceId = when (focusOwnerKind) {
                     "modal" -> (System.identityHashCode(modalEntry!!.key).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     "ime" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
-                    "dock-page" -> (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                    "dock-page-content" -> dockPageFocusedDescendant?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
                     "suggestion" -> (System.identityHashCode(suggestionPopup!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     "address" -> (System.identityHashCode(addressInput).toLong() and 0xffffffffL).coerceAtLeast(1L)
                     else -> (System.identityHashCode(web!!).toLong() and 0xffffffffL).coerceAtLeast(1L)
@@ -9610,7 +9648,7 @@ open class MainActivity : android.app.Activity() {
                 val focusOwnerHasFocus = when (focusOwnerKind) {
                     "modal" -> modalWindowFocus
                     "ime" -> addressFocused && imeVisible
-                    "dock-page" -> dockPageHost.hasFocus()
+                    "dock-page-content" -> dockPageFocusedDescendantHasFocus
                     // PopupWindow's own focused window proves it owns interaction even
                     // when Android has not assigned descendant focus to a suggestion row.
                     "suggestion" -> popupWindowFocus
@@ -9620,7 +9658,7 @@ open class MainActivity : android.app.Activity() {
                 val focusOwnerHasWindowFocus = when (focusOwnerKind) {
                     "modal" -> modalWindowFocus
                     "ime" -> addressInput.hasWindowFocus() && activityWindowFocus
-                    "dock-page" -> dockPageHost.hasWindowFocus()
+                    "dock-page-content" -> dockPageFocusedDescendant?.hasWindowFocus() == true
                     "suggestion" -> popupWindowFocus
                     "address" -> addressInput.hasWindowFocus()
                     else -> webViewWindowFocus
@@ -9651,7 +9689,14 @@ open class MainActivity : android.app.Activity() {
                         addressInputHasFocus = addressFocused,
                         imeVisible = imeVisible,
                         suggestionPopupVisible = suggestionsVisible,
-                        dockPageVisible = dockPageVisible
+                        dockPageVisible = dockPageVisible,
+                        dockPageHostInstanceId = if (::dockPageHost.isInitialized) {
+                            (System.identityHashCode(dockPageHost).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                        } else 0L,
+                        dockPageFocusedDescendantInstanceId = dockPageFocusedDescendant?.let {
+                            (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+                        } ?: 0L,
+                        dockPageFocusedDescendantHasFocus = dockPageFocusedDescendantHasFocus
                     )
                 } else listOf("active-tab-missing")
                 val focusReady = tab != null && web != null && currentFocusFailures.isEmpty()
@@ -11347,6 +11392,13 @@ open class MainActivity : android.app.Activity() {
     private fun dockPageIsVisible(): Boolean =
         ::dockPageHost.isInitialized && dockPageHost.visibility == View.VISIBLE
 
+    /** Only a focused child can own dock-page focus; the host is passive. */
+    private fun dockPageFocusedDescendant(): View? {
+        if (!dockPageIsVisible() || !dockPageHost.isShown) return null
+        val focused = dockPageHost.findFocus() ?: return null
+        return focused.takeIf { it !== dockPageHost && it.hasFocus() }
+    }
+
     /**
      * Native backdrop material for full-screen dock pages. A separate LiquidGlassView
      * owns only the surface pixels; all real text, scrolling and controls stay in the
@@ -11544,6 +11596,28 @@ open class MainActivity : android.app.Activity() {
         addressInput.clearFocus()
         root.invalidate()
         if (!dockPageIsVisible()) {
+            val openModal = acceptanceModalDialogs.keys.any { it.isShowing }
+            val openSuggestion = omniboxSuggestionsPopup?.isShowing == true ||
+                homeSuggestionsPopup?.isShowing == true
+            val imeVisible = isAddressEditorImeVisible()
+            val restoredWebView = activeTab?.webView
+            if (!openModal && !openSuggestion && !imeVisible &&
+                fullscreenCustomView == null && miniPlayer == null &&
+                restoredWebView != null && restoredWebView.isAttachedToWindow &&
+                restoredWebView.isShown && restoredWebView.isFocusable &&
+                restoredWebView.isFocusableInTouchMode
+            ) {
+                val focusRequested = restoredWebView.hasFocus() ||
+                    restoredWebView.requestFocus() || restoredWebView.requestFocusFromTouch()
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "DOCK_PAGE_CLOSE_FOCUS_RESTORE|owner=webview" +
+                        "|requestAccepted=" + focusRequested +
+                        "|hasFocus=" + restoredWebView.hasFocus() +
+                        "|hasWindowFocus=" + restoredWebView.hasWindowFocus() +
+                        "|tabId=" + activeTab?.id.orEmpty()
+                )
+            }
             scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")
             if (privateMode) {
                 schedulePrivateNavigationSnapshotFocusRecovery(

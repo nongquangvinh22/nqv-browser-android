@@ -1,10 +1,8 @@
 package vn.nongquangvinh.nqvbrowser
 
 /**
- * Describes which visible UI surface owns interaction when an immutable navigation
- * snapshot is captured. WebView focus is required only when the WebView is the owner.
- * A modal owns a separate Window; address/IME, suggestion and dock surfaces own their
- * own focus without borrowing focus from the covered WebView.
+ * Focus belongs to the visible interactive surface, never a passive Activity-root container.
+ * DockPageHost is only a layout host; its real focused descendant may own focus by identity.
  */
 internal object AcceptanceSnapshotFocusOwnerContract {
     fun resolveOwnerKind(
@@ -12,13 +10,14 @@ internal object AcceptanceSnapshotFocusOwnerContract {
         suggestionPopupVisible: Boolean,
         addressInputHasFocus: Boolean,
         imeVisible: Boolean,
-        dockPageVisible: Boolean
+        dockPageVisible: Boolean,
+        dockPageFocusedDescendantHasFocus: Boolean = false
     ): String = when {
         modalVisible -> "modal"
         suggestionPopupVisible -> "suggestion"
         addressInputHasFocus && imeVisible -> "ime"
-        dockPageVisible -> "dock-page"
         addressInputHasFocus -> "address"
+        dockPageVisible && dockPageFocusedDescendantHasFocus -> "dock-page-content"
         else -> "webview"
     }
 
@@ -38,7 +37,10 @@ internal object AcceptanceSnapshotFocusOwnerContract {
         addressInputHasFocus: Boolean,
         imeVisible: Boolean,
         suggestionPopupVisible: Boolean,
-        dockPageVisible: Boolean
+        dockPageVisible: Boolean,
+        dockPageHostInstanceId: Long = 0L,
+        dockPageFocusedDescendantInstanceId: Long = 0L,
+        dockPageFocusedDescendantHasFocus: Boolean = false
     ): List<String> {
         val failures = ArrayList<String>()
         if (!effectiveWindowHasFocus) failures += "window-not-focused"
@@ -46,13 +48,12 @@ internal object AcceptanceSnapshotFocusOwnerContract {
         if (ownerInstanceId <= 0L) failures += "focus-owner-instance-missing"
         if (!ownerHasFocus) failures += "focus-owner-not-focused"
         if (!ownerHasWindowFocus) failures += "focus-owner-window-not-focused"
+        if (ownerKind == "dock-page") failures += "passive-dock-page-cannot-own-focus"
 
         if (modalKinds.isNotEmpty()) {
             if (ownerKind != "modal") failures += "modal-focus-owner-mismatch"
             if (!modalWindowHasFocus) failures += "modal-window-not-focused"
-            if (modalInstanceIds.size != modalKinds.size) {
-                failures += "modal-identity-state-invalid"
-            }
+            if (modalInstanceIds.size != modalKinds.size) failures += "modal-identity-state-invalid"
             if (ownerModalKind.isBlank() || ownerModalKind != modalKinds.lastOrNull()) {
                 failures += "focus-owner-modal-kind-mismatch"
             }
@@ -68,8 +69,20 @@ internal object AcceptanceSnapshotFocusOwnerContract {
         when {
             suggestionPopupVisible -> if (ownerKind != "suggestion") failures += "suggestion-focus-owner-mismatch"
             imeVisible -> if (ownerKind != "ime") failures += "ime-focus-owner-mismatch"
-            dockPageVisible -> if (ownerKind != "dock-page") failures += "dock-page-focus-owner-mismatch"
             addressInputHasFocus -> if (ownerKind != "address") failures += "address-focus-owner-mismatch"
+            ownerKind == "dock-page-content" -> {
+                if (!dockPageVisible) failures += "dock-page-content-without-visible-host"
+                if (!dockPageFocusedDescendantHasFocus) failures += "dock-page-content-descendant-not-focused"
+                if (dockPageFocusedDescendantInstanceId <= 0L || ownerInstanceId != dockPageFocusedDescendantInstanceId) {
+                    failures += "dock-page-content-identity-mismatch"
+                }
+                if (dockPageHostInstanceId > 0L && ownerInstanceId == dockPageHostInstanceId) {
+                    failures += "passive-dock-page-host-selected-as-owner"
+                }
+            }
+            dockPageVisible && dockPageFocusedDescendantHasFocus -> {
+                failures += "dock-page-descendant-owner-mismatch"
+            }
             else -> {
                 if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"
                 if (!activityWindowHasFocus) failures += "activity-window-not-focused"

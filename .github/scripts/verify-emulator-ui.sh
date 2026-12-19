@@ -5491,6 +5491,10 @@ def _test_cold_start_navigation_main_looper_contract():
         "ownerInstanceId != modalInstanceIds.lastOrNull()",
         "return failures",
         'if (ownerKind != "webview") failures += "webview-focus-owner-mismatch"',
+        'if (ownerKind == "dock-page") failures += "passive-dock-page-cannot-own-focus"',
+        'if (!dockPageFocusedDescendantHasFocus) failures += "dock-page-content-descendant-not-focused"',
+        'ownerInstanceId != dockPageFocusedDescendantInstanceId',
+        'ownerInstanceId == dockPageHostInstanceId',
         'if (!webViewHasFocus) failures += "webview-not-focused"',
         'if (!webViewHasWindowFocus) failures += "webview-window-not-focused"',
     )
@@ -5498,10 +5502,13 @@ def _test_cold_start_navigation_main_looper_contract():
     modal_branch = focus_owner_source.find("if (modalKinds.isNotEmpty())")
     modal_return = focus_owner_source.find("return failures", modal_branch)
     non_modal_branch = focus_owner_source.find("when {", modal_return)
+    dock_content_gate = focus_owner_source.find('ownerKind == "dock-page-content"', non_modal_branch)
     webview_focus_gate = focus_owner_source.find('if (!webViewHasFocus)', non_modal_branch)
-    if missing_focus_owner or not (0 <= modal_branch < modal_return < non_modal_branch < webview_focus_gate):
+    if missing_focus_owner or not (
+        0 <= modal_branch < modal_return < non_modal_branch < dock_content_gate < webview_focus_gate
+    ):
         raise AssertionError(
-            "Focus-owner contract must validate the exact topmost modal first and only gate WebView focus for a no-modal WebView owner: "
+            "Focus-owner contract must validate exact modal identity, reject passive DockPageHost ownership, bind exact dock content focus, and gate WebView focus strictly: "
             + repr(missing_focus_owner)
         )
     readiness_owner_contract = (
