@@ -755,7 +755,6 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             "repairWrites >=",
             "MAX_ATOMIC_PUBLICATION_REBASE_WRITES",
             "owner-state-did-not-stabilize-within-bounded-rebase",
-            "navigationAcceptanceOwnerState !== ownerAtConfirm",
             "writeAndReadOwnerRebase(normalizedAtConfirm)",
             "persistedOwnerMatches(verifiedRepairSnapshot, normalizedAtConfirm)",
             "persistedOwnerSnapshot = verifiedRepairSnapshot",
@@ -770,6 +769,25 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
                 "bounded owner reconcile loop is incomplete or no longer fail-closed: " +
                 repr(missing_loop_contract)
             )
+
+    # The last successful pass must explicitly linearize the latest normalized owner;
+    # this replaces the brittle requirement for a particular object-reference marker.
+    if not re.search(
+        r"finalOwner\\s*=\\s*normalizedAtConfirm\\s+ownerConfirmed\\s*=\\s*true",
+        confirm,
+    ):
+        violations.append(
+            "bounded owner reconcile loop must retain a final stable-owner confirmation"
+        )
+    if not re.search(
+        r"confirmationPasses\\s*>=\\s*"
+        r"AcceptanceActivityOwnerStateContract\\.MAX_ATOMIC_PUBLICATION_REBASE_WRITES"
+        r"\\s*\\+\\s*1",
+        confirm,
+    ) or "confirmationPasses += 1" not in confirm:
+        violations.append(
+            "bounded owner reconcile loop must cap confirmation passes after three repair writes"
+        )
 
     # Extract the real AtomicFile read-back race guard from the Kotlin block.
     # The marker is valid only after the entire guard body has been parsed.
@@ -804,7 +822,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
             )
 
     if "val verifiedRepairSnapshot = repairedSnapshot ?: run" not in confirm:
-        violations.append("every bounded owner repair write must null-check its AtomicFile read-back")
+        violations.append("repair snapshot must be null-checked before JSONObject field access and fail closed")
     if "repairedSnapshot.optLong(" in confirm or "persistedOwnerSnapshot = repairedSnapshot" in confirm:
         violations.append("nullable repairedSnapshot must not be dereferenced or published before non-null is established")
     if "val normalizedAtConfirm = ownerDecision.normalized ?: run" not in confirm:
@@ -948,6 +966,16 @@ def validate_owner_lifecycle_rebase_source() -> None:
             "bounded owner reconcile loop is incomplete or no longer fail-closed",
         ),
         (
+            "missing final owner confirmation",
+            lambda: _replace_in_confirm(
+                main,
+                "ownerConfirmed = true",
+                "ownerConfirmed = false",
+                after="finalOwner = normalizedAtConfirm",
+            ),
+            "bounded owner reconcile loop must retain a final stable-owner confirmation",
+        ),
+        (
             "owner rebase payload uses shared live-cache nonce",
             lambda: _replace_in_confirm(
                 main,
@@ -1007,6 +1035,57 @@ def validate_owner_lifecycle_rebase_source() -> None:
         if not any(expected_diagnostic in issue for issue in mutation_violations):
             fail(
                 f"owner preflight negative fixture {label} did not fail for the expected reason "
+                f"{expected_diagnostic!r}: {mutation_violations!r}"
+            )
+        if label == "nullable AtomicFile repair snapshot" and mutation_violations != [expected_diagnostic]:
+            fail(
+                "owner preflight negative fixture nullable AtomicFile repair snapshot must fail "
+                "for exactly one null-readback diagnostic, without unrelated owner-loop failures: "
+                + repr(mutation_violations)
+            )
+
+    # Mutation-check the strict identity and focus boundaries independently.  These
+    # mutations must never be accepted as a valid same-owner input-focus rebase.
+    strict_owner_mutations = (
+        (
+            "allow process-instance replacement",
+            "current.processInstanceId != captured.processInstanceId",
+            "false",
+            "rebase contract no longer fails closed on same-owner Activity/process/tab/foreground/revision:",
+        ),
+        (
+            "allow active-tab replacement",
+            "current.activeTabId != captured.activeTabId",
+            "false",
+            "rebase contract no longer fails closed on same-owner Activity/process/tab/foreground/revision:",
+        ),
+        (
+            "allow modal focus state",
+            "state.modalKinds.isNotEmpty()",
+            "false",
+            "focus-state validator lost foreground/window/modal/IME constraints:",
+        ),
+        (
+            "allow invalid focus transition",
+            "if (!hasSameFocusState(captured, current) && !inputFocusTransition) return null",
+            "if (false) return null",
+            "rebase contract no longer fails closed on same-owner Activity/process/tab/foreground/revision:",
+        ),
+        (
+            "raise fixed AtomicFile repair write ceiling",
+            "const val MAX_ATOMIC_PUBLICATION_REBASE_WRITES = 3",
+            "const val MAX_ATOMIC_PUBLICATION_REBASE_WRITES = 4",
+            "AtomicFile owner rebase write ceiling must remain fixed at three",
+        ),
+    )
+    for label, old, new, expected_diagnostic in strict_owner_mutations:
+        if old not in owner:
+            fail(f"owner contract mutation fixture {label} could not find its source anchor")
+        mutated_owner = owner.replace(old, new, 1)
+        mutation_violations = _owner_source_violations(mutated_owner, main, tests)
+        if not any(expected_diagnostic in issue for issue in mutation_violations):
+            fail(
+                f"owner contract mutation fixture {label} did not fail for the expected reason "
                 f"{expected_diagnostic!r}: {mutation_violations!r}"
             )
 
