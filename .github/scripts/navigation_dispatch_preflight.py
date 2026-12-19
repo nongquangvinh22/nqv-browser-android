@@ -16,6 +16,8 @@ PYTHON_LAUNCH = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'"
 
 ASSIGNMENTS = {
     "_NAVIGATION_BROADCAST_NONCES_SENT",
+    "_NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS",
+    "_NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS",
     "_NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS",
     "_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS",
     "_NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS",
@@ -23,13 +25,18 @@ ASSIGNMENTS = {
     "_NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS",
     "_NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS",
 }
-CLASSES = {"BoundedAdbCommandTimeout", "DuplicateNavigationBroadcastNonce"}
+CLASSES = {
+    "BoundedAdbCommandTimeout",
+    "DuplicateNavigationBroadcastNonce",
+    "NavigationDispatchObservationBudgetExhausted",
+}
 FUNCTIONS = {
     "_navigation_request_id_from_args",
     "_parse_broadcast_result",
     "_run_navigation_broadcast_once",
     "_classify_navigation_dispatch_observation",
     "_navigation_broadcast_command_timeout_seconds",
+    "_navigation_lifecycle_observation_budget_ms",
     "_navigation_dispatch_observation_flags",
     "_navigation_dispatch_retry_allowed",
     "_navigation_dispatch_failure_class",
@@ -88,6 +95,7 @@ def selected_fixture_module(source: str) -> tuple[ast.Module, int]:
 
     parser_line = top_level_functions["_parse_broadcast_result"].lineno
     runner_line = top_level_functions["_run_navigation_broadcast_once"].lineno
+    observation_budget_line = top_level_functions["_navigation_lifecycle_observation_budget_ms"].lineno
     retry_fixture_line = top_level_functions["_test_navigation_dispatch_timeout_recovery_fixtures"].lineno
     retry_call_lines = [
         node.lineno
@@ -99,7 +107,9 @@ def selected_fixture_module(source: str) -> tuple[ast.Module, int]:
     ]
     if len(retry_call_lines) != 1:
         fail("expected exactly one eager navigation dispatch retry fixture call")
-    if not (parser_line < runner_line < retry_fixture_line < retry_call_lines[0]):
+    if not (
+        parser_line < runner_line < observation_budget_line < retry_fixture_line < retry_call_lines[0]
+    ):
         fail(
             "broadcast result parser must be defined before the runner and eager retry fixture; "
             f"parser={parser_line}, runner={runner_line}, fixture={retry_fixture_line}, "
@@ -627,16 +637,65 @@ def validate_owner_lifecycle_rebase_source() -> None:
         if not _owner_source_violations(owner, broken_main, tests):
             fail(f"owner preflight negative fixture escaped validation: {label}")
 
+
+
+
+def validate_navigation_dispatch_budget_contract(source: str) -> None:
+    parsed = ast.parse(source, filename=str(HARNESS))
+    request = next(
+        (node for node in parsed.body if isinstance(node, ast.FunctionDef)
+         and node.name == "request_app_navigation_snapshot"),
+        None,
+    )
+    if request is None:
+        fail("request_app_navigation_snapshot function is missing")
+    function_source = "\n".join(source.splitlines()[request.lineno - 1:request.end_lineno])
+    required = (
+        "lifecycle_observation_deadline =",
+        "_navigation_lifecycle_observation_budget_ms(",
+        "independent_observation=broadcast_timeout is not None",
+        "deadline=lifecycle_observation_deadline",
+        "deadline_override=read_deadline if independent_observation else None",
+        "deadline_override=post_timeout_deadline",
+        "except NavigationDispatchObservationBudgetExhausted:",
+        "_navigation_dispatch_retry_allowed(",
+        "dispatch_deadline - 0.55",
+    )
+    missing = [token for token in required if token not in function_source]
+    if missing:
+        fail("broadcast timeout reader/receipt contract is incomplete: " + repr(missing))
+    reader_call = function_source.find("observation_files = read_navigation_attempt_files(")
+    independent_call = function_source.find("independent_observation=broadcast_timeout is not None")
+    retry_gate = function_source.find("_navigation_dispatch_retry_allowed(")
+    if not (0 <= reader_call < independent_call < retry_gate):
+        fail("retry gate precedes independent lifecycle observation for the same requestId")
+
+    budget_fn = next(
+        node for node in parsed.body if isinstance(node, ast.FunctionDef)
+        and node.name == "_navigation_lifecycle_observation_budget_ms"
+    )
+    budget_source = "\n".join(source.splitlines()[budget_fn.lineno - 1:budget_fn.end_lineno])
+    for token in (
+        "_NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS",
+        "_NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS",
+        "NavigationDispatchObservationBudgetExhausted",
+    ):
+        if token not in budget_source:
+            fail("lifecycle observation phase/reserve contract is missing: " + token)
+
+
 def main() -> None:
     source = embedded_python_source()
     validate_snapshot_logcat_boundary(source)
+    validate_navigation_dispatch_budget_contract(source)
     validate_network_final_gate(source)
     validate_owner_lifecycle_rebase_source()
     module, _ = selected_fixture_module(source)
     run_fixtures(module)
     print(
         "[preflight][navigation-dispatch] PASS startup + lifecycle fixtures; "
-        "ACK=1365ms; retry=fresh-nonce-only; completed-without-ack=no-retry; "
+        "ACK=1365ms; #1044 independent-reader=3700ms; receipt-before-retry; "
+        "retry=fresh-nonce-only; completed-without-ack=no-retry; "
         "skip-not-pass=terminal-TIMEOUT_NETWORK; same-Activity-resume=rebase-only; "
         "owner/tab/process/background-change=fail-closed; snapshot/logcat boundary preserved",
         flush=True,

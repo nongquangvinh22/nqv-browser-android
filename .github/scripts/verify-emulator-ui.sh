@@ -758,6 +758,8 @@ def acceptance_excepthook(error_type, error, traceback):
         failure_class = "TIMEOUT_UI_OBSERVATION"
     elif isinstance(error, LauncherStateUnavailableError):
         failure_class = "FAIL_LAUNCHER_STATE"
+    elif isinstance(error, NavigationDispatchObservationBudgetExhausted):
+        failure_class = "TIMEOUT_INFRA"
     elif isinstance(error, NavigationDispatchTransportTimeout):
         failure_class = "TIMEOUT_TRANSPORT"
     elif isinstance(error, NavigationDispatchPublishFailure):
@@ -1532,6 +1534,10 @@ class DuplicateNavigationBroadcastNonce(RuntimeError):
     """A request-scoped snapshot nonce may be dispatched only once."""
 
 
+class NavigationDispatchObservationBudgetExhausted(RuntimeError):
+    """The harness cannot spawn a bounded lifecycle read within its observation budget."""
+
+
 _NAVIGATION_BROADCAST_NONCES_SENT = set()
 _NAVIGATION_ATTEMPT_READER_MKSH_PREFLIGHT_DONE = False
 
@@ -1667,6 +1673,8 @@ _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS = 0.55
 _NAVIGATION_RETRY_MIN_COMMAND_SECONDS = 1.80
 _NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS = 2.20
 _NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS = 0.25
+_NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS = 3700
+_NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS = 550
 
 
 def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
@@ -1682,6 +1690,23 @@ def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
     # 1,100ms; do not emit a nominal entry window of 1,099ms.
     available = max(available, _NAVIGATION_RECEIVER_ENTRY_DEADLINE_SECONDS)
     return min(_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS, available)
+
+
+def _navigation_lifecycle_observation_budget_ms(section_remaining_ms):
+    """Reserve a bounded sidecar-reader + same-nonce poll window from section time."""
+    remaining = float(section_remaining_ms)
+    if not math.isfinite(remaining):
+        raise NavigationDispatchObservationBudgetExhausted(
+            "TIMEOUT_INFRA: lifecycle observation has a non-finite section budget"
+        )
+    usable = int(math.floor(remaining - _NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS))
+    if usable <= 50:
+        raise NavigationDispatchObservationBudgetExhausted(
+            "TIMEOUT_INFRA: lifecycle observation cannot spawn a bounded ADB cat; "
+            f"sectionRemainingMs={int(remaining)} "
+            f"ownerReserveMs={_NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS}"
+        )
+    return min(_NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS, usable)
 
 
 def _navigation_dispatch_observation_flags(observation_files):
@@ -1860,6 +1885,51 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
     if _navigation_broadcast_command_timeout_seconds(1.64) is not None:
         raise AssertionError("dispatch must fail closed when 1,100ms entry + 550ms reserve cannot fit")
 
+    # Exact Emulator #1044 reproduction: 2,500ms dispatch, 1,805ms broadcast,
+    # 144ms initial reader, 106ms snapshot cat and only 37ms left for receipt.
+    dispatch_budget_ms = 2500
+    broadcast_elapsed_ms = 1805
+    legacy_reader_budget_ms = 144
+    first_snapshot_cat_elapsed_ms = 106
+    legacy_receipt_remaining_ms = 37
+    section_remaining_ms = 177408
+    if (dispatch_budget_ms, broadcast_elapsed_ms, legacy_reader_budget_ms,
+        first_snapshot_cat_elapsed_ms, legacy_receipt_remaining_ms, section_remaining_ms
+    ) != (2500, 1805, 144, 106, 37, 177408):
+        raise AssertionError("Emulator #1044 budget reproduction values changed")
+    if legacy_reader_budget_ms <= 50 or legacy_receipt_remaining_ms >= 50:
+        raise AssertionError("Emulator #1044 must reproduce a receipt budget below spawn floor")
+    independent_budget_ms = _navigation_lifecycle_observation_budget_ms(section_remaining_ms)
+    if independent_budget_ms != 3700:
+        raise AssertionError("reader remained clamped to the consumed dispatch deadline")
+    remaining_after_snapshot_ms = independent_budget_ms - first_snapshot_cat_elapsed_ms
+    receipt_cat_budget_ms = _navigation_cat_next_budget_ms(
+        [first_snapshot_cat_elapsed_ms], None, remaining_after_snapshot_ms
+    )
+    if receipt_cat_budget_ms <= 50:
+        raise AssertionError("independent reader failed to fund a receipt cat spawn")
+    try:
+        _navigation_lifecycle_observation_budget_ms(600)
+    except NavigationDispatchObservationBudgetExhausted:
+        pass
+    else:
+        raise AssertionError("sub-spawn lifecycle budget must become TIMEOUT_INFRA before ADB spawn")
+
+    accepted_request_id = "video-master-off-timeout-a1"
+    accepted_receipt = {
+        "requestId": accepted_request_id, "kind": "navigation",
+        "outcome": "published", "accepted": True, "queued": False, "published": True,
+    }
+    accepted_observation = _classify_navigation_dispatch_observation(
+        None, accepted_receipt, None, None, None, True, accepted_request_id
+    )
+    if accepted_observation != "dispatch-receipt-ready":
+        raise AssertionError("matching accepted receipt did not settle the broadcast timeout")
+    if _navigation_dispatch_retry_allowed(accepted_observation, 1, 2, 5.0):
+        raise AssertionError("accepted receipt must block a second broadcast nonce")
+    if _navigation_dispatch_retry_allowed("snapshot-published-awaiting-receipt", 1, 2, 5.0):
+        raise AssertionError("published snapshot without receipt must keep the same nonce")
+
     # An attempt may be retried only after all four lifecycle files were read
     # successfully and confirmed missing, with process and foreground owner alive.
     missing = {
@@ -1975,6 +2045,13 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
 
     if _navigation_dispatch_failure_class("dispatch-observation-unknown") != "TIMEOUT_TRANSPORT":
         raise AssertionError("ambiguous broadcast timeout was classified as FAIL_ASSERT")
+    print(
+        "[acceptance][navigation-dispatch-budget-fixture] PASS #1044 dispatch=2500ms "
+        "broadcast=1805ms legacy-reader=144ms snapshotCat=106ms remaining=37ms "
+        "independent-reader=3700ms receipt-before-retry accepted/published=no-retry "
+        "sub-spawn=TIMEOUT_INFRA",
+        flush=True,
+    )
     print(
         "[acceptance][navigation-dispatch-fixtures] PASS ack=1365ms budget=1800ms "
         "confirmed-no-entry fresh-nonce retry=2/2 unknown-ingress-no-retry "
@@ -11850,29 +11927,39 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             )
         return adb(*args, check=False, timeout=min(cap, remaining))
 
-    def snapshot_adb_once(args, cap, label):
-        """Bound one read-only observation without the generic adb retry/backoff loop."""
-        remaining = request_deadline - time.monotonic()
+    def snapshot_adb_once(args, cap, label, deadline_override=None):
+        """Bound one observation by dispatch or an explicit post-timeout lifecycle reserve."""
+        deadline = deadline_override if deadline_override is not None else request_deadline
+        remaining = deadline - time.monotonic()
         if bounded:
             remaining = min(
                 remaining,
                 check_acceptance_deadline("navigation-snapshot-once:" + label),
             )
         if remaining <= 0.05:
+            if deadline_override is not None:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: post-timeout process/owner check cannot spawn; " + label
+                )
             raise TimeoutError("Navigation snapshot budget expired at " + label)
         return bounded_adb_command(
             list(args), timeout=min(cap, remaining), check=False
         )
 
-    def snapshot_adb_once_result(args, cap, label):
-        """Preserve ADB exit status so a missing file cannot masquerade as a read failure."""
-        remaining = request_deadline - time.monotonic()
+    def snapshot_adb_once_result(args, cap, label, deadline_override=None):
+        """Preserve ADB exit status while honoring the explicit lifecycle reader deadline."""
+        deadline = deadline_override if deadline_override is not None else request_deadline
+        remaining = deadline - time.monotonic()
         if bounded:
             remaining = min(
                 remaining,
                 check_acceptance_deadline("navigation-snapshot-cat-once:" + label),
             )
         if remaining <= 0.05:
+            if deadline_override is not None:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: lifecycle sidecar cat cannot spawn; " + label
+                )
             raise TimeoutError("Navigation snapshot budget expired at " + label)
         return bounded_adb_command(
             list(args), timeout=min(cap, remaining), check=False, return_result=True
@@ -11983,13 +12070,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             "; snapshotReadError=" + repr(snapshot_read_error)
         )
 
-    def read_navigation_file(nonce, key, label, cap=1.0, deadline=None, max_attempts=1):
+    def read_navigation_file(
+        nonce, key, label, cap=1.0, deadline=None, max_attempts=1,
+        independent_observation=False,
+    ):
         """Read one lifecycle file once; phase-level polling owns retries for the same nonce."""
         names = _navigation_attempt_file_paths(nonce)
         if key not in names:
             raise ValueError("unknown lifecycle key: " + repr(key))
         started = time.monotonic()
-        limits = [request_deadline, started + cap]
+        limits = [started + cap]
+        if not independent_observation:
+            limits.append(request_deadline)
         if deadline is not None:
             limits.append(deadline)
         if bounded:
@@ -12000,10 +12092,19 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         command_args = _navigation_attempt_file_cat_args(package, names[key])
 
         def execute(timeout_seconds):
+            effective_timeout = min(
+                timeout_seconds, max(0.0, read_deadline - time.monotonic())
+            )
+            if independent_observation and effective_timeout <= 0.05:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: lifecycle reader cannot spawn ADB cat; "
+                    f"request={nonce}; key={key}; effectiveTimeoutMs={int(effective_timeout * 1000)}"
+                )
             return snapshot_adb_once_result(
                 command_args,
-                min(timeout_seconds, max(0.001, read_deadline - time.monotonic())),
+                max(0.001, effective_timeout),
                 label + ":" + key,
+                deadline_override=read_deadline if independent_observation else None,
             )
 
         record = _read_navigation_cat_with_retry(
@@ -12027,7 +12128,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         return record
 
     def read_navigation_attempt_files(
-        nonce, label, cap=2.4, deadline=None, read_keys=None, previous=None
+        nonce, label, cap=2.4, deadline=None, read_keys=None, previous=None,
+        independent_observation=False,
     ):
         """
         Read terminal state first, then only the evidence needed for this lifecycle phase.
@@ -12039,15 +12141,24 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         """
         names = _navigation_attempt_file_paths(nonce)
         started = time.monotonic()
-        # Reserve 550ms against the overall request deadline for independent PID
-        # and resumed-owner checks, not against a short poll sub-window.
-        limits = [request_deadline - 0.55, started + cap]
+        if independent_observation and deadline is None:
+            raise NavigationDispatchObservationBudgetExhausted(
+                "TIMEOUT_INFRA: independent lifecycle reader requires a section deadline"
+            )
+        # Normal dispatch keeps its 550ms reserve against request_deadline. After a
+        # broadcast timeout, the caller supplies a separate, finite section deadline.
+        limits = [started + cap]
+        if not independent_observation:
+            limits.append(request_deadline - 0.55)
         if deadline is not None:
             limits.append(deadline)
         if bounded:
-            limits.append(started + check_acceptance_deadline(
+            phase_remaining = check_acceptance_deadline(
                 "navigation-lifecycle-reader:" + label
-            ) - 0.55)
+            )
+            limits.append(started + phase_remaining - (
+                0.0 if independent_observation else 0.55
+            ))
         reader_deadline = min(limits)
 
         if isinstance(previous, dict) and isinstance(previous.get("_records"), dict):
@@ -12089,6 +12200,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     cap=max(0.001, reader_deadline - time.monotonic()),
                     deadline=reader_deadline,
                     max_attempts=1,
+                    independent_observation=independent_observation,
                 )
                 record["attempts"] = old_attempts + list(record.get("attempts", []))
                 results[key] = record
@@ -12190,10 +12302,11 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         flush=True,
     )
 
-    def process_is_alive(label):
+    def process_is_alive(label, deadline_override=None):
         output = snapshot_adb_once(
             ("shell", "pidof", expected_process),
             0.25, label,
+            deadline_override=deadline_override,
         )
         lowered = output.casefold()
         if any(marker in lowered for marker in ("not found", "permission denied", "inaccessible")):
@@ -12244,12 +12357,34 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         broadcast_elapsed_ms = int((time.monotonic() - broadcast_started) * 1000)
         result_code, _broadcast_detail = _parse_broadcast_result(request_output)
 
-        # First read is immediate. If the receiver entered, keep polling its exact
-        # nonce until its final ACK appears or the caller's existing deadline expires.
+        lifecycle_observation_deadline = None
+        if broadcast_timeout is not None:
+            section_remaining_ms = int(
+                check_acceptance_deadline(
+                    "navigation-lifecycle-observation-budget:" + request_id
+                ) * 1000
+            )
+            lifecycle_budget_ms = _navigation_lifecycle_observation_budget_ms(
+                section_remaining_ms
+            )
+            lifecycle_observation_deadline = time.monotonic() + lifecycle_budget_ms / 1000.0
+            print(
+                "[acceptance][navigation-dispatch-observation-budget] "
+                f"requestId={request_id} dispatchBudgetMs={int(timeout * 1000)} "
+                f"broadcastElapsedMs={broadcast_elapsed_ms} sectionRemainingMs={section_remaining_ms} "
+                f"independentLifecycleBudgetMs={lifecycle_budget_ms} "
+                "readerCapMs=2400 sameNoncePollCapMs=1300 ownerReserveMs=550",
+                flush=True,
+            )
+
+        # ADB timeout is ambiguous delivery. Observe the same requestId under a
+        # separate section-capped deadline before any fresh-nonce retry is considered.
         observation_files = read_navigation_attempt_files(
             request_id,
             "read-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
             cap=2.4,
+            deadline=lifecycle_observation_deadline,
+            independent_observation=broadcast_timeout is not None,
         )
         candidate_receipt = observation_files.get("receipt")
         receipt_read_error = ""
@@ -12289,11 +12424,15 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 "navigation-main-looper-watchdog-observation:" + request_id
             )
             extension_deadline = time.monotonic() + min(
-                watchdog_observation_budget, phase_remaining
+                watchdog_observation_budget, max(0.0, phase_remaining - 0.55)
             )
             if extension_deadline > request_deadline:
                 request_deadline = extension_deadline
                 dispatch_deadline = max(dispatch_deadline, request_deadline)
+            if lifecycle_observation_deadline is not None:
+                lifecycle_observation_deadline = max(
+                    lifecycle_observation_deadline, extension_deadline
+                )
             poll_window = max(poll_window, declared_main_start_seconds + 0.25)
             print(
                 "[acceptance][navigation-watchdog-observation] "
@@ -12309,7 +12448,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # Keep the 550ms PID/owner verification reserve intact when polling
         # consumes the same request deadline.
         poll_deadline = min(
-            dispatch_deadline - 0.55,
+            lifecycle_observation_deadline
+            if lifecycle_observation_deadline is not None else dispatch_deadline - 0.55,
             time.monotonic() + poll_window,
         )
         while candidate_receipt is None and time.monotonic() < poll_deadline:
@@ -12338,11 +12478,26 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     deadline=poll_deadline,
                     read_keys=poll_keys,
                     previous=observation_files,
+                    independent_observation=broadcast_timeout is not None,
                 )
                 candidate_receipt = observation_files.get("receipt")
+            except NavigationDispatchObservationBudgetExhausted:
+                raise
             except Exception as error:
                 receipt_read_error = repr(error)
                 break
+
+        post_timeout_deadline = None
+        if broadcast_timeout is not None:
+            post_timeout_remaining = check_acceptance_deadline(
+                "navigation-post-timeout-owner-check:" + request_id
+            )
+            post_timeout_deadline = time.monotonic() + min(0.55, post_timeout_remaining)
+            if post_timeout_deadline - time.monotonic() <= 0.05:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: no bounded PID/owner verification budget after broadcast timeout; "
+                    + request_id
+                )
 
         process_alive = None
         process_output = ""
@@ -12352,7 +12507,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         ):
             try:
                 process_alive, process_output = process_is_alive(
-                    "inspect-receiver-process-" + str(dispatch_attempt)
+                    "inspect-receiver-process-" + str(dispatch_attempt),
+                    deadline_override=post_timeout_deadline,
                 )
             except Exception as error:
                 process_output = "process-check-failed:" + repr(error)
@@ -12368,6 +12524,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 owner_after_cat_timeout = snapshot_adb_once(
                     ("shell", "dumpsys", "activity", "activities"),
                     0.25, "verify-owner-after-lifecycle-cat-timeout-" + str(dispatch_attempt),
+                    deadline_override=post_timeout_deadline,
                 )
                 owner_after_cat_kind, owner_after_cat_line = activity_owner(owner_after_cat_timeout)
                 if owner_after_cat_kind != owner_kind:
@@ -12405,6 +12562,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 owner_dump = snapshot_adb_once(
                     ("shell", "dumpsys", "activity", "activities"),
                     0.30, "verify-owner-after-unknown-dispatch-observation-" + str(dispatch_attempt),
+                    deadline_override=post_timeout_deadline,
                 )
                 owner_after_timeout, owner_after_timeout_line = activity_owner(owner_dump)
                 dispatch_attempts.append({
@@ -12443,6 +12601,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 activity_after_timeout = snapshot_adb_once(
                     ("shell", "dumpsys", "activity", "activities"),
                     0.25, "verify-owner-after-dispatch-timeout-" + str(dispatch_attempt),
+                    deadline_override=post_timeout_deadline,
                 )
                 owner_after_timeout, owner_after_timeout_line = activity_owner(activity_after_timeout)
                 dispatch_attempts.append({
