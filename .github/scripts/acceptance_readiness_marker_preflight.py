@@ -189,6 +189,13 @@ def require_reader_contract(wait_node, sequence_node):
         and _string(node.value, "sequence-regressed-state"),
         "sequence-regressed-state",
     )
+    regression_diagnostic = _one(
+        sequence_guard,
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "last_error") for target in node.targets)
+        and _string(node.value, "readiness-write-sequence-regressed"),
+        "sequence-regressed-diagnostic",
+    )
     terminal_branch = _one(
         sequence_guard,
         lambda node: isinstance(node, ast.If) and _state_equals(node.test, "sequence-regressed-state"),
@@ -202,16 +209,41 @@ def require_reader_contract(wait_node, sequence_node):
     sequence_suite = sequence_guard.body
     if (
         regression_state not in sequence_suite
+        or regression_diagnostic not in sequence_suite
         or terminal_branch not in sequence_suite
-        or sequence_suite.index(regression_state) >= sequence_suite.index(terminal_branch)
+        or sequence_suite.index(regression_state) >= sequence_suite.index(regression_diagnostic)
+        or sequence_suite.index(regression_diagnostic) >= sequence_suite.index(terminal_branch)
     ):
         raise AssertionError(
             "Embedded readiness reader contract marker 'sequence-terminal-order' "
-            "must test sequence, assign sequence-regressed-state, then check that state in the same suite"
+            "must test sequence, assign sequence-regressed-state and its diagnostic, then check that state in the same suite"
         )
     if terminal_break not in terminal_branch.body:
         raise AssertionError("Embedded readiness reader contract marker 'sequence-terminal-break' must directly break the poll loop")
 
+    _one(
+        wait_node,
+        lambda node: isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Call)
+        and _name(node.test.left.func, "len")
+        and len(node.test.left.args) == 1
+        and _name(node.test.left.args[0], "uptime_fields")
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Lt)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == 2
+        and any(
+            isinstance(statement, ast.Raise)
+            and isinstance(statement.exc, ast.Call)
+            and _name(statement.exc.func, "ValueError")
+            and len(statement.exc.args) == 1
+            and _string(statement.exc.args[0], "device-uptime-output-missing-fields")
+            for statement in node.body
+        ),
+        "uptime-fields-guard",
+    )
     _one(
         wait_node,
         lambda node: isinstance(node, ast.Call)
@@ -280,6 +312,43 @@ def assert_contract_mutations_are_rejected(runtime):
                           and _string(n.value, "sequence-regressed-state"),
                           "mutation-target-sequence-state")
         assignment.value = ast.Constant(value="sequence-accepted")
+
+    def mutate_sequence_diagnostic(wait, helper):
+        guard = _one(
+            wait,
+            lambda n: isinstance(n, ast.If)
+            and isinstance(n.test, ast.Call)
+            and _name(n.test.func, "_acceptance_snapshot_write_sequence_regressed"),
+            "mutation-target-sequence-branch",
+        )
+        diagnostic = _one(
+            guard,
+            lambda n: isinstance(n, ast.Assign)
+            and any(_name(target, "last_error") for target in n.targets)
+            and _string(n.value, "readiness-write-sequence-regressed"),
+            "mutation-target-sequence-diagnostic",
+        )
+        diagnostic.value = ast.Constant(value="wrong-sequence-diagnostic")
+
+
+    def mutate_uptime_fields_guard(wait, helper):
+        guard = _one(
+            wait,
+            lambda n: isinstance(n, ast.If)
+            and isinstance(n.test, ast.Compare)
+            and isinstance(n.test.left, ast.Call)
+            and _name(n.test.left.func, "len")
+            and len(n.test.left.args) == 1
+            and _name(n.test.left.args[0], "uptime_fields")
+            and len(n.test.ops) == 1
+            and isinstance(n.test.ops[0], ast.Lt)
+            and len(n.test.comparators) == 1
+            and isinstance(n.test.comparators[0], ast.Constant)
+            and n.test.comparators[0].value == 2,
+            "mutation-target-uptime-fields-guard",
+        )
+        guard.test.comparators[0] = ast.Constant(value=1)
+
 
     def mutate_terminal_state(wait, helper):
         guard = _one(wait, lambda n: isinstance(n, ast.If)
@@ -357,6 +426,8 @@ def assert_contract_mutations_are_rejected(runtime):
         ("replace-retry-limit", mutate_retry_limit),
         ("sequence-monotonicity-guard", mutate_sequence_guard),
         ("sequence-regressed-state", mutate_sequence_state),
+        ("sequence-regressed-diagnostic", mutate_sequence_diagnostic),
+        ("uptime-fields-guard", mutate_uptime_fields_guard),
         ("sequence-terminal-branch", mutate_terminal_state),
         ("sequence-terminal-break", mutate_terminal_break),
         ("sequence-terminal-order", mutate_terminal_order),
@@ -515,7 +586,10 @@ def run_atomic_replacement(namespace, marker342):
     return result
 
 
-def run_expected_failure(namespace, fake_adb, expected_reason):
+def run_expected_failure(
+    namespace, fake_adb, expected_reason,
+    expected_read_state=None, expected_last_error=None,
+):
     previous_out = namespace.get("out")
     with tempfile.TemporaryDirectory(prefix="nqv-readiness-preflight-") as temp_dir:
         namespace["out"] = Path(temp_dir)
@@ -540,9 +614,20 @@ def run_expected_failure(namespace, fake_adb, expected_reason):
                 sleeper=fake_sleep,
             )
         except RuntimeError as error:
-            if expected_reason not in str(error):
+            error_text = str(error)
+            if expected_reason not in error_text:
                 raise AssertionError(
-                    "Readiness failure was not classified as " + expected_reason + ": " + str(error)
+                    "Readiness failure was not classified as " + expected_reason + ": " + error_text
+                ) from error
+            if expected_read_state is not None and ("readState=" + repr(expected_read_state)) not in error_text:
+                raise AssertionError(
+                    "Readiness failure ended in the wrong readState; expected=" +
+                    repr(expected_read_state) + ": " + error_text
+                ) from error
+            if expected_last_error is not None and expected_last_error not in error_text:
+                raise AssertionError(
+                    "Readiness failure lacks the expected lastError diagnostic " +
+                    repr(expected_last_error) + ": " + error_text
                 ) from error
         else:
             raise AssertionError("Readiness reader returned success for " + expected_reason)
@@ -746,11 +831,47 @@ def main():
             seq_reads[0] += 1
             result = completed(args, 0, json.dumps(seq[index], separators=(",", ":")))
             return result if return_result else result.stdout
+        if args[-2:] == ["cat", "/proc/uptime"]:
+            return "2713.8 0.0"
         return ""
 
-    run_expected_failure(namespace, sequence_adb, "sequence-regressed-state")
+    run_expected_failure(
+        namespace, sequence_adb, "sequence-regressed-state",
+        expected_read_state="sequence-regressed-state",
+        expected_last_error="readiness-write-sequence-regressed",
+    )
     if seq_reads[0] != 2:
         raise AssertionError("Old sequence fixture did not reach the embedded regression guard")
+
+    for malformed_uptime in ("", "2713.8"):
+        malformed_marker_reads = [0]
+
+        def malformed_uptime_adb(
+            args, timeout=4.0, check=True, return_result=False,
+            uptime_payload=malformed_uptime,
+        ):
+            args = list(args)
+            if len(args) >= 2 and args[-2] == "cat" and args[-1] == READY_PATH:
+                malformed_marker_reads[0] += 1
+                result = completed(
+                    args, 0, json.dumps(base, separators=(",", ":"))
+                )
+                return result if return_result else result.stdout
+            if args[-2:] == ["cat", "/proc/uptime"]:
+                return uptime_payload
+            return ""
+
+        run_expected_failure(
+            namespace, malformed_uptime_adb, "clock-read-error",
+            expected_read_state="clock-read-error",
+            expected_last_error="device-uptime-output-missing-fields",
+        )
+        if malformed_marker_reads[0] != 1:
+            raise AssertionError(
+                "Malformed uptime must fail closed after its single marker read: " +
+                repr((malformed_uptime, malformed_marker_reads[0]))
+            )
+
     run_replacement_retry_limit(namespace)
 
     def missing_adb(args, timeout=4.0, check=True, return_result=False):
@@ -771,7 +892,8 @@ def main():
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
         "seq341-polls48-50=passive-host-rejected; focused-dock-descendant=accepted; webview-visible-dock=accepted; "
-        "AST-markers=12/12-unique; AST-mutations=10/10-changed-and-rejected-exactly; "
+        "seq342-then341=sequence-regression-terminal-before-uptime; empty/short-uptime=controlled-clock-read-error; "
+        "AST-markers=14/14-unique; AST-mutations=12/12-changed-and-rejected-exactly; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
         "permission-transport-invalid-json=distinct; deadline-47ms=no-read",

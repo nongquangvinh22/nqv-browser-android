@@ -3424,6 +3424,7 @@ def wait_for_acceptance_snapshot_ready(
                     "problems": ["readiness-write-sequence-regressed"],
                 }
                 last_read_state = "sequence-regressed-state"
+                last_error = "readiness-write-sequence-regressed"
                 if last_read_state == "sequence-regressed-state":
                     break
             else:
@@ -3455,7 +3456,19 @@ def wait_for_acceptance_snapshot_ready(
                                 timeout=min(0.45, clock_remaining),
                                 check=False,
                             ).strip()
-                            now_elapsed_ms = int(float(last_uptime.split()[0]) * 1000)
+                            uptime_fields = last_uptime.split()
+                            if len(uptime_fields) < 2:
+                                raise ValueError("device-uptime-output-missing-fields")
+                            uptime_seconds = float(uptime_fields[0])
+                            uptime_idle_seconds = float(uptime_fields[1])
+                            if (
+                                not math.isfinite(uptime_seconds)
+                                or uptime_seconds < 0
+                                or not math.isfinite(uptime_idle_seconds)
+                                or uptime_idle_seconds < 0
+                            ):
+                                raise ValueError("device-uptime-output-invalid")
+                            now_elapsed_ms = int(uptime_seconds * 1000)
                             clock_transport_retries = 0
                             last_validation = _validate_acceptance_snapshot_readiness(
                                 last_marker, readiness, expected_activity, expected_process,
