@@ -6,7 +6,12 @@ package vn.nongquangvinh.nqvbrowser
  * can be exercised by JVM unit tests.
  */
 internal object NavigationSnapshotRevisionPublisher {
-    data class VersionedSnapshot<T>(val revision: Long, val value: T)
+    /** value retains the exact source-cache identity; publicationValue may be a normalized copy. */
+    data class VersionedSnapshot<T>(
+        val revision: Long,
+        val value: T,
+        val publicationValue: T = value
+    )
 
     enum class ConfirmationState {
         STABLE,

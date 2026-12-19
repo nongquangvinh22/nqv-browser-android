@@ -1431,7 +1431,6 @@ open class MainActivity : android.app.Activity() {
             var publishedUrl = ""
             var publishedTitle = ""
             var ownerChangeDiagnostic = ""
-            var sourceCacheText: String? = null
             var cacheOwnerRebased = false
             var cacheUiRevisionBefore = -1L
             var cacheOwnerSequenceBefore = -1L
@@ -1479,7 +1478,6 @@ open class MainActivity : android.app.Activity() {
                             )
                             return@synchronized null
                         }
-                        sourceCacheText = cachedText
                         cacheOwnerRebased =
                             ownerDecision.reason == "same-page-owner-metadata-rebased"
                         cacheUiRevisionBefore = cacheOwner.uiStateRevision
@@ -1487,7 +1485,7 @@ open class MainActivity : android.app.Activity() {
                         val normalizedOwner = ownerDecision.normalizedOwner
                             ?: return@synchronized null
                         val candidateText = if (cacheOwnerRebased) {
-                            JSONObject(cachedJson)
+                            JSONObject(cachedJson.toString())
                                 .put("uiStateRevision", normalizedOwner.uiStateRevision)
                                 .put("activityOwnerStateSequence", normalizedOwner.ownerStateSequence)
                                 .put("activityOwnerStateObservedAtElapsedRealtimeMs",
@@ -1497,12 +1495,14 @@ open class MainActivity : android.app.Activity() {
                                 .put("snapshotOwnerStateSourceSequence", cacheOwner.ownerStateSequence)
                                 .toString()
                         } else cachedText
-                        NavigationSnapshotRevisionPublisher.VersionedSnapshot(revision, candidateText)
+                        NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+                            revision, cachedText, candidateText
+                        )
                     }
                 },
                 isUsable = { candidate ->
                     val now = android.os.SystemClock.elapsedRealtime()
-                    val parsed = runCatching { JSONObject(candidate.value) }.getOrNull()
+                    val parsed = runCatching { JSONObject(candidate.publicationValue) }.getOrNull()
                     val capturedAt = parsed?.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L) ?: 0L
                     val cacheAgeMs = now - capturedAt
                     val currentOwnerState = navigationAcceptanceOwnerState
@@ -1563,7 +1563,7 @@ open class MainActivity : android.app.Activity() {
                     valid
                 },
                 write = { candidate, attempt ->
-                    val snapshot = JSONObject(candidate.value)
+                    val snapshot = JSONObject(candidate.publicationValue)
                         .put("requestId", requestId)
                         .put("snapshotSource", "immutable-main-thread-cache")
                         .put("snapshotCacheRevision", candidate.revision)
@@ -1616,14 +1616,14 @@ open class MainActivity : android.app.Activity() {
                     synchronized(navigationAcceptanceSnapshotCacheLock) {
                         val revisionAfter = navigationAcceptanceSnapshotCacheRevision
                         val cacheTextStillMatches =
-                            navigationAcceptanceSnapshotCache === sourceCacheText
+                            navigationAcceptanceSnapshotCache === candidate.value
                         if (revisionAfter != candidate.revision || !cacheTextStillMatches) {
                             NavigationSnapshotRevisionPublisher.Confirmation(
                                 NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
                                 revisionAfter
                             )
                         } else {
-                            val latest = runCatching { JSONObject(candidate.value) }.getOrNull()
+                            val latest = runCatching { JSONObject(candidate.publicationValue) }.getOrNull()
                             val currentOwner = navigationAcceptanceOwnerState
                             val ownerFailures = latest?.let {
                                 acceptanceSnapshotOwnerFailures(it, activity, currentOwner)

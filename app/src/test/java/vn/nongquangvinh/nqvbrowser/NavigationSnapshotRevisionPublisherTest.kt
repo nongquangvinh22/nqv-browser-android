@@ -87,6 +87,45 @@ class NavigationSnapshotRevisionPublisherTest {
     }
 
     @Test
+    fun sourceCacheIdentityIsSeparateFromNormalizedPublicationPayload() {
+        val sourceCache = String("immutable-cache".toCharArray())
+        val normalizedPayload = String("rebased-cache".toCharArray())
+        val candidate = NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+            8L, sourceCache, normalizedPayload
+        )
+        var currentCacheReference: String? = sourceCache
+        var writtenPayload: String? = null
+
+        val result = NavigationSnapshotRevisionPublisher.publishStable(
+            maxAttempts = 1,
+            readLatest = { candidate },
+            isUsable = {
+                it.value === currentCacheReference &&
+                    it.publicationValue == normalizedPayload
+            },
+            write = { stableCandidate, _ ->
+                assertTrue(stableCandidate.value === sourceCache)
+                writtenPayload = stableCandidate.publicationValue
+            },
+            confirm = { stableCandidate, _ ->
+                NavigationSnapshotRevisionPublisher.Confirmation(
+                    if (currentCacheReference === stableCandidate.value &&
+                        stableCandidate.publicationValue == normalizedPayload
+                    ) NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE
+                    else NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
+                    8L
+                )
+            },
+            discardStale = { _, _, _ -> error("stable source-cache identity must not be discarded") }
+        )
+
+        assertTrue(result.published)
+        assertTrue(result.snapshot?.value === sourceCache)
+        assertEquals(normalizedPayload, result.snapshot?.publicationValue)
+        assertEquals(normalizedPayload, writtenPayload)
+    }
+
+    @Test
     fun atomicFileFailureIncludesCauseAndNeverPublishes() {
         val nonce = "fixture-atomic-write-failed"
         val snapshot = NavigationSnapshotRevisionPublisher.VersionedSnapshot(
