@@ -6077,7 +6077,7 @@ def _test_ui_observation_budget_1071():
         (fallback_member, "if len(root) == 0:", "empty hierarchy rejection"),
         (fallback_member, "uiautomator-app-snapshot-had-no-measured-bounds:", "invalid hierarchy error reason"),
         (readiness_member, stale_owner_contract, "stale process-generation rejection"),
-        (readiness_member, "activity-instance-invalid", "Activity-instance rejection"),
+        (readiness_member, '    if activity_instance == 0:\n        problems.append("activity-instance-invalid")', "Activity-instance rejection"),
         (snapshot_readiness_member, stale_tab_contract, "stale active-tab rejection"),
         (snapshot_readiness_member, invalid_modal_contract, "invalid modal-state rejection"),
         (focus_member, invalid_modal_focus_contract, "modal focus-owner identity rejection"),
@@ -6160,9 +6160,15 @@ def _test_ui_observation_budget_1071():
         "Fallback minimum",
     )
 
-    # Mutations 8-9: bypass the live marker gate or accept every marker remainder.
+    # Mutation 8: bypass the caller's complete fallback-budget gate.
+    mutated_fallback_gate = mutate_exactly_once(
+        ui_tree_member, fallback_gate_contract, "if False:", "Fallback gate",
+    )
+    require_mutation_rejected(mutated_fallback_gate, fallback_gate_contract, "Fallback gate")
+
+    # Mutations 9-10: bypass the live marker gate or accept every marker remainder.
     mutated_marker_gate = mutate_exactly_once(
-        fallback_member, marker_gate_contract, "if True:", "Marker gate",
+        fallback_member, marker_gate_contract, "if False:", "Marker gate",
     )
     require_mutation_rejected(mutated_marker_gate, marker_gate_contract, "Marker gate")
     marker_minimum_contract = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
@@ -6188,31 +6194,38 @@ def _test_ui_observation_budget_1071():
     # checks. Each mutation must change exactly one code block and preserve its error tag.
     mutated_stale_owner = mutate_exactly_once(
         readiness_member, stale_owner_contract,
-        '    if True:\n        problems.append("process-instance-mismatch")',
+        '    if False:\n        problems.append("process-instance-mismatch")',
         "Stale process owner",
     )
     require_mutation_rejected(mutated_stale_owner, stale_owner_contract, "Stale process owner")
+    activity_instance_contract = '    if activity_instance == 0:\\n        problems.append("activity-instance-invalid")'
+    mutated_activity_instance = mutate_exactly_once(
+        readiness_member, activity_instance_contract,
+        '    if False:\\n        problems.append("activity-instance-invalid")',
+        "Activity instance",
+    )
+    require_mutation_rejected(mutated_activity_instance, activity_instance_contract, "Activity instance")
     mutated_stale_tab = mutate_exactly_once(
         snapshot_readiness_member, stale_tab_contract,
-        '    if True:\n        problems.append("active-tab-mismatch")',
+        '    if False:\n        problems.append("active-tab-mismatch")',
         "Stale active tab",
     )
     require_mutation_rejected(mutated_stale_tab, stale_tab_contract, "Stale active tab")
     mutated_modal = mutate_exactly_once(
         snapshot_readiness_member, invalid_modal_contract,
-        '    if True:\n        problems.append("modal-state-invalid")',
+        '    if False:\n        problems.append("modal-state-invalid")',
         "Modal state",
     )
     require_mutation_rejected(mutated_modal, invalid_modal_contract, "Modal state")
     mutated_modal_focus = mutate_exactly_once(
         focus_member, invalid_modal_focus_contract,
-        '        if True:\n            problems.append("focus-owner-modal-instance-mismatch")',
+        '        if False:\n            problems.append("focus-owner-modal-instance-mismatch")',
         "Modal focus owner",
     )
     require_mutation_rejected(mutated_modal_focus, invalid_modal_focus_contract, "Modal focus owner")
     mutated_webview_focus = mutate_exactly_once(
         focus_member, invalid_webview_focus_contract,
-        '            if True:\n                problems.append("webview-not-focused")',
+        '            if False:\n                problems.append("webview-not-focused")',
         "WebView focus",
     )
     require_mutation_rejected(mutated_webview_focus, invalid_webview_focus_contract, "WebView focus")
@@ -6274,7 +6287,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
     print(
-        "[acceptance][ui-observation-budget-1071] PASS mutations=17; grace=5.426s total=8.75s "
+        "[acceptance][ui-observation-budget-1071] PASS mutations=19; grace=5.426s total=8.75s "
         "attempt=3.25s fallback=5.00s cushion=0.50s; 2.75s-marker-pass/2.749s-marker-fail; "
         "late-entry=5.2s-withholds-UIA; one-shot-grace; fail-closed-owner/tab/modal/focus/hierarchy",
         flush=True,
