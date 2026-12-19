@@ -86,6 +86,66 @@ internal object AcceptanceActivityOwnerStateContract {
      * Background, replaced Activity/process, changed tab/navigation/page/WebView/revision,
      * regressed lifecycle generation or non-monotonic owner sequence fails closed.
      */
+    /**
+     * The Activity still owns the foreground browser surface when focus moves between
+     * the WebView, the address EditText and the IME. Those transitions are owner-state
+     * updates, not changes to the browser page/UI revision.
+     */
+    private fun isValidInputFocusState(state: Snapshot): Boolean {
+        if (!state.activityForeground || !state.activityWindowHasFocus ||
+            state.focusOwnerInstanceId <= 0L ||
+            !state.focusOwnerHasFocus || !state.focusOwnerHasWindowFocus
+        ) return false
+        if (state.modalKinds.isNotEmpty() || state.modalInstanceIds.isNotEmpty() ||
+            state.suggestionPopupVisible || state.dockPageVisible
+        ) return false
+        return when (state.focusOwnerKind) {
+            "webview" -> !state.addressInputHasFocus && !state.imeVisible
+            "address" -> state.addressInputHasFocus && !state.imeVisible
+            "ime" -> state.addressInputHasFocus && state.imeVisible
+            else -> false
+        }
+    }
+
+    private fun isAllowedInputFocusTransition(
+        captured: Snapshot,
+        current: Snapshot
+    ): Boolean {
+        val capturedIsInputOwner =
+            captured.focusOwnerKind == "address" || captured.focusOwnerKind == "ime"
+        val currentIsInputOwner =
+            current.focusOwnerKind == "address" || current.focusOwnerKind == "ime"
+        if (!capturedIsInputOwner && !currentIsInputOwner) return false
+        if (!isValidInputFocusState(captured) || !isValidInputFocusState(current)) return false
+        if (captured.activityWindowHasFocus != current.activityWindowHasFocus ||
+            captured.uiStateRevision != current.uiStateRevision
+        ) return false
+        // Address <-> IME is one EditText owner. WebView <-> address is a legitimate
+        // focused-View identity change when the user taps or leaves the omnibox.
+        if (capturedIsInputOwner && currentIsInputOwner &&
+            captured.focusOwnerInstanceId != current.focusOwnerInstanceId
+        ) return false
+        return captured.focusOwnerKind != current.focusOwnerKind ||
+            captured.focusOwnerInstanceId != current.focusOwnerInstanceId ||
+            captured.focusOwnerHasFocus != current.focusOwnerHasFocus ||
+            captured.focusOwnerHasWindowFocus != current.focusOwnerHasWindowFocus ||
+            captured.imeVisible != current.imeVisible ||
+            captured.addressInputHasFocus != current.addressInputHasFocus
+    }
+
+    private fun hasSameFocusState(first: Snapshot, second: Snapshot): Boolean =
+        first.activityWindowHasFocus == second.activityWindowHasFocus &&
+            first.focusOwnerKind == second.focusOwnerKind &&
+            first.focusOwnerInstanceId == second.focusOwnerInstanceId &&
+            first.focusOwnerHasFocus == second.focusOwnerHasFocus &&
+            first.focusOwnerHasWindowFocus == second.focusOwnerHasWindowFocus &&
+            first.modalKinds == second.modalKinds &&
+            first.modalInstanceIds == second.modalInstanceIds &&
+            first.imeVisible == second.imeVisible &&
+            first.addressInputHasFocus == second.addressInputHasFocus &&
+            first.suggestionPopupVisible == second.suggestionPopupVisible &&
+            first.dockPageVisible == second.dockPageVisible
+
     fun rebaseSameResumedActivityLifecycle(
         captured: Snapshot,
         current: Snapshot?,
@@ -102,7 +162,7 @@ internal object AcceptanceActivityOwnerStateContract {
         val ownerSequenceAdvanced = current.ownerStateSequence > captured.ownerStateSequence
         // A lifecycle transition must publish a newer owner sequence as part of the same
         // immutable state swap. Same-epoch owner-only updates may also advance the sequence.
-        if (lifecycleAdvanced && !ownerSequenceAdvanced) return null
+        if ((lifecycleAdvanced || inputFocusTransition) && !ownerSequenceAdvanced) return null
 
         if (captured.activityInstanceId <= 0 ||
             current.activityInstanceId != captured.activityInstanceId ||
@@ -117,6 +177,8 @@ internal object AcceptanceActivityOwnerStateContract {
         if (captured.uiStateRevision <= 0L ||
             current.uiStateRevision != captured.uiStateRevision
         ) return null
+        val inputFocusTransition = isAllowedInputFocusTransition(captured, current)
+        if (!hasSameFocusState(captured, current) && !inputFocusTransition) return null
         if (captured.activeTabId.isBlank() || current.activeTabId != captured.activeTabId) return null
         if (captured.activeTabNavigationGeneration < 0L ||
             current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration
@@ -130,7 +192,19 @@ internal object AcceptanceActivityOwnerStateContract {
         if (!lifecycleAdvanced && !ownerSequenceAdvanced) return captured
         return captured.copy(
             lifecycleGeneration = current.lifecycleGeneration,
-            ownerStateSequence = current.ownerStateSequence
+            ownerStateSequence = current.ownerStateSequence,
+            uiStateRevision = current.uiStateRevision,
+            activityWindowHasFocus = current.activityWindowHasFocus,
+            focusOwnerKind = current.focusOwnerKind,
+            focusOwnerInstanceId = current.focusOwnerInstanceId,
+            focusOwnerHasFocus = current.focusOwnerHasFocus,
+            focusOwnerHasWindowFocus = current.focusOwnerHasWindowFocus,
+            modalKinds = current.modalKinds,
+            modalInstanceIds = current.modalInstanceIds,
+            imeVisible = current.imeVisible,
+            addressInputHasFocus = current.addressInputHasFocus,
+            suggestionPopupVisible = current.suggestionPopupVisible,
+            dockPageVisible = current.dockPageVisible
         )
     }
 
@@ -161,8 +235,8 @@ internal object AcceptanceActivityOwnerStateContract {
             failures += "activity-resumed-state-changed"
         }
         if (!current.activityForeground) failures += "activity-no-longer-foreground"
-        if (currentUiStateRevision != captured.uiStateRevision ||
-            current.uiStateRevision != captured.uiStateRevision
+        if (currentUiStateRevision != normalized.uiStateRevision ||
+            current.uiStateRevision != normalized.uiStateRevision
         ) failures += "ui-state-revision-changed"
         if (current.activeTabId != captured.activeTabId) failures += "active-tab-identity-changed"
         if (current.activeTabNavigationGeneration != captured.activeTabNavigationGeneration) {
