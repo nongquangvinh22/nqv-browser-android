@@ -283,6 +283,7 @@ adb logcat -d -b main -t 1000 -s NQV-MediaPlayback:I > /tmp/nqv-browser-startup-
 adb_capture screenshots/00-start-page-before-system-stabilization.png
 
 PYTHONUNBUFFERED=1 python3 -u - <<'PY'
+import ast
 import hashlib
 import json
 import base64
@@ -6048,9 +6049,7 @@ def _test_ui_observation_budget_1071():
         "    )"
     )
     cushion_call_contract = (
-        "reserved_after_seconds=(\n"
-        "                APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
-        "            )"
+        "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS"
     )
     attempt_call_contract = "minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS"
     fallback_gate_contract = "if not app_view_fallback_budget_ready(fallback_remaining):"
@@ -6083,16 +6082,12 @@ def _test_ui_observation_budget_1071():
         (planner_policy, 'return "app-view", 0.0', "direct app-view route selection"),
         (allocator, "grace_available=not active_section_observation_grace_used", "one-shot UIAutomator grace gate"),
         (allocator, "active_section_observation_grace_used = True", "one-shot grace consumption"),
-        (ui_tree_member, attempt_call_contract, "UIAutomator attempt minimum"),
-        (ui_tree_member, cushion_call_contract, "UIAutomator fallback+cushion reservation"),
-        (ui_tree_member, fallback_gate_contract, "fallback minimum gate"),
         (ui_tree_member, "require_web_dom=require_web_dom", "caller DOM requirement"),
         (grace_policy, grace_formula, "executable attempt/fallback/cushion sum"),
         (grace_policy, "if not grace_available:", "grace unavailable after one-shot use"),
         (grace_policy, "if extension > float(maximum_grace_seconds):", "bounded grace ceiling"),
         (fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:", "fallback minimum"),
         (fallback_policy, "return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "fallback preserves marker reserve after owner probe"),
-        (fallback_member, marker_gate_contract, "live marker gate before receiver/Activity reads"),
         (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fail-closed diagnostic"),
         (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker minimum"),
         (fallback_member, "wait_for_acceptance_channel_ready(", "fresh resumed-Activity readiness"),
@@ -6112,6 +6107,175 @@ def _test_ui_observation_budget_1071():
     def require_contract(actual, token, label):
         if token not in actual:
             raise AssertionError("#1071 contract missing " + label + ": " + token)
+
+    def parse_live_member(actual, label):
+        try:
+            return ast.parse(actual)
+        except SyntaxError as error:
+            raise AssertionError(label + " live source is not valid Python") from error
+
+    def unique_call_keyword(actual, function_name, keyword_name, label):
+        tree = parse_live_member(actual, label)
+        values = [
+            keyword.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == function_name
+            for keyword in node.keywords
+            if keyword.arg == keyword_name
+        ]
+        if len(values) != 1:
+            raise AssertionError(label + " must expose exactly one live " + function_name + "." + keyword_name)
+        return values[0]
+
+    def require_ui_automator_reserve_contract(actual):
+        value = unique_call_keyword(
+            actual, "uiautomator_snapshot", "reserved_after_seconds",
+            "UIAutomator fallback+cushion reservation",
+        )
+        expected = ast.parse(
+            "APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS",
+            mode="eval",
+        ).body
+        if ast.dump(value, include_attributes=False) != ast.dump(expected, include_attributes=False):
+            raise AssertionError(
+                "UIAutomator reserved_after_seconds must be fallback minimum plus grace cushion"
+            )
+        if abs(
+            APP_VIEW_FALLBACK_MINIMUM_SECONDS
+            + UI_OBSERVATION_GRACE_CUSHION_SECONDS - 5.50
+        ) > 0.001:
+            raise AssertionError(
+                "UIAutomator reserved_after_seconds must evaluate to exactly 5.50s"
+            )
+        return APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
+
+    def require_ui_automator_attempt_contract(actual):
+        value = unique_call_keyword(
+            actual, "uiautomator_snapshot", "minimum_attempt_seconds",
+            "UIAutomator attempt minimum",
+        )
+        expected = ast.Name(id="UI_SNAPSHOT_MIN_ATTEMPT_SECONDS", ctx=ast.Load())
+        if ast.dump(value, include_attributes=False) != ast.dump(expected, include_attributes=False):
+            raise AssertionError(
+                "UIAutomator minimum_attempt_seconds must use UI_SNAPSHOT_MIN_ATTEMPT_SECONDS"
+            )
+        if abs(UI_SNAPSHOT_MIN_ATTEMPT_SECONDS - 3.25) > 0.001:
+            raise AssertionError(
+                "UIAutomator minimum_attempt_seconds must evaluate to exactly 3.25s"
+            )
+
+    def require_if_not_call_contract(actual, function_name, argument_name, label, reason):
+        tree = parse_live_member(actual, label)
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            test = node.test
+            if not (
+                isinstance(test, ast.UnaryOp)
+                and isinstance(test.op, ast.Not)
+                and isinstance(test.operand, ast.Call)
+                and isinstance(test.operand.func, ast.Name)
+                and test.operand.func.id == function_name
+                and len(test.operand.args) == 1
+                and isinstance(test.operand.args[0], ast.Name)
+                and test.operand.args[0].id == argument_name
+            ):
+                continue
+            matches.append(node)
+        if len(matches) != 1:
+            raise AssertionError(reason)
+
+    def require_grace_formula_contract(actual):
+        tree = parse_live_member(actual, "one-shot grace policy")
+        expected = ast.parse(
+            "float(minimum_attempt_seconds) + float(fallback_seconds) + float(cushion_seconds)",
+            mode="eval",
+        ).body
+        matches = [
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "required" for target in node.targets)
+        ]
+        if len(matches) != 1 or ast.dump(matches[0], include_attributes=False) != ast.dump(expected, include_attributes=False):
+            raise AssertionError(
+                "one-shot grace required budget must sum attempt, fallback, and cushion operands"
+            )
+
+    def require_fallback_minimum_contract(actual):
+        tree = parse_live_member(actual, "app-view fallback policy")
+        expected = ast.parse(
+            "remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS",
+            mode="eval",
+        ).body
+        matches = [
+            node.test for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("app-view fallback must fail closed below its 5.00s minimum")
+
+    def require_marker_minimum_contract(actual):
+        tree = parse_live_member(actual, "app-view marker policy")
+        expected = ast.parse(
+            "remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+            mode="eval",
+        ).body
+        matches = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Return)
+            and ast.dump(node.value, include_attributes=False) == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("app-view marker budget must require the full 2.75s minimum")
+
+    def require_allocator_one_shot_contract(actual):
+        tree = parse_live_member(actual, "one-shot observation allocator")
+        gates = [
+            keyword.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ui_observation_plan"
+            for keyword in node.keywords
+            if keyword.arg == "grace_available"
+        ]
+        expected_gate = ast.parse(
+            "not active_section_observation_grace_used", mode="eval"
+        ).body
+        if len(gates) != 1 or ast.dump(gates[0], include_attributes=False) != ast.dump(expected_gate, include_attributes=False):
+            raise AssertionError(
+                "UIAutomator grace must be disabled after the section has consumed its one-shot allowance"
+            )
+        consumed = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "active_section_observation_grace_used"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value is True
+        ]
+        if len(consumed) != 1:
+            raise AssertionError(
+                "granting UIAutomator grace must consume the section's one-shot allowance"
+            )
+
+    def require_mutation_rejected_by(mutated, checker, label, expected_reason):
+        try:
+            checker(mutated)
+        except AssertionError as rejection:
+            if str(rejection) != expected_reason:
+                raise AssertionError(
+                    label + " mutation rejected for the wrong reason: " + str(rejection)
+                ) from rejection
+        else:
+            raise AssertionError(label + " mutation escaped its executable contract checker")
 
     def mutate_exactly_once(actual, token, replacement, label):
         count = actual.count(token)
@@ -6157,22 +6321,63 @@ def _test_ui_observation_budget_1071():
     for actual, token, label in required:
         require_contract(actual, token, label)
 
+    reserve_after_contract = require_ui_automator_reserve_contract(ui_tree_member)
+    require_ui_automator_attempt_contract(ui_tree_member)
+    require_if_not_call_contract(
+        ui_tree_member, "app_view_fallback_budget_ready", "fallback_remaining",
+        "app-view fallback gate",
+        "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
+    )
+    require_if_not_call_contract(
+        fallback_member, "app_view_marker_budget_ready", "marker_remaining",
+        "app-view marker gate",
+        "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
+    )
+    require_grace_formula_contract(grace_policy)
+    require_fallback_minimum_contract(fallback_policy)
+    require_marker_minimum_contract(marker_policy)
+    require_allocator_one_shot_contract(allocator)
+
+    # Behaviourally exercise the exact AST expression passed to the live UIAutomator call.
+    # 8.75s leaves a complete 3.25s dump; 5.2s is withheld before spawn while
+    # preserving the 5.00s fallback and 0.50s cushion.
+    full_cycle_dump = ui_attempt_timeout(
+        UI_AUTOMATOR_OBSERVATION_REQUIRED_SECONDS - reserve_after_contract,
+        1, 14.0, minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    late_dump = ui_attempt_timeout(
+        5.2 - reserve_after_contract, 10, 14.0,
+        minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
+    )
+    if full_cycle_dump is None or abs(full_cycle_dump - 3.25) > 0.001 or late_dump is not None:
+        raise AssertionError(
+            "live UIAutomator reserve must preserve the 3.25s attempt at 8.75s and withhold at 5.2s"
+        )
+
     # Mutation 1: remove the entire dump reserve. The marker-only replacement
     # intentionally lets a dump consume the 5.00s fallback that should be reserved.
     mutated_dump_eats_fallback = mutate_exactly_once(
         ui_tree_member, cushion_call_contract,
-        "reserved_after_seconds=APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
         "Dump eats fallback/marker reserve",
     )
-    require_mutation_rejected(mutated_dump_eats_fallback, cushion_call_contract, "Dump eats fallback/marker reserve")
+    require_mutation_rejected_by(
+        mutated_dump_eats_fallback, require_ui_automator_reserve_contract,
+        "Dump eats fallback/marker reserve",
+        "UIAutomator reserved_after_seconds must be fallback minimum plus grace cushion",
+    )
 
     # Mutation 2: keep the fallback but remove its 0.50s cushion.
     mutated_dump_no_cushion = mutate_exactly_once(
         ui_tree_member, cushion_call_contract,
-        "reserved_after_seconds=APP_VIEW_FALLBACK_MINIMUM_SECONDS",
+        "APP_VIEW_FALLBACK_MINIMUM_SECONDS",
         "Dump cushion reserve",
     )
-    require_mutation_rejected(mutated_dump_no_cushion, cushion_call_contract, "Dump cushion reserve")
+    require_mutation_rejected_by(
+        mutated_dump_no_cushion, require_ui_automator_reserve_contract,
+        "Dump cushion reserve",
+        "UIAutomator reserved_after_seconds must be fallback minimum plus grace cushion",
+    )
 
     # Mutation 3: lower the minimum complete UIAutomator attempt.
     mutated_attempt_call = mutate_exactly_once(
@@ -6180,65 +6385,111 @@ def _test_ui_observation_budget_1071():
         "minimum_attempt_seconds=MIN_UI_ATTEMPT_SECONDS",
         "UIAutomator attempt minimum",
     )
-    require_mutation_rejected(mutated_attempt_call, attempt_call_contract, "UIAutomator attempt minimum")
+    require_mutation_rejected_by(
+        mutated_attempt_call, require_ui_automator_attempt_contract,
+        "UIAutomator attempt minimum",
+        "UIAutomator minimum_attempt_seconds must use UI_SNAPSHOT_MIN_ATTEMPT_SECONDS",
+    )
 
     # Mutations 4-6: alter each independent operand of the executable grace sum.
     mutated_grace_cushion = mutate_exactly_once(
         grace_policy, "        + float(cushion_seconds)\n", "",
         "Grace cushion operand",
     )
-    require_mutation_rejected(mutated_grace_cushion, grace_formula, "Grace cushion operand")
+    require_mutation_rejected_by(
+        mutated_grace_cushion, require_grace_formula_contract,
+        "Grace cushion operand",
+        "one-shot grace required budget must sum attempt, fallback, and cushion operands",
+    )
     mutated_grace_attempt = mutate_exactly_once(
         grace_policy, "        float(minimum_attempt_seconds)\n", "        0.0\n",
         "Grace attempt operand",
     )
-    require_mutation_rejected(mutated_grace_attempt, grace_formula, "Grace attempt operand")
+    require_mutation_rejected_by(
+        mutated_grace_attempt, require_grace_formula_contract,
+        "Grace attempt operand",
+        "one-shot grace required budget must sum attempt, fallback, and cushion operands",
+    )
     mutated_grace_fallback = mutate_exactly_once(
         grace_policy, "        + float(fallback_seconds)\n", "",
         "Grace fallback operand",
     )
-    require_mutation_rejected(mutated_grace_fallback, grace_formula, "Grace fallback operand")
+    require_mutation_rejected_by(
+        mutated_grace_fallback, require_grace_formula_contract,
+        "Grace fallback operand",
+        "one-shot grace required budget must sum attempt, fallback, and cushion operands",
+    )
 
     # Mutation 7: lower the executable fallback minimum.
     mutated_fallback_minimum = mutate_exactly_once(
         fallback_policy, "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
         "if remaining < 4.0:", "Fallback minimum",
     )
-    require_mutation_rejected(
-        mutated_fallback_minimum,
-        "if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:",
+    require_mutation_rejected_by(
+        mutated_fallback_minimum, require_fallback_minimum_contract,
         "Fallback minimum",
+        "app-view fallback must fail closed below its 5.00s minimum",
     )
 
     # Mutation 8: bypass the caller's complete fallback-budget gate.
     mutated_fallback_gate = mutate_exactly_once(
         ui_tree_member, fallback_gate_contract, "if False:", "Fallback gate",
     )
-    require_mutation_rejected(mutated_fallback_gate, fallback_gate_contract, "Fallback gate")
+    require_mutation_rejected_by(
+        mutated_fallback_gate,
+        lambda actual: require_if_not_call_contract(
+            actual, "app_view_fallback_budget_ready", "fallback_remaining",
+            "app-view fallback gate",
+            "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
+        ),
+        "Fallback gate",
+        "ui_tree must refuse to start the app-owned fallback without its live 5.00s gate",
+    )
 
     # Mutations 9-10: bypass the live marker gate or accept every marker remainder.
     mutated_marker_gate = mutate_exactly_once(
         fallback_member, marker_gate_contract, "if False:", "Marker gate",
     )
-    require_mutation_rejected(mutated_marker_gate, marker_gate_contract, "Marker gate")
+    require_mutation_rejected_by(
+        mutated_marker_gate,
+        lambda actual: require_if_not_call_contract(
+            actual, "app_view_marker_budget_ready", "marker_remaining",
+            "app-view marker gate",
+            "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
+        ),
+        "Marker gate",
+        "app-view snapshot must fail closed before receiver/Activity reads without its 2.75s marker gate",
+    )
     marker_minimum_contract = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
     mutated_marker_minimum = mutate_exactly_once(
         marker_policy, marker_minimum_contract, "return True", "Marker minimum",
     )
-    require_mutation_rejected(mutated_marker_minimum, marker_minimum_contract, "Marker minimum")
+    require_mutation_rejected_by(
+        mutated_marker_minimum, require_marker_minimum_contract,
+        "Marker minimum",
+        "app-view marker budget must require the full 2.75s minimum",
+    )
 
     # Mutations 10-11: allow grace to repeat or fail to consume the one-shot.
     one_shot_gate = "grace_available=not active_section_observation_grace_used"
     mutated_one_shot_gate = mutate_exactly_once(
         allocator, one_shot_gate, "grace_available=True", "One-shot grace gate",
     )
-    require_mutation_rejected(mutated_one_shot_gate, one_shot_gate, "One-shot grace gate")
+    require_mutation_rejected_by(
+        mutated_one_shot_gate, require_allocator_one_shot_contract,
+        "One-shot grace gate",
+        "UIAutomator grace must be disabled after the section has consumed its one-shot allowance",
+    )
     one_shot_consume = "active_section_observation_grace_used = True"
     mutated_one_shot_consume = mutate_exactly_once(
         allocator, one_shot_consume, "active_section_observation_grace_used = False",
         "One-shot grace consumption",
     )
-    require_mutation_rejected(mutated_one_shot_consume, one_shot_consume, "One-shot grace consumption")
+    require_mutation_rejected_by(
+        mutated_one_shot_consume, require_allocator_one_shot_contract,
+        "One-shot grace consumption",
+        "granting UIAutomator grace must consume the section's one-shot allowance",
+    )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
     # checks. Each mutation must change exactly one code block and preserve its error tag.
