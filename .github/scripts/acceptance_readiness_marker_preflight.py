@@ -41,10 +41,13 @@ def extract_runtime_functions():
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names
     ]
-    found = {node.name for node in selected}
-    if found != names:
+    counts = {name: sum(node.name == name for node in selected) for name in names}
+    duplicate_names = sorted(name for name, count in counts.items() if count != 1)
+    found = set(name for name, count in counts.items() if count == 1)
+    if duplicate_names or found != names:
         raise AssertionError(
-            "Embedded readiness runtime is incomplete: missing=" + repr(sorted(names - found))
+            "Embedded readiness runtime definitions must be unique: missing=" +
+            repr(sorted(names - found)) + "; nonUnique=" + repr(duplicate_names)
         )
     namespace = {
         "json": json,
@@ -146,14 +149,18 @@ def require_reader_contract(wait_node, sequence_node):
         and node.test.comparators[0].value == 2,
         "replace-retry-limit",
     )
-    exhausted_state = _nodes(
+    _one(
         retry_limit,
         lambda node: isinstance(node, ast.Assign)
         and any(_name(target, "last_read_state") for target in node.targets)
         and _string(node.value, "replace-in-progress-exhausted"),
+        "replace-retry-exhausted-state",
     )
-    if len(exhausted_state) != 1 or not _nodes(retry_limit, lambda node: isinstance(node, ast.Break)):
-        raise AssertionError("Embedded readiness reader contract marker 'replace-retry-limit' must fail closed after two retries")
+    _one(
+        retry_limit,
+        lambda node: isinstance(node, ast.Break) and node in retry_limit.body,
+        "replace-retry-limit-break",
+    )
 
     sequence_guard = _one(
         wait_node,
@@ -214,11 +221,20 @@ def require_reader_contract(wait_node, sequence_node):
     )
     _one(
         wait_node,
-        lambda node: isinstance(node, ast.Call)
-        and _name(node.func, "_classify_acceptance_readiness_marker_result")
-        and len(node.args) == 2
-        and _name(node.args[0], "ready_path")
-        and _name(node.args[1], "read_result"),
+        lambda node: isinstance(node, ast.Assign)
+        and any(_name(target, "classified") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and _name(node.value.func, "_classify_acceptance_readiness_marker_result")
+        and len(node.value.args) == 2
+        and _name(node.value.args[0], "ready_path")
+        and _name(node.value.args[1], "read_result")
+        and not node.value.keywords
+        and _containing_statement_suite(wait_node, node) is not None
+        and any(
+            isinstance(parent, ast.Try)
+            and any(statement is node for statement in parent.body)
+            for parent in ast.walk(wait_node)
+        ),
         "marker-result-classifier",
     )
 
@@ -261,7 +277,7 @@ def assert_contract_mutations_are_rejected(runtime):
                      "mutation-target-sequence-branch")
         assignment = _one(guard, lambda n: isinstance(n, ast.Assign)
                           and any(_name(t, "last_read_state") for t in n.targets)
-                          and _string(n.value, "sequence-regressed"),
+                          and _string(n.value, "sequence-regressed-state"),
                           "mutation-target-sequence-state")
         assignment.value = ast.Constant(value="sequence-accepted")
 
@@ -316,12 +332,24 @@ def assert_contract_mutations_are_rejected(runtime):
         call.args[0] = ast.Name(id="remaining_seconds", ctx=ast.Load())
 
     def mutate_classifier(wait, helper):
-        call = _one(wait, lambda n: isinstance(n, ast.Call)
-                    and _name(n.func, "_classify_acceptance_readiness_marker_result")
-                    and len(n.args) == 2 and _name(n.args[0], "ready_path")
-                    and _name(n.args[1], "read_result"),
-                    "mutation-target-marker-classifier")
-        call.func = ast.Name(id="_classify_wrong_marker_result", ctx=ast.Load())
+        assignment = _one(
+            wait,
+            lambda n: isinstance(n, ast.Assign)
+            and any(_name(target, "classified") for target in n.targets)
+            and isinstance(n.value, ast.Call)
+            and _name(n.value.func, "_classify_acceptance_readiness_marker_result")
+            and len(n.value.args) == 2
+            and _name(n.value.args[0], "ready_path")
+            and _name(n.value.args[1], "read_result")
+            and not n.value.keywords
+            and any(
+                isinstance(parent, ast.Try)
+                and any(statement is n for statement in parent.body)
+                for parent in ast.walk(wait)
+            ),
+            "mutation-target-marker-classifier",
+        )
+        assignment.value.func = ast.Name(id="_classify_wrong_marker_result", ctx=ast.Load())
 
     mutation_cases = (
         ("replacement-retry-branch", mutate_retry_branch),
@@ -338,14 +366,25 @@ def assert_contract_mutations_are_rejected(runtime):
     for expected_marker, mutation in mutation_cases:
         wait_copy = copy.deepcopy(runtime["wait_for_acceptance_snapshot_ready"])
         sequence_copy = copy.deepcopy(runtime["_acceptance_snapshot_write_sequence_regressed"])
+        original_ast = (
+            ast.dump(wait_copy, include_attributes=False),
+            ast.dump(sequence_copy, include_attributes=False),
+        )
         mutation(wait_copy, sequence_copy)
+        mutated_ast = (
+            ast.dump(wait_copy, include_attributes=False),
+            ast.dump(sequence_copy, include_attributes=False),
+        )
+        if mutated_ast == original_ast:
+            raise AssertionError("AST mutation did not alter its unique live-source target: " + expected_marker)
         try:
             require_reader_contract(wait_copy, sequence_copy)
         except AssertionError as error:
-            if expected_marker not in str(error):
+            expected_reason = "contract marker '" + expected_marker + "'"
+            if expected_reason not in str(error):
                 raise AssertionError(
-                    "AST mutation was rejected for the wrong contract marker; expected=" +
-                    expected_marker + "; actual=" + str(error)
+                    "AST mutation was rejected for the wrong exact contract marker; expected=" +
+                    expected_reason + "; actual=" + str(error)
                 ) from error
         else:
             raise AssertionError("AST mutation escaped readiness reader contract: " + expected_marker)
@@ -683,7 +722,7 @@ def main():
         "[preflight][acceptance-readiness-marker] PASS "
         "embedded-reader-executed; atomic-replacement=seq342-read-and-focused-accepted; "
         "seq341-polls48-50=dock-focus-rejected; "
-        "AST-markers=10/10-unique; AST-mutations=10/10-rejected; "
+        "AST-markers=12/12-unique; AST-mutations=10/10-changed-and-rejected-exactly; "
         "old-sequence=FAIL_CLOSED; replacement-retry-limit=3-reads-then-FAIL_CLOSED; "
         "wrong-owner-tab-modal=FAIL_CLOSED; persistent-missing=FAIL_CLOSED; "
         "permission-transport-invalid-json=distinct; deadline-47ms=no-read",
