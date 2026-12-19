@@ -315,6 +315,7 @@ from ui_observation_recovery import (
     UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
     app_owned_fallback_allowed,
     app_view_fallback_budget_ready,
+    app_view_marker_budget_ready,
     app_view_owner_probe_timeout,
     classify_launcher_hierarchy,
     classify_postmortem,
@@ -4266,7 +4267,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         package + ".action.DEBUG_UI_TREE_SNAPSHOT"
     )
     marker_remaining = deadline - time.monotonic()
-    if marker_remaining < APP_VIEW_MARKER_READ_MINIMUM_SECONDS:
+    if not app_view_marker_budget_ready(marker_remaining):
         raise UiObservationUnavailableError(
             "app-view fallback marker window unavailable before receiver/Activity reads; "
             f"remaining={max(0.0, marker_remaining):.3f}s "
@@ -6006,6 +6007,11 @@ def _test_ui_observation_budget_1071():
     readiness_member = member("def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member("def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
     focus_member = member("def _validate_acceptance_snapshot_focus_owner(", "\ndef _validate_acceptance_snapshot_readiness(")
+    marker_policy_start = policy_source.find("def app_view_marker_budget_ready(")
+    marker_policy_end = policy_source.find("\\ndef app_view_fallback_budget_ready(", marker_policy_start)
+    if marker_policy_start < 0 or marker_policy_end < 0:
+        raise AssertionError("Missing #1071 executable marker-budget policy helper")
+    marker_policy = policy_source[marker_policy_start:marker_policy_end]
 
     required = (
         (allocator, "UI_SNAPSHOT_MIN_ATTEMPT_SECONDS\n        + APP_VIEW_FALLBACK_MINIMUM_SECONDS\n        + UI_OBSERVATION_GRACE_CUSHION_SECONDS", "grace allocator cushion"),
@@ -6022,7 +6028,9 @@ def _test_ui_observation_budget_1071():
         (snapshot_readiness_member, "modal-state-invalid", "modal-state rejection"),
         (focus_member, "focus-owner-modal-instance-mismatch", "modal-instance rejection"),
         (focus_member, "webview-not-focused", "focus rejection"),
-        (policy_source, "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "separate marker reserve"),
+        (fallback_member, "if not app_view_marker_budget_ready(marker_remaining):", "separate marker reserve gate in fallback path"),
+        (fallback_member, "app-view fallback marker window unavailable before receiver/Activity reads", "marker underflow fails closed"),
+        (marker_policy, "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS", "executable marker threshold"),
     )
     def require_contract(actual, token, label):
         if token not in actual:
@@ -6044,16 +6052,38 @@ def _test_ui_observation_budget_1071():
     else:
         raise AssertionError("Fallback-cushion mutation was not rejected by the contract checker")
 
-    marker_token = "marker_remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
-    mutated_policy = policy_source.replace(marker_token, "", 1)
-    if mutated_policy == policy_source:
-        raise AssertionError("Marker-window mutation fixture could not mutate its production member")
+    marker_gate_token = "if not app_view_marker_budget_ready(marker_remaining):"
+    mutated_fallback = fallback_member.replace(marker_gate_token, "if True:", 1)
+    if mutated_fallback == fallback_member:
+        raise AssertionError("Marker-gate mutation fixture could not mutate the live fallback member")
     try:
-        require_contract(mutated_policy, marker_token, "separate marker reserve")
+        require_contract(mutated_fallback, marker_gate_token, "separate marker reserve gate in fallback path")
     except AssertionError:
         pass
     else:
-        raise AssertionError("Marker-window mutation was not rejected by the contract checker")
+        raise AssertionError("Removing the live marker gate was not rejected")
+
+    marker_threshold_token = "return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS"
+    mutated_marker_policy = marker_policy.replace(marker_threshold_token, "return True", 1)
+    if mutated_marker_policy == marker_policy:
+        raise AssertionError("Marker-threshold mutation fixture could not mutate the executable policy")
+    try:
+        require_contract(mutated_marker_policy, marker_threshold_token, "executable marker threshold")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("Removing the marker minimum comparison was not rejected")
+
+    if not app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS):
+        raise AssertionError("Exact #1071 marker minimum must be accepted")
+    if app_view_marker_budget_ready(APP_VIEW_MARKER_READ_MINIMUM_SECONDS - 0.001):
+        raise AssertionError("Marker budget below minimum must fail closed")
+    try:
+        app_view_marker_budget_ready(float("nan"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Non-finite marker budget must fail closed")
 
     extension = ui_observation_grace_seconds(3.324)
     if extension is None or abs(extension - 5.426) > 0.001:

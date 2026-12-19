@@ -99,6 +99,14 @@ def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
 
 
+def app_view_marker_budget_ready(marker_remaining_seconds: float) -> bool:
+    """Require the independent receiver/Activity marker window after owner probing."""
+    remaining = float(marker_remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view marker budgets must be finite")
+    return remaining >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+
 def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
     """Require the complete owner-probe and marker window before starting app-view fallback."""
     remaining = float(remaining_seconds)
