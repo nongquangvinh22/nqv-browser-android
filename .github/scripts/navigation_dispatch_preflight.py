@@ -367,6 +367,12 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
 
     required_rebase = (
         "if (current == null || !weakReferenceMatches) return null",
+        "captured.lifecycleGeneration < 0L",
+        "current.lifecycleGeneration < captured.lifecycleGeneration",
+        "captured.ownerStateSequence <= 0L",
+        "current.ownerStateSequence < captured.ownerStateSequence",
+        "val lifecycleAdvanced = current.lifecycleGeneration > captured.lifecycleGeneration",
+        "val ownerSequenceAdvanced = current.ownerStateSequence > captured.ownerStateSequence",
         "captured.activityInstanceId <= 0",
         "current.activityInstanceId != captured.activityInstanceId",
         "current.activityName != captured.activityName",
@@ -555,7 +561,10 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
 
 def _replace_in_confirm(main: str, old: str, new: str, *, after: str | None = None) -> str:
     declaration = "private fun publishCachedNavigationSnapshot("
-    function_start = main.find(declaration)
+    signature_start = main.find(declaration)
+    if signature_start < 0:
+        raise ValueError("navigation snapshot publisher declaration missing in negative fixture")
+    body_start = main.find("{", signature_start + len(declaration))
     function = _kotlin_block_after(main, declaration, "navigation snapshot publisher")
     token = "confirm = { candidate, attempt ->"
     start = function.find(token)
@@ -571,7 +580,8 @@ def _replace_in_confirm(main: str, old: str, new: str, *, after: str | None = No
         raise ValueError(f"negative fixture target missing: {old}")
     mutated = block[:index] + new + block[index + len(old):]
     mutated_function = function[:opening] + mutated + function[opening + len(block):]
-    return main[:function_start] + mutated_function + main[function_start + len(function):]
+    body_end = body_start + len(function)
+    return main[:body_start] + mutated_function + main[body_end:]
 
 def validate_owner_lifecycle_rebase_source() -> None:
     owner_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt"
