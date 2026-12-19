@@ -260,7 +260,7 @@ def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
     index = open_index
     while index < len(source):
         if state == "line-comment":
-            if source[index] == "\\n":
+            if source[index] == "\n":
                 state = "code"
             index += 1
             continue
@@ -277,7 +277,7 @@ def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
                 index += 1
             continue
         if state == "string":
-            if source[index] == "\\\\":
+            if source[index] == "\\":
                 index += 2
             elif source[index] == '"':
                 state = "code"
@@ -293,18 +293,13 @@ def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
                 index += 1
             continue
         if state == "char":
-            if source[index] == "\\\\":
+            if source[index] == "\\":
                 index += 2
             elif source[index] == "'":
                 state = "code"
                 index += 1
             else:
                 index += 1
-            continue
-        if state == "backtick":
-            if source[index] == "`":
-                state = "code"
-            index += 1
             continue
 
         if source.startswith("//", index):
@@ -323,9 +318,6 @@ def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
         elif source[index] == "'":
             state = "char"
             index += 1
-        elif source[index] == "`":
-            state = "backtick"
-            index += 1
         elif source[index] == "{":
             depth += 1
             index += 1
@@ -337,7 +329,6 @@ def _kotlin_braced_region(source: str, open_index: int, label: str) -> str:
         else:
             index += 1
     raise ValueError(f"{label}: unterminated Kotlin block")
-
 
 def _kotlin_block_after(source: str, declaration: str, label: str) -> str:
     start = source.find(declaration)
@@ -544,9 +535,6 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
         if published.start() < needs_rebase_end:
             violations.append("terminal published marker precedes completion of the normalized-owner AtomicFile path")
 
-    if marker is not None and marker.start() < 0:
-        violations.append("owner-state rebase marker position is invalid")
-
     if "else if (navigationAcceptanceOwnerState !== ownerNow)" not in confirm or (
         "ConfirmationState.OWNER_CHANGED" not in confirm[confirm.find("else if (navigationAcceptanceOwnerState !== ownerNow)"):]
     ):
@@ -567,6 +555,7 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
 
 def _replace_in_confirm(main: str, old: str, new: str, *, after: str | None = None) -> str:
     declaration = "private fun publishCachedNavigationSnapshot("
+    function_start = main.find(declaration)
     function = _kotlin_block_after(main, declaration, "navigation snapshot publisher")
     token = "confirm = { candidate, attempt ->"
     start = function.find(token)
@@ -574,13 +563,15 @@ def _replace_in_confirm(main: str, old: str, new: str, *, after: str | None = No
         raise ValueError("confirmation lambda missing in negative fixture")
     opening = function.find("{", start + len("confirm = "))
     block = _kotlin_braced_region(function, opening, "navigation snapshot confirmation")
-    search_from = block.find(after) + len(after) if after is not None and after in block else 0
+    if after is not None and after not in block:
+        raise ValueError(f"negative fixture anchor missing: {after}")
+    search_from = block.find(after) + len(after) if after is not None else 0
     index = block.find(old, search_from)
     if index < 0:
         raise ValueError(f"negative fixture target missing: {old}")
     mutated = block[:index] + new + block[index + len(old):]
-    return function[:opening] + mutated + function[opening + len(block):]
-
+    mutated_function = function[:opening] + mutated + function[opening + len(block):]
+    return main[:function_start] + mutated_function + main[function_start + len(function):]
 
 def validate_owner_lifecycle_rebase_source() -> None:
     owner_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt"
