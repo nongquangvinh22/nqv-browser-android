@@ -4942,10 +4942,7 @@ def _validate_terminal_published_navigation_snapshot(
         return ["snapshot-missing"]
     if not isinstance(dispatch_validation, dict) or dispatch_validation.get("accepted") is not True:
         problems.append("dispatch-receipt-not-accepted")
-    elif not (
-        dispatch_validation.get("published") is True
-        or dispatch_validation.get("queued") is True
-    ):
+    elif dispatch_validation.get("published") is not True or dispatch_validation.get("queued") is True:
         problems.append("dispatch-receipt-not-terminal")
 
     if snapshot.get("requestId") != request_id:
