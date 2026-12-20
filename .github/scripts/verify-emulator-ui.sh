@@ -5597,7 +5597,8 @@ def _test_terminal_published_receipt_snapshot_fixture():
     # Exercise the production receipt parser, rather than constructing an
     # already-normalized dictionary that hides missing propagated identity fields.
     dispatch_validation = _validate_dispatch_delivery(
-        dispatch_receipt, 100, request_id, "navigation", "MainActivity", package
+        dispatch_receipt, None, request_id, "navigation", "MainActivity", package,
+        allow_missing_result_code=True,
     )
     dispatch_validation = _validate_dispatch_against_readiness(dispatch_validation, readiness)
     if (
@@ -5610,9 +5611,11 @@ def _test_terminal_published_receipt_snapshot_fixture():
             + repr(dispatch_validation)
         )
 
+    wrong_nonce_receipt = dict(dispatch_receipt, requestId="wrong-request")
     wrong_nonce_validation = _validate_dispatch_delivery(
-        dict(dispatch_receipt, requestId="wrong-request"),
-        100, request_id, "navigation", "MainActivity", package,
+        wrong_nonce_receipt,
+        None, request_id, "navigation", "MainActivity", package,
+        allow_missing_result_code=True,
     )
     wrong_nonce_terminal = _validate_terminal_published_navigation_snapshot(
         {}, request_id, "MainActivity", package, wrong_nonce_validation, readiness
@@ -5623,9 +5626,11 @@ def _test_terminal_published_receipt_snapshot_fixture():
     ):
         raise AssertionError("wrong receipt nonce must remain fail-closed at terminal proof")
 
+    wrong_kind_receipt = dict(dispatch_receipt, kind="ui-tree")
     wrong_kind_validation = _validate_dispatch_delivery(
-        dict(dispatch_receipt, kind="ui-tree"),
-        100, request_id, "navigation", "MainActivity", package,
+        wrong_kind_receipt,
+        None, request_id, "navigation", "MainActivity", package,
+        allow_missing_result_code=True,
     )
     wrong_kind_terminal = _validate_terminal_published_navigation_snapshot(
         {}, request_id, "MainActivity", package, wrong_kind_validation, readiness
@@ -5661,13 +5666,61 @@ def _test_terminal_published_receipt_snapshot_fixture():
     if broadcast_elapsed_ms <= broadcast_budget_ms:
         raise AssertionError("#1054 must retain its 1803ms/1800ms broadcast timeout")
 
+    # The classifier consumes the original receipt envelope. The normalized
+    # validator result intentionally has detailStatus/published rather than outcome;
+    # substituting it here would simulate a different wire contract than the live
+    # timeout path, which observes the persisted AtomicFile receipt.
     receipt_observation = _classify_navigation_dispatch_observation(
-        None, dispatch_validation, None, snapshot, None, True, request_id,
+        None, dispatch_receipt, None, snapshot, None, True, request_id,
     )
     if receipt_observation != "dispatch-receipt-ready":
         raise AssertionError("published same-request receipt did not settle the timed-out broadcast")
     if _navigation_dispatch_retry_allowed(receipt_observation, 1, 2, 5.0):
         raise AssertionError("receiver-entered/published request must never dispatch a second nonce")
+
+    # Identity mutations must be rejected by the timeout classifier and the
+    # validated receipt path. They are never evidence of a retryable no-entry.
+    for bad_receipt, bad_validation, expected_observation, expected_problem in (
+        (
+            wrong_nonce_receipt, wrong_nonce_validation,
+            "dispatch-receipt-nonce-mismatch",
+            "dispatch-receipt-request-id-mismatch",
+        ),
+        (
+            wrong_kind_receipt, wrong_kind_validation,
+            "dispatch-receipt-kind-mismatch",
+            "dispatch-receipt-kind-mismatch",
+        ),
+    ):
+        bad_observation = _classify_navigation_dispatch_observation(
+            None, bad_receipt, None, snapshot, None, True, request_id,
+        )
+        if bad_observation != expected_observation:
+            raise AssertionError(
+                "wrong receipt identity was not rejected by timeout classification: "
+                + repr((bad_observation, expected_observation))
+            )
+        if _navigation_dispatch_retry_allowed(bad_observation, 1, 2, 5.0):
+            raise AssertionError(
+                "wrong receipt identity must not be converted into a fresh-nonce retry: "
+                + expected_observation
+            )
+        if (
+            bad_validation.get("accepted") is not False
+            or not _dispatch_identity_mismatch_has_evidence(bad_receipt, bad_validation)
+        ):
+            raise AssertionError(
+                "wrong receipt identity lost fail-closed validation evidence: "
+                + repr(bad_validation)
+            )
+        bad_terminal = _validate_terminal_published_navigation_snapshot(
+            snapshot, request_id, "MainActivity", package, bad_validation, readiness
+        )
+        if expected_problem not in bad_terminal:
+            raise AssertionError(
+                "wrong receipt identity passed terminal snapshot proof: "
+                + repr((expected_problem, bad_terminal))
+            )
 
     # A queued or stuck request without a published payload stays on the same nonce.
     queued = dict(dispatch_validation, outcome="queued", queued=True, published=False)
