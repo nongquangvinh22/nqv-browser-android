@@ -11462,21 +11462,29 @@ open class MainActivity : android.app.Activity() {
             val finalActionBottom = descendantBottom(finalAction)
             val shareReachable = shareBottom?.let(metrics::canRevealChildBottom) == true
             val finalActionReachable = finalActionBottom?.let(metrics::canRevealChildBottom) == true
+            val windowHeight = dialog.window?.decorView?.height ?: 0
+            val sheetHeight = sheet.height
+            val scrollHeight = scroll.height
+            val bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             val geometryPassed = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 metrics,
                 shareBottomPx = shareBottom,
-                finalActionBottomPx = finalActionBottom
+                finalActionBottomPx = finalActionBottom,
+                windowHeightPx = windowHeight,
+                sheetHeightPx = sheetHeight,
+                scrollHeightPx = scrollHeight,
+                bottomClearanceDp = bottomClearanceDp
             )
             android.util.Log.i(
                 "NQV-Menu",
-                MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|instance=" + System.identityHashCode(scroll) +
-                    "|windowHeight=" + (dialog.window?.decorView?.height ?: 0) +
-                    "|sheetHeight=" + sheet.height +
-                    "|scrollHeight=" + scroll.height +
+                MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight=" + windowHeight +
+                    "|instance=" + System.identityHashCode(scroll) +
+                    "|sheetHeight=" + sheetHeight +
+                    "|scrollHeight=" + scrollHeight +
                     "|viewportHeight=" + metrics.viewportHeightPx +
                     "|contentHeight=" + metrics.contentHeightPx +
                     "|scrollRange=" + metrics.maxScrollY +
-                    "|bottomClearanceDp=" + MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP +
+                    "|bottomClearanceDp=" + bottomClearanceDp +
                     "|shareExists=" + (shareView != null) +
                     "|shareBottom=" + (shareBottom ?: -1) +
                     "|shareReachable=" + shareReachable +
@@ -11487,10 +11495,18 @@ open class MainActivity : android.app.Activity() {
             if (!geometryPassed) {
                 android.util.Log.e(
                     "NQV-Menu",
-                    MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|instance=" + System.identityHashCode(scroll) +
-                        "|shareExists=" + (shareView != null) +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists=" + (shareView != null) +
+                        "|instance=" + System.identityHashCode(scroll) +
+                        "|windowHeight=" + windowHeight +
+                        "|sheetHeight=" + sheetHeight +
+                        "|scrollHeight=" + scrollHeight +
+                        "|viewportHeight=" + metrics.viewportHeightPx +
+                        "|contentHeight=" + metrics.contentHeightPx +
                         "|scrollRange=" + metrics.maxScrollY +
+                        "|bottomClearanceDp=" + bottomClearanceDp +
+                        "|shareBottom=" + (shareBottom ?: -1) +
                         "|shareReachable=" + shareReachable +
+                        "|finalActionBottom=" + (finalActionBottom ?: -1) +
                         "|finalActionReachable=" + finalActionReachable
                 )
             }

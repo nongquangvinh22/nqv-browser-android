@@ -718,6 +718,62 @@ jobs:
                   })
               )
 
+
+          menu_start = source.find("    private fun showMoreMenu(anchor: View)")
+          menu_end = source.find("private fun showTabsDialog()", menu_start)
+          if menu_start < 0 or menu_end <= menu_start:
+              raise SystemExit("Menu live geometry method could not be isolated in embedded workflow contract")
+          menu_method = source[menu_start:menu_end]
+          required_menu_geometry_wiring = (
+              "val windowHeight = dialog.window?.decorView?.height ?: 0",
+              "val sheetHeight = sheet.height",
+              "val scrollHeight = scroll.height",
+              "val bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP",
+              "windowHeightPx = windowHeight",
+              "sheetHeightPx = sheetHeight",
+              "scrollHeightPx = scrollHeight",
+              "bottomClearanceDp = bottomClearanceDp",
+              'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
+              'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists="',
+              '"|shareBottom="',
+              '"|finalActionBottom="',
+          )
+          missing_menu_geometry_wiring = [
+              item for item in required_menu_geometry_wiring if item not in menu_method
+          ]
+          required_geometry_policy = (
+              "windowHeightPx > 0",
+              "sheetHeightPx > 0",
+              "sheetHeightPx <= windowHeightPx",
+              "scrollHeightPx >= metrics.viewportHeightPx",
+              "scrollHeightPx <= sheetHeightPx",
+              "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
+          )
+          missing_geometry_policy = [
+              item for item in required_geometry_policy if item not in menu_layout_policy_source
+          ]
+          required_geometry_fixtures = (
+              "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
+              "windowHeight=0",
+              "finalActionBottom=901",
+              "scrollY=501",
+              "wrong geometry Dialog instance",
+              "shareExists invalid marker mismatch",
+          )
+          missing_geometry_fixtures = [
+              item for item in required_geometry_fixtures
+              if item not in menu_layout_policy_test_source + menu_scroll_policy_source
+          ]
+          if missing_menu_geometry_wiring or missing_geometry_policy or missing_geometry_fixtures:
+              raise SystemExit(
+                  "Embedded menu geometry fail-closed contract is incomplete: "
+                  + repr({
+                      "app": missing_menu_geometry_wiring,
+                      "policy": missing_geometry_policy,
+                      "fixtures": missing_geometry_fixtures,
+                  })
+              )
+
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
               "all 36 unique live-source mutations",

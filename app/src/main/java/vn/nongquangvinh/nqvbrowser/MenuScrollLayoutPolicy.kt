@@ -67,9 +67,20 @@ internal object MenuScrollLayoutPolicy {
     fun acceptsMeasuredGeometry(
         metrics: Metrics,
         shareBottomPx: Int?,
-        finalActionBottomPx: Int?
+        finalActionBottomPx: Int?,
+        windowHeightPx: Int,
+        sheetHeightPx: Int,
+        scrollHeightPx: Int,
+        bottomClearanceDp: Int
     ): Boolean =
-        metrics.hasScrollableRange &&
+        windowHeightPx > 0 &&
+            sheetHeightPx > 0 &&
+            sheetHeightPx <= windowHeightPx &&
+            scrollHeightPx > 0 &&
+            scrollHeightPx >= metrics.viewportHeightPx &&
+            scrollHeightPx <= sheetHeightPx &&
+            bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP &&
+            metrics.hasScrollableRange &&
             shareBottomPx?.let(metrics::canRevealChildBottom) == true &&
             finalActionBottomPx?.let(metrics::canRevealChildBottom) == true
 }

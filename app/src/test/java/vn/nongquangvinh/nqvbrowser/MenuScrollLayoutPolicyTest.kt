@@ -33,7 +33,11 @@ class MenuScrollLayoutPolicyTest {
             MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 metrics,
                 shareBottomPx = 1030,
-                finalActionBottomPx = 1810
+                finalActionBottomPx = 1810,
+                windowHeightPx = 1100,
+                sheetHeightPx = 1000,
+                scrollHeightPx = 640,
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             )
         )
     }
@@ -88,29 +92,81 @@ class MenuScrollLayoutPolicyTest {
             MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 unmeasured,
                 shareBottomPx = 100,
-                finalActionBottomPx = 200
+                finalActionBottomPx = 200,
+                windowHeightPx = 1100,
+                sheetHeightPx = 1000,
+                scrollHeightPx = 640,
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             )
         )
         assertFalse(
             MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 MenuScrollLayoutPolicy.measure(640, 1840),
                 shareBottomPx = null,
-                finalActionBottomPx = 1810
+                finalActionBottomPx = 1810,
+                windowHeightPx = 1100,
+                sheetHeightPx = 1000,
+                scrollHeightPx = 640,
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             )
         )
         assertFalse(
             MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 MenuScrollLayoutPolicy.measure(640, 1840),
                 shareBottomPx = 1030,
-                finalActionBottomPx = null
+                finalActionBottomPx = null,
+                windowHeightPx = 1100,
+                sheetHeightPx = 1000,
+                scrollHeightPx = 640,
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             )
         )
         assertFalse(
             MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
                 fits,
                 shareBottomPx = 100,
-                finalActionBottomPx = 700
+                finalActionBottomPx = 700,
+                windowHeightPx = 1100,
+                sheetHeightPx = 1000,
+                scrollHeightPx = 640,
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
             )
         )
+    }
+
+    @Test
+    fun menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds() {
+        val metrics = MenuScrollLayoutPolicy.measure(
+            viewportHeightPx = 640,
+            contentHeightPx = 1840
+        )
+
+        fun accepts(
+            shareBottomPx: Int?,
+            finalActionBottomPx: Int?,
+            windowHeightPx: Int = 1100,
+            sheetHeightPx: Int = 1000,
+            scrollHeightPx: Int = 640,
+            bottomClearanceDp: Int = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+        ) = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+            metrics,
+            shareBottomPx = shareBottomPx,
+            finalActionBottomPx = finalActionBottomPx,
+            windowHeightPx = windowHeightPx,
+            sheetHeightPx = sheetHeightPx,
+            scrollHeightPx = scrollHeightPx,
+            bottomClearanceDp = bottomClearanceDp
+        )
+
+        assertTrue(accepts(1030, 1810))
+        assertFalse(accepts(1030, 1810, windowHeightPx = 0))
+        assertFalse(accepts(1030, 1810, windowHeightPx = 900, sheetHeightPx = 1000))
+        assertFalse(accepts(1030, 1810, sheetHeightPx = 0))
+        assertFalse(accepts(1030, 1810, scrollHeightPx = 639))
+        assertFalse(accepts(1030, 1810, scrollHeightPx = 1001))
+        assertFalse(accepts(1030, 1810, bottomClearanceDp = 31))
+        assertFalse(accepts(1841, 1810))
+        assertFalse(accepts(1030, 1841))
+        assertFalse(accepts(null, 1810))
     }
 }

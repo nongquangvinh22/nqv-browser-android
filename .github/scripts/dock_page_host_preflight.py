@@ -146,8 +146,16 @@ def main() -> None:
         "val shareView = findMenuText(content)",
         "val finalAction = content.getChildAt(content.childCount - 1)",
         "MenuScrollLayoutPolicy.acceptsMeasuredGeometry(",
-        '"MENU_SCROLL_GEOMETRY|windowHeight="',
-        '"MENU_SCROLL_GEOMETRY_INVALID|shareExists="',
+        'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
+        'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists="',
+        'val windowHeight = dialog.window?.decorView?.height ?: 0',
+        'val sheetHeight = sheet.height',
+        'val scrollHeight = scroll.height',
+        'val bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP',
+        'windowHeightPx = windowHeight',
+        'sheetHeightPx = sheetHeight',
+        'scrollHeightPx = scrollHeight',
+        'bottomClearanceDp = bottomClearanceDp',
         "if (!geometryPassed) {",
         "android.util.Log.e(",
     )
@@ -158,9 +166,15 @@ def main() -> None:
     window_layout_index = menu_method.find("setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)")
     measure_post_index = menu_method.find("scroll.post {", window_layout_index)
     geometry_measure_index = menu_method.find("MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_post_index)
-    geometry_log_index = menu_method.find('"MENU_SCROLL_GEOMETRY|windowHeight="', geometry_measure_index)
+    geometry_log_index = menu_method.find(
+        'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
+        geometry_measure_index,
+    )
     invalid_branch_index = menu_method.find("if (!geometryPassed) {", geometry_log_index)
-    invalid_log_index = menu_method.find('"MENU_SCROLL_GEOMETRY_INVALID|shareExists="', invalid_branch_index)
+    invalid_log_index = menu_method.find(
+        'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists="',
+        invalid_branch_index,
+    )
     if min(window_layout_index, measure_post_index, geometry_measure_index, geometry_log_index,
            invalid_branch_index, invalid_log_index) < 0:
         fail("menu geometry must be measured after final Dialog sizing and emit a real invalid branch")
@@ -173,6 +187,12 @@ def main() -> None:
         "fun measure(viewportHeightPx: Int, contentHeightPx: Int): Metrics",
         "fun canRevealChildBottom(childBottomPx: Int): Boolean",
         "fun acceptsMeasuredGeometry(",
+        "windowHeightPx > 0",
+        "sheetHeightPx > 0",
+        "sheetHeightPx <= windowHeightPx",
+        "scrollHeightPx >= metrics.viewportHeightPx",
+        "scrollHeightPx <= sheetHeightPx",
+        "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
         "metrics.hasScrollableRange",
         "shareBottomPx?.let(metrics::canRevealChildBottom) == true",
         "finalActionBottomPx?.let(metrics::canRevealChildBottom) == true",
@@ -184,6 +204,7 @@ def main() -> None:
         "menuContentHasPositiveScrollRangeAndRevealsShareAndFinalAction",
         "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
+        "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
     )
     missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
     if missing_menu_tests:

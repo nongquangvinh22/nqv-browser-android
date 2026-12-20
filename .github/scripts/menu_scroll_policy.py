@@ -26,7 +26,7 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "offset_progress": "menu scroll progress must require an in-range changed scrollY with an unchanged positive maxScrollY",
     "dock_clearance": "menu ScrollView bounds must retain measured clearance above the fixed bottom dock before any gesture",
     "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
-    "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against its Dialog instance and fail closed on missing, duplicate or unknown events",
+    "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against the exact Dialog instance and fail closed on missing, duplicate or unknown events",
 }
 
 MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
@@ -37,6 +37,7 @@ MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
     "MENU_WINDOW_DISMISSED_BEFORE_ACTION|",
 )
 MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
+MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP = 32
 
 
 def menu_scroll_contract_reason(key: str) -> str:
@@ -298,38 +299,60 @@ def validate_marker_classification(
                 "passed": as_bool(fields, "passed", line_number, marker),
             }
             layout = session["layout"]
-            should_pass = (
-                layout["maxScrollY"] > 0 and geometry["shareExists"]
-                and geometry["shareReachable"] and geometry["finalActionReachable"]
+            viewport_height = geometry["viewportHeight"]
+            content_bottom = viewport_height + geometry["scrollRange"]
+            share_bottom_in_content = 0 < geometry["shareBottom"] <= content_bottom
+            final_action_bottom_in_content = 0 < geometry["finalActionBottom"] <= content_bottom
+            expected_share_reachable = geometry["shareExists"] and share_bottom_in_content
+            expected_final_action_reachable = final_action_bottom_in_content
+            geometry_valid = (
+                layout["maxScrollY"] > 0
+                and geometry["windowHeight"] > 0
+                and geometry["sheetHeight"] > 0
+                and geometry["windowHeight"] >= geometry["sheetHeight"]
+                and geometry["scrollHeight"] >= viewport_height
+                and geometry["scrollHeight"] <= geometry["sheetHeight"]
+                and geometry["bottomClearanceDp"] == MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP
+                and geometry["viewportHeight"] == layout["viewportHeight"]
+                and geometry["contentHeight"] == layout["contentHeight"]
+                and geometry["scrollRange"] == layout["maxScrollY"]
+                and geometry["shareExists"] == (geometry["shareBottom"] > 0)
+                and geometry["shareReachable"] == expected_share_reachable
+                and geometry["finalActionReachable"] == expected_final_action_reachable
+                and expected_share_reachable
+                and expected_final_action_reachable
             )
-            if (
-                geometry["windowHeight"] <= 0 or geometry["sheetHeight"] <= 0
-                or geometry["scrollHeight"] <= 0 or geometry["bottomClearanceDp"] <= 0
-                or geometry["viewportHeight"] != layout["viewportHeight"]
-                or geometry["contentHeight"] != layout["contentHeight"]
-                or geometry["scrollRange"] != layout["maxScrollY"]
-                or geometry["passed"] != should_pass
-                or (geometry["shareReachable"] and (not geometry["shareExists"] or geometry["shareBottom"] < 0))
-                or (geometry["finalActionReachable"] and geometry["finalActionBottom"] < 0)
-            ):
+            if geometry["passed"] != geometry_valid:
                 raise ValueError(f"menu diagnostic line {line_number} geometry does not match Dialog instance {instance} layout")
             session["geometry"] = geometry
             continue
 
         if marker == "MENU_SCROLL_GEOMETRY_INVALID":
             fields = parse_fields(
-                parts[1:], {"instance", "shareExists", "scrollRange", "shareReachable", "finalActionReachable"},
+                parts[1:], {
+                    "instance", "windowHeight", "sheetHeight", "scrollHeight", "viewportHeight",
+                    "contentHeight", "scrollRange", "bottomClearanceDp", "shareExists",
+                    "shareBottom", "shareReachable", "finalActionBottom", "finalActionReachable",
+                },
                 line_number, marker,
             )
             instance = as_int(fields, "instance", line_number, marker)
             session = require_session(instance, line_number, marker)
             geometry = session["geometry"]
             if geometry is None or geometry["passed"] or session["geometryInvalid"] is not None:
-                raise ValueError(f"menu diagnostic line {line_number} has duplicate or contradictory geometry failure for Dialog instance {instance}")
+                raise ValueError(f"menu diagnostic line {line_number} has an unexpected, duplicate, or contradictory geometry-invalid marker for Dialog instance {instance}")
             invalid = {
-                "shareExists": as_bool(fields, "shareExists", line_number, marker),
+                "windowHeight": as_int(fields, "windowHeight", line_number, marker),
+                "sheetHeight": as_int(fields, "sheetHeight", line_number, marker),
+                "scrollHeight": as_int(fields, "scrollHeight", line_number, marker),
+                "viewportHeight": as_int(fields, "viewportHeight", line_number, marker),
+                "contentHeight": as_int(fields, "contentHeight", line_number, marker),
                 "scrollRange": as_int(fields, "scrollRange", line_number, marker),
+                "bottomClearanceDp": as_int(fields, "bottomClearanceDp", line_number, marker),
+                "shareExists": as_bool(fields, "shareExists", line_number, marker),
+                "shareBottom": as_int(fields, "shareBottom", line_number, marker),
                 "shareReachable": as_bool(fields, "shareReachable", line_number, marker),
+                "finalActionBottom": as_int(fields, "finalActionBottom", line_number, marker),
                 "finalActionReachable": as_bool(fields, "finalActionReachable", line_number, marker),
             }
             if any(invalid[key] != geometry[key] for key in invalid):
@@ -388,7 +411,7 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "|viewportHeight=400|contentHeight=900|paddingLeft=40|dockTopPx=2200"
     )
     geometry = (
-        "I/NQV-Menu: MENU_SCROLL_GEOMETRY|instance=41|windowHeight=1100|sheetHeight=1000"
+        "I/NQV-Menu: MENU_SCROLL_GEOMETRY|windowHeight=1100|instance=41|sheetHeight=1000"
         "|scrollHeight=400|viewportHeight=400|contentHeight=900|scrollRange=500"
         "|bottomClearanceDp=32|shareExists=true|shareBottom=700|shareReachable=true"
         "|finalActionBottom=880|finalActionReachable=true|passed=true"
@@ -406,13 +429,51 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     closed = validate_marker_classification("\n".join((layout, geometry, offset, dismissed, dispatch)))
     assert closed["active"] is None and closed["classifiedCount"] == 5
 
-    failed_geometry = geometry.replace("|shareReachable=true", "|shareReachable=false").replace("|passed=true", "|passed=false")
+    failed_geometry = (
+        geometry.replace("|finalActionBottom=880", "|finalActionBottom=901")
+        .replace("|finalActionReachable=true", "|finalActionReachable=false")
+        .replace("|passed=true", "|passed=false")
+    )
     invalid_geometry = (
-        "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|instance=41|shareExists=true"
-        "|scrollRange=500|shareReachable=false|finalActionReachable=true"
+        "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|shareExists=true|instance=41"
+        "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
+        "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
+        "|shareBottom=700|shareReachable=true|finalActionBottom=901|finalActionReachable=false"
     )
     failed = validate_marker_classification("\n".join((layout, failed_geometry, invalid_geometry)), 41)
     assert failed["active"]["geometryPassed"] is False
+
+    missing_share_geometry = (
+        geometry.replace("|shareExists=true", "|shareExists=false")
+        .replace("|shareBottom=700", "|shareBottom=-1")
+        .replace("|shareReachable=true", "|shareReachable=false")
+        .replace("|passed=true", "|passed=false")
+    )
+    missing_share_marker = (
+        "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|shareExists=false|instance=41"
+        "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
+        "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
+        "|shareBottom=-1|shareReachable=false|finalActionBottom=880|finalActionReachable=true"
+    )
+    missing_share = validate_marker_classification(
+        "\n".join((layout, missing_share_geometry, missing_share_marker)), 41
+    )
+    assert missing_share["active"]["geometryPassed"] is False
+
+    invalid_window_geometry = (
+        geometry.replace("|windowHeight=1100", "|windowHeight=0")
+        .replace("|passed=true", "|passed=false")
+    )
+    invalid_window_marker = (
+        "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|shareExists=true|instance=41"
+        "|windowHeight=0|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
+        "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
+        "|shareBottom=700|shareReachable=true|finalActionBottom=880|finalActionReachable=true"
+    )
+    invalid_window = validate_marker_classification(
+        "\n".join((layout, invalid_window_geometry, invalid_window_marker)), 41
+    )
+    assert invalid_window["active"]["geometryPassed"] is False
 
     def reject(log, expected_reason, label, expected_instance_id=None):
         try:
@@ -433,6 +494,32 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "unknown Dialog instance 42", "wrong offset instance",
     )
     reject(layout.replace("event=layout", "event=attached"), "unknown MENU_SCROLL_STATE event", "wrong event")
+    reject(layout.replace("scrollY=0", "scrollY=501"), "invalid layout geometry", "scrollY beyond maxScrollY")
+    reject(
+        "\n".join((layout, geometry.replace("|windowHeight=1100", ""))),
+        "fields mismatch missing=['windowHeight']",
+        "missing windowHeight field",
+    )
+    reject(
+        "\n".join((layout, geometry.replace("|windowHeight=1100", "|windowHeight=0"))),
+        "geometry does not match Dialog instance 41 layout",
+        "zero windowHeight",
+    )
+    reject(
+        "\n".join((layout, geometry, geometry.replace("|instance=41", "|instance=41"))),
+        "duplicates or follows dismissal",
+        "duplicate geometry marker",
+    )
+    reject(
+        "\n".join((layout, geometry.replace("|instance=41", "|instance=42"))),
+        "unknown Dialog instance 42",
+        "wrong geometry Dialog instance",
+    )
+    reject(
+        "\n".join((layout, missing_share_geometry, missing_share_marker.replace("|shareExists=false", "|shareExists=true"))),
+        "geometry-invalid marker disagrees with Dialog instance 41",
+        "shareExists invalid marker mismatch",
+    )
     reject(layout.replace("|instance=41", ""), "fields mismatch", "missing instance")
     reject(layout + " " + offset, "exactly one marker", "multiple markers on one line")
     reject(layout + "\nI/NQV-Menu: MENU_SCROLL_FUTURE|instance=41", "unknown marker", "unknown marker")
@@ -445,6 +532,11 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     reject(
         "\n".join((layout, geometry, invalid_geometry)),
         "geometry-invalid marker", "contradictory geometry-invalid marker",
+    )
+    reject(
+        "\n".join((layout, failed_geometry, invalid_geometry, invalid_geometry)),
+        "unexpected, duplicate, or contradictory geometry-invalid marker",
+        "duplicate geometry-invalid marker",
     )
     if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
         raise AssertionError("menu diagnostics must register exactly five app-emitted prefixes")
