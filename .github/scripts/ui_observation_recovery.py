@@ -1089,12 +1089,32 @@ def validate_launcher_readiness_contract() -> None:
         expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
         if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
             raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
-        if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                   and isinstance(node.func.value, ast.Name) and node.func.value.id == "time"
-                   and node.func.attr == "sleep"
-                   and any(isinstance(child, ast.Name) and child.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
-                           for child in ast.walk(node)) for node in ast.walk(tree)):
-            raise AssertionError("Launcher stable sampling must retain the bounded shared sample interval")
+        delay_values = assigned_values(tree, "delay")
+        expected_delay = ast.parse(
+            "min(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS, max(0.0, remaining_after))",
+            mode="eval",
+        ).body
+        if len(delay_values) != 1 or ast.dump(
+            delay_values[0], include_attributes=False
+        ) != ast.dump(expected_delay, include_attributes=False):
+            raise AssertionError(
+                "Launcher sample backoff must remain capped by the shared interval and remaining reserve"
+            )
+        bounded_sleep_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "time"
+            and node.func.attr == "sleep"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == "delay"
+        ]
+        if len(bounded_sleep_calls) != 1:
+            raise AssertionError(
+                "Launcher sample backoff must sleep only for the deadline-bounded delay"
+            )
 
         budget_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Name) and node.func.id == "launcher_readiness_probe_timeout"]
