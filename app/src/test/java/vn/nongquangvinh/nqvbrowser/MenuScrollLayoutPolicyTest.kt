@@ -6,6 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MenuScrollLayoutPolicyTest {
+
+    @Test
+    fun menuDiagnosticMarkerRegistryMatchesTheLiveHarnessClassifier() {
+        assertEquals("MENU_SCROLL_STATE", MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER)
+        assertEquals("MENU_SCROLL_OFFSET", MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER)
+        assertEquals("MENU_SCROLL_GEOMETRY", MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER)
+        assertEquals("MENU_SCROLL_GEOMETRY_INVALID", MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER)
+        assertEquals("MENU_WINDOW_DISMISSED_BEFORE_ACTION", MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER)
+        assertEquals("layout", MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT)
+        assertEquals("dismissed", MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_DISMISSED)
+    }
+
     @Test
     fun menuContentHasPositiveScrollRangeAndRevealsShareAndFinalAction() {
         val metrics = MenuScrollLayoutPolicy.measure(

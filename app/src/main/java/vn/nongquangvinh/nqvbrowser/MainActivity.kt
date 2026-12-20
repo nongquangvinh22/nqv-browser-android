@@ -11280,7 +11280,7 @@ open class MainActivity : android.app.Activity() {
                     val maxScrollY = (contentHeight - viewportHeight).coerceAtLeast(0)
                     android.util.Log.i(
                         "NQV-Menu",
-                        "MENU_SCROLL_OFFSET|instance=" + System.identityHashCode(menuScroll) +
+                        MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER + "|instance=" + System.identityHashCode(menuScroll) +
                             "|from=" + oldScrollY + "|to=" + scrollY + "|maxScrollY=" + maxScrollY
                     )
                 }
@@ -11385,10 +11385,14 @@ open class MainActivity : android.app.Activity() {
             actionAfterMenuDismiss = null
             android.util.Log.i(
                 "NQV-Menu",
-                "MENU_SCROLL_STATE|event=dismissed|instance=" + System.identityHashCode(scroll)
+                MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_DISMISSED + "|instance=" + System.identityHashCode(scroll)
             )
             if (pending != null) {
-                android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
+                android.util.Log.i(
+                    "NQV-Menu",
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER + "|instance=" + System.identityHashCode(scroll)
+                )
                 uiHandler.post {
                     if (!isFinishing && !isDestroyed) pending()
                 }
@@ -11427,7 +11431,8 @@ open class MainActivity : android.app.Activity() {
             } else -1
             android.util.Log.i(
                 "NQV-Menu",
-                "MENU_SCROLL_STATE|event=layout|instance=" + System.identityHashCode(scroll) +
+                MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT + "|instance=" + System.identityHashCode(scroll) +
                     "|scrollY=" + scroll.scrollY + "|maxScrollY=" + metrics.maxScrollY +
                     "|viewportHeight=" + metrics.viewportHeightPx +
                     "|contentHeight=" + metrics.contentHeightPx +
@@ -11464,7 +11469,8 @@ open class MainActivity : android.app.Activity() {
             )
             android.util.Log.i(
                 "NQV-Menu",
-                "MENU_SCROLL_GEOMETRY|windowHeight=" + (dialog.window?.decorView?.height ?: 0) +
+                MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|instance=" + System.identityHashCode(scroll) +
+                    "|windowHeight=" + (dialog.window?.decorView?.height ?: 0) +
                     "|sheetHeight=" + sheet.height +
                     "|scrollHeight=" + scroll.height +
                     "|viewportHeight=" + metrics.viewportHeightPx +
@@ -11481,7 +11487,8 @@ open class MainActivity : android.app.Activity() {
             if (!geometryPassed) {
                 android.util.Log.e(
                     "NQV-Menu",
-                    "MENU_SCROLL_GEOMETRY_INVALID|shareExists=" + (shareView != null) +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|instance=" + System.identityHashCode(scroll) +
+                        "|shareExists=" + (shareView != null) +
                         "|scrollRange=" + metrics.maxScrollY +
                         "|shareReachable=" + shareReachable +
                         "|finalActionReachable=" + finalActionReachable

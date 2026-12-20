@@ -8,6 +8,14 @@ internal object MenuScrollLayoutPolicy {
     const val CONTENT_BOTTOM_CLEARANCE_DP = 32
     const val GESTURE_GUTTER_DP = 40
 
+    const val DIAGNOSTIC_STATE_MARKER = "MENU_SCROLL_STATE"
+    const val DIAGNOSTIC_OFFSET_MARKER = "MENU_SCROLL_OFFSET"
+    const val DIAGNOSTIC_GEOMETRY_MARKER = "MENU_SCROLL_GEOMETRY"
+    const val DIAGNOSTIC_GEOMETRY_INVALID_MARKER = "MENU_SCROLL_GEOMETRY_INVALID"
+    const val DIAGNOSTIC_DISPATCH_MARKER = "MENU_WINDOW_DISMISSED_BEFORE_ACTION"
+    const val DIAGNOSTIC_EVENT_LAYOUT = "layout"
+    const val DIAGNOSTIC_EVENT_DISMISSED = "dismissed"
+
     data class Metrics(
         val viewportHeightPx: Int,
         val contentHeightPx: Int,

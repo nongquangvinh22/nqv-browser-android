@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Measured viewport, safe gesture, and bounded recovery policy for the native menu."""
+"""Measured viewport, diagnostic classification, and bounded native-menu recovery policy."""
 from __future__ import annotations
+
+import re
 
 # Stable diagnostics shared by the live-harness AST mutations and policy fixtures.
 MENU_SCROLL_CONTRACT_REASONS = {
@@ -24,7 +26,17 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "offset_progress": "menu scroll progress must require an in-range changed scrollY with an unchanged positive maxScrollY",
     "dock_clearance": "menu ScrollView bounds must retain measured clearance above the fixed bottom dock before any gesture",
     "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
+    "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against its Dialog instance and fail closed on missing, duplicate or unknown events",
 }
+
+MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
+    "MENU_SCROLL_STATE|",
+    "MENU_SCROLL_OFFSET|",
+    "MENU_SCROLL_GEOMETRY|",
+    "MENU_SCROLL_GEOMETRY_INVALID|",
+    "MENU_WINDOW_DISMISSED_BEFORE_ACTION|",
+)
+MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
 
 
 def menu_scroll_contract_reason(key: str) -> str:
@@ -44,7 +56,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "tap_measured_viewport_route", "tap_exact_fresh_observation",
         "tap_single_point_and_dismiss", "tap_dispatch_order",
         "gesture_gutter", "offset_source", "offset_progress", "dock_clearance",
-        "content_left_boundary",
+        "content_left_boundary", "diagnostic_marker_classification",
     }
     actual = set(MENU_SCROLL_CONTRACT_REASONS)
     if actual != required:
@@ -66,6 +78,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "offset_progress": ("in-range changed scrollY", "positive maxScrollY"),
         "dock_clearance": ("measured clearance", "fixed bottom dock"),
         "content_left_boundary": ("first fresh clickable action row", "measured ScrollView"),
+        "diagnostic_marker_classification": ("each known state/offset/geometry marker exactly once", "exact Dialog instance", "missing, duplicate or unknown events"),
     }
     for key, fragments in required_fragments.items():
         value = menu_scroll_contract_reason(key)
@@ -106,6 +119,335 @@ def menu_scroll_offset_changed(
     if previous_max != current_max:
         raise ValueError("menu ScrollView maxScrollY changed between progress observations")
     return current_max > 0 and current_y != previous_y
+
+
+
+def validate_marker_classification(
+    log_text: str,
+    expected_instance_id: int | str | None = None,
+) -> dict:
+    """Classify every emitted menu marker once and bind events to a Dialog instance."""
+    if not isinstance(log_text, str):
+        raise TypeError("menu diagnostic log must be text")
+    prefixes = tuple(MENU_SCROLL_DIAGNOSTIC_PREFIXES)
+    if not prefixes or len(set(prefixes)) != len(prefixes):
+        raise ValueError("menu diagnostic prefix registry is empty or duplicated")
+    known_markers = {prefix[:-1] for prefix in prefixes}
+    marker_pattern = re.compile(r"(?:MENU_SCROLL_[A-Z_]+|MENU_WINDOW_[A-Z_]+)\|")
+
+    expected_instance = None
+    if expected_instance_id is not None:
+        try:
+            expected_instance = int(expected_instance_id)
+        except (TypeError, ValueError) as error:
+            raise ValueError("expected Dialog instance is not an integer") from error
+        if expected_instance == 0:
+            raise ValueError("expected Dialog instance cannot be zero")
+
+    sessions: dict[int, dict] = {}
+    classified: list[str] = []
+
+    def parse_fields(parts, expected_fields, line_number, marker):
+        fields = {}
+        for part in parts:
+            if "=" not in part:
+                raise ValueError(f"menu diagnostic line {line_number} has malformed {marker} field {part!r}")
+            key, value = part.split("=", 1)
+            if not key or key in fields:
+                raise ValueError(f"menu diagnostic line {line_number} duplicates/empties {marker} field {key!r}")
+            fields[key] = value
+        missing = set(expected_fields) - set(fields)
+        unexpected = set(fields) - set(expected_fields)
+        if missing or unexpected:
+            raise ValueError(
+                f"menu diagnostic line {line_number} {marker} fields mismatch "
+                f"missing={sorted(missing)} unexpected={sorted(unexpected)}"
+            )
+        return fields
+
+    def as_int(fields, key, line_number, marker):
+        try:
+            return int(fields[key])
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"menu diagnostic line {line_number} has invalid {marker}.{key}") from error
+
+    def as_bool(fields, key, line_number, marker):
+        value = fields[key]
+        if value not in ("true", "false"):
+            raise ValueError(f"menu diagnostic line {line_number} has invalid {marker}.{key}")
+        return value == "true"
+
+    def require_session(instance, line_number, marker):
+        session = sessions.get(instance)
+        if session is None or session["layout"] is None:
+            raise ValueError(
+                f"menu diagnostic line {line_number} {marker} references unknown Dialog instance {instance}"
+            )
+        return session
+
+    for line_number, line in enumerate(log_text.splitlines(), 1):
+        matches = list(marker_pattern.finditer(line))
+        if not matches:
+            if "MENU_SCROLL_" in line or "MENU_WINDOW_" in line:
+                raise ValueError(f"menu diagnostic line {line_number} contains an unclassified or malformed marker")
+            continue
+        if len(matches) != 1:
+            raise ValueError(
+                f"menu diagnostic line {line_number} must classify exactly one marker; found {len(matches)}"
+            )
+        marker = matches[0].group(0)[:-1]
+        if marker not in known_markers:
+            raise ValueError(f"menu diagnostic line {line_number} contains unknown marker {marker}")
+        parts = line[matches[0].start():].strip().split("|")
+        if not parts or parts[0] != marker:
+            raise ValueError(f"menu diagnostic line {line_number} marker boundary is invalid")
+        classified.append(marker)
+
+        if marker == "MENU_SCROLL_STATE":
+            if len(parts) >= 2 and parts[1] == "event=dismissed":
+                fields = parse_fields(parts[1:], {"event", "instance"}, line_number, marker)
+            else:
+                fields = parse_fields(
+                    parts[1:],
+                    {"event", "instance", "scrollY", "maxScrollY", "viewportHeight", "contentHeight", "paddingLeft", "dockTopPx"},
+                    line_number, marker,
+                )
+            event = fields["event"]
+            if event not in MENU_SCROLL_STATE_EVENTS:
+                raise ValueError(f"menu diagnostic line {line_number} has unknown MENU_SCROLL_STATE event {event!r}")
+            instance = as_int(fields, "instance", line_number, marker)
+            if instance == 0:
+                raise ValueError(f"menu diagnostic line {line_number} has zero Dialog instance")
+            if event == "layout":
+                if instance in sessions:
+                    raise ValueError(f"menu diagnostic line {line_number} duplicates layout for Dialog instance {instance}")
+                scroll_y = as_int(fields, "scrollY", line_number, marker)
+                max_scroll_y = as_int(fields, "maxScrollY", line_number, marker)
+                viewport_height = as_int(fields, "viewportHeight", line_number, marker)
+                content_height = as_int(fields, "contentHeight", line_number, marker)
+                padding_left = as_int(fields, "paddingLeft", line_number, marker)
+                dock_top = as_int(fields, "dockTopPx", line_number, marker)
+                if (
+                    viewport_height <= 0 or content_height < 0 or padding_left < 0
+                    or max_scroll_y != max(0, content_height - viewport_height)
+                    or scroll_y < 0 or scroll_y > max_scroll_y
+                    or dock_top == 0 or dock_top < -1
+                ):
+                    raise ValueError(f"menu diagnostic line {line_number} has invalid layout geometry for Dialog instance {instance}")
+                sessions[instance] = {
+                    "instance": instance,
+                    "layout": {
+                        "scrollY": scroll_y, "maxScrollY": max_scroll_y,
+                        "viewportHeight": viewport_height, "contentHeight": content_height,
+                        "paddingLeft": padding_left, "dockTopPx": dock_top,
+                    },
+                    "scrollY": scroll_y, "geometry": None, "geometryInvalid": None,
+                    "dismissed": False, "dispatchBeforeAction": False,
+                }
+            else:
+                session = require_session(instance, line_number, marker)
+                if session["dismissed"]:
+                    raise ValueError(f"menu diagnostic line {line_number} duplicates dismissal for Dialog instance {instance}")
+                if session["geometry"] is None:
+                    raise ValueError(f"menu diagnostic line {line_number} dismisses Dialog instance {instance} before geometry classification")
+                session["dismissed"] = True
+            continue
+
+        if marker == "MENU_SCROLL_OFFSET":
+            fields = parse_fields(parts[1:], {"instance", "from", "to", "maxScrollY"}, line_number, marker)
+            instance = as_int(fields, "instance", line_number, marker)
+            session = require_session(instance, line_number, marker)
+            if session["dismissed"] or session["geometry"] is None:
+                raise ValueError(f"menu diagnostic line {line_number} has offset outside active Dialog instance {instance}")
+            old_y = as_int(fields, "from", line_number, marker)
+            new_y = as_int(fields, "to", line_number, marker)
+            max_y = as_int(fields, "maxScrollY", line_number, marker)
+            if (
+                max_y != session["layout"]["maxScrollY"] or old_y != session["scrollY"]
+                or new_y == old_y or new_y < 0 or new_y > max_y
+            ):
+                raise ValueError(f"menu diagnostic line {line_number} offset sequence/range mismatch for Dialog instance {instance}")
+            session["scrollY"] = new_y
+            continue
+
+        if marker == "MENU_SCROLL_GEOMETRY":
+            fields = parse_fields(
+                parts[1:],
+                {"instance", "windowHeight", "sheetHeight", "scrollHeight", "viewportHeight",
+                 "contentHeight", "scrollRange", "bottomClearanceDp", "shareExists", "shareBottom",
+                 "shareReachable", "finalActionBottom", "finalActionReachable", "passed"},
+                line_number, marker,
+            )
+            instance = as_int(fields, "instance", line_number, marker)
+            session = require_session(instance, line_number, marker)
+            if session["dismissed"] or session["geometry"] is not None:
+                raise ValueError(f"menu diagnostic line {line_number} duplicates or follows dismissal for Dialog instance {instance}")
+            geometry = {
+                "windowHeight": as_int(fields, "windowHeight", line_number, marker),
+                "sheetHeight": as_int(fields, "sheetHeight", line_number, marker),
+                "scrollHeight": as_int(fields, "scrollHeight", line_number, marker),
+                "viewportHeight": as_int(fields, "viewportHeight", line_number, marker),
+                "contentHeight": as_int(fields, "contentHeight", line_number, marker),
+                "scrollRange": as_int(fields, "scrollRange", line_number, marker),
+                "bottomClearanceDp": as_int(fields, "bottomClearanceDp", line_number, marker),
+                "shareExists": as_bool(fields, "shareExists", line_number, marker),
+                "shareBottom": as_int(fields, "shareBottom", line_number, marker),
+                "shareReachable": as_bool(fields, "shareReachable", line_number, marker),
+                "finalActionBottom": as_int(fields, "finalActionBottom", line_number, marker),
+                "finalActionReachable": as_bool(fields, "finalActionReachable", line_number, marker),
+                "passed": as_bool(fields, "passed", line_number, marker),
+            }
+            layout = session["layout"]
+            should_pass = (
+                layout["maxScrollY"] > 0 and geometry["shareExists"]
+                and geometry["shareReachable"] and geometry["finalActionReachable"]
+            )
+            if (
+                geometry["windowHeight"] <= 0 or geometry["sheetHeight"] <= 0
+                or geometry["scrollHeight"] <= 0 or geometry["bottomClearanceDp"] <= 0
+                or geometry["viewportHeight"] != layout["viewportHeight"]
+                or geometry["contentHeight"] != layout["contentHeight"]
+                or geometry["scrollRange"] != layout["maxScrollY"]
+                or geometry["passed"] != should_pass
+                or (geometry["shareReachable"] and (not geometry["shareExists"] or geometry["shareBottom"] < 0))
+                or (geometry["finalActionReachable"] and geometry["finalActionBottom"] < 0)
+            ):
+                raise ValueError(f"menu diagnostic line {line_number} geometry does not match Dialog instance {instance} layout")
+            session["geometry"] = geometry
+            continue
+
+        if marker == "MENU_SCROLL_GEOMETRY_INVALID":
+            fields = parse_fields(
+                parts[1:], {"instance", "shareExists", "scrollRange", "shareReachable", "finalActionReachable"},
+                line_number, marker,
+            )
+            instance = as_int(fields, "instance", line_number, marker)
+            session = require_session(instance, line_number, marker)
+            geometry = session["geometry"]
+            if geometry is None or geometry["passed"] or session["geometryInvalid"] is not None:
+                raise ValueError(f"menu diagnostic line {line_number} has duplicate or contradictory geometry failure for Dialog instance {instance}")
+            invalid = {
+                "shareExists": as_bool(fields, "shareExists", line_number, marker),
+                "scrollRange": as_int(fields, "scrollRange", line_number, marker),
+                "shareReachable": as_bool(fields, "shareReachable", line_number, marker),
+                "finalActionReachable": as_bool(fields, "finalActionReachable", line_number, marker),
+            }
+            if any(invalid[key] != geometry[key] for key in invalid):
+                raise ValueError(f"menu diagnostic line {line_number} geometry-invalid marker disagrees with Dialog instance {instance}")
+            session["geometryInvalid"] = invalid
+            continue
+
+        if marker == "MENU_WINDOW_DISMISSED_BEFORE_ACTION":
+            fields = parse_fields(parts[1:], {"instance"}, line_number, marker)
+            instance = as_int(fields, "instance", line_number, marker)
+            session = require_session(instance, line_number, marker)
+            if not session["dismissed"] or session["dispatchBeforeAction"]:
+                raise ValueError(f"menu diagnostic line {line_number} has unexpected/duplicate dispatch marker for Dialog instance {instance}")
+            session["dispatchBeforeAction"] = True
+            continue
+
+        raise ValueError(f"menu diagnostic line {line_number} has unhandled marker {marker}")
+
+    if not sessions:
+        raise ValueError("menu diagnostic layout marker is missing")
+    for instance, session in sessions.items():
+        geometry = session["geometry"]
+        if geometry is None:
+            raise ValueError(f"menu diagnostic geometry marker is missing for Dialog instance {instance}")
+        if not geometry["passed"] and session["geometryInvalid"] is None:
+            raise ValueError(f"menu diagnostic geometry-invalid marker is missing for Dialog instance {instance}")
+        if geometry["passed"] and session["geometryInvalid"] is not None:
+            raise ValueError(f"menu diagnostic geometry-invalid marker contradicts Dialog instance {instance}")
+
+    active_sessions = [session for session in sessions.values() if not session["dismissed"]]
+    if len(active_sessions) > 1:
+        raise ValueError("menu diagnostic log has multiple active Dialog instances")
+    active = active_sessions[0] if active_sessions else None
+    if expected_instance is not None and (
+        active is None or active["instance"] != expected_instance
+    ):
+        actual = None if active is None else active["instance"]
+        raise ValueError(f"menu diagnostic active Dialog instance mismatch expected={expected_instance} actual={actual}")
+    active_result = None if active is None else {
+        "instance": active["instance"],
+        "scrollY": active["scrollY"],
+        "maxScrollY": active["layout"]["maxScrollY"],
+        "dockTopPx": active["layout"]["dockTopPx"],
+        "geometryPassed": active["geometry"]["passed"],
+    }
+    return {
+        "active": active_result, "classifiedCount": len(classified),
+        "classifiedMarkers": tuple(classified), "sessions": sessions,
+    }
+
+
+def _run_menu_scroll_diagnostic_fixtures() -> None:
+    """Positive and negative fixtures for all app-emitted menu marker events/instances."""
+    layout = (
+        "I/NQV-Menu: MENU_SCROLL_STATE|event=layout|instance=41|scrollY=0|maxScrollY=500"
+        "|viewportHeight=400|contentHeight=900|paddingLeft=40|dockTopPx=2200"
+    )
+    geometry = (
+        "I/NQV-Menu: MENU_SCROLL_GEOMETRY|instance=41|windowHeight=1100|sheetHeight=1000"
+        "|scrollHeight=400|viewportHeight=400|contentHeight=900|scrollRange=500"
+        "|bottomClearanceDp=32|shareExists=true|shareBottom=700|shareReachable=true"
+        "|finalActionBottom=880|finalActionReachable=true|passed=true"
+    )
+    offset = "I/NQV-Menu: MENU_SCROLL_OFFSET|instance=41|from=0|to=120|maxScrollY=500"
+    active = validate_marker_classification("\n".join((layout, geometry, offset)), expected_instance_id=41)
+    assert active["classifiedCount"] == 3
+    assert active["classifiedMarkers"] == ("MENU_SCROLL_STATE", "MENU_SCROLL_GEOMETRY", "MENU_SCROLL_OFFSET")
+    assert active["active"] == {
+        "instance": 41, "scrollY": 120, "maxScrollY": 500, "dockTopPx": 2200, "geometryPassed": True,
+    }
+
+    dismissed = "I/NQV-Menu: MENU_SCROLL_STATE|event=dismissed|instance=41"
+    dispatch = "I/NQV-Menu: MENU_WINDOW_DISMISSED_BEFORE_ACTION|instance=41"
+    closed = validate_marker_classification("\n".join((layout, geometry, offset, dismissed, dispatch)))
+    assert closed["active"] is None and closed["classifiedCount"] == 5
+
+    failed_geometry = geometry.replace("|shareReachable=true", "|shareReachable=false").replace("|passed=true", "|passed=false")
+    invalid_geometry = (
+        "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|instance=41|shareExists=true"
+        "|scrollRange=500|shareReachable=false|finalActionReachable=true"
+    )
+    failed = validate_marker_classification("\n".join((layout, failed_geometry, invalid_geometry)), 41)
+    assert failed["active"]["geometryPassed"] is False
+
+    def reject(log, expected_reason, label, expected_instance_id=None):
+        try:
+            validate_marker_classification(log, expected_instance_id=expected_instance_id)
+        except (TypeError, ValueError) as error:
+            if expected_reason not in str(error):
+                raise AssertionError(
+                    f"{label} rejected for the wrong reason: expected={expected_reason!r} actual={str(error)!r}"
+                ) from error
+        else:
+            raise AssertionError(label + " was accepted")
+
+    reject("", "layout marker is missing", "missing layout marker")
+    reject(layout, "geometry marker is missing", "missing geometry marker")
+    reject("\n".join((layout, layout)), "duplicates layout", "duplicate layout marker")
+    reject(
+        "\n".join((layout, geometry, offset.replace("instance=41", "instance=42"))),
+        "unknown Dialog instance 42", "wrong offset instance",
+    )
+    reject(layout.replace("event=layout", "event=attached"), "unknown MENU_SCROLL_STATE event", "wrong event")
+    reject(layout.replace("|instance=41", ""), "fields mismatch", "missing instance")
+    reject(layout + " " + offset, "exactly one marker", "multiple markers on one line")
+    reject(layout + "\nI/NQV-Menu: MENU_SCROLL_FUTURE|instance=41", "unknown marker", "unknown marker")
+    reject("\n".join((layout, geometry, offset)), "expected=42 actual=41", "wrong expected instance", 42)
+    reject(
+        "\n".join((layout, geometry, dismissed, dispatch, offset)),
+        "offset outside active Dialog instance", "offset after dismissal",
+    )
+    reject("\n".join((layout, geometry, dismissed, dismissed)), "duplicates dismissal", "duplicate dismissal")
+    reject(
+        "\n".join((layout, geometry, invalid_geometry)),
+        "geometry-invalid marker", "contradictory geometry-invalid marker",
+    )
+    if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
+        raise AssertionError("menu diagnostics must register exactly five app-emitted prefixes")
 
 
 def menu_scroll_gutter_x(
@@ -498,3 +840,5 @@ def run_fixtures() -> None:
         pass
     else:
         raise AssertionError("malformed menu bounds must be rejected")
+
+    _run_menu_scroll_diagnostic_fixtures()

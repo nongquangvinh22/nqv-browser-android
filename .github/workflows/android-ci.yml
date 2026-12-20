@@ -94,6 +94,9 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
+          menu_layout_policy_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt").read_text(encoding="utf-8")
+          menu_layout_policy_test_source = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt").read_text(encoding="utf-8")
+          menu_scroll_policy_source = Path(".github/scripts/menu_scroll_policy.py").read_text(encoding="utf-8")
           publisher_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt").read_text(encoding="utf-8")
           readiness_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotReadinessContract.kt").read_text(encoding="utf-8")
           focus_owner_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt").read_text(encoding="utf-8")
@@ -514,6 +517,62 @@ jobs:
           if missing_input_bridge:
               raise SystemExit("Exact input bridge must verify tab/value/focus and report IME visibility diagnostically: " + repr(missing_input_bridge))
 
+          expected_kotlin_markers = {
+              "DIAGNOSTIC_STATE_MARKER": "MENU_SCROLL_STATE",
+              "DIAGNOSTIC_OFFSET_MARKER": "MENU_SCROLL_OFFSET",
+              "DIAGNOSTIC_GEOMETRY_MARKER": "MENU_SCROLL_GEOMETRY",
+              "DIAGNOSTIC_GEOMETRY_INVALID_MARKER": "MENU_SCROLL_GEOMETRY_INVALID",
+              "DIAGNOSTIC_DISPATCH_MARKER": "MENU_WINDOW_DISMISSED_BEFORE_ACTION",
+              "DIAGNOSTIC_EVENT_LAYOUT": "layout",
+              "DIAGNOSTIC_EVENT_DISMISSED": "dismissed",
+          }
+          missing_kotlin_markers = [
+              f'const val {name} = "{value}"'
+              for name, value in expected_kotlin_markers.items()
+              if f'const val {name} = "{value}"' not in menu_layout_policy_source
+          ]
+          missing_policy_markers = [
+              marker for marker in (
+                  'MENU_SCROLL_DIAGNOSTIC_PREFIXES = (',
+                  '"MENU_SCROLL_STATE|"',
+                  '"MENU_SCROLL_OFFSET|"',
+                  '"MENU_SCROLL_GEOMETRY|"',
+                  '"MENU_SCROLL_GEOMETRY_INVALID|"',
+                  '"MENU_WINDOW_DISMISSED_BEFORE_ACTION|"',
+                  "def validate_marker_classification(",
+                  "def _run_menu_scroll_diagnostic_fixtures(",
+              ) if marker not in menu_scroll_policy_source
+          ]
+          missing_marker_tests = [
+              f'assertEquals("{value}", MenuScrollLayoutPolicy.{name})'
+              for name, value in expected_kotlin_markers.items()
+              if f'assertEquals("{value}", MenuScrollLayoutPolicy.{name})' not in menu_layout_policy_test_source
+          ]
+          expected_app_usage = {
+              "DIAGNOSTIC_STATE_MARKER": 2,
+              "DIAGNOSTIC_OFFSET_MARKER": 1,
+              "DIAGNOSTIC_GEOMETRY_MARKER": 1,
+              "DIAGNOSTIC_GEOMETRY_INVALID_MARKER": 1,
+              "DIAGNOSTIC_DISPATCH_MARKER": 1,
+              "DIAGNOSTIC_EVENT_LAYOUT": 1,
+              "DIAGNOSTIC_EVENT_DISMISSED": 1,
+          }
+          app_usage_mismatch = {
+              name: (source.count("MenuScrollLayoutPolicy." + name), expected)
+              for name, expected in expected_app_usage.items()
+              if source.count("MenuScrollLayoutPolicy." + name) != expected
+          }
+          if missing_kotlin_markers or missing_policy_markers or missing_marker_tests or app_usage_mismatch:
+              raise SystemExit(
+                  "Menu diagnostic marker registry/classifier/app/test mismatch: "
+                  + repr({
+                      "missingKotlin": missing_kotlin_markers,
+                      "missingPolicy": missing_policy_markers,
+                      "missingTests": missing_marker_tests,
+                      "appUsage": app_usage_mismatch,
+                  })
+              )
+
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
               "all 36 unique live-source mutations",
@@ -521,8 +580,11 @@ jobs:
               "menu_scroll_gutter_x(",
               "menu_scroll_offset_changed(previous_offset, offset)",
               "menu_scroll_viewport_clears_dock(bounds, dock_top_px, safe_inset // 2)",
-              "MENU_SCROLL_STATE|event=layout|instance=",
-              "MENU_SCROLL_OFFSET|instance=",
+              "validate_marker_classification(log_text, expected_instance_id=expected_instance_id)",
+              "MENU_SCROLL_DIAGNOSTIC_PREFIXES",
+              'menu_scroll_contract_reason("diagnostic_marker_classification")',
+              'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)',
+              "_test_ui_observation_budget_1071()",
               "viewInstanceId",
               "windowRootInstanceId",
               "maxScrollY",
@@ -745,7 +807,7 @@ jobs:
               raise SystemExit("UIAutomator dump timeout must trigger fresh app-owned nonce and fail closed")
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
-              raise SystemExit("Snapshot harness does not classify missing dispatch/file states: " + repr(missing_harness))
+              raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
           if harness.count("wait_for_acceptance_channel_ready(") < 5:
               raise SystemExit("Every navigation, input and app-owned UI-tree broadcast must wait for live receiver/Activity readiness")
           if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:

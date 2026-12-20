@@ -349,6 +349,7 @@ from ui_observation_recovery import (
 )
 from menu_scroll_policy import (
     MENU_SCROLL_CONTRACT_REASONS,
+    MENU_SCROLL_DIAGNOSTIC_PREFIXES,
     menu_action_target_center,
     menu_scroll_center_x,
     menu_scroll_contract_reason,
@@ -360,6 +361,7 @@ from menu_scroll_policy import (
     menu_scroll_signature_changed,
     menu_scroll_vertical_gesture,
     menu_scroll_viewport_clears_dock,
+    validate_marker_classification,
     run_fixtures as run_menu_scroll_policy_fixtures,
     validate_menu_scroll_contract_reasons,
 )
@@ -368,7 +370,9 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 run_menu_scroll_policy_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
-print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
+if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
+    raise AssertionError("live harness and app menu diagnostic prefix registry diverged")
+print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=5-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True, write_through=True)
@@ -7432,6 +7436,19 @@ def _test_ui_observation_budget_1071():
     progress_recorder_member = member(source, "def record_ui_observation_progress(", "\ndef reserve_ui_observation_budget(")
     scroll_member = member(source, "def scroll_until_visible(", "\ndef scroll_menu_until_visible(")
     menu_scroll_member = member(source, "def scroll_menu_until_visible(", "\ndef dismiss_system_anr(")
+    live_marker_member = member(source, "def _menu_scroll_live_state(", "\ndef _menu_scroll_content_left(")
+    live_marker_tree = ast.parse(live_marker_member)
+    live_marker_calls = [
+        node for node in ast.walk(live_marker_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "validate_marker_classification"
+    ]
+    if (
+        len(live_marker_calls) != 1
+        or 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' not in live_marker_member
+        or "expected_instance_id=expected_instance_id" not in live_marker_member
+    ):
+        raise AssertionError(menu_scroll_contract_reason("diagnostic_marker_classification"))
     tap_menu_member = member(source, "def tap_menu_action(label, attempts=8):", "\ndef wait_log(")
     route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
@@ -14618,7 +14635,7 @@ def _menu_scroll_scoped_nodes(root, scroll_view):
 
 
 def _menu_scroll_live_state(root, scroll_view):
-    """Read current ScrollView offset/range and dock top, never infer progress from row XML."""
+    """Read a fresh ScrollView offset and classify app diagnostics by exact Dialog identity."""
     attrs = scroll_view.attrib
     raw_y = attrs.get("scroll-y", "")
     raw_max = attrs.get("max-scroll-y", "")
@@ -14633,45 +14650,32 @@ def _menu_scroll_live_state(root, scroll_view):
         except (TypeError, ValueError) as error:
             raise RuntimeError("menu-scroll-live-offset-invalid: " + str(error)) from error
 
-    # UIAutomator does not expose ScrollView.scrollY. Use this live Dialog's
-    # per-instance app listener records; a previous window's offsets are ignored.
-    log_text = bounded_logcat_snapshot(["NQV-Menu:I"], timeout=2.0)
-    log_lines = log_text.splitlines()
-    layout_entries = []
-    for index, line in enumerate(log_lines):
-        match = re.search(
-            r"MENU_SCROLL_STATE\|event=layout\|instance=(\d+)\|scrollY=(-?\d+)\|maxScrollY=(-?\d+).*?\|dockTopPx=(-?\d+)",
-            line,
-        )
-        if match:
-            layout_entries.append((index, match))
-    if not layout_entries:
-        raise RuntimeError("menu-scroll-live-offset-unavailable: missing current Dialog layout telemetry")
-    layout_index, layout = layout_entries[-1]
-    instance_id = layout.group(1)
-    if any(
-        index > layout_index and
-        re.search(r"MENU_SCROLL_STATE\|event=dismissed\|instance=" + re.escape(instance_id) + r"(?:\||$)", line)
-        for index, line in enumerate(log_lines)
-    ):
-        raise RuntimeError("menu-scroll-live-offset-stale: measured Dialog session was dismissed")
-    scroll_y, max_scroll_y, dock_top = int(layout.group(2)), int(layout.group(3)), int(layout.group(4))
-    for index, line in enumerate(log_lines):
-        if index <= layout_index:
-            continue
-        offset_match = re.search(
-            r"MENU_SCROLL_OFFSET\|instance=" + re.escape(instance_id) +
-            r"\|from=(-?\d+)\|to=(-?\d+)\|maxScrollY=(-?\d+)",
-            line,
-        )
-        if offset_match:
-            scroll_y = int(offset_match.group(2))
-            max_scroll_y = int(offset_match.group(3))
+    # UIAutomator does not expose ScrollView.scrollY. Include verbose/error log levels
+    # so all app marker events are classified, including MENU_SCROLL_GEOMETRY_INVALID.
+    raw_instance = attrs.get("view-instance-id", "")
+    expected_instance_id = None
+    if raw_instance:
+        try:
+            expected_instance_id = int(raw_instance)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("menu-scroll-diagnostic-instance-invalid: " + str(error)) from error
+        if expected_instance_id == 0:
+            raise RuntimeError("menu-scroll-diagnostic-instance-invalid: zero ScrollView instance")
+    log_text = bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)
     try:
-        offset = menu_scroll_offset_state(scroll_y, max_scroll_y)
+        diagnostics = validate_marker_classification(log_text, expected_instance_id=expected_instance_id)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("menu-scroll-diagnostic-classification: " + str(error)) from error
+    active = diagnostics["active"]
+    if active is None:
+        raise RuntimeError("menu-scroll-live-offset-stale: latest Dialog instance is dismissed or unavailable")
+    if not active["geometryPassed"]:
+        raise RuntimeError("menu-scroll-live-geometry-invalid: current Dialog failed measured Share/final-action geometry")
+    try:
+        offset = menu_scroll_offset_state(active["scrollY"], active["maxScrollY"])
     except (TypeError, ValueError) as error:
         raise RuntimeError("menu-scroll-live-offset-invalid: " + str(error)) from error
-    return offset, dock_top, "app-scroll-listener-instance=" + instance_id
+    return offset, active["dockTopPx"], "app-scroll-listener-instance=" + str(active["instance"])
 
 
 def _menu_scroll_content_left(root, scroll_view, viewport_bounds):
