@@ -85,7 +85,7 @@ internal object NavigationSnapshotRevisionAdvanceContract {
         )
         if (!capturedOwnerDecision.allowed) {
             return reject(
-                "captured-${capturedOwnerDecision.reason}",
+                capturedOwnerDecision.reason,
                 isOwnerIdentityFailure(capturedOwnerDecision.reason)
             )
         }
@@ -104,7 +104,7 @@ internal object NavigationSnapshotRevisionAdvanceContract {
         )
         if (!currentOwnerDecision.allowed) {
             return reject(
-                "current-${currentOwnerDecision.reason}",
+                currentOwnerDecision.reason,
                 isOwnerIdentityFailure(currentOwnerDecision.reason)
             )
         }

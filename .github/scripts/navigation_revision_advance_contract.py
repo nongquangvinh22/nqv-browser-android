@@ -371,6 +371,20 @@ def main() -> int:
     if compact_kotlin(advance).count(compact_kotlin("NavigationSnapshotCacheOwnerRebaseContract.evaluate(")) != 2:
         raise SystemExit("Both captured and current cache generations must be checked against the live owner")
 
+    normalized_advance = compact_kotlin(advance)
+    if (
+        "returnreject(capturedOwnerDecision.reason,isOwnerIdentityFailure(capturedOwnerDecision.reason))"
+        not in normalized_advance
+        or "returnreject(currentOwnerDecision.reason,isOwnerIdentityFailure(currentOwnerDecision.reason))"
+        not in normalized_advance
+    ):
+        raise SystemExit("Owner-rebase failure reasons must be propagated without captured/current prefixes")
+    if (
+        "captured-${capturedOwnerDecision.reason}" in advance
+        or "current-${currentOwnerDecision.reason}" in advance
+    ):
+        raise SystemExit("Owner-rebase failure reasons must not be decorated with source prefixes")
+
     require(
         "Owner rebase fail-closed policy",
         owner_rebase,
