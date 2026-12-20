@@ -737,8 +737,9 @@ def classify_postmortem(adb_state: str, pid_probe_succeeded: bool,
 
 
 
+
 def validate_launcher_readiness_contract() -> None:
-    """Shared CI/Emulator AST and mutation contract for the pre-dump Launcher gate."""
+    """Shared AST, behavior and mutation contract for the pre-dump Launcher gate."""
     script = Path(__file__).with_name("verify-emulator-ui.sh").read_text(encoding="utf-8")
     policy = Path(__file__).read_text(encoding="utf-8")
 
@@ -752,54 +753,387 @@ def validate_launcher_readiness_contract() -> None:
             raise AssertionError("missing live launcher contract end " + end)
         return text[first.start():first.start() + (first.end() - first.start()) + last.start()]
 
-    wait_src = member(script, "def wait_for_launcher_observation_readiness(label):",
-                      "def recover_launcher_observation_after_timeout(")
-    probe_src = member(script, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):",
-                       "def terminate_launcher_uiautomator_workers(")
-    sample_src = member(policy, "def launcher_readiness_sample_progress(",
-                        "def launcher_observation_readiness(")
-    signature_src = member(policy, "def launcher_observation_readiness(",
-                           "def launcher_retry_recovery_decision(")
+    wait_src = member(
+        script, "def wait_for_launcher_observation_readiness(label):",
+        "def recover_launcher_observation_after_timeout(",
+    )
+    probe_src = member(
+        script, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):",
+        "def terminate_launcher_uiautomator_workers(",
+    )
+    sample_src = member(
+        policy, "def launcher_readiness_sample_progress(",
+        "def launcher_observation_readiness(",
+    )
+    readiness_src = member(
+        policy, "def launcher_observation_readiness(",
+        "def launcher_retry_recovery_decision(",
+    )
+    snapshot_src = member(
+        script, "def uiautomator_snapshot(",
+        "def _validate_acceptance_readiness(",
+    )
+    observe_src = member(
+        script, "def observe_launcher_hierarchy(label):",
+        "def launcher_state_from_hierarchy(",
+    )
+
+    def assigned_values(tree, name):
+        values = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+                value = node.value
+            else:
+                continue
+            if value is not None and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in targets
+            ):
+                values.append(value)
+        return values
+
+    def module_binding(source, name):
+        tree = ast.parse(source)
+        found = []
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                targets = statement.targets
+                value = statement.value
+            elif isinstance(statement, ast.AnnAssign):
+                targets = [statement.target]
+                value = statement.value
+            else:
+                continue
+            if value is not None and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in targets
+            ):
+                found.append(value)
+        if len(found) != 1:
+            raise AssertionError(
+                "Launcher policy must expose exactly one live module binding for " + name
+            )
+        return tree, found[0]
+
+    def resolve_static_value(source, expression, trail=()):
+        if isinstance(expression, ast.Constant):
+            if type(expression.value) in (int, float, str, bool, type(None)):
+                return expression.value
+            raise ValueError("unsupported constant")
+        if isinstance(expression, ast.Name):
+            if expression.id in trail:
+                raise ValueError("cyclic module binding")
+            _, value = module_binding(source, expression.id)
+            return resolve_static_value(source, value, trail + (expression.id,))
+        if isinstance(expression, ast.UnaryOp):
+            operand = resolve_static_value(source, expression.operand, trail)
+            if isinstance(expression.op, ast.UAdd):
+                return +operand
+            if isinstance(expression.op, ast.USub):
+                return -operand
+            raise ValueError("unsupported unary operator")
+        if isinstance(expression, ast.BinOp):
+            left = resolve_static_value(source, expression.left, trail)
+            right = resolve_static_value(source, expression.right, trail)
+            operations = {
+                ast.Add: lambda a, b: a + b,
+                ast.Sub: lambda a, b: a - b,
+                ast.Mult: lambda a, b: a * b,
+                ast.Div: lambda a, b: a / b,
+                ast.FloorDiv: lambda a, b: a // b,
+                ast.Mod: lambda a, b: a % b,
+            }
+            operation = operations.get(type(expression.op))
+            if operation is None:
+                raise ValueError("unsupported binary operator")
+            return operation(left, right)
+        if isinstance(expression, (ast.Tuple, ast.List)):
+            return [
+                resolve_static_value(source, item, trail)
+                for item in expression.elts
+            ]
+        if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
+            name = expression.func.id
+            if expression.keywords:
+                raise ValueError("keyword arguments are not constant-folded")
+            args = [
+                resolve_static_value(source, item, trail)
+                for item in expression.args
+            ]
+            if name == "float" and len(args) == 1:
+                return float(args[0])
+            if name == "int" and len(args) == 1:
+                return int(args[0])
+            if name == "sum" and len(args) == 1:
+                return sum(args[0])
+            if name == "min" and args:
+                return min(args)
+            if name == "max" and args:
+                return max(args)
+        raise ValueError("unsupported static expression")
+
+    def require_module_value(source, name, expected):
+        try:
+            _, expression = module_binding(source, name)
+            actual = resolve_static_value(source, expression)
+        except (AssertionError, TypeError, ValueError, ZeroDivisionError) as error:
+            raise AssertionError(
+                "Launcher timing contract cannot resolve " + name + " to " + str(expected)
+            ) from error
+        if actual != expected or type(actual) not in (int, float):
+            raise AssertionError(
+                "Launcher timing contract changed: " + name + " must remain " + str(expected)
+            )
+
+    def replace_ast_node(source, node, replacement_source):
+        lines = source.splitlines(keepends=True)
+        if (
+            getattr(node, "lineno", None) is None
+            or getattr(node, "end_lineno", None) is None
+            or getattr(node, "col_offset", None) is None
+            or getattr(node, "end_col_offset", None) is None
+        ):
+            raise AssertionError("AST mutation target has no exact source span")
+        start_offset = sum(len(line.encode("utf-8")) for line in lines[:node.lineno - 1])
+        start_offset += node.col_offset
+        end_offset = sum(len(line.encode("utf-8")) for line in lines[:node.end_lineno - 1])
+        end_offset += node.end_col_offset
+        raw = source.encode("utf-8")
+        if end_offset <= start_offset or end_offset > len(raw):
+            raise AssertionError("AST mutation target has an invalid source span")
+        return (
+            raw[:start_offset] + replacement_source.encode("utf-8") + raw[end_offset:]
+        ).decode("utf-8")
+
+    def mutate_module_value(source, name, value):
+        _, expression = module_binding(source, name)
+        return replace_ast_node(source, expression, repr(value))
+
+    def mutate_local_assignment(source, name, value):
+        tree = ast.parse(source)
+        expressions = assigned_values(tree, name)
+        if len(expressions) != 1:
+            raise AssertionError(
+                "Launcher mutation expected one live assignment to " + name
+                + ", found " + str(len(expressions))
+            )
+        return replace_ast_node(source, expressions[0], value)
+
+    def mutate_nonready_reset(source, name, replacement_source):
+        tree = ast.parse(source)
+        ready_test = ast.parse('record["status"] == "ready"', mode="eval").body
+        branches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ready_test, include_attributes=False)
+        ]
+        if len(branches) != 1:
+            raise AssertionError("Launcher reset mutation must identify one non-ready branch")
+        values = []
+        for statement in branches[0].orelse:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign):
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                if value is not None and any(
+                    isinstance(target, ast.Name) and target.id == name
+                    for target in targets
+                ):
+                    values.append(value)
+        if len(values) != 1:
+            raise AssertionError(
+                "Launcher non-ready reset mutation expected one live reset for "
+                + name + ", found " + str(len(values))
+            )
+        return replace_ast_node(source, values[0], replacement_source)
+
+    def mutate_if_test(source, condition, replacement_source):
+        tree = ast.parse(source)
+        expected = ast.parse(condition, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                "Launcher AST mutation expected one live if-test for "
+                + condition + ", found " + str(len(matches))
+            )
+        return replace_ast_node(source, matches[0].test, replacement_source)
+
+    def mutate_unique_node(source, selector, replacement_source, label):
+        tree = ast.parse(source)
+        matches = [node for node in ast.walk(tree) if selector(node)]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live node, found "
+                + str(len(matches))
+            )
+        return replace_ast_node(source, matches[0], replacement_source)
+
+    def expect_mutation_rejected(actual, mutate, checker, label, expected_reason):
+        changed = mutate(actual)
+        try:
+            checker(changed)
+        except AssertionError as rejection:
+            if str(rejection) != expected_reason:
+                raise AssertionError(
+                    label + " mutation rejected for the wrong reason: " + str(rejection)
+                ) from rejection
+        else:
+            raise AssertionError(label + " mutation escaped its live contract checker")
+
+    # Exercise the semantic resolver with the declaration forms the live contract
+    # is designed to support, including Final/AnnAssign and a derived budget.
+    synthetic_budget = (
+        "BASE_TIMEOUT: Final[float] = 9.0\\n"
+        "RETRY_ALLOWANCE = 3.0\\n"
+        "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS: Final[float] = BASE_TIMEOUT + RETRY_ALLOWANCE\\n"
+    )
+    synthetic_value = resolve_static_value(
+        synthetic_budget,
+        module_binding(synthetic_budget, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS")[1],
+    )
+    if synthetic_value != 12.0:
+        raise AssertionError(
+            "Launcher timeout resolver must evaluate Final annotated arithmetic bindings"
+        )
+
+    def synthetic_budget_contract(actual):
+        try:
+            value = resolve_static_value(
+                actual,
+                module_binding(actual, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS")[1],
+            )
+        except (AssertionError, TypeError, ValueError, ZeroDivisionError) as error:
+            raise AssertionError(
+                "synthetic Launcher timeout binding must resolve to 12.0"
+            ) from error
+        if value != 12.0:
+            raise AssertionError(
+                "synthetic Launcher timeout binding must resolve to 12.0"
+            )
+
+    expect_mutation_rejected(
+        synthetic_budget,
+        lambda actual: mutate_module_value(
+            actual, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS", 12.5
+        ),
+        synthetic_budget_contract,
+        "widen derived annotated Launcher timeout",
+        "synthetic Launcher timeout binding must resolve to 12.0",
+    )
 
     def wait_contract(actual):
         tree = ast.parse(actual)
-        counts = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                  and any(isinstance(t, ast.Name) and t.id == "stable_samples" for t in n.targets)]
-        if len(counts) != 1 or not isinstance(counts[0], ast.Constant) or counts[0].value != 2:
-            raise AssertionError("pre-dump Launcher readiness must require exactly two stable samples")
-        cond = ast.parse('record["status"] == "ready"', mode="eval").body
-        ready = [n for n in ast.walk(tree) if isinstance(n, ast.If)
-                 and ast.dump(n.test, include_attributes=False) == ast.dump(cond, include_attributes=False)]
-        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                 and isinstance(n.func, ast.Name) and n.func.id == "launcher_readiness_sample_progress"]
-        if len(ready) != 1 or len(calls) != 1 or not any(
-            child is calls[0] for stmt in ready[0].body for child in ast.walk(stmt)
+        counts = assigned_values(tree, "stable_samples")
+        if (
+            len(counts) != 1
+            or not isinstance(counts[0], ast.Constant)
+            or counts[0].value != 2
         ):
-            raise AssertionError("only validated ready samples may advance PID/owner/focus/input stability")
-        threshold = ast.parse("stable_count >= stable_samples", mode="eval").body
-        gates = [n for n in ast.walk(tree) if isinstance(n, ast.If)
-                 and ast.dump(n.test, include_attributes=False) == ast.dump(threshold, include_attributes=False)
-                 and any(isinstance(x, ast.Return) and isinstance(x.value, ast.Name) and x.value.id == "record"
-                         for stmt in n.body for x in ast.walk(stmt))]
+            raise AssertionError(
+                "pre-dump Launcher readiness must require exactly two stable samples"
+            )
+        ready_test = ast.parse('record["status"] == "ready"', mode="eval").body
+        ready = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(ready_test, include_attributes=False)
+        ]
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "launcher_readiness_sample_progress"
+        ]
+        if len(ready) != 1 or len(calls) != 1 or not any(
+            child is calls[0]
+            for statement in ready[0].body for child in ast.walk(statement)
+        ):
+            raise AssertionError(
+                "only validated ready samples may advance PID/owner/focus/input stability"
+            )
+        threshold = ast.parse(
+            "stable_count >= stable_samples", mode="eval"
+        ).body
+        gates = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(threshold, include_attributes=False)
+            and any(
+                isinstance(child, ast.Return)
+                and isinstance(child.value, ast.Name)
+                and child.value.id == "record"
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
         if len(gates) != 1:
-            raise AssertionError("Launcher UIAutomator dump must wait for two consecutive stable samples")
-        reset_values = {t.id: n.value for stmt in ready[0].orelse for n in ast.walk(stmt)
-                        if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
-        for name, value in (("stable_count", "0"), ("previous_pid", '""'), ("previous_signature", '""')):
+            raise AssertionError(
+                "Launcher UIAutomator dump must wait for two consecutive stable samples"
+            )
+        reset_values = {}
+        for statement in ready[0].orelse:
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign):
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        reset_values[target.id] = value
+        for name, value in (
+            ("stable_count", "0"),
+            ("previous_pid", '""'),
+            ("previous_signature", '""'),
+        ):
             expected = ast.parse(value, mode="eval").body
-            if name not in reset_values or ast.dump(reset_values[name], include_attributes=False) != ast.dump(expected, include_attributes=False):
-                raise AssertionError("non-ready Launcher sample must reset consecutive PID/owner/focus/input stability")
-        deadlines = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                     and any(isinstance(t, ast.Name) and t.id == "deadline" for t in n.targets)]
-        expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
-        if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
-            raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
-        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                   and isinstance(n.func.value, ast.Name) and n.func.value.id == "time"
-                   and n.func.attr == "sleep"
-                   and any(isinstance(x, ast.Name) and x.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
-                           for x in ast.walk(n)) for n in ast.walk(tree)):
-            raise AssertionError("Launcher stable sampling must retain the bounded shared sample interval")
+            if name not in reset_values or ast.dump(
+                reset_values[name], include_attributes=False
+            ) != ast.dump(expected, include_attributes=False):
+                raise AssertionError(
+                    "non-ready Launcher sample must reset consecutive PID/owner/focus/input stability"
+                )
+        deadlines = assigned_values(tree, "deadline")
+        expected_deadline = ast.parse(
+            "time.monotonic() + 4.5", mode="eval"
+        ).body
+        if len(deadlines) != 1 or ast.dump(
+            deadlines[0], include_attributes=False
+        ) != ast.dump(expected_deadline, include_attributes=False):
+            raise AssertionError(
+                "Launcher stable sampling must retain the existing 4.5s reserve"
+            )
+        if not any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "time"
+            and node.func.attr == "sleep"
+            and any(
+                isinstance(child, ast.Name)
+                and child.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
+                for child in ast.walk(node)
+            )
+            for node in ast.walk(tree)
+        ):
+            raise AssertionError(
+                "Launcher stable sampling must retain the bounded shared sample interval"
+            )
 
     def sample_contract(actual):
         tree = ast.parse(actual)
@@ -812,65 +1146,102 @@ def validate_launcher_readiness_contract() -> None:
         for condition, result in checks:
             test = ast.parse(condition, mode="eval").body
             expected = ast.parse(result, mode="eval").body
-            hits = [n for n in ast.walk(tree) if isinstance(n, ast.If)
-                    and ast.dump(n.test, include_attributes=False) == ast.dump(test, include_attributes=False)
-                    and any(isinstance(x, ast.Return)
-                            and ast.dump(x.value, include_attributes=False) == ast.dump(expected, include_attributes=False)
-                            for stmt in n.body for x in ast.walk(stmt))]
+            hits = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.If)
+                and ast.dump(node.test, include_attributes=False)
+                == ast.dump(test, include_attributes=False)
+                and any(
+                    isinstance(child, ast.Return)
+                    and ast.dump(child.value, include_attributes=False)
+                    == ast.dump(expected, include_attributes=False)
+                    for statement in node.body for child in ast.walk(statement)
+                )
+            ]
             if len(hits) != 1:
-                raise AssertionError("sample count must reset on missing readiness, PID changes, or owner/focus/input signature changes")
-        increment = ast.parse("(stable_count + 1, False)", mode="eval").body
-        if sum(1 for n in ast.walk(tree) if isinstance(n, ast.Return)
-               and ast.dump(n.value, include_attributes=False) == ast.dump(increment, include_attributes=False)) != 1:
-            raise AssertionError("only an identical consecutive Launcher sample may advance stability")
+                raise AssertionError(
+                    "sample count must reset on missing readiness, PID changes, or owner/focus/input signature changes"
+                )
+        increment = ast.parse(
+            "(stable_count + 1, False)", mode="eval"
+        ).body
+        if sum(
+            1 for node in ast.walk(tree)
+            if isinstance(node, ast.Return)
+            and ast.dump(node.value, include_attributes=False)
+            == ast.dump(increment, include_attributes=False)
+        ) != 1:
+            raise AssertionError(
+                "only an identical consecutive Launcher sample may advance stability"
+            )
 
     def signature_contract(actual):
         tree = ast.parse(actual)
-        values = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                  and any(isinstance(t, ast.Name) and t.id == "signature" for t in n.targets)]
-        if len(values) != 1 or not isinstance(values[0], ast.Call) or not isinstance(values[0].func, ast.Attribute) or values[0].func.attr != "join":
-            raise AssertionError("Launcher readiness must create one combined owner/focus/input signature")
-        constants = {n.value for n in ast.walk(values[0]) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        for token in ("LauncherProcessPid=", "mCurrentFocus=", "mFocusedApp=", "InputFocus=",
-                      "DispatchEnabled=", "DispatchFrozen=", "PendingEvent=", "InboundQueue=", "TouchState="):
+        values = assigned_values(tree, "signature")
+        if (
+            len(values) != 1
+            or not isinstance(values[0], ast.Call)
+            or not isinstance(values[0].func, ast.Attribute)
+            or values[0].func.attr != "join"
+        ):
+            raise AssertionError(
+                "Launcher readiness must create one combined owner/focus/input signature"
+            )
+        constants = {
+            node.value for node in ast.walk(values[0])
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        for token in (
+            "LauncherProcessPid=", "mCurrentFocus=", "mFocusedApp=", "InputFocus=",
+            "DispatchEnabled=", "DispatchFrozen=", "PendingEvent=", "InboundQueue=",
+            "TouchState=",
+        ):
             if token not in constants:
-                raise AssertionError("Launcher owner/focus/input signature missing " + token)
-        names = {n.id for n in ast.walk(values[0]) if isinstance(n, ast.Name)}
-        for name in ("launcher_pid", "activity_dump", "resumed_pattern", "current_focus", "focused_app",
-                     "input_focus", "dispatch_enabled", "dispatch_frozen", "pending", "inbound", "touch_payload"):
+                raise AssertionError(
+                    "Launcher owner/focus/input signature missing " + token
+                )
+        names = {
+            node.id for node in ast.walk(values[0]) if isinstance(node, ast.Name)
+        }
+        for name in (
+            "launcher_pid", "activity_dump", "resumed_pattern", "current_focus",
+            "focused_app", "input_focus", "dispatch_enabled", "dispatch_frozen",
+            "pending", "inbound", "touch_payload",
+        ):
             if name not in names:
-                raise AssertionError("Launcher signature does not bind " + name)
-
-    wait_contract(wait_src)
-    sample_contract(sample_src)
-    signature_contract(signature_src)
+                raise AssertionError(
+                    "Launcher signature does not bind " + name
+                )
 
     def package_contract(policy_source, probe_source):
-        policy_tree = ast.parse(policy_source)
-        package_values = [
-            node.value for node in ast.walk(policy_tree)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "LAUNCHER_PACKAGE" for target in node.targets)
-        ]
-        if len(package_values) != 1 or not isinstance(package_values[0], ast.Constant):
-            raise AssertionError("Launcher identity must use one shared LAUNCHER_PACKAGE constant")
-        if package_values[0].value != "com.google.android.apps.nexuslauncher":
-            raise AssertionError("LAUNCHER_PACKAGE must identify the configured NexusLauncher package")
+        package = resolve_static_value(
+            policy_source, module_binding(policy_source, "LAUNCHER_PACKAGE")[1]
+        )
+        if package != "com.google.android.apps.nexuslauncher":
+            raise AssertionError(
+                "LAUNCHER_PACKAGE must identify the configured NexusLauncher package"
+            )
 
         tree = ast.parse(probe_source)
-        probe_values = [
-            node.value for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "probe_script" for target in node.targets)
-        ]
+        probe_values = assigned_values(tree, "probe_script")
         if len(probe_values) != 1 or not isinstance(probe_values[0], ast.Call):
-            raise AssertionError("Launcher readiness must assemble one bounded guest probe script")
+            raise AssertionError(
+                "Launcher readiness must assemble one bounded guest probe script"
+            )
         join_call = probe_values[0]
-        if not isinstance(join_call.func, ast.Attribute) or join_call.func.attr != "join" or len(join_call.args) != 1:
-            raise AssertionError("Launcher probe must join individually inspectable shell commands")
+        if (
+            not isinstance(join_call.func, ast.Attribute)
+            or join_call.func.attr != "join"
+            or len(join_call.args) != 1
+        ):
+            raise AssertionError(
+                "Launcher probe must join individually inspectable shell commands"
+            )
         commands = join_call.args[0]
         if not isinstance(commands, (ast.Tuple, ast.List)):
-            raise AssertionError("Launcher shell commands must remain individually inspectable")
+            raise AssertionError(
+                "Launcher shell commands must remain individually inspectable"
+            )
 
         literals = [
             item.value for item in commands.elts
@@ -887,12 +1258,27 @@ def validate_launcher_readiness_contract() -> None:
             for index, part in enumerate(item.values[:-1]):
                 if isinstance(part, ast.Constant) and "pidof -s " in part.value:
                     next_part = item.values[index + 1]
-                    if isinstance(next_part, ast.FormattedValue) and isinstance(next_part.value, ast.Name):
-                        pidof_templates.append((item, next_part.value.id, "".join(static_parts)))
-        if len(pidof_templates) != 1 or pidof_templates[0][1] != "LAUNCHER_PACKAGE":
-            raise AssertionError("Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable")
-        if pidof_templates[0][2].count("pidof -s ") != 1 or "; printf " not in pidof_templates[0][2]:
-            raise AssertionError("Launcher pidof must preserve its bounded output and return-code markers")
+                    if (
+                        isinstance(next_part, ast.FormattedValue)
+                        and isinstance(next_part.value, ast.Name)
+                    ):
+                        pidof_templates.append(
+                            (item, next_part.value.id, "".join(static_parts))
+                        )
+        if (
+            len(pidof_templates) != 1
+            or pidof_templates[0][1] != "LAUNCHER_PACKAGE"
+        ):
+            raise AssertionError(
+                "Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable"
+            )
+        if (
+            pidof_templates[0][2].count("pidof -s ") != 1
+            or "; printf " not in pidof_templates[0][2]
+        ):
+            raise AssertionError(
+                "Launcher pidof must preserve its bounded output and return-code markers"
+            )
 
         get_state_calls = [
             node for node in ast.walk(tree)
@@ -906,30 +1292,52 @@ def validate_launcher_readiness_contract() -> None:
             and node.args[0].elts[0].value == "get-state"
         ]
         if len(get_state_calls) != 1:
-            raise AssertionError("Launcher probe must verify the ADB transport state before guest process inspection")
+            raise AssertionError(
+                "Launcher probe must verify the ADB transport state before guest process inspection"
+            )
         for command in (
             "dumpsys activity activities", "dumpsys activity processes",
-            "dumpsys window displays", "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+            "dumpsys window displays", "dumpsys input", "command -v uiautomator",
+            "ps -A -o PID,ARGS",
         ):
             if not any(command in literal for literal in literals):
-                raise AssertionError("Launcher probe missing process/owner/focus source " + command)
+                raise AssertionError(
+                    "Launcher probe missing process/owner/focus source " + command
+                )
 
         calls = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in ("resolve_launcher_process_identity", "launcher_observation_readiness")
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in (
+                "resolve_launcher_process_identity", "launcher_observation_readiness"
+            )
         ]
         by_name = {}
         for call in calls:
             by_name.setdefault(call.func.id, []).append(call)
-        if set(by_name) != {"resolve_launcher_process_identity", "launcher_observation_readiness"} or any(
+        required_names = {
+            "resolve_launcher_process_identity", "launcher_observation_readiness"
+        }
+        if set(by_name) != required_names or any(
             len(by_name[name]) != 1 for name in by_name
         ):
-            raise AssertionError("Launcher probe must resolve PID evidence and validate owner/focus/input exactly once")
+            raise AssertionError(
+                "Launcher probe must resolve PID evidence and validate owner/focus/input exactly once"
+            )
         for name, entries in by_name.items():
-            args = [keyword.value for keyword in entries[0].keywords if keyword.arg == "launcher_package"]
-            if len(args) != 1 or not isinstance(args[0], ast.Name) or args[0].id != "LAUNCHER_PACKAGE":
-                raise AssertionError(name + " must use the shared Launcher package constant")
+            args = [
+                keyword.value for keyword in entries[0].keywords
+                if keyword.arg == "launcher_package"
+            ]
+            if (
+                len(args) != 1
+                or not isinstance(args[0], ast.Name)
+                or args[0].id != "LAUNCHER_PACKAGE"
+            ):
+                raise AssertionError(
+                    name + " must use the shared Launcher package constant"
+                )
 
         resolver = by_name["resolve_launcher_process_identity"][0]
         keywords = {keyword.arg: keyword.value for keyword in resolver.keywords}
@@ -937,18 +1345,57 @@ def validate_launcher_readiness_contract() -> None:
             ("pidof_output", 'pid_text if pid_rc == 0 else ""'),
             ("pidof_returncode", "pid_rc if pid_rc is not None else 127"),
         ):
-            if key not in keywords or ast.dump(keywords[key], include_attributes=False) != ast.dump(
-                ast.parse(expression, mode="eval").body, include_attributes=False
+            if (
+                key not in keywords
+                or ast.dump(keywords[key], include_attributes=False)
+                != ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
             ):
-                raise AssertionError("Launcher resolver must receive the actual pidof output and return code")
-        am_names = {node.id for node in ast.walk(keywords.get("activity_manager_dump", ast.Constant(None))) if isinstance(node, ast.Name)}
+                raise AssertionError(
+                    "Launcher resolver must receive the actual pidof output and return code"
+                )
+        am_names = {
+            node.id
+            for node in ast.walk(
+                keywords.get("activity_manager_dump", ast.Constant(None))
+            )
+            if isinstance(node, ast.Name)
+        }
         if not {"activity_dump", "activity_process_dump"}.issubset(am_names):
-            raise AssertionError("Launcher PID resolution must corroborate Activity and ActivityManager process records")
-        if not isinstance(keywords.get("ps_dump"), ast.Name) or keywords["ps_dump"].id != "ps_dump":
-            raise AssertionError("Launcher PID resolution must receive the independent ps process table")
+            raise AssertionError(
+                "Launcher PID resolution must corroborate Activity and ActivityManager process records"
+            )
+        if (
+            not isinstance(keywords.get("ps_dump"), ast.Name)
+            or keywords["ps_dump"].id != "ps_dump"
+        ):
+            raise AssertionError(
+                "Launcher PID resolution must receive the independent ps process table"
+            )
+        stale_bindings = assigned_values(tree, "stale_pids")
+        if (
+            len(stale_bindings) != 1
+            or not isinstance(stale_bindings[0], ast.Subscript)
+            or not isinstance(stale_bindings[0].value, ast.Name)
+            or stale_bindings[0].value.id != "process_identity"
+            or not isinstance(stale_bindings[0].slice, ast.Constant)
+            or stale_bindings[0].slice.value != "staleUiAutomatorPids"
+        ):
+            raise AssertionError(
+                "Launcher probe must derive stale UIAutomator PIDs from process identity evidence"
+            )
+        readiness_keywords = {
+            keyword.arg: keyword.value
+            for keyword in by_name["launcher_observation_readiness"][0].keywords
+        }
+        if (
+            not isinstance(readiness_keywords.get("stale_uiautomator_pids"), ast.Name)
+            or readiness_keywords["stale_uiautomator_pids"].id != "stale_pids"
+        ):
+            raise AssertionError(
+                "Launcher readiness must receive stale UIAutomator process evidence"
+            )
 
-    def budget_contract(policy_source, wait_source):
-        tree = ast.parse(policy_source)
+    def budget_contract(policy_source, wait_source, snapshot_source, observe_source):
         expected_values = {
             "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS": 12.0,
             "LAUNCHER_COMMAND_TIMEOUT_SECONDS": 4.0,
@@ -959,85 +1406,560 @@ def validate_launcher_readiness_contract() -> None:
             "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
         }
         for name, expected in expected_values.items():
-            values = [
-                node.value for node in ast.walk(tree)
-                if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
-            ]
-            if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value != expected:
-                raise AssertionError("Launcher timing contract changed: " + name + " must remain " + str(expected))
+            require_module_value(policy_source, name, expected)
+
         wait_tree = ast.parse(wait_source)
-        deadlines = [
-            node.value for node in ast.walk(wait_tree)
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "deadline" for target in node.targets)
+        deadlines = assigned_values(wait_tree, "deadline")
+        expected_deadline = ast.parse(
+            "time.monotonic() + 4.5", mode="eval"
+        ).body
+        if len(deadlines) != 1 or ast.dump(
+            deadlines[0], include_attributes=False
+        ) != ast.dump(expected_deadline, include_attributes=False):
+            raise AssertionError(
+                "Launcher stable sampling must retain the existing 4.5s reserve"
+            )
+
+        policy_tree = ast.parse(policy_source)
+        functions = [
+            node for node in policy_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "launcher_attempt_timeout"
         ]
-        expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
-        if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
-            raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
-        attempt_match = re.search(r"(?ms)^def launcher_attempt_timeout\(.*?(?=^def _field_values\()", policy_source)
-        if attempt_match is None:
+        if len(functions) != 1:
             raise AssertionError("Launcher attempt timeout policy is missing")
-        attempt_tree = ast.parse(attempt_match.group(0))
-        function = next((node for node in attempt_tree.body if isinstance(node, ast.FunctionDef)), None)
-        if function is None:
-            raise AssertionError("Launcher attempt timeout function is missing")
-        default_map = dict(zip(
-            [argument.arg for argument in function.args.args[-len(function.args.defaults):]],
-            function.args.defaults,
-        ))
+        function = functions[0]
+        positional = [argument.arg for argument in function.args.args]
+        defaults = function.args.defaults
+        default_map = dict(zip(positional[-len(defaults):], defaults))
         command_default = default_map.get("command_timeout")
-        if not isinstance(command_default, ast.Name) or command_default.id != "LAUNCHER_COMMAND_TIMEOUT_SECONDS":
-            raise AssertionError("Launcher dump attempts must remain capped by the shared 4s command timeout")
+        if (
+            not isinstance(command_default, ast.Name)
+            or command_default.id != "LAUNCHER_COMMAND_TIMEOUT_SECONDS"
+        ):
+            raise AssertionError(
+                "Launcher dump attempts must remain capped by the shared 4s command timeout"
+            )
 
+        snapshot_tree = ast.parse(snapshot_source)
+        timeout_guards = [
+            node for node in ast.walk(snapshot_tree)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "total_timeout"
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.NotEq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Name)
+            and node.comparators[0].id == "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS"
+        ]
+        if len(timeout_guards) != 1:
+            raise AssertionError(
+                "Launcher snapshot must enforce the shared total observation-timeout binding"
+            )
+        operation_budgets = assigned_values(snapshot_tree, "operation_budget")
+        if (
+            len(operation_budgets) != 1
+            or not isinstance(operation_budgets[0], ast.Call)
+            or not isinstance(operation_budgets[0].func, ast.Name)
+            or operation_budgets[0].func.id != "min"
+            or not any(
+                isinstance(node, ast.Name) and node.id == "total_timeout"
+                for node in ast.walk(operation_budgets[0])
+            )
+        ):
+            raise AssertionError(
+                "Launcher observation budget must be bounded by the shared total timeout"
+            )
+        attempt_counts = assigned_values(snapshot_tree, "attempt_count")
+        expected_attempt_count = ast.parse(
+            "LAUNCHER_OBSERVATION_ATTEMPTS if launcher_mode else attempts",
+            mode="eval",
+        ).body
+        if (
+            len(attempt_counts) != 1
+            or ast.dump(attempt_counts[0], include_attributes=False)
+            != ast.dump(expected_attempt_count, include_attributes=False)
+        ):
+            raise AssertionError(
+                "Launcher snapshot must use the shared two-attempt limit"
+            )
+
+        launcher_attempt_calls = [
+            node for node in ast.walk(snapshot_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "launcher_attempt_timeout"
+        ]
+        if len(launcher_attempt_calls) != 1:
+            raise AssertionError(
+                "Launcher snapshot must allocate every dump through its capped attempt policy"
+            )
+        launcher_attempt_call = launcher_attempt_calls[0]
+        if (
+            len(launcher_attempt_call.args) != 3
+            or not isinstance(launcher_attempt_call.args[2], ast.Name)
+            or launcher_attempt_call.args[2].id != "command_timeout"
+        ):
+            raise AssertionError(
+                "Launcher snapshot must pass the caller's command cap into each dump attempt"
+            )
+
+        observe_tree = ast.parse(observe_source)
+        observe_calls = [
+            node for node in ast.walk(observe_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "uiautomator_snapshot"
+        ]
+        if len(observe_calls) != 1:
+            raise AssertionError(
+                "Launcher observation call-site must invoke one guarded UIAutomator snapshot"
+            )
+        observe_keywords = {
+            keyword.arg: keyword.value for keyword in observe_calls[0].keywords
+        }
+        for keyword, expected_name, reason in (
+            ("attempts", "LAUNCHER_OBSERVATION_ATTEMPTS",
+             "Launcher observation call-site must use the shared two-dump limit"),
+            ("command_timeout", "LAUNCHER_COMMAND_TIMEOUT_SECONDS",
+             "Launcher external hierarchy call must use the shared 4s command cap"),
+            ("total_timeout", "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS",
+             "Launcher external hierarchy call must use the shared 12s total timeout"),
+            ("minimum_attempt_seconds", "LAUNCHER_MIN_ATTEMPT_SECONDS",
+             "Launcher external hierarchy call must preserve the complete attempt minimum"),
+            ("launcher_baseline", "readiness",
+             "Launcher external hierarchy call must consume the fresh readiness baseline"),
+        ):
+            value = observe_keywords.get(keyword)
+            if not isinstance(value, ast.Name) or value.id != expected_name:
+                raise AssertionError(reason)
+
+        attempt_policy = next(
+            node for node in policy_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "launcher_attempt_timeout"
+        )
+        attempt_tree = ast.Module(body=[attempt_policy], type_ignores=[])
+        allocator_calls = [
+            node for node in ast.walk(attempt_tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ui_attempt_timeout"
+        ]
+        if (
+            len(allocator_calls) != 1
+            or len(allocator_calls[0].args) < 3
+            or not isinstance(allocator_calls[0].args[2], ast.Name)
+            or allocator_calls[0].args[2].id != "command_timeout"
+        ):
+            raise AssertionError(
+                "Launcher attempt policy must carry the command cap into the shared fair allocator"
+            )
+        allocator_function = next(
+            node for node in policy_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "ui_attempt_timeout"
+        )
+        capped_returns = [
+            node.value for node in ast.walk(allocator_function)
+            if isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "min"
+        ]
+        if len(capped_returns) != 1 or ast.dump(
+            capped_returns[0], include_attributes=False
+        ) != ast.dump(
+            ast.parse("min(float(command_timeout), fair_share)", mode="eval").body,
+            include_attributes=False,
+        ):
+            raise AssertionError(
+                "Shared UI attempt allocator must cap every dump at command_timeout"
+            )
+
+    def mutate_observe_keyword(source, keyword_name, replacement_source):
+        tree = ast.parse(source)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "uiautomator_snapshot"
+        ]
+        if len(calls) != 1:
+            raise AssertionError("Launcher call-site mutation must identify one live snapshot call")
+        values = [
+            keyword.value for keyword in calls[0].keywords
+            if keyword.arg == keyword_name
+        ]
+        if len(values) != 1:
+            raise AssertionError(
+                "Launcher call-site mutation must identify one keyword: " + keyword_name
+            )
+        return replace_ast_node(source, values[0], replacement_source)
+
+    def readiness_behavior_contract(policy_source):
+        namespace = {"__name__": "nqv_launcher_readiness_mutation_fixture"}
+        exec(compile(policy_source, "<launcher-readiness-policy>", "exec"), namespace, namespace)
+        package = namespace["LAUNCHER_PACKAGE"]
+        readiness = namespace["launcher_observation_readiness"]
+        activity = (
+            "topResumedActivity=ActivityRecord{654 u0 "
+            + package + "/.NexusLauncherActivity t7}"
+        )
+        focus = (
+            "mCurrentFocus=Window{aa u0 " + package + "/.NexusLauncherActivity}\n"
+            "mFocusedApp=ActivityRecord{654 u0 " + package + "/.NexusLauncherActivity t7}"
+        )
+        input_state = (
+            "DispatchEnabled: 1\nDispatchFrozen: 0\nFocusedWindows:\n"
+            "  displayId=0, name='aa " + package + "/.NexusLauncherActivity'\n"
+            "TouchStatesByDisplay:\n  0: <no touched windows>"
+        )
+        common = {
+            "launcher_package": package,
+            "adb_state": "device",
+            "launcher_pid": "4730",
+            "activity_dump": activity,
+            "input_dump": input_state,
+            "uiautomator_probe_returncode": 0,
+            "uiautomator_probe_output": "/system/bin/uiautomator",
+        }
+        if readiness(
+            **common, window_dump=focus
+        )[0] != "ready":
+            raise AssertionError("valid Launcher process/focus/input sample must remain ready")
+        if readiness(
+            **common, window_dump=focus, stale_uiautomator_pids=[881]
+        )[0] != "uiautomator-worker-stale":
+            raise AssertionError("stale UIAutomator PID must block launcher observation")
+        anr_focus = (
+            "mCurrentFocus=Window{Application Not Responding: " + package + "}\n"
+            + focus
+        )
+        if readiness(
+            **common, window_dump=anr_focus
+        )[0] != "launcher-anr":
+            raise AssertionError("Launcher ANR must remain a distinct fail-closed readiness state")
+        dialog_focus = (
+            "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n"
+            + "mFocusedApp=ActivityRecord{654 u0 " + package + "/.NexusLauncherActivity t7}"
+        )
+        if readiness(
+            **common, window_dump=dialog_focus
+        )[0] != "launcher-window-not-focused-or-dialog-present":
+            raise AssertionError("foreign permission/dialog focus must block launcher observation")
+
+    wait_contract(wait_src)
+    sample_contract(sample_src)
+    signature_contract(readiness_src)
     package_contract(policy, probe_src)
-    budget_contract(policy, wait_src)
+    budget_contract(policy, wait_src, snapshot_src, observe_src)
+    readiness_behavior_contract(policy)
 
-    def mutation_must_fail(actual, before, after, checker, label):
-        if actual.count(before) != 1:
-            raise AssertionError(label + " mutation must match one live expression")
-        try:
-            checker(actual.replace(before, after, 1))
-        except AssertionError:
-            return
-        raise AssertionError(label + " mutation escaped the shared launcher readiness contract")
+    mutations = []
 
-    mutation_must_fail(wait_src, "stable_samples = 2", "stable_samples = 1",
-                       wait_contract, "lower stable sample count")
-    mutation_must_fail(wait_src, "if stable_count >= stable_samples:", "if True:",
-                       wait_contract, "remove two-sample gate")
-    mutation_must_fail(sample_src, "if current_pid != previous_pid:", "if False:",
-                       sample_contract, "remove PID-change reset")
-    mutation_must_fail(sample_src, "if current_signature != previous_signature:", "if False:",
-                       sample_contract, "remove owner/focus/input-signature reset")
-    mutation_must_fail(probe_src, "pidof -s {LAUNCHER_PACKAGE}", "true",
-                       lambda actual: package_contract(policy, actual),
-                       "remove pidof evidence")
-    mutation_must_fail(probe_src, "pidof -s {LAUNCHER_PACKAGE}", "pidof -s {WRONG_LAUNCHER_PACKAGE}",
-                       lambda actual: package_contract(policy, actual),
-                       "change pidof package binding")
-    wrong_package_policy = policy.replace(
-        'LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher"',
-        'LAUNCHER_PACKAGE = "com.android.launcher3"',
-        1,
+    def track(label):
+        mutations.append(label)
+
+    expect_mutation_rejected(
+        wait_src,
+        lambda actual: mutate_local_assignment(actual, "stable_samples", "1"),
+        wait_contract,
+        "lower stable sample count",
+        "pre-dump Launcher readiness must require exactly two stable samples",
     )
-    try:
-        package_contract(wrong_package_policy, probe_src)
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("wrong shared Launcher package escaped the PIDOF contract")
-    mutation_must_fail(wait_src, "time.monotonic() + 4.5", "time.monotonic() + 4.6",
-                       lambda actual: budget_contract(policy, actual),
-                       "widen launcher readiness reserve")
-    mutation_must_fail(policy, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0",
-                       "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.5",
-                       lambda actual: budget_contract(actual, wait_src),
-                       "widen launcher observation window")
-    mutation_must_fail(policy, "LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0",
-                       "LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.5",
-                       lambda actual: budget_contract(actual, wait_src),
-                       "widen per-dump timeout cap")
+    track("stable_samples=2")
+    expect_mutation_rejected(
+        wait_src,
+        lambda actual: mutate_if_test(
+            actual, "stable_count >= stable_samples", "True"
+        ),
+        wait_contract,
+        "remove two-sample return gate",
+        "Launcher UIAutomator dump must wait for two consecutive stable samples",
+    )
+    track("two-sample-return-gate")
+    for reset_name, replacement_value in (
+        ("stable_count", "1"),
+        ("previous_pid", '"4730"'),
+        ("previous_signature", '"stale-signature"'),
+    ):
+        expect_mutation_rejected(
+            wait_src,
+            lambda actual, name=reset_name, value=replacement_value:
+                mutate_nonready_reset(actual, name, value),
+            wait_contract,
+            "remove non-ready reset for " + reset_name,
+            "non-ready Launcher sample must reset consecutive PID/owner/focus/input stability",
+        )
+        track("non-ready-reset:" + reset_name)
+
+    expect_mutation_rejected(
+        sample_src,
+        lambda actual: mutate_if_test(actual, "current_pid != previous_pid", "False"),
+        sample_contract,
+        "remove PID-change reset",
+        "sample count must reset on missing readiness, PID changes, or owner/focus/input signature changes",
+    )
+    track("PID-change-reset")
+    expect_mutation_rejected(
+        sample_src,
+        lambda actual: mutate_if_test(
+            actual, "current_signature != previous_signature", "False"
+        ),
+        sample_contract,
+        "remove owner/focus/input-signature reset",
+        "sample count must reset on missing readiness, PID changes, or owner/focus/input signature changes",
+    )
+    track("owner-focus-input-reset")
+
+    def pidof_template(source):
+        tree = ast.parse(source)
+        probe_values = assigned_values(tree, "probe_script")
+        if len(probe_values) != 1 or not isinstance(probe_values[0], ast.Call):
+            raise AssertionError("Launcher readiness must assemble one bounded guest probe script")
+        commands = probe_values[0].args[0]
+        found = [
+            node for node in commands.elts
+            if isinstance(node, ast.JoinedStr)
+            and any(
+                isinstance(part, ast.Constant)
+                and isinstance(part.value, str)
+                and "pidof -s " in part.value
+                for part in node.values
+            )
+        ]
+        if len(found) != 1:
+            raise AssertionError("Launcher PIDOF mutation must identify exactly one live f-string")
+        return found[0]
+
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: replace_ast_node(actual, pidof_template(actual), 'f"true"'),
+        lambda changed: package_contract(policy, changed),
+        "remove PIDOF evidence",
+        "Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable",
+    )
+    track("pidof-evidence")
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: replace_ast_node(
+            actual,
+            next(
+                formatted.value
+                for formatted in ast.walk(pidof_template(actual))
+                if isinstance(formatted, ast.FormattedValue)
+                and isinstance(formatted.value, ast.Name)
+                and formatted.value.id == "LAUNCHER_PACKAGE"
+            ),
+            "WRONG_LAUNCHER_PACKAGE",
+        ),
+        lambda changed: package_contract(policy, changed),
+        "change PIDOF package binding",
+        "Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable",
+    )
+    track("pidof-package-binding")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: mutate_module_value(
+            actual, "LAUNCHER_PACKAGE", "com.android.launcher3"
+        ),
+        lambda changed: package_contract(changed, probe_src),
+        "change shared Launcher package",
+        "LAUNCHER_PACKAGE must identify the configured NexusLauncher package",
+    )
+    track("shared-package-value")
+
+    def get_state_argument(source):
+        tree = ast.parse(source)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_adb_raw"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+            and len(node.args[0].elts) == 1
+            and isinstance(node.args[0].elts[0], ast.Constant)
+            and node.args[0].elts[0].value == "get-state"
+        ]
+        if len(calls) != 1:
+            raise AssertionError("Launcher get-state mutation must identify one live ADB call")
+        return calls[0].args[0].elts[0]
+
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: replace_ast_node(
+            actual, get_state_argument(actual), '"get-state-bypassed"'
+        ),
+        lambda changed: package_contract(policy, changed),
+        "remove ADB get-state transport verification",
+        "Launcher probe must verify the ADB transport state before guest process inspection",
+    )
+    track("get-state")
+
+    expect_mutation_rejected(
+        wait_src,
+        lambda actual: mutate_local_assignment(
+            actual, "deadline", "time.monotonic() + 4.6"
+        ),
+        lambda changed: budget_contract(policy, changed, snapshot_src, observe_src),
+        "widen launcher readiness reserve",
+        "Launcher stable sampling must retain the existing 4.5s reserve",
+    )
+    track("readiness-reserve-4.5s")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: mutate_module_value(
+            actual, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS", 12.5
+        ),
+        lambda changed: budget_contract(changed, wait_src, snapshot_src, observe_src),
+        "widen launcher observation window",
+        "Launcher timing contract changed: LAUNCHER_OBSERVATION_TIMEOUT_SECONDS must remain 12.0",
+    )
+    track("total-timeout-12s")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: mutate_module_value(
+            actual, "LAUNCHER_COMMAND_TIMEOUT_SECONDS", 4.5
+        ),
+        lambda changed: budget_contract(changed, wait_src, snapshot_src, observe_src),
+        "widen per-dump timeout cap",
+        "Launcher timing contract changed: LAUNCHER_COMMAND_TIMEOUT_SECONDS must remain 4.0",
+    )
+    track("per-dump-cap-4s")
+    expect_mutation_rejected(
+        observe_src,
+        lambda actual: mutate_observe_keyword(actual, "command_timeout", "4.5"),
+        lambda changed: budget_contract(policy, wait_src, snapshot_src, changed),
+        "widen launcher call-site per-dump timeout cap",
+        "Launcher external hierarchy call must use the shared 4s command cap",
+    )
+    track("callsite-per-dump-cap-4s")
+    expect_mutation_rejected(
+        observe_src,
+        lambda actual: mutate_observe_keyword(actual, "attempts", "3"),
+        lambda changed: budget_contract(policy, wait_src, snapshot_src, changed),
+        "widen launcher call-site dump count",
+        "Launcher observation call-site must use the shared two-dump limit",
+    )
+    track("callsite-two-dump-limit")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: mutate_module_value(
+            actual, "LAUNCHER_OBSERVATION_ATTEMPTS", 3
+        ),
+        lambda changed: budget_contract(changed, wait_src, snapshot_src, observe_src),
+        "widen launcher dump attempt count",
+        "Launcher timing contract changed: LAUNCHER_OBSERVATION_ATTEMPTS must remain 2",
+    )
+    track("two-dump-limit")
+
+    def stale_worker_if(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "stale_uiautomator_pids"
+            and any(
+                isinstance(child, ast.Return)
+                and isinstance(child.value, ast.Constant)
+                and child.value.value == "uiautomator-worker-stale"
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError("stale UIAutomator mutation must identify one live readiness branch")
+        return matches[0].test
+
+    def anr_if_test(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(child, ast.Constant)
+                and isinstance(child.value, str)
+                and child.value == "application not responding"
+                for child in ast.walk(node.test)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError("ANR mutation must identify one live Application-Not-Responding branch")
+        return matches[0].test
+
+    def dialog_focus_test(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id == "len"
+                and any(
+                    isinstance(arg, ast.Name) and arg.id == "current_focus"
+                    for arg in child.args
+                )
+                for child in ast.walk(node.test)
+            )
+            and any(
+                isinstance(child, ast.Name) and child.id == "focused_app"
+                for child in ast.walk(node.test)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError("dialog focus mutation must identify one live current-window/focused-app guard")
+        return matches[0].test
+
+    expect_mutation_rejected(
+        policy,
+        lambda actual: replace_ast_node(
+            actual, stale_worker_if(actual), "False"
+        ),
+        readiness_behavior_contract,
+        "remove stale UIAutomator worker rejection",
+        "stale UIAutomator PID must block launcher observation",
+    )
+    track("stale-uiautomator")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: replace_ast_node(actual, anr_if_test(actual), "False"),
+        readiness_behavior_contract,
+        "remove Launcher ANR classification",
+        "Launcher ANR must remain a distinct fail-closed readiness state",
+    )
+    track("ANR-dialog-detection")
+    expect_mutation_rejected(
+        policy,
+        lambda actual: replace_ast_node(actual, dialog_focus_test(actual), "False"),
+        readiness_behavior_contract,
+        "remove foreign dialog/window focus rejection",
+        "foreign permission/dialog focus must block launcher observation",
+    )
+    track("foreign-dialog-focus")
+
+    expected_mutations = {
+        "stable_samples=2", "two-sample-return-gate",
+        "non-ready-reset:stable_count", "non-ready-reset:previous_pid",
+        "non-ready-reset:previous_signature", "PID-change-reset",
+        "owner-focus-input-reset", "pidof-evidence", "pidof-package-binding",
+        "shared-package-value", "get-state", "readiness-reserve-4.5s",
+        "total-timeout-12s", "per-dump-cap-4s", "callsite-per-dump-cap-4s",
+        "callsite-two-dump-limit", "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection", "foreign-dialog-focus",
+    }
+    if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
+        raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))
+    print(
+        "PASS: Launcher live-source AST/behavior mutations="
+        + str(len(mutations)) + "/" + str(len(expected_mutations))
+        + "; anchors resolve unique executable nodes; total timeout resolves aliases/Final/AnnAssign/arithmetic"
+        + "; PIDOF/package/get-state; two stable samples; 4.5s readiness reserve; 12s operation; "
+        + "two dumps capped at 4s; PID/owner/focus/input resets; stale UIAutomator; ANR/dialog fail-closed",
+        flush=True,
+    )
 
 def run_fixtures() -> int:
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0

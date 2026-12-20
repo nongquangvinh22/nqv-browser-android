@@ -7596,10 +7596,75 @@ def _test_ui_observation_budget_1071():
             raise AssertionError(label + " mutation did not apply completely at its intended source location")
         return mutated
 
+    def replace_ast_source_node(actual, node, replacement):
+        lines = actual.splitlines(keepends=True)
+        if (
+            getattr(node, "lineno", None) is None
+            or getattr(node, "end_lineno", None) is None
+            or getattr(node, "col_offset", None) is None
+            or getattr(node, "end_col_offset", None) is None
+        ):
+            raise AssertionError("Launcher fixture mutation target has no exact AST source span")
+        start = sum(len(line.encode("utf-8")) for line in lines[:node.lineno - 1]) + node.col_offset
+        end = sum(len(line.encode("utf-8")) for line in lines[:node.end_lineno - 1]) + node.end_col_offset
+        raw = actual.encode("utf-8")
+        if end <= start or end > len(raw):
+            raise AssertionError("Launcher fixture mutation target has an invalid AST source span")
+        return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
+
+    def mutate_launcher_assignment(actual, name, replacement, label):
+        tree = ast.parse(actual)
+        values = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets, value = [node.target], node.value
+            else:
+                continue
+            if value is not None and any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in targets
+            ):
+                values.append(value)
+        if len(values) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live assignment to "
+                + name + ", found " + str(len(values))
+            )
+        return replace_ast_source_node(actual, values[0], replacement)
+
+    def mutate_launcher_if_test(actual, condition, replacement, label):
+        tree = ast.parse(actual)
+        expected = ast.parse(condition, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live if-test, found "
+                + str(len(matches))
+            )
+        return replace_ast_source_node(actual, matches[0].test, replacement)
+
     def require_launcher_stability_contract(actual):
         tree = parse_live_member(actual, "pre-dump launcher stable-sample gate")
-        values = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
-                  and any(isinstance(t, ast.Name) and t.id == "stable_samples" for t in n.targets)]
+        values = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign):
+                targets, value = [node.target], node.value
+            else:
+                continue
+            if value is not None and any(
+                isinstance(target, ast.Name) and target.id == "stable_samples"
+                for target in targets
+            ):
+                values.append(value)
         if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value != 2:
             raise AssertionError("pre-dump Launcher readiness must require exactly two consecutive stable samples")
         condition = ast.parse("stable_count >= stable_samples", mode="eval").body
@@ -8185,8 +8250,8 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "WebView focus must be validated when WebView owns interaction",
     )
-    mutated_launcher_sample_count = mutate_exactly_once(
-        launcher_wait_member, "stable_samples = 2", "stable_samples = 1",
+    mutated_launcher_sample_count = mutate_launcher_assignment(
+        launcher_wait_member, "stable_samples", "1",
         "Launcher stable sample count",
     )
     require_mutation_rejected_by(
@@ -8194,8 +8259,8 @@ def _test_ui_observation_budget_1071():
         "Launcher stable sample count",
         "pre-dump Launcher readiness must require exactly two consecutive stable samples",
     )
-    mutated_launcher_two_sample_gate = mutate_exactly_once(
-        launcher_wait_member, "if stable_count >= stable_samples:", "if True:",
+    mutated_launcher_two_sample_gate = mutate_launcher_if_test(
+        launcher_wait_member, "stable_count >= stable_samples", "True",
         "Launcher two-sample return gate",
     )
     require_mutation_rejected_by(
