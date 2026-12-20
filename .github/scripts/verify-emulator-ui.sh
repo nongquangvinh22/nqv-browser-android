@@ -12701,9 +12701,18 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             require_web_dom=require_web_dom,
         )
         app_view_node_count = sum(1 for _ in root.iter("node"))
-        if ui_observation_app_view_progress_eligible(app_view_node_count):
+        app_view_web_dom_node_count = sum(
+            1 for node in root.iter("node") if node.attrib.get("source") == "web-dom"
+        )
+        if ui_observation_app_view_progress_eligible(
+            app_view_node_count,
+            app_view_web_dom_node_count,
+            require_web_dom=require_web_dom,
+        ):
             record_ui_observation_progress(
-                "verified-fresh-app-view-snapshot:nodes=" + str(app_view_node_count)
+                "verified-fresh-app-view-snapshot:nodes=" + str(app_view_node_count) +
+                ":webDomNodes=" + str(app_view_web_dom_node_count) +
+                ":requiredWebDom=" + str(require_web_dom).lower()
             )
         return root
     except Exception as fallback_error:
@@ -22250,6 +22259,184 @@ if not guide_was_seen_before_video_visit:
 
 checkpoint("core-tabs-history-background-adblock-regressions-passed")
 section_done("core-tabs-history-background-adblock-regressions")
+
+VIDEO_TOOLBAR_ACCESSIBLE_TARGETS = (
+    ("Tải video", "__nqv_video_download"),
+    ("Nghe nền", "__nqv_video_audio"),
+    ("Ghim video", "__nqv_video_pip"),
+    ("Thu gọn", "__nqv_video_collapse"),
+    ("Phim ảnh", "__nqv_video_cinema"),
+)
+
+
+def video_toolbar_target_snapshot_problem(root, screen_size):
+    """Require five unique, clickable toolbar leaves with fresh measured bounds."""
+    if not isinstance(screen_size, tuple) or len(screen_size) != 2:
+        return "display-bounds-unavailable"
+    width, height = screen_size
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0:
+        return "display-bounds-unavailable"
+
+    nodes = list(root.iter("node"))
+    web_dom_nodes = [node for node in nodes if node.attrib.get("source") == "web-dom"]
+    if root.attrib.get("source") == "app-native-view-plus-webview-dom" and not web_dom_nodes:
+        return "missing-web-dom"
+
+    measured = []
+    for label, expected_resource_id in VIDEO_TOOLBAR_ACCESSIBLE_TARGETS:
+        folded = label.casefold()
+        matches = []
+        for node in nodes:
+            text_value = " ".join(node.attrib.get("text", "").split()).casefold()
+            description = " ".join(node.attrib.get("content-desc", "").split()).casefold()
+            if description == folded or text_value == folded or text_value.endswith(folded):
+                matches.append(node)
+        if not matches:
+            return "missing-target:" + label
+        if len(matches) != 1:
+            return "duplicate-target:" + label
+
+        node = matches[0]
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            return "target-not-visible:" + label
+        if node.attrib.get("clickable", "false").lower() != "true":
+            return "target-not-clickable:" + label
+        if node.attrib.get("enabled", "true").lower() == "false":
+            return "target-disabled:" + label
+        if node.attrib.get("source") == "web-dom" and node.attrib.get("resource-id", "") != expected_resource_id:
+            return "dom-id-mismatch:" + label
+
+        bounds = tuple(int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", "")))
+        if len(bounds) != 4:
+            return "missing-bounds:" + label
+        left, top, right, bottom = bounds
+        if left < 0 or top < 0 or right <= left or bottom <= top or right > width or bottom > height:
+            return "invalid-or-stale-bounds:" + label
+        measured.append((label, bounds))
+
+    for index, (left_label, left_bounds) in enumerate(measured):
+        l1, t1, r1, b1 = left_bounds
+        for right_label, right_bounds in measured[index + 1:]:
+            l2, t2, r2, b2 = right_bounds
+            if max(l1, l2) < min(r1, r2) and max(t1, t2) < min(b1, b2):
+                return "overlapping-or-duplicate-bounds:" + left_label + ":" + right_label
+    return None
+
+
+def video_toolbar_collapse_outcome(target_problem, pointer_down_seen, pointer_release_seen, click_seen, collapsed):
+    """A handler failure requires a fresh target and a proven delivered click."""
+    if target_problem is not None or not (pointer_down_seen and pointer_release_seen and click_seen):
+        return "TIMEOUT_UI_OBSERVATION"
+    return "PASS_COLLAPSED" if collapsed else "FAIL_ASSERT_HANDLER_NOT_FIRED"
+
+
+def video_toolbar_transition_sequence_problem(logs):
+    """Require collapse, explicit restore, production auto-hide and cinema transitions in order."""
+    combined = "\n".join(str(value) for value in logs)
+    ordered = (
+        ("user-collapse", "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared"),
+        ("explicit-restore", "NQV_VIDEO_TOOLS_SHOW|nonce=restore-203|source=native-video-surface-touch|userHidden=false|connected=true|buttons=5|visible=5|ids=__nqv_video_download,__nqv_video_audio,__nqv_video_pip,__nqv_video_collapse,__nqv_video_cinema"),
+        ("production-auto-hide", "NQV_VIDEO_TOOLS_COLLAPSED|nonce=autohide-203|reason=auto-timeout|connected=false|actions=cleared"),
+        ("cinema-on", "NQV_VIDEO_CINEMA_ON"),
+        ("cinema-off", "NQV_VIDEO_CINEMA_OFF"),
+    )
+    cursor = -1
+    for name, marker in ordered:
+        position = combined.find(marker, cursor + 1)
+        if position < 0:
+            return "missing-or-out-of-order-transition:" + name
+        cursor = position
+    return None
+
+
+def _test_video_toolbar_accessibility_evidence():
+    screen = (1080, 2400)
+
+    def fixture_tree(include=None):
+        root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+        ET.SubElement(root, "node", {
+            "source": "native", "text": "NQV Browser dock", "clickable": "false",
+            "bounds": "[0,2300][1080,2400]",
+        })
+        for index, (label, resource_id) in enumerate(VIDEO_TOOLBAR_ACCESSIBLE_TARGETS):
+            if include is not None and label not in include:
+                continue
+            left = 12 + index * 205
+            ET.SubElement(root, "node", {
+                "source": "web-dom", "text": label, "content-desc": label,
+                "clickable": "true", "enabled": "true", "resource-id": resource_id,
+                "bounds": f"[{left},2080][{left + 170},2160]",
+            })
+        return root
+
+    if video_toolbar_target_snapshot_problem(fixture_tree(), screen) is not None:
+        raise AssertionError("A current five-action WebView snapshot must pass")
+
+    # #1176: ten UIAutomator attempts time out; the app-owned fallback contains
+    # fourteen native nodes and no DOM/accessibility leaves.
+    native_only = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+    for index in range(14):
+        ET.SubElement(native_only, "node", {
+            "source": "native", "text": "native-" + str(index),
+            "clickable": "false", "bounds": "[0,100][20,120]",
+        })
+    no_dom = video_toolbar_target_snapshot_problem(native_only, screen)
+    if no_dom != "missing-web-dom" or video_toolbar_collapse_outcome(
+        no_dom, False, False, False, False
+    ) != "TIMEOUT_UI_OBSERVATION":
+        raise AssertionError("14 native nodes plus webDomNodes=0 must fail closed as observation unavailable")
+
+    missing_collapse = fixture_tree({"Tải video", "Nghe nền", "Ghim video", "Phim ảnh"})
+    missing = video_toolbar_target_snapshot_problem(missing_collapse, screen)
+    if missing != "missing-target:Thu gọn" or video_toolbar_collapse_outcome(
+        missing, False, False, False, False
+    ) != "TIMEOUT_UI_OBSERVATION":
+        raise AssertionError("A snapshot without Thu gọn must not be treated as a handler failure")
+
+    duplicate = fixture_tree()
+    collapse = next(node for node in duplicate.iter("node")
+                    if node.attrib.get("resource-id") == "__nqv_video_collapse")
+    ET.SubElement(duplicate, "node", dict(collapse.attrib))
+    if video_toolbar_target_snapshot_problem(duplicate, screen) != "duplicate-target:Thu gọn":
+        raise AssertionError("Duplicate Thu gọn accessibility leaves must be rejected")
+
+    stale = fixture_tree()
+    stale_collapse = next(node for node in stale.iter("node")
+                          if node.attrib.get("resource-id") == "__nqv_video_collapse")
+    stale_collapse.set("bounds", "[-4,2080][166,2160]")
+    if video_toolbar_target_snapshot_problem(stale, screen) != "invalid-or-stale-bounds:Thu gọn":
+        raise AssertionError("Stale/off-screen bounds must be rejected")
+
+    if video_toolbar_collapse_outcome(None, True, True, False, False) != "TIMEOUT_UI_OBSERVATION":
+        raise AssertionError("Pointer down/up without click delivery is an observation failure")
+    if video_toolbar_collapse_outcome(None, True, True, True, False) != "FAIL_ASSERT_HANDLER_NOT_FIRED":
+        raise AssertionError("Only a delivered click on verified bounds may produce a handler assertion")
+    if video_toolbar_collapse_outcome(None, True, True, True, True) != "PASS_COLLAPSED":
+        raise AssertionError("A collapse state marker must follow a delivered click")
+
+    sequence = (
+        "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared",
+        "NQV_VIDEO_TOOLS_SHOW|nonce=restore-203|source=native-video-surface-touch|userHidden=false|connected=true|buttons=5|visible=5|ids=__nqv_video_download,__nqv_video_audio,__nqv_video_pip,__nqv_video_collapse,__nqv_video_cinema",
+        "NQV_VIDEO_TOOLS_COLLAPSED|nonce=autohide-203|reason=auto-timeout|connected=false|actions=cleared",
+        "NQV_VIDEO_CINEMA_ON", "NQV_VIDEO_CINEMA_OFF",
+    )
+    if video_toolbar_transition_sequence_problem(sequence) is not None:
+        raise AssertionError("Collapse/restore/autohide/cinema ordering fixture must pass")
+    mutation = (sequence[0], sequence[2], sequence[3], sequence[4])
+    if video_toolbar_transition_sequence_problem(mutation) != "missing-or-out-of-order-transition:explicit-restore":
+        raise AssertionError("Removing explicit restore must be rejected for the restore marker")
+
+    print(
+        "[acceptance][video-toolbar-target-evidence-fixtures] PASS "
+        "14-native/no-DOM, missing-collapse, duplicate/stale-bounds, click-delivery "
+        "classification, collapse/restore/autohide/cinema mutation",
+        flush=True,
+    )
+
+
+_test_video_toolbar_accessibility_evidence()
+
+
 section("video-toolbar-collapse-restore-autohide-cinema", timeout=180.0)
 # The four-action sequence is legal only after the one Settings master
 # switch is ON. Do not infer enablement from a prior page READY event.
@@ -22321,20 +22508,35 @@ capture("23-video-tools-four-actions.png")
 checkpoint("video-toolbar-five-actions-initially-visible")
 (out / "23-video-tools-accessibility.txt").write_text(video_toolbar_text, encoding="utf-8")
 
-# Re-show the controls immediately before the collapse check. The toolbar's
-# 4.2s auto-hide timer can expire while screenshots/accessibility dumps run;
-# never tap a stale virtual node from an already auto-hidden toolbar.
-tap("YouTube helper player fixture")
-time.sleep(0.15)
+# The preceding genuine player-surface tap already exposed the five controls.
+# Do not retap the page label: capture fresh DOM/accessibility and bounds before
+# selecting the actual collapse target.
 # 2.0.3: prove the collapse gesture targets the exact live button leaf, then
 # require an app-side collapse marker as well as a fresh accessibility snapshot.
 collapse_marker = "NQV_VIDEO_TOOLS_COLLAPSED|nonce=collapse-203|reason=user-collapse|connected=false|actions=cleared"
 collapse_log = ""
 collapse_attempts = []
 collapsed = False
+collapse_screen_size = parse_wm_size(adb("shell", "wm", "size"))
+if collapse_screen_size is None:
+    raise UiObservationUnavailableError(
+        "video-toolbar-collapse-target: display size unavailable; refusing unmeasured coordinates"
+    )
 for collapse_attempt in range(1, 4):
-    collapse_root = ui_tree()
+    collapse_root = ui_tree(require_web_dom=True)
     collapse_xml = ET.tostring(collapse_root, encoding="unicode")
+    target_problem = video_toolbar_target_snapshot_problem(collapse_root, collapse_screen_size)
+    if target_problem:
+        (out / "72-video-tools-collapse-target-unobserved.txt").write_text(
+            "classification=TIMEOUT_UI_OBSERVATION\nreason=" + target_problem +
+            "\ntree=" + collapse_xml,
+            encoding="utf-8",
+        )
+        capture("72-video-tools-collapse-target-unobserved.png")
+        raise UiObservationUnavailableError(
+            "video-toolbar-collapse-target-not-safely-observed: " + target_problem +
+            "; no tap was attempted; refusing to classify an unobserved handler"
+        )
     collapse_nodes = [n for n in collapse_root.iter("node")
                       if (n.attrib.get("text","").strip().casefold()=="thu gọn" or n.attrib.get("content-desc","").strip().casefold()=="thu gọn")
                       and n.attrib.get("visible-to-user","true").lower()!="false"]
@@ -22364,16 +22566,46 @@ for collapse_attempt in range(1, 4):
     visible=ui_text()
     if not any(label.casefold() in visible.casefold() for label in required_video_actions): break
 if not collapsed:
+    video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
+    pointer_down_seen = "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" in video_touch_events
+    pointer_release_seen = "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" in video_touch_events
+    click_seen = "NQV_VIDEO_TOUCH_CLICK|__nqv_video_collapse" in video_touch_events
+    outcome = video_toolbar_collapse_outcome(
+        None, pointer_down_seen, pointer_release_seen, click_seen, False
+    )
+    (out / "72-video-tools-collapse-delivery-classification.txt").write_text(
+        "outcome=" + outcome + "\nattempts=" + repr(collapse_attempts) +
+        "\npointerDown=" + str(pointer_down_seen) +
+        "\npointerRelease=" + str(pointer_release_seen) +
+        "\nclick=" + str(click_seen) + "\n" + video_touch_events[-12000:],
+        encoding="utf-8",
+    )
+    if outcome == "TIMEOUT_UI_OBSERVATION":
+        raise UiObservationUnavailableError(
+            "video-toolbar-collapse-click-not-proven: fresh measured target existed but "
+            "pointer-down/release/click evidence is incomplete; " + repr(collapse_attempts)
+        )
     capture("72-video-tools-collapse-handler-not-fired.png")
-    raise AssertionError("Collapse failed after controlled fresh-target retries: "+repr(collapse_attempts)+"\n"+collapse_log[-2500:])
+    raise AssertionError(
+        "Verified Thu gọn bounds received pointer-down/release/click, but app did not emit "
+        "the exact user-collapse state marker: " + repr(collapse_attempts) +
+        "\n" + video_touch_events[-2500:]
+    )
 video_touch_events = adb("logcat", "-d", "-s", "NQV-WebConsole:I", check=False)
 native_write_log = adb("logcat", "-d", "-s", "NQV-VideoTools:I", check=False)
 native_write_marker = re.compile(r"NATIVE_PREF_WRITE\|tab=[^|]+\|origin=https://nqv-fixture\.test\|hidden=true\|commit=true\|readback=true")
 if not native_write_marker.search(native_write_log):
     raise AssertionError("Native per-tab/origin SharedPreferences did not synchronously commit the collapsed state: " + native_write_log[-3000:])
 (out / "72-video-tools-native-write.txt").write_text(native_write_log, encoding="utf-8")
-if "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" not in video_touch_events or "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" not in video_touch_events:
-    raise AssertionError("Video toolbar did not report pointer-down and release for the real collapse control: " + video_touch_events[-2200:])
+if (
+    "NQV_VIDEO_TOUCH_DOWN|__nqv_video_collapse" not in video_touch_events
+    or "NQV_VIDEO_TOUCH_RELEASE|__nqv_video_collapse" not in video_touch_events
+    or "NQV_VIDEO_TOUCH_CLICK|__nqv_video_collapse" not in video_touch_events
+):
+    raise UiObservationUnavailableError(
+        "Collapse marker appeared without complete pointer-down/release/click delivery evidence: " +
+        video_touch_events[-2200:]
+    )
 native_reveal_suppressed = "NQV_VIDEO_NATIVE_REVEAL_SUPPRESSED|reason=toolbar-hit-region"
 if native_reveal_suppressed not in video_touch_events:
     raise AssertionError("Native player-surface fallback was not suppressed for the actual toolbar-control touch: " + video_touch_events[-2200:])
@@ -22577,6 +22809,22 @@ if "NQV_VIDEO_CINEMA_OFF" not in cinema_log:
     capture("23-video-cinema-off-failed.png")
     raise AssertionError("Cinema control did not restore the original page mode: " + cinema_log[-2500:])
 (out / "23-video-cinema-toggle-log.txt").write_text(cinema_log, encoding="utf-8")
+transition_problem = video_toolbar_transition_sequence_problem(
+    (collapse_log, restore_log, auto_hide_log, cinema_log)
+)
+if transition_problem:
+    (out / "72-video-tools-transition-order-failed.txt").write_text(
+        "reason=" + transition_problem + "\n\n" +
+        "collapse:\n" + collapse_log[-6000:] +
+        "\nrestore:\n" + restore_log[-6000:] +
+        "\nautohide:\n" + auto_hide_log[-6000:] +
+        "\ncinema:\n" + cinema_log[-6000:],
+        encoding="utf-8",
+    )
+    raise AssertionError(
+        "Video toolbar state-machine order failed (collapse/restore/autohide/cinema): " +
+        transition_problem
+    )
 checkpoint("video-toolbar-cinema-toggle-passed")
 # The collapse/restore/autohide/cinema assertions above took 129s in Emulator #920.
 # Close that measured phase independently; the separate master-OFF lifecycle below

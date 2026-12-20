@@ -7936,7 +7936,11 @@ open class MainActivity : android.app.Activity() {
                     b.addEventListener('pointerup',releaseTouch,{passive:true});
                     b.addEventListener('pointercancel',releaseTouch,{passive:true});
                     b.addEventListener('lostpointercapture',releaseTouch,{passive:true});
-                    b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();handler();},true);
+                    b.addEventListener('click',function(e){
+                      e.preventDefault();e.stopPropagation();
+                      if(videoToolsAcceptanceMode)console.log('NQV_VIDEO_TOUCH_CLICK|'+id);
+                      handler();
+                    },true);
                     bar.appendChild(b);
                   }
                   button('__nqv_video_download','↓','Tải video',function(){

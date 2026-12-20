@@ -48,10 +48,24 @@ APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
 )
 
 
-def ui_observation_app_view_progress_eligible(node_count: int) -> bool:
-    """A successfully validated, non-empty app-owned hierarchy is fresh observation progress."""
+def ui_observation_app_view_progress_eligible(
+    node_count: int,
+    web_dom_node_count: int | None = None,
+    require_web_dom: bool = False,
+) -> bool:
+    """Count progress only when a fresh app-owned snapshot satisfies its caller's evidence needs."""
     if type(node_count) is not int:
         raise TypeError("app-view hierarchy node count must be an integer")
+    if node_count < 0:
+        raise ValueError("app-view hierarchy node count cannot be negative")
+    if type(require_web_dom) is not bool:
+        raise TypeError("require_web_dom must be a boolean")
+    if require_web_dom:
+        if type(web_dom_node_count) is not int:
+            raise TypeError("required WebView DOM node count must be an integer")
+        if web_dom_node_count < 0:
+            raise ValueError("WebView DOM node count cannot be negative")
+        return node_count > 0 and web_dom_node_count > 0
     return node_count > 0
 
 
@@ -3219,6 +3233,8 @@ def run_fixtures() -> int:
     assert ui_observation_plan(5.908, grace_available=False) == ("app-view", 0.0)
     assert ui_observation_app_view_progress_eligible(76) is True
     assert ui_observation_app_view_progress_eligible(0) is False
+    assert ui_observation_app_view_progress_eligible(14, 0, True) is False
+    assert ui_observation_app_view_progress_eligible(14, 5, True) is True
     progress_after_1110_snapshot = 16
     assert ui_observation_progress_grace_available(
         True, progress_after_1110_snapshot, 15, 2
@@ -3422,6 +3438,22 @@ def run_fixtures() -> int:
             app_view_empty_reason,
         ),
         app_view_empty_reason,
+    )
+
+    mutated_app_view_dom = policy_mutation(
+        "return node_count > 0 and web_dom_node_count > 0",
+        "return node_count > 0",
+        "app-view-required-dom",
+    )
+    app_view_dom_reason = "native-only app-view snapshot must not advance a WebView-DOM observation"
+    expect_policy_rejection(
+        "app-view-required-dom",
+        mutated_app_view_dom,
+        lambda policy: require_policy(
+            not policy["ui_observation_app_view_progress_eligible"](14, 0, True),
+            app_view_dom_reason,
+        ),
+        app_view_dom_reason,
     )
 
     mutated_progress_cap = policy_mutation(
@@ -3710,7 +3742,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=14/14 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=15/15 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
