@@ -372,6 +372,7 @@ active_section_observation_grace_used = False
 active_section_observation_progress_count = 0
 active_section_observation_grace_progress_count = 0
 active_section_observation_grace_grants = 0
+active_section_observation_chain = None
 last_checkpoint = "python-acceptance-start"
 last_operation = "python-acceptance-start"
 active_subprocess_command = None
@@ -440,7 +441,7 @@ def section(name, timeout=360.0):
     global active_section, active_section_started_at, active_section_deadline, last_checkpoint
     global active_section_observation_grace_used
     global active_section_observation_progress_count, active_section_observation_grace_progress_count
-    global active_section_observation_grace_grants
+    global active_section_observation_grace_grants, active_section_observation_chain
     global youtube_ui_source, youtube_uiautomator_fallback_used, visual_uiautomator_fallback_used
     check_acceptance_deadline("section-start:" + name)
     active_section = name
@@ -450,6 +451,7 @@ def section(name, timeout=360.0):
     active_section_observation_progress_count = 0
     active_section_observation_grace_progress_count = 0
     active_section_observation_grace_grants = 0
+    active_section_observation_chain = None
     last_checkpoint = name + ":start"
     if name in ("youtube-embed-and-helper", "google-suggestions-home-and-omnibox"):
         youtube_ui_source = "app-owned"
@@ -471,7 +473,16 @@ def section_done(name):
     global active_section_observation_grace_used
     global active_section_observation_progress_count, active_section_observation_grace_progress_count
     global active_section_observation_grace_grants
+    global active_section_observation_chain
     check_acceptance_deadline("section-done:" + name)
+    if active_section_observation_chain is not None:
+        chain = active_section_observation_chain
+        remaining_labels = chain["labels"][chain["completed"]:]
+        if remaining_labels:
+            raise AssertionError(
+                "Mandatory UI observation chain did not complete in order: "
+                + repr(remaining_labels)
+            )
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     elapsed = time.monotonic() - active_section_started_at if active_section_started_at else 0.0
     evidence = recent_evidence_lines(12)
@@ -486,6 +497,7 @@ def section_done(name):
     active_section_observation_progress_count = 0
     active_section_observation_grace_progress_count = 0
     active_section_observation_grace_grants = 0
+    active_section_observation_chain = None
     last_checkpoint = name + ":pass"
 
 def _write_watchdog_evidence(reason, folder=None, prefix="acceptance"):
@@ -709,8 +721,68 @@ class NavigationDispatchPublishFailure(RuntimeError):
     """The receiver accepted a snapshot request but the app failed to publish it."""
 
 
+def begin_ui_observation_chain(target_labels):
+    """Reserve a minimum fresh-observation budget for a known ordered assertion chain."""
+    global active_section_observation_chain
+    labels = tuple(target_labels)
+    if active_section is None:
+        raise AssertionError("Mandatory observation chain requires an active section")
+    if active_section_observation_chain is not None:
+        prior = active_section_observation_chain
+        if prior["completed"] != len(prior["labels"]):
+            raise AssertionError("Cannot replace an incomplete mandatory observation chain")
+    if not labels or any(not isinstance(label, str) or not label.strip() for label in labels):
+        raise ValueError("Mandatory observation chain labels must be non-empty strings")
+    if len(set(labels)) != len(labels):
+        raise ValueError("Mandatory observation chain labels must be unique and ordered")
+    active_section_observation_chain = {
+        "section": active_section,
+        "labels": labels,
+        "completed": 0,
+    }
+    reserved = len(labels) * APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+    detail = (
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} UI_OBSERVATION_CHAIN_RESERVED "
+        f"phase={active_section!r} targets={len(labels)} "
+        f"minimumPerTarget={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
+        f"reservedMinimumSeconds={reserved:.3f} firstTarget={labels[0]!r}"
+    )
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(detail + chr(10))
+    print("[acceptance][ui-observation-chain] " + detail, flush=True)
+
+
+def complete_ui_observation_chain_step(label, root):
+    """Consume exactly the next reserved step only after its fresh assertion passes."""
+    global active_section_observation_chain
+    chain = active_section_observation_chain
+    if chain is None or chain["section"] != active_section:
+        raise AssertionError("No mandatory observation chain is active for " + repr(label))
+    index = chain["completed"]
+    if index >= len(chain["labels"]) or chain["labels"][index] != label:
+        expected = chain["labels"][index] if index < len(chain["labels"]) else "<complete>"
+        raise AssertionError(
+            "Mandatory observation chain order mismatch: expected=" + repr(expected)
+            + " actual=" + repr(label)
+        )
+    if root is None or sum(1 for _ in root.iter("node")) <= 0:
+        raise AssertionError("Mandatory observation chain cannot consume an empty hierarchy: " + label)
+    chain["completed"] += 1
+    remaining = len(chain["labels"]) - chain["completed"]
+    reserve = remaining * APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+    detail = (
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} UI_OBSERVATION_CHAIN_STEP "
+        f"phase={active_section!r} completed={chain['completed']}/{len(chain['labels'])} "
+        f"label={label!r} remainingTargets={remaining} "
+        f"reservedMinimumSeconds={reserve:.3f}"
+    )
+    with last_section_path.open("a", encoding="utf-8") as marker:
+        marker.write(detail + chr(10))
+    print("[acceptance][ui-observation-chain] " + detail, flush=True)
+
+
 def record_ui_observation_progress(reason):
-    """Unlock later section grace only after a target appears or measured scroll changes."""
+    """Unlock grace after a visible target, measured viewport change, or verified fresh app-view hierarchy."""
     global active_section_observation_progress_count
     if active_section is None:
         return
