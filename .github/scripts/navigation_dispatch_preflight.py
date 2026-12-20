@@ -584,7 +584,7 @@ def _navigation_progress_writer_contract_violations(
         ('"callbackEvent", callbackEvent', "callback event must be persisted"),
         ('"receiverElapsedRealtimeMs"', "queue timing must read receiver ingress"),
         ('"queueWaitMeasuredFrom"', "queue timing origin must be explicit"),
-        ('(startedAt - queuedAt).coerceAtLeast(0L)',
+        ('(publisherStartedAt - queuedAt).coerceAtLeast(0L)',
          "queue wait must use the monotonic startedAt-minus-queuedAt interval"),
         ('if (receiverEnteredAt > 0L) {',
          "receiver-entry origin must only be claimed when a positive ingress timestamp was read"),
@@ -600,8 +600,16 @@ def _navigation_progress_writer_contract_violations(
     for token, reason in required_body:
         if token not in body:
             violations.append(reason)
-    if 'if (startedAt > 0L) startedAt else JSONObject.NULL' in body:
-        violations.append("generic publisher startedAt must never populate callbackStartedAt")
+    if not re.search(
+        r'\.put\("callbackStartedAtElapsedRealtimeMs",\s*callbackStartedAt\s*\?:\s*JSONObject\.NULL\s*\)',
+        body,
+    ):
+        violations.append("callback-start payload must serialize only the callback-event clock")
+    if not re.search(
+        r'\.put\("callbackFinishedAtElapsedRealtimeMs",\s*callbackFinishedAt\s*\?:\s*JSONObject\.NULL\s*\)',
+        body,
+    ):
+        violations.append("callback-finish payload must serialize only the callback-event clock")
     return violations
 
 
@@ -633,11 +641,27 @@ def _test_navigation_progress_writer_contract_mutations(
             "queue-clock-origin",
             signature,
             body.replace(
-                '(startedAt - queuedAt).coerceAtLeast(0L)',
+                '(publisherStartedAt - queuedAt).coerceAtLeast(0L)',
                 '(now - queuedAt).coerceAtLeast(0L)',
                 1,
             ),
             "queue wait must use the monotonic startedAt-minus-queuedAt interval",
+        ),
+        (
+            "generic-publisher-clock-to-callback-payload",
+            signature,
+            body.replace(
+                '.put("callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL)',
+                '.put("callbackStartedAtElapsedRealtimeMs", publisherStartedAt)',
+                1,
+            ),
+            "callback-start payload must serialize only the callback-event clock",
+        ),
+        (
+            "generic-publisher-clock-as-callback-event",
+            signature,
+            body.replace('"started" -> now', '"started" -> publisherStartedAt', 1),
+            "callback start clock must be the actual callback event time",
         ),
         (
             "worker-forged-callback-event",

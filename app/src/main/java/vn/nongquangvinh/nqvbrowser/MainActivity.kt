@@ -1172,7 +1172,7 @@ open class MainActivity : android.app.Activity() {
                 state == "queued" -> now
                 else -> 0L
             }
-            val startedAt = if (state == "started") {
+            val publisherStartedAt = if (state == "started") {
                 previous.optLong("startedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
             } else previous.optLong("startedAtElapsedRealtimeMs")
             val queuedThread = previous.optString("queuedThread").ifBlank {
@@ -1188,9 +1188,9 @@ open class MainActivity : android.app.Activity() {
             } else previous.optString("startedThread")
             val queueWaitMs = if (
                 state in setOf("started", "published", "write-failed", "activity-instance-changed") &&
-                queuedAt > 0L && startedAt > 0L
+                queuedAt > 0L && publisherStartedAt > 0L
             ) {
-                (startedAt - queuedAt).coerceAtLeast(0L)
+                (publisherStartedAt - queuedAt).coerceAtLeast(0L)
             } else previous.optLong("queueWaitMs")
             val finishedAt = if (state in setOf("published", "write-failed", "activity-instance-changed")) {
                 now
@@ -1233,7 +1233,7 @@ open class MainActivity : android.app.Activity() {
                 .put("processInstanceId", ownerState?.processInstanceId ?: NQVBApplication.processInstanceId)
                 .put("cachePath", progressFile.name)
                 .put("queuedAtElapsedRealtimeMs", if (queuedAt > 0L) queuedAt else JSONObject.NULL)
-                .put("startedAtElapsedRealtimeMs", if (startedAt > 0L) startedAt else JSONObject.NULL)
+                .put("startedAtElapsedRealtimeMs", if (publisherStartedAt > 0L) publisherStartedAt else JSONObject.NULL)
                 .put("finishedAtElapsedRealtimeMs", finishedAt)
                 // Only an explicit event from the actual Main-Looper Runnable can
                 // populate callback timestamps. Receiver-side cache publication leaves
