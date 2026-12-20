@@ -2169,7 +2169,7 @@ def validate_launcher_readiness_contract() -> None:
 
         pending_input = input_state.replace(
             "TouchStatesByDisplay:",
-            "PendingEvent: MotionEvent{action=ACTION_MOVE}\\nTouchStatesByDisplay:", 1
+            "PendingEvent: MotionEvent{action=ACTION_MOVE}\nTouchStatesByDisplay:", 1
         )
         assert_case(
             "pending-event-nonempty", "input-pending-event",
@@ -2178,7 +2178,7 @@ def validate_launcher_readiness_contract() -> None:
             reason="non-empty InputDispatcher pending event must remain transient",
         )
         inbound_input = input_state.replace(
-            "TouchStatesByDisplay:", "InboundQueue: 1\\nTouchStatesByDisplay:", 1
+            "TouchStatesByDisplay:", "InboundQueue: 1\nTouchStatesByDisplay:", 1
         )
         assert_case(
             "inbound-queue-nonempty", "input-inbound-queue-not-empty",
@@ -2896,7 +2896,7 @@ def run_fixtures() -> int:
 
     pending_input = launcher_input_fixture.replace(
         "TouchStatesByDisplay:",
-        "PendingEvent: MotionEvent{action=ACTION_MOVE}\\nTouchStatesByDisplay:", 1
+        "PendingEvent: MotionEvent{action=ACTION_MOVE}\nTouchStatesByDisplay:", 1
     )
     assert_launcher_readiness_case(
         "pending-event-nonempty", "input-pending-event",
@@ -2907,7 +2907,7 @@ def run_fixtures() -> int:
     )
     inbound_input = launcher_input_fixture.replace(
         "TouchStatesByDisplay:",
-        "InboundQueue: 1\\nTouchStatesByDisplay:", 1
+        "InboundQueue: 1\nTouchStatesByDisplay:", 1
     )
     assert_launcher_readiness_case(
         "inbound-queue-nonempty", "input-inbound-queue-not-empty",
