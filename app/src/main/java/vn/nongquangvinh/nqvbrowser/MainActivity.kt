@@ -1120,7 +1120,8 @@ open class MainActivity : android.app.Activity() {
             kind: String,
             requestId: String,
             state: String,
-            detail: String = ""
+            detail: String = "",
+            callbackEvent: String = "none"
         ): Boolean {
             val progressFile = java.io.File(
                 activity.cacheDir,
@@ -1130,27 +1131,61 @@ open class MainActivity : android.app.Activity() {
             val previous = runCatching {
                 if (progressFile.isFile) JSONObject(progressFile.readText(Charsets.UTF_8)) else JSONObject()
             }.getOrDefault(JSONObject())
-            val queuedAt = if (state == "queued") {
-                previous.optLong("queuedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
-            } else previous.optLong("queuedAtElapsedRealtimeMs")
+            val previousQueuedAt = previous.optLong("queuedAtElapsedRealtimeMs", 0L)
+            // Receiver ingress is persisted before the Activity/Main Looper is touched.
+            // Use that monotonic origin for cache publishers too; never infer a UI queue
+            // duration from the time spent writing two separate progress marker files.
+            val ingressFile = java.io.File(
+                activity.cacheDir,
+                "nqv-$kind-ingress-$requestId.json"
+            )
+            val receiverEnteredAt = if (previousQueuedAt > 0L) 0L else runCatching {
+                if (ingressFile.isFile) {
+                    JSONObject(ingressFile.readText(Charsets.UTF_8))
+                        .optLong("receiverElapsedRealtimeMs", 0L)
+                } else 0L
+            }.getOrDefault(0L)
+            val queuedAt = when {
+                previousQueuedAt > 0L -> previousQueuedAt
+                receiverEnteredAt > 0L -> receiverEnteredAt
+                state == "queued" -> now
+                else -> 0L
+            }
             val startedAt = if (state == "started") {
                 previous.optLong("startedAtElapsedRealtimeMs").takeIf { it > 0L } ?: now
             } else previous.optLong("startedAtElapsedRealtimeMs")
-            val queuedThread = if (state == "queued") {
-                Thread.currentThread().name
-            } else previous.optString("queuedThread")
+            val queuedThread = previous.optString("queuedThread").ifBlank {
+                if (state == "queued") Thread.currentThread().name
+                else runCatching {
+                    if (ingressFile.isFile) {
+                        JSONObject(ingressFile.readText(Charsets.UTF_8)).optString("receiverThread")
+                    } else ""
+                }.getOrDefault("")
+            }
             val startedThread = if (state == "started") {
                 Thread.currentThread().name
             } else previous.optString("startedThread")
-            val queueWaitMs = if (state == "started" ||
-                (state in setOf("published", "write-failed", "activity-instance-changed") &&
-                    startedAt <= 0L && queuedAt > 0L)
+            val queueWaitMs = if (
+                state in setOf("started", "published", "write-failed", "activity-instance-changed") &&
+                queuedAt > 0L && startedAt > 0L
             ) {
-                (now - queuedAt).coerceAtLeast(0L)
+                (startedAt - queuedAt).coerceAtLeast(0L)
             } else previous.optLong("queueWaitMs")
             val finishedAt = if (state in setOf("published", "write-failed", "activity-instance-changed")) {
                 now
             } else previous.optLong("finishedAtElapsedRealtimeMs")
+            val priorCallbackStartedAt = previous.optLong("callbackStartedAtElapsedRealtimeMs", 0L)
+                .takeIf { it > 0L }
+            val callbackStartedAt = when (callbackEvent) {
+                "started" -> now
+                else -> priorCallbackStartedAt
+            }
+            val priorCallbackFinishedAt = previous.optLong("callbackFinishedAtElapsedRealtimeMs", 0L)
+                .takeIf { it > 0L }
+            val callbackFinishedAt = when (callbackEvent) {
+                "finished" -> if (callbackStartedAt != null) now else priorCallbackFinishedAt
+                else -> priorCallbackFinishedAt
+            }
             val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 android.app.Application.getProcessName()
             } else activity.packageName
@@ -1176,11 +1211,16 @@ open class MainActivity : android.app.Activity() {
                 .put("processName", ownerState?.processName ?: processName)
                 .put("processInstanceId", ownerState?.processInstanceId ?: NQVBApplication.processInstanceId)
                 .put("cachePath", progressFile.name)
-                .put("queuedAtElapsedRealtimeMs", queuedAt)
-                .put("startedAtElapsedRealtimeMs", startedAt)
+                .put("queuedAtElapsedRealtimeMs", if (queuedAt > 0L) queuedAt else JSONObject.NULL)
+                .put("startedAtElapsedRealtimeMs", if (startedAt > 0L) startedAt else JSONObject.NULL)
                 .put("finishedAtElapsedRealtimeMs", finishedAt)
-                .put("callbackStartedAtElapsedRealtimeMs", if (startedAt > 0L) startedAt else JSONObject.NULL)
-                .put("callbackFinishedAtElapsedRealtimeMs", if (startedAt > 0L && finishedAt > 0L) finishedAt else JSONObject.NULL)
+                // Only an explicit event from the actual Main-Looper Runnable can
+                // populate callback timestamps. Receiver-side cache publication leaves
+                // both values null even though its progress state is "started".
+                .put("callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL)
+                .put("callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL)
+                .put("callbackEvent", callbackEvent)
+                .put("queueWaitMeasuredFrom", if (receiverEnteredAt > 0L || previousQueuedAt == 0L) "receiver-entry" else "queued-marker")
                 .put("updatedAtElapsedRealtimeMs", now)
                 .put("queuedThread", queuedThread)
                 .put("startedThread", startedThread)
@@ -1204,7 +1244,7 @@ open class MainActivity : android.app.Activity() {
                         "|activity=" + activity.javaClass.simpleName +
                         "|instance=" + System.identityHashCode(activity) +
                         "|thread=" + Thread.currentThread().name +
-                        "|queueWaitMs=$queueWaitMs|detail=$detail"
+                        "|queueWaitMs=$queueWaitMs|callbackEvent=$callbackEvent|detail=$detail"
                 )
                 progressFile.isFile && progressFile.length() > 0L
             }.getOrElse { error ->
@@ -1321,6 +1361,11 @@ open class MainActivity : android.app.Activity() {
             executeSnapshot: () -> String
         ): String {
             if (Looper.myLooper() === Looper.getMainLooper()) {
+                writeAcceptanceSnapshotProgress(
+                    activity, kind, requestId, "started",
+                    "source=main-looper-capture; dispatch=inline",
+                    callbackEvent = "started"
+                )
                 return executeSnapshot()
             }
 
@@ -1394,6 +1439,11 @@ open class MainActivity : android.app.Activity() {
                     )
                     return@Runnable
                 }
+                writeAcceptanceSnapshotProgress(
+                    activity, kind, requestId, "started",
+                    "source=main-looper-capture; dispatch=postAtFrontOfQueue",
+                    callbackEvent = "started"
+                )
                 val result = executeSnapshot()
                 android.util.Log.i(
                     tag,
@@ -1541,18 +1591,15 @@ open class MainActivity : android.app.Activity() {
                         publishedUrl = parsed.optString("webViewUrl")
                         publishedTitle = parsed.optString("webViewTitle")
                         if (!lifecycleStarted) {
-                            writeAcceptanceSnapshotProgress(
-                                activity, "navigation", requestId, "queued",
-                                "source=immutable-main-thread-cache; receiverThread=" +
-                                    Thread.currentThread().name +
-                                    "; cacheRevision=" + candidate.revision +
-                                    "; retryBudget=" + maxAttempts
-                            )
+                            // Receiver-side publication is already executing on the
+                            // acceptance HandlerThread; no Main-Looper callback is used
+                            // or awaited for this validated immutable-cache route.
                             writeAcceptanceSnapshotProgress(
                                 activity, "navigation", requestId, "started",
                                 "source=immutable-main-thread-cache; publishThread=" +
                                     Thread.currentThread().name +
-                                    "; attempt=1; cacheRevision=" + candidate.revision
+                                    "; attempt=1; cacheRevision=" + candidate.revision +
+                                    "; terminalRequiresMainLooperCallback=false"
                             )
                             lifecycleStarted = true
                         }
@@ -2442,7 +2489,6 @@ open class MainActivity : android.app.Activity() {
                     )
                     return ownerDetail("activity-instance-changed")
                 }
-                writeAcceptanceSnapshotProgress(activity, "navigation", requestId, "started")
                 val startedAt = android.os.SystemClock.elapsedRealtime()
                 val written = runCatching {
                     activity.scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
@@ -2464,7 +2510,8 @@ open class MainActivity : android.app.Activity() {
                 val state = if (written) "published" else "write-failed"
                 writeAcceptanceSnapshotProgress(
                     activity, "navigation", requestId, state,
-                    "snapshot=nqv-navigation-$requestId.json; elapsedMs=$elapsed"
+                    "snapshot=nqv-navigation-$requestId.json; elapsedMs=$elapsed",
+                    callbackEvent = "finished"
                 )
                 android.util.Log.i(
                     "NQV-NavigationState",
@@ -2556,7 +2603,6 @@ open class MainActivity : android.app.Activity() {
                     )
                     return ownerDetail("activity-instance-changed")
                 }
-                writeAcceptanceSnapshotProgress(activity, "ui-tree", requestId, "started")
                 val startedAt = android.os.SystemClock.elapsedRealtime()
                 val written = runCatching {
                     activity.emitAcceptanceUiTreeSnapshot(requestId)
@@ -2585,7 +2631,8 @@ open class MainActivity : android.app.Activity() {
                 val state = if (written) "published" else "write-failed"
                 writeAcceptanceSnapshotProgress(
                     activity, "ui-tree", requestId, state,
-                    "tree=nqv-ui-tree-$requestId.json; metadata=nqv-ui-tree-meta-$requestId.json; elapsedMs=$elapsed"
+                    "tree=nqv-ui-tree-$requestId.json; metadata=nqv-ui-tree-meta-$requestId.json; elapsedMs=$elapsed",
+                    callbackEvent = "finished"
                 )
                 android.util.Log.i(
                     "NQV-ViewSnapshot",
