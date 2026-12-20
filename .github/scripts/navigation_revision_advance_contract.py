@@ -11,6 +11,247 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
+import re
+
+
+def compact_kotlin(source: str) -> str:
+    """Remove Kotlin whitespace/comments while preserving quoted literals."""
+    output: list[str] = []
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            newline = source.find("\n", index + 2)
+            index = len(source) if newline < 0 else newline + 1
+            continue
+        if source.startswith("/*", index):
+            index += 2
+            depth = 1
+            while index < len(source) and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            continue
+        if source.startswith('"""', index):
+            end = source.find('"""', index + 3)
+            if end < 0:
+                raise SystemExit("Unterminated Kotlin raw string in shared contract")
+            output.append(source[index:end + 3])
+            index = end + 3
+            continue
+        char = source[index]
+        if char in {'"', "'"}:
+            quote = char
+            start = index
+            index += 1
+            while index < len(source):
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == quote:
+                    index += 1
+                    break
+                else:
+                    index += 1
+            output.append(source[start:index])
+            continue
+        if char.isspace():
+            index += 1
+            continue
+        output.append(char)
+        index += 1
+    return "".join(output)
+
+
+def split_kotlin_parameters(source: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    parens = brackets = braces = angles = 0
+    quote: str | None = None
+    escaped = False
+    index = 0
+    while index < len(source):
+        char = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "(":
+            parens += 1
+        elif char == ")":
+            parens -= 1
+        elif char == "[":
+            brackets += 1
+        elif char == "]":
+            brackets -= 1
+        elif char == "{":
+            braces += 1
+        elif char == "}":
+            braces -= 1
+        elif char == "<":
+            angles += 1
+        elif char == ">" and angles:
+            angles -= 1
+        elif char == "," and parens == brackets == braces == angles == 0:
+            parts.append(source[start:index])
+            start = index + 1
+        index += 1
+    tail = source[start:]
+    if tail.strip():
+        parts.append(tail)
+    return parts
+
+
+def constructor_parameters(source: str, class_name: str) -> list[str]:
+    declaration = re.search(
+        rf"\bdata\s+class\s+{re.escape(class_name)}\b", source
+    )
+    if declaration is None:
+        raise SystemExit(f"Kotlin data class not found: {class_name}")
+    opening = source.find("(", declaration.end())
+    if opening < 0:
+        raise SystemExit(f"Kotlin data-class constructor not found: {class_name}")
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    closing = -1
+    for index in range(opening, len(source)):
+        char = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                closing = index
+                break
+    if closing < 0:
+        raise SystemExit(f"Unclosed Kotlin constructor for {class_name}")
+    return split_kotlin_parameters(source[opening + 1:closing])
+
+
+def parameter_type(parameter: str, name: str) -> str | None:
+    match = re.search(
+        rf"\b(?:val\s+|var\s+)?{re.escape(name)}\s*:\s*([^=]+)",
+        parameter,
+    )
+    return match.group(1).strip().replace(" ", "") if match else None
+
+
+def constructor_property_type(source: str, class_name: str, property_name: str) -> str | None:
+    for parameter in constructor_parameters(source, class_name):
+        if re.search(rf"\b(?:val|var)\s+{re.escape(property_name)}\b", parameter):
+            return parameter_type(parameter, property_name)
+    return None
+
+
+def function_parameter_type(source: str, function_name: str, parameter_name: str) -> str | None:
+    declaration = re.search(
+        rf"\bfun\s+{re.escape(function_name)}\s*\(", source
+    )
+    if declaration is None:
+        raise SystemExit(f"Kotlin function not found: {function_name}")
+    opening = source.find("(", declaration.start())
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    closing = -1
+    for index in range(opening, len(source)):
+        char = source[index]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                closing = index
+                break
+    if closing < 0:
+        raise SystemExit(f"Unclosed Kotlin parameter list for {function_name}")
+    for parameter in split_kotlin_parameters(source[opening + 1:closing]):
+        if re.search(rf"\b{re.escape(parameter_name)}\b", parameter):
+            return parameter_type(parameter, parameter_name)
+    return None
+
+
+def inferred_property_type(source: str, property_name: str) -> str | None:
+    explicit = re.search(
+        rf"\b(?:val|var)\s+{re.escape(property_name)}\s*:\s*([^=;\n]+)",
+        source,
+    )
+    if explicit:
+        return explicit.group(1).strip().replace(" ", "")
+    inferred = re.search(
+        rf"\bvar\s+{re.escape(property_name)}\s*=\s*([0-9]+[lL]?)\b",
+        source,
+    )
+    if inferred:
+        return "Long" if inferred.group(1).lower().endswith("l") else "Int"
+    return None
+
+
+def expect_type(label: str, actual: str | None, expected: str) -> None:
+    if actual != expected:
+        raise SystemExit(f"{label} must be {expected}, found {actual!r}")
+
+
+def parser_mutation_self_test() -> None:
+    # No trailing comma and arbitrary spacing must preserve the declared type.
+    identity = "data class Snapshot( val webViewInstanceId : Int )"
+    expect_type(
+        "parser fixture identity",
+        constructor_property_type(identity, "Snapshot", "webViewInstanceId"),
+        "Int",
+    )
+    identity_mutant = identity.replace(": Int", ": Long")
+    expect_type(
+        "parser mutation Int-to-Long",
+        constructor_property_type(identity_mutant, "Snapshot", "webViewInstanceId"),
+        "Long",
+    )
+    revisions = "data class CacheVersion(val revision: Long, val payloadRevision: Long)"
+    expect_type(
+        "parser fixture revision",
+        constructor_property_type(revisions, "CacheVersion", "revision"),
+        "Long",
+    )
+    revision_mutant = revisions.replace("revision: Long", "revision: Int", 1)
+    expect_type(
+        "parser mutation Long-to-Int",
+        constructor_property_type(revision_mutant, "CacheVersion", "revision"),
+        "Int",
+    )
+
+
+
 
 def read(relative: str) -> str:
     path = ROOT / relative
@@ -20,13 +261,15 @@ def read(relative: str) -> str:
 
 
 def require(label: str, content: str, markers: tuple[str, ...]) -> None:
-    missing = [marker for marker in markers if marker not in content]
+    normalized = compact_kotlin(content)
+    missing = [marker for marker in markers if compact_kotlin(marker) not in normalized]
     if missing:
         raise SystemExit(f"{label} contract is incomplete: {missing!r}")
 
 
 def require_order(label: str, content: str, markers: tuple[str, ...]) -> None:
-    positions = [content.find(marker) for marker in markers]
+    normalized = compact_kotlin(content)
+    positions = [normalized.find(compact_kotlin(marker)) for marker in markers]
     if any(position < 0 for position in positions) or positions != sorted(positions):
         raise SystemExit(f"{label} contract is out of order: {list(zip(markers, positions))!r}")
 
@@ -35,18 +278,29 @@ def main() -> int:
     activity = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
     publisher = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt")
     advance = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContract.kt")
+    owner_state = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt")
     owner_rebase = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotCacheOwnerRebaseContract.kt")
     publisher_test = read("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisherTest.kt")
     advance_test = read("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContractTest.kt")
 
-    publish_start = activity.find("private fun publishCachedNavigationSnapshot(")
-    confirm_start = activity.find("confirm = { candidate, attempt ->", publish_start)
-    confirm_end = activity.find(
-        "discardStale = { revisionBefore, revisionAfter, reason ->", confirm_start
+    publish_start = re.search(
+        r"private\s+fun\s+publishCachedNavigationSnapshot\s*\(", activity
     )
-    if publish_start < 0 or confirm_start <= publish_start or confirm_end <= confirm_start:
-        raise SystemExit("Live navigation publisher confirmation boundaries are missing")
-    confirm = activity[confirm_start:confirm_end]
+    if publish_start is None:
+        raise SystemExit("Live navigation publisher declaration is missing")
+    confirm_start = re.search(
+        r"confirm\s*=\s*\{\s*candidate\s*,\s*attempt\s*->", activity[publish_start.end():]
+    )
+    if confirm_start is None:
+        raise SystemExit("Live navigation publisher confirmation callback is missing")
+    confirm_offset = publish_start.end() + confirm_start.start()
+    confirm_end = re.search(
+        r"discardStale\s*=\s*\{\s*revisionBefore\s*,\s*revisionAfter\s*,\s*reason\s*->",
+        activity[confirm_offset:],
+    )
+    if confirm_end is None:
+        raise SystemExit("Live navigation publisher discard boundary is missing")
+    confirm = activity[confirm_offset:confirm_offset + confirm_end.start()]
 
     require(
         "Live publisher revision confirmation",
@@ -114,7 +368,7 @@ def main() -> int:
             "same-owner-cache-revision-advanced",
         ),
     )
-    if advance.count("NavigationSnapshotCacheOwnerRebaseContract.evaluate(") != 2:
+    if compact_kotlin(advance).count(compact_kotlin("NavigationSnapshotCacheOwnerRebaseContract.evaluate(")) != 2:
         raise SystemExit("Both captured and current cache generations must be checked against the live owner")
 
     require(
@@ -137,45 +391,73 @@ def main() -> int:
         ),
     )
 
-    require(
-        "Navigation revision counters are consistently Long",
-        advance,
-        (
-            "val revision: Long,",
-            "val payloadRevision: Long,",
-        ),
+    # Verify Kotlin declarations, rather than matching formatted fragments.
+    expect_type(
+        "CacheVersion.revision",
+        constructor_property_type(advance, "CacheVersion", "revision"),
+        "Long",
+    )
+    expect_type(
+        "CacheVersion.payloadRevision",
+        constructor_property_type(advance, "CacheVersion", "payloadRevision"),
+        "Long",
+    )
+    expect_type(
+        "VersionedSnapshot.revision",
+        constructor_property_type(publisher, "VersionedSnapshot", "revision"),
+        "Long",
+    )
+    expect_type(
+        "Confirmation.observedRevision",
+        constructor_property_type(publisher, "Confirmation", "observedRevision"),
+        "Long",
+    )
+    expect_type(
+        "Result.revisionBefore",
+        constructor_property_type(publisher, "Result", "revisionBefore"),
+        "Long?",
+    )
+    expect_type(
+        "Result.revisionAfter",
+        constructor_property_type(publisher, "Result", "revisionAfter"),
+        "Long?",
     )
     require(
-        "Navigation publisher revision counters are consistently Long",
+        "Publisher discard revision parameter types",
         publisher,
-        (
-            "val revision: Long,",
-            "data class Confirmation(val state: ConfirmationState, val observedRevision: Long)",
-            "val revisionBefore: Long?",
-            "val revisionAfter: Long?",
-            "revisionBefore: Long, revisionAfter: Long",
-        ),
+        ("revisionBefore: Long, revisionAfter: Long",),
+    )
+    expect_type(
+        "AcceptanceActivityOwnerStateContract.Snapshot.webViewInstanceId",
+        constructor_property_type(owner_state, "Snapshot", "webViewInstanceId"),
+        "Int",
+    )
+    expect_type(
+        "owner() test fixture webViewInstanceId",
+        function_parameter_type(advance_test, "owner", "webViewInstanceId"),
+        "Int",
     )
     require(
-        "Activity cache revision storage and JSON parsing stay Long",
+        "WebView identity fixture uses an Int literal",
+        advance_test,
+        ("owner(webViewInstanceId = 991, ownerStateSequence = 71L)",),
+    )
+    if "owner(webViewInstanceId = 991L" in compact_kotlin(advance_test):
+        raise SystemExit("WebView identity fixture must use Int; do not suffix it as a Long revision")
+
+    expect_type(
+        "MainActivity navigation cache revision storage",
+        inferred_property_type(activity, "navigationAcceptanceSnapshotCacheRevision"),
+        "Long",
+    )
+    require(
+        "Activity cache revision JSON parsing and storage stay Long",
         activity,
         (
-            "@Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L",
             'optLong("snapshotCacheRevision",',
             '.put("snapshotCacheRevision", candidate.revision)',
         ),
     )
-    require(
-        "WebView instance identity stays Int and distinct from Long revisions",
-        owner_rebase + advance_test,
-        (
-            "val webViewInstanceId: Int,",
-            "webViewInstanceId: Int = 44821,",
-            "owner(webViewInstanceId = 991, ownerStateSequence = 71L)",
-        ),
-    )
-    if "owner(webViewInstanceId = 991L" in advance_test:
-        raise SystemExit("WebView identity fixture must use Int; do not suffix it as a Long revision")
 
     require(
         "Immutable snapshot publisher",
