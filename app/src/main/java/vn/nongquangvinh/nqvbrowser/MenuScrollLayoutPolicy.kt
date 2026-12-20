@@ -6,6 +6,7 @@ package vn.nongquangvinh.nqvbrowser
  */
 internal object MenuScrollLayoutPolicy {
     const val CONTENT_BOTTOM_CLEARANCE_DP = 32
+    const val GESTURE_GUTTER_DP = 40
 
     data class Metrics(
         val viewportHeightPx: Int,
@@ -19,6 +20,27 @@ internal object MenuScrollLayoutPolicy {
             childBottomPx > 0 && viewportHeightPx > 0 &&
                 childBottomPx <= viewportHeightPx + maxScrollY
     }
+
+    fun acceptsGestureGutter(
+        viewportLeftPx: Int,
+        contentLeftPx: Int,
+        gestureXPx: Int,
+        safeInsetPx: Int,
+        screenWidthPx: Int
+    ): Boolean =
+        viewportLeftPx >= 0 && contentLeftPx > viewportLeftPx &&
+            safeInsetPx > 0 && screenWidthPx > 0 &&
+            gestureXPx >= maxOf(viewportLeftPx, safeInsetPx) &&
+            gestureXPx < contentLeftPx && gestureXPx <= screenWidthPx - safeInsetPx &&
+            contentLeftPx - maxOf(viewportLeftPx, safeInsetPx) >= 48
+
+    fun acceptsMenuDockClearance(
+        menuBottomPx: Int,
+        dockTopPx: Int,
+        minimumClearancePx: Int
+    ): Boolean =
+        menuBottomPx > 0 && dockTopPx > 0 && minimumClearancePx > 0 &&
+            menuBottomPx <= dockTopPx - minimumClearancePx
 
     fun measure(viewportHeightPx: Int, contentHeightPx: Int): Metrics {
         val viewport = viewportHeightPx.coerceAtLeast(0)

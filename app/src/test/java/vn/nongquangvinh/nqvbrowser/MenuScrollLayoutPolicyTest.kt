@@ -40,6 +40,31 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuGestureUsesNonClickableLeftGutterAndStaysAboveFixedDock() {
+        assertEquals(40, MenuScrollLayoutPolicy.GESTURE_GUTTER_DP)
+        assertTrue(
+            MenuScrollLayoutPolicy.acceptsGestureGutter(
+                viewportLeftPx = 38, contentLeftPx = 158, gestureXPx = 115,
+                safeInsetPx = 72, screenWidthPx = 1080
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsGestureGutter(
+                viewportLeftPx = 38, contentLeftPx = 92, gestureXPx = 80,
+                safeInsetPx = 72, screenWidthPx = 1080
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsGestureGutter(
+                viewportLeftPx = 38, contentLeftPx = 158, gestureXPx = 1030,
+                safeInsetPx = 72, screenWidthPx = 1080
+            )
+        )
+        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2200, 36))
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2140, 36))
+    }
+
+    @Test
     fun unscrollableOrUnmeasuredMenuGeometryFailsClosed() {
         val unmeasured = MenuScrollLayoutPolicy.measure(viewportHeightPx = 0, contentHeightPx = 0)
         val fits = MenuScrollLayoutPolicy.measure(viewportHeightPx = 800, contentHeightPx = 800)

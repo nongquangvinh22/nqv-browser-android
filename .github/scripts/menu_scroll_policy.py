@@ -19,6 +19,11 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "tap_exact_fresh_observation": "menu tap must consume the exact target and hierarchy from one fresh viewport observation",
     "tap_single_point_and_dismiss": "menu action must tap once at the exact point from the measured viewport and verify menu dismissal",
     "tap_dispatch_order": "menu action dispatch must follow fresh viewport resolution and precede verified menu dismissal",
+    "gesture_gutter": "menu swipe must use the measured non-clickable left gutter outside action rows and the scrollbar",
+    "offset_source": "menu scroll progress must read scrollY and maxScrollY from the current measured ScrollView, not its row signature",
+    "offset_progress": "menu scroll progress must require an in-range changed scrollY with an unchanged positive maxScrollY",
+    "dock_clearance": "menu ScrollView bounds must retain measured clearance above the fixed bottom dock before any gesture",
+    "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
 }
 
 
@@ -38,6 +43,8 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "directional_edge_proof", "directional_reset_arguments",
         "tap_measured_viewport_route", "tap_exact_fresh_observation",
         "tap_single_point_and_dismiss", "tap_dispatch_order",
+        "gesture_gutter", "offset_source", "offset_progress", "dock_clearance",
+        "content_left_boundary",
     }
     actual = set(MENU_SCROLL_CONTRACT_REASONS)
     if actual != required:
@@ -54,6 +61,11 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "safe_viewport_inset": ("positive safe inset", "display-safe area"),
         "directional_edge_proof": ("only the direction", "opposite-edge"),
         "tap_measured_viewport_route": ("measured ScrollView lookup", "screen-relative/global locators"),
+        "gesture_gutter": ("non-clickable left gutter", "scrollbar"),
+        "offset_source": ("scrollY", "maxScrollY", "row signature"),
+        "offset_progress": ("in-range changed scrollY", "positive maxScrollY"),
+        "dock_clearance": ("measured clearance", "fixed bottom dock"),
+        "content_left_boundary": ("first fresh clickable action row", "measured ScrollView"),
     }
     for key, fragments in required_fragments.items():
         value = menu_scroll_contract_reason(key)
@@ -71,6 +83,69 @@ def _bounds(values, label):
     if right <= left or bottom <= top:
         raise ValueError(label + " bounds are inverted or empty")
     return left, top, right, bottom
+
+
+def menu_scroll_offset_state(scroll_y: int, max_scroll_y: int) -> tuple[int, int]:
+    """Validate a live ScrollView offset/range pair from one current observation."""
+    if type(scroll_y) is not int or type(max_scroll_y) is not int:
+        raise TypeError("menu ScrollView scrollY/maxScrollY must be integers")
+    if max_scroll_y < 0 or scroll_y < 0 or scroll_y > max_scroll_y:
+        raise ValueError("menu ScrollView scrollY is outside its measured maxScrollY range")
+    return scroll_y, max_scroll_y
+
+
+def menu_scroll_offset_changed(
+    previous_offset: tuple[int, int] | None,
+    current_offset: tuple[int, int],
+) -> bool:
+    """Only a real, in-range offset change with the same positive range is progress."""
+    current_y, current_max = menu_scroll_offset_state(*current_offset)
+    if previous_offset is None:
+        return False
+    previous_y, previous_max = menu_scroll_offset_state(*previous_offset)
+    if previous_max != current_max:
+        raise ValueError("menu ScrollView maxScrollY changed between progress observations")
+    return current_max > 0 and current_y != previous_y
+
+
+def menu_scroll_gutter_x(
+    bounds: tuple[int, int, int, int],
+    content_left_px: int,
+    screen_width_px: int,
+    safe_inset_px: int,
+) -> int:
+    """Pick the center of the measured left gutter before the first clickable row."""
+    left, top, right, bottom = _bounds(bounds, "menu ScrollView")
+    if type(screen_width_px) is not int or screen_width_px <= 0:
+        raise ValueError("menu display width must be a positive integer")
+    if type(safe_inset_px) is not int or safe_inset_px < 1:
+        raise ValueError("menu gutter safe inset must be a positive integer")
+    if left < 0 or right > screen_width_px or right <= left:
+        raise ValueError("menu gutter viewport is outside the measured display")
+    if type(content_left_px) is not int or content_left_px <= left or content_left_px > right:
+        raise ValueError("menu gutter has no measured action-row content boundary")
+    safe_left = max(left, safe_inset_px)
+    available = content_left_px - safe_left
+    if available < max(48, safe_inset_px // 2):
+        raise ValueError("menu left gutter is too narrow after display-safe and action-row bounds")
+    x = safe_left + available // 2
+    if not (safe_left <= x < content_left_px and x < right - 24):
+        raise ValueError("menu gutter coordinate overlaps action content or scrollbar corridor")
+    return x
+
+
+def menu_scroll_viewport_clears_dock(
+    bounds: tuple[int, int, int, int],
+    dock_top_px: int,
+    minimum_clearance_px: int,
+) -> bool:
+    """Require the measured menu viewport to end above the fixed dock's live top edge."""
+    left, top, right, bottom = _bounds(bounds, "menu ScrollView")
+    if type(dock_top_px) is not int or dock_top_px <= 0:
+        raise ValueError("fixed dock top must be a positive measured screen coordinate")
+    if type(minimum_clearance_px) is not int or minimum_clearance_px < 1:
+        raise ValueError("menu/dock clearance must be a positive integer")
+    return bottom <= dock_top_px - minimum_clearance_px
 
 
 def menu_scroll_center_x(bounds: tuple[int, int, int, int]) -> int:
@@ -335,12 +410,55 @@ def run_fixtures() -> None:
         [10, 466, 110, 2129], "menu scroll center escapes the safe display corridor"
     )
 
-    # An unchanged measured viewport earns no progress; both edges terminate recovery.
+    # Row/XML signatures alone never establish scroll progress.
     initial_signature = (("Trang chủ", 500, 620), tuple(bounds))
     moved_signature = (("Chia sẻ liên kết", 400, 520), tuple(bounds))
     assert menu_scroll_signature_changed(None, initial_signature) is False
     assert menu_scroll_signature_changed(initial_signature, initial_signature) is False
     assert menu_scroll_signature_changed(initial_signature, moved_signature) is True
+    assert menu_scroll_offset_state(0, 1200) == (0, 1200)
+    assert menu_scroll_offset_changed(None, (0, 1200)) is False
+    assert menu_scroll_offset_changed((0, 1200), (0, 1200)) is False
+    assert menu_scroll_offset_changed((0, 1200), (640, 1200)) is True
+    assert menu_scroll_offset_changed((640, 1200), (0, 1200)) is True
+    # A changed row signature with a stale scrollY is still no progress.
+    assert menu_scroll_signature_changed(initial_signature, moved_signature) is True
+    assert menu_scroll_offset_changed((640, 1200), (640, 1200)) is False
+    assert menu_scroll_offset_changed((0, 0), (0, 0)) is False
+    try:
+        menu_scroll_offset_state(121, 120)
+    except ValueError as error:
+        assert "outside its measured maxScrollY range" in str(error)
+    else:
+        raise AssertionError("scrollY beyond maxScrollY must fail closed")
+    try:
+        menu_scroll_offset_changed((0, 1200), (10, 1300))
+    except ValueError as error:
+        assert "maxScrollY changed" in str(error)
+    else:
+        raise AssertionError("a changed maxScrollY cannot be counted as scroll progress")
+
+    # Native 40dp left padding creates a real non-clickable gutter.
+    gutter_x = menu_scroll_gutter_x(bounds, content_left_px=158, screen_width_px=1080, safe_inset_px=72)
+    assert gutter_x == 115 and gutter_x < 158 and gutter_x > bounds[0]
+    assert gutter_x < bounds[2] - 24  # not in the vertical scrollbar corridor
+    try:
+        menu_scroll_gutter_x(bounds, content_left_px=92, screen_width_px=1080, safe_inset_px=72)
+    except ValueError as error:
+        assert "too narrow" in str(error)
+    else:
+        raise AssertionError("gutter overlapping action rows must be rejected")
+
+    # The live viewport must retain space above the fixed dock.
+    assert menu_scroll_viewport_clears_dock(bounds, dock_top_px=2200, minimum_clearance_px=36)
+    assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2140, minimum_clearance_px=36)
+    # A content-shorter-than-viewport menu is not allowed to claim scroll progress.
+    short_range = menu_scroll_offset_state(0, 0)
+    assert menu_scroll_offset_changed(short_range, short_range) is False
+    # The same positive offset contract holds after mini-player and fullscreen transitions.
+    for transition in ("miniplayer-returned-inline", "fullscreen-restored"):
+        assert menu_scroll_offset_changed((0, 1200), (520, 1200)), transition
+        assert menu_scroll_offset_changed((520, 1200), (0, 1200)), transition
 
     assert menu_scroll_next_direction(1, {-1: 0, 1: 0}) == (
         1, "retry-current-direction"

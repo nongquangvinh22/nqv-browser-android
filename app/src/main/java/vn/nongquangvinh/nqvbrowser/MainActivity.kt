@@ -4643,6 +4643,18 @@ open class MainActivity : android.app.Activity() {
                     runCatching { resources.getResourceEntryName(view.id) }.getOrDefault("")
                 } else ""
                 val checkable = view as? android.widget.Checkable
+                val scrollView = view as? ScrollView
+                val scrollViewportHeight = scrollView?.let {
+                    (it.height - it.paddingTop - it.paddingBottom).coerceAtLeast(0)
+                } ?: 0
+                val scrollMaxY = scrollView?.let {
+                    ((it.getChildAt(0)?.height ?: 0) - scrollViewportHeight).coerceAtLeast(0)
+                } ?: -1
+                val dockLocation = IntArray(2)
+                val dockTopPx = if (scrollView != null && ::toolbarRoot.isInitialized && toolbarRoot.isShown) {
+                    toolbarRoot.getLocationOnScreen(dockLocation)
+                    dockLocation[1]
+                } else -1
                 nodes.put(JSONObject()
                     .put("source", "native")
                     .put("class", view.javaClass.name)
@@ -4656,6 +4668,12 @@ open class MainActivity : android.app.Activity() {
                     .put("selected", view.isSelected)
                     .put("scrollable", view is android.widget.ScrollView ||
                         view is android.widget.HorizontalScrollView)
+                    .put("viewInstanceId", System.identityHashCode(view))
+                    .put("windowRootInstanceId", System.identityHashCode(view.rootView))
+                    .put("scrollY", scrollView?.scrollY ?: -1)
+                    .put("maxScrollY", scrollMaxY)
+                    .put("scrollPaddingLeft", scrollView?.paddingLeft ?: -1)
+                    .put("dockTopPx", dockTopPx)
                     .put("importantForAccessibility", view.importantForAccessibility)
                     .put("resourceId", resourceName)
                     .put("bounds", "[${visibleRect.left},${visibleRect.top}][${visibleRect.right},${visibleRect.bottom}]")
@@ -11246,6 +11264,9 @@ open class MainActivity : android.app.Activity() {
             isNestedScrollingEnabled = false
             isSmoothScrollingEnabled = false
             clipToPadding = false
+            // A real blank left gutter separates scroll drags from clickable action rows.
+            // The right edge stays reserved for ScrollView's scrollbar.
+            setPadding(dp(MenuScrollLayoutPolicy.GESTURE_GUTTER_DP), 0, dp(12), 0)
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             contentDescription = "Danh sách thao tác trong menu"
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -11255,10 +11276,12 @@ open class MainActivity : android.app.Activity() {
                 if (scrollY != oldScrollY) {
                     val menuScroll = view as ScrollView
                     val contentHeight = menuScroll.getChildAt(0)?.height ?: 0
-                    val maxScrollY = (contentHeight - menuScroll.height).coerceAtLeast(0)
+                    val viewportHeight = (menuScroll.height - menuScroll.paddingTop - menuScroll.paddingBottom).coerceAtLeast(0)
+                    val maxScrollY = (contentHeight - viewportHeight).coerceAtLeast(0)
                     android.util.Log.i(
                         "NQV-Menu",
-                        "MENU_SCROLL_OFFSET|from=" + oldScrollY + "|to=" + scrollY + "|maxScrollY=" + maxScrollY
+                        "MENU_SCROLL_OFFSET|instance=" + System.identityHashCode(menuScroll) +
+                            "|from=" + oldScrollY + "|to=" + scrollY + "|maxScrollY=" + maxScrollY
                     )
                 }
             }
@@ -11360,6 +11383,10 @@ open class MainActivity : android.app.Activity() {
             // A second setOnDismissListener is overwritten and silently drops actions.
             val pending = actionAfterMenuDismiss
             actionAfterMenuDismiss = null
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_SCROLL_STATE|event=dismissed|instance=" + System.identityHashCode(scroll)
+            )
             if (pending != null) {
                 android.util.Log.i("NQV-Menu", "MENU_WINDOW_DISMISSED_BEFORE_ACTION")
                 uiHandler.post {
@@ -11393,6 +11420,19 @@ open class MainActivity : android.app.Activity() {
             ).coerceAtLeast(0)
             val contentHeight = content.height
             val metrics = MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)
+            val dockLocation = IntArray(2)
+            val dockTopPx = if (::toolbarRoot.isInitialized && toolbarRoot.isShown) {
+                toolbarRoot.getLocationOnScreen(dockLocation)
+                dockLocation[1]
+            } else -1
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_SCROLL_STATE|event=layout|instance=" + System.identityHashCode(scroll) +
+                    "|scrollY=" + scroll.scrollY + "|maxScrollY=" + metrics.maxScrollY +
+                    "|viewportHeight=" + metrics.viewportHeightPx +
+                    "|contentHeight=" + metrics.contentHeightPx +
+                    "|paddingLeft=" + scroll.paddingLeft + "|dockTopPx=" + dockTopPx
+            )
 
             fun findMenuText(view: View): TextView? {
                 if (view is TextView && view.text?.toString() == "Chia sẻ liên kết") return view
