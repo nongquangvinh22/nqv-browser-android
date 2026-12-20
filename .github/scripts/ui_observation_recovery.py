@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
+LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher"
 LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0
 # One short, deadline-bounded sample before retrying a transient non-idle input state.
 LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS = 0.2
@@ -844,17 +845,140 @@ def validate_launcher_readiness_contract() -> None:
     sample_contract(sample_src)
     signature_contract(signature_src)
 
-    probe_tree = ast.parse(probe_src)
-    literals = {n.value for n in ast.walk(probe_tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-    for token in ("get-state", "pidof -s com.google.android.apps.nexuslauncher",
-                  "dumpsys activity activities", "dumpsys activity processes", "dumpsys window displays",
-                  "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS"):
-        if token not in literals:
-            raise AssertionError("Launcher probe missing process/owner/focus source " + token)
-    calls = {n.func.id for n in ast.walk(probe_tree)
-             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-    if not {"resolve_launcher_process_identity", "launcher_observation_readiness"}.issubset(calls):
-        raise AssertionError("Launcher probe must cross-check process identity and owner/focus/input state")
+    def package_contract(policy_source, probe_source):
+        policy_tree = ast.parse(policy_source)
+        package_values = [
+            node.value for node in ast.walk(policy_tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "LAUNCHER_PACKAGE" for target in node.targets)
+        ]
+        if len(package_values) != 1 or not isinstance(package_values[0], ast.Constant):
+            raise AssertionError("Launcher identity must use one shared LAUNCHER_PACKAGE constant")
+        if package_values[0].value != "com.google.android.apps.nexuslauncher":
+            raise AssertionError("LAUNCHER_PACKAGE must identify the configured NexusLauncher package")
+
+        tree = ast.parse(probe_source)
+        probe_values = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "probe_script" for target in node.targets)
+        ]
+        if len(probe_values) != 1 or not isinstance(probe_values[0], ast.Call):
+            raise AssertionError("Launcher readiness must assemble one bounded guest probe script")
+        join_call = probe_values[0]
+        if not isinstance(join_call.func, ast.Attribute) or join_call.func.attr != "join" or len(join_call.args) != 1:
+            raise AssertionError("Launcher probe must join individually inspectable shell commands")
+        commands = join_call.args[0]
+        if not isinstance(commands, (ast.Tuple, ast.List)):
+            raise AssertionError("Launcher shell commands must remain individually inspectable")
+
+        literals = [
+            item.value for item in commands.elts
+            if isinstance(item, ast.Constant) and isinstance(item.value, str)
+        ]
+        pidof_templates = []
+        for item in commands.elts:
+            if not isinstance(item, ast.JoinedStr):
+                continue
+            static_parts = [
+                part.value for part in item.values
+                if isinstance(part, ast.Constant) and isinstance(part.value, str)
+            ]
+            for index, part in enumerate(item.values[:-1]):
+                if isinstance(part, ast.Constant) and "pidof -s " in part.value:
+                    next_part = item.values[index + 1]
+                    if isinstance(next_part, ast.FormattedValue) and isinstance(next_part.value, ast.Name):
+                        pidof_templates.append((item, next_part.value.id, "".join(static_parts)))
+        if len(pidof_templates) != 1 or pidof_templates[0][1] != "LAUNCHER_PACKAGE":
+            raise AssertionError("Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable")
+        if pidof_templates[0][2].count("pidof -s ") != 1 or "; printf " not in pidof_templates[0][2]:
+            raise AssertionError("Launcher pidof must preserve its bounded output and return-code markers")
+
+        for command in (
+            "get-state", "dumpsys activity activities", "dumpsys activity processes",
+            "dumpsys window displays", "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+        ):
+            if not any(command in literal for literal in literals):
+                raise AssertionError("Launcher probe missing process/owner/focus source " + command)
+
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in ("resolve_launcher_process_identity", "launcher_observation_readiness")
+        ]
+        by_name = {}
+        for call in calls:
+            by_name.setdefault(call.func.id, []).append(call)
+        if set(by_name) != {"resolve_launcher_process_identity", "launcher_observation_readiness"} or any(
+            len(by_name[name]) != 1 for name in by_name
+        ):
+            raise AssertionError("Launcher probe must resolve PID evidence and validate owner/focus/input exactly once")
+        for name, entries in by_name.items():
+            args = [keyword.value for keyword in entries[0].keywords if keyword.arg == "launcher_package"]
+            if len(args) != 1 or not isinstance(args[0], ast.Name) or args[0].id != "LAUNCHER_PACKAGE":
+                raise AssertionError(name + " must use the shared Launcher package constant")
+
+        resolver = by_name["resolve_launcher_process_identity"][0]
+        keywords = {keyword.arg: keyword.value for keyword in resolver.keywords}
+        for key, expression in (
+            ("pidof_output", 'pid_text if pid_rc == 0 else ""'),
+            ("pidof_returncode", "pid_rc if pid_rc is not None else 127"),
+        ):
+            if key not in keywords or ast.dump(keywords[key], include_attributes=False) != ast.dump(
+                ast.parse(expression, mode="eval").body, include_attributes=False
+            ):
+                raise AssertionError("Launcher resolver must receive the actual pidof output and return code")
+        am_names = {node.id for node in ast.walk(keywords.get("activity_manager_dump", ast.Constant(None))) if isinstance(node, ast.Name)}
+        if not {"activity_dump", "activity_process_dump"}.issubset(am_names):
+            raise AssertionError("Launcher PID resolution must corroborate Activity and ActivityManager process records")
+        if not isinstance(keywords.get("ps_dump"), ast.Name) or keywords["ps_dump"].id != "ps_dump":
+            raise AssertionError("Launcher PID resolution must receive the independent ps process table")
+
+    def budget_contract(policy_source, wait_source):
+        tree = ast.parse(policy_source)
+        expected_values = {
+            "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS": 12.0,
+            "LAUNCHER_COMMAND_TIMEOUT_SECONDS": 4.0,
+            "LAUNCHER_OBSERVATION_ATTEMPTS": 2,
+            "LAUNCHER_MIN_ATTEMPT_SECONDS": 3.25,
+            "LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS": 3.5,
+            "LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS": 1.0,
+            "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
+        }
+        for name, expected in expected_values.items():
+            values = [
+                node.value for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)
+            ]
+            if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value != expected:
+                raise AssertionError("Launcher timing contract changed: " + name + " must remain " + str(expected))
+        wait_tree = ast.parse(wait_source)
+        deadlines = [
+            node.value for node in ast.walk(wait_tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "deadline" for target in node.targets)
+        ]
+        expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
+        if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
+            raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
+        attempt_match = re.search(r"(?ms)^def launcher_attempt_timeout\(.*?(?=^def _field_values\()", policy_source)
+        if attempt_match is None:
+            raise AssertionError("Launcher attempt timeout policy is missing")
+        attempt_tree = ast.parse(attempt_match.group(0))
+        function = next((node for node in attempt_tree.body if isinstance(node, ast.FunctionDef)), None)
+        if function is None:
+            raise AssertionError("Launcher attempt timeout function is missing")
+        default_map = dict(zip(
+            [argument.arg for argument in function.args.args[-len(function.args.defaults):]],
+            function.args.defaults,
+        ))
+        command_default = default_map.get("command_timeout")
+        if not isinstance(command_default, ast.Name) or command_default.id != "LAUNCHER_COMMAND_TIMEOUT_SECONDS":
+            raise AssertionError("Launcher dump attempts must remain capped by the shared 4s command timeout")
+
+    package_contract(policy, probe_src)
+    budget_contract(policy, wait_src)
 
     def mutation_must_fail(actual, before, after, checker, label):
         if actual.count(before) != 1:
@@ -873,6 +997,34 @@ def validate_launcher_readiness_contract() -> None:
                        sample_contract, "remove PID-change reset")
     mutation_must_fail(sample_src, "if current_signature != previous_signature:", "if False:",
                        sample_contract, "remove owner/focus/input-signature reset")
+    mutation_must_fail(probe_src, "pidof -s {LAUNCHER_PACKAGE}", "true",
+                       lambda actual: package_contract(policy, actual),
+                       "remove pidof evidence")
+    mutation_must_fail(probe_src, "pidof -s {LAUNCHER_PACKAGE}", "pidof -s {WRONG_LAUNCHER_PACKAGE}",
+                       lambda actual: package_contract(policy, actual),
+                       "change pidof package binding")
+    wrong_package_policy = policy.replace(
+        'LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher"',
+        'LAUNCHER_PACKAGE = "com.android.launcher3"',
+        1,
+    )
+    try:
+        package_contract(wrong_package_policy, probe_src)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("wrong shared Launcher package escaped the PIDOF contract")
+    mutation_must_fail(wait_src, "time.monotonic() + 4.5", "time.monotonic() + 4.6",
+                       lambda actual: budget_contract(policy, actual),
+                       "widen launcher readiness reserve")
+    mutation_must_fail(policy, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0",
+                       "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.5",
+                       lambda actual: budget_contract(actual, wait_src),
+                       "widen launcher observation window")
+    mutation_must_fail(policy, "LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0",
+                       "LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.5",
+                       lambda actual: budget_contract(actual, wait_src),
+                       "widen per-dump timeout cap")
 
 def run_fixtures() -> int:
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
@@ -902,7 +1054,7 @@ def run_fixtures() -> int:
     assert launcher_attempt_timeout(6.5, 2) is None
     assert launcher_attempt_timeout(2.695, 1) is None
 
-    launcher_pkg_fixture = "com.google.android.apps.nexuslauncher"
+    launcher_pkg_fixture = LAUNCHER_PACKAGE
     launcher_activity_fixture = (
         "topResumedActivity=ActivityRecord{654 u0 "
         "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t7}"

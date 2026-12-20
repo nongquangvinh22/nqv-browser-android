@@ -313,6 +313,7 @@ from ui_observation_recovery import (
     APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
     APP_VIEW_OWNER_PROBE_MAX_SECONDS,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
+    LAUNCHER_PACKAGE,
     LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
     LAUNCHER_MIN_ATTEMPT_SECONDS,
     LAUNCHER_OBSERVATION_ATTEMPTS,
@@ -2911,7 +2912,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         }
 
     probe_script = "\n".join((
-        "printf '\\n__NQV_PID_BEGIN__\\n'; pidof -s com.google.android.apps.nexuslauncher; printf '\\n__NQV_PID_RC__%s\\n' \"$?\"",
+        f"printf '\\n__NQV_PID_BEGIN__\\n'; pidof -s {LAUNCHER_PACKAGE}; printf '\\n__NQV_PID_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_ACTIVITY_BEGIN__\\n'; dumpsys activity activities; printf '\\n__NQV_ACTIVITY_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_ACTIVITY_PROCESSES_BEGIN__\\n'; dumpsys activity processes; printf '\\n__NQV_ACTIVITY_PROCESSES_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_WINDOW_BEGIN__\\n'; dumpsys window displays; printf '\\n__NQV_WINDOW_RC__%s\\n' \"$?\"",
@@ -2952,7 +2953,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
     uia_path, uia_rc = _launcher_probe_section(raw, "UIA")
     ps_dump, ps_rc = _launcher_probe_section(raw, "PS")
     process_identity = resolve_launcher_process_identity(
-        launcher_package="com.google.android.apps.nexuslauncher",
+        launcher_package=LAUNCHER_PACKAGE,
         pidof_output=pid_text if pid_rc == 0 else "",
         pidof_returncode=pid_rc if pid_rc is not None else 127,
         activity_manager_dump="\n".join((
@@ -2964,7 +2965,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
     )
     stale_pids = process_identity["staleUiAutomatorPids"]
     status, signature = launcher_observation_readiness(
-        launcher_package="com.google.android.apps.nexuslauncher",
+        launcher_package=LAUNCHER_PACKAGE,
         adb_state=adb_state,
         launcher_pid=process_identity["pid"],
         launcher_process_status=process_identity["status"],
@@ -3346,7 +3347,7 @@ def uiautomator_snapshot(
                     payload_bytes=len(xml_bytes),
                     root_tag=root.tag,
                     child_count=len(root),
-                    launcher_package="com.google.android.apps.nexuslauncher",
+                    launcher_package=LAUNCHER_PACKAGE,
                     node_packages=launcher_packages,
                 )
                 if hierarchy_status != "valid-launcher-hierarchy":
@@ -7691,7 +7692,7 @@ def _test_ui_observation_budget_1071():
     if "application_ui_tree_snapshot" in launcher_observation_member:
         raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
     for required in (
-        "get-state", "pidof -s com.google.android.apps.nexuslauncher",
+        "get-state", "LAUNCHER_PACKAGE",
         "dumpsys activity activities", "dumpsys activity processes",
         "dumpsys window displays", "dumpsys input", "command -v uiautomator",
         "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
@@ -23485,7 +23486,7 @@ if network_preflight_for_section("youtube-embed-and-helper", "www.youtube.com"):
             if service_index >= 0 else ""
         )
         service_is_foreground = service_index >= 0 and "isForeground=true" in service_record
-        launcher_is_resumed = "com.google.android.apps.nexuslauncher" in resumed_line
+        launcher_is_resumed = LAUNCHER_PACKAGE in resumed_line
         if not (launcher_is_resumed and app_task_present and service_is_foreground):
             raise RuntimeError(
                 "NQV Browser lost its resumed Activity without a verified background-media handoff. "
