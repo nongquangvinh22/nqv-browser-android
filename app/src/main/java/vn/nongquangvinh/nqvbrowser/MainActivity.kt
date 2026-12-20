@@ -1220,7 +1220,18 @@ open class MainActivity : android.app.Activity() {
                 .put("callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL)
                 .put("callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL)
                 .put("callbackEvent", callbackEvent)
-                .put("queueWaitMeasuredFrom", if (receiverEnteredAt > 0L || previousQueuedAt == 0L) "receiver-entry" else "queued-marker")
+                .put(
+                    "queueWaitMeasuredFrom",
+                    previous.optString("queueWaitMeasuredFrom").ifBlank {
+                        if (receiverEnteredAt > 0L || (previousQueuedAt == 0L && queuedAt > 0L)) {
+                            "receiver-entry"
+                        } else if (queuedAt > 0L) {
+                            "queued-marker"
+                        } else {
+                            "unavailable"
+                        }
+                    }
+                )
                 .put("updatedAtElapsedRealtimeMs", now)
                 .put("queuedThread", queuedThread)
                 .put("startedThread", startedThread)

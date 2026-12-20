@@ -1190,8 +1190,8 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
     )
     required_writer = (
         "callbackEvent: String = \"none\"",
-        'callbackEvent == "started"',
-        'callbackEvent == "finished"',
+        '"started" -> now',
+        '"finished" -> if (callbackStartedAt != null) now',
         '"callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL',
         '"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
         '"receiverElapsedRealtimeMs"',
