@@ -1705,15 +1705,74 @@ open class MainActivity : android.app.Activity() {
                 confirm = { candidate, attempt ->
                     synchronized(navigationAcceptanceSnapshotCacheLock) {
                         val revisionAfter = navigationAcceptanceSnapshotCacheRevision
-                        val cacheTextStillMatches =
-                            navigationAcceptanceSnapshotCache === candidate.value
-                        if (revisionAfter != candidate.revision || !cacheTextStillMatches) {
+                        val candidateSnapshot = runCatching {
+                            JSONObject(candidate.publicationValue)
+                        }.getOrNull()
+                        val liveCacheText = navigationAcceptanceSnapshotCache
+                        val liveCacheSnapshot = runCatching {
+                            liveCacheText?.let { JSONObject(it) }
+                        }.getOrNull()
+                        val ownerAtRevisionCheck = navigationAcceptanceOwnerState
+
+                        fun cacheVersion(
+                            snapshot: JSONObject,
+                            revision: Long
+                        ) = NavigationSnapshotRevisionAdvanceContract.CacheVersion(
+                            requestId = snapshot.optString("requestId"),
+                            ready = snapshot.optBoolean("ready", false),
+                            privateMode = snapshot.optBoolean("privateMode", false),
+                            revision = revision,
+                            payloadRevision = snapshot.optLong("snapshotCacheRevision", -1L),
+                            capturedAtElapsedRealtimeMs =
+                                snapshot.optLong("snapshotCapturedAtElapsedRealtimeMs", 0L),
+                            owner = acceptanceOwnerSnapshotFromJson(snapshot)
+                        )
+
+                        val revisionDecision = NavigationSnapshotRevisionAdvanceContract.evaluate(
+                            captured = candidateSnapshot?.let { cacheVersion(it, candidate.revision) },
+                            current = liveCacheSnapshot?.let { cacheVersion(it, revisionAfter) },
+                            expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID,
+                            currentOwner = ownerAtRevisionCheck,
+                            nowElapsedRealtimeMs = android.os.SystemClock.elapsedRealtime(),
+                            maxCacheAgeMs = NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS,
+                            cacheTextMatchesCandidate = liveCacheText == candidate.value
+                        )
+                        if (!revisionDecision.allowed) {
+                            android.util.Log.w(
+                                "NQV-NavigationState",
+                                "SNAPSHOT_CACHE_CONFIRM_REJECTED|requestId=" + requestId +
+                                    "|revisionBefore=" + candidate.revision +
+                                    "|revisionAfter=" + revisionAfter +
+                                    "|reason=" + revisionDecision.reason +
+                                    "|ownerChanged=" + revisionDecision.ownerChanged
+                            )
                             NavigationSnapshotRevisionPublisher.Confirmation(
-                                NavigationSnapshotRevisionPublisher.ConfirmationState.REVISION_CHANGED,
+                                if (revisionDecision.ownerChanged) {
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.OWNER_CHANGED
+                                } else {
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID
+                                },
                                 revisionAfter
                             )
                         } else {
-                            val latest = runCatching { JSONObject(candidate.publicationValue) }.getOrNull()
+                            if (revisionDecision.revisionAdvanced) {
+                                android.util.Log.i(
+                                    "NQV-NavigationState",
+                                    "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=" + requestId +
+                                        "|revisionBefore=" + candidate.revision +
+                                        "|revisionAfter=" + revisionAfter +
+                                        "|sameOwner=true|uiStateRevision=" +
+                                        (ownerAtRevisionCheck?.uiStateRevision ?: -1L) +
+                                        "|ownerStateSequence=" +
+                                        (ownerAtRevisionCheck?.ownerStateSequence ?: -1L) +
+                                        "|tabId=" + (ownerAtRevisionCheck?.activeTabId ?: "")
+                                )
+                            }
+                            val latest = candidateSnapshot
+                                ?: return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                    NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                    revisionAfter
+                                )
                             val currentOwner = navigationAcceptanceOwnerState
                             val ownerFailures = latest?.let {
                                 acceptanceSnapshotOwnerFailures(it, activity, currentOwner)

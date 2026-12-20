@@ -861,6 +861,11 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     if missing_allowed_focus:
         violations.append("approved input-focus transition constraints are incomplete: " + repr(missing_allowed_focus))
 
+    if "NavigationSnapshotRevisionAdvanceContract.evaluate(" not in confirm:
+        violations.append("cache revision advance must be confirmed against both immutable caches and the live owner")
+    if "revisionAfter != candidate.revision || !cacheTextStillMatches" in confirm:
+        violations.append("bare revision inequality must not discard a same-owner coherent cache candidate")
+
     required_confirm_setup = (
         "val currentOwner = navigationAcceptanceOwnerState",
         "val ownerNow = currentOwner",
@@ -1422,12 +1427,43 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
         "acceptanceSnapshotOwnerFailures(",
         "acceptanceSnapshotFocusOwnerFailures(",
         "acceptanceSnapshotFocusOwnerChanged(",
+        "NavigationSnapshotRevisionAdvanceContract.evaluate(",
+        "SNAPSHOT_CACHE_REVISION_COALESCED",
         '.put("requestId", requestId)',
         '.put("snapshotCacheRevision", candidate.revision)',
         "SNAPSHOT_OWNER_CONFIRM_LINEARIZED",
     ):
         if token not in publisher:
             fail("immutable-cache terminal publication lost strict identity/revision/owner confirmation: " + token)
+
+    revision_advance_policy = (
+        ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContract.kt"
+    )
+    revision_advance_tests = (
+        ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContractTest.kt"
+    )
+    if not revision_advance_policy.is_file() or not revision_advance_tests.is_file():
+        fail("same-owner cache revision advance policy or regression fixtures are missing")
+    policy_source = revision_advance_policy.read_text(encoding="utf-8")
+    test_source = revision_advance_tests.read_text(encoding="utf-8")
+    for token in (
+        "NavigationSnapshotCacheOwnerRebaseContract.evaluate(",
+        "currentCache.revision < capturedCache.revision",
+        "capturedCache.owner.uiStateRevision != currentCache.owner.uiStateRevision",
+        "active-tab-identity-changed",
+        "page-identity-changed",
+    ):
+        if token not in policy_source:
+            fail("same-owner revision advance lost strict semantic guard: " + token)
+    owner_rebase_contract = (
+        ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotCacheOwnerRebaseContract.kt"
+    ).read_text(encoding="utf-8")
+    if "focus-modal-ime-state-changed" not in owner_rebase_contract:
+        fail("same-owner revision advance no longer inherits strict focus/modal/IME validation")
+    if "exactRevisionNineToTenSameOwnerPublishesInFirstBoundedAttemptWithoutDiscarding" not in test_source:
+        fail("exact rev9->rev10 same-owner publisher regression fixture is missing")
+    if "exactRevisionNineToTenSameOwnerIsCoalesced" not in test_source:
+        fail("exact rev9->rev10 coalescing policy fixture is missing")
 
 
 def main() -> None:
