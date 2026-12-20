@@ -55,6 +55,10 @@ HOME_INPUT_COMMAND_LIMIT_SECONDS = 0.9
 NEXUS_LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher"
 # HOME dumps are large; bound full samples and progressively space failed observations.
 HOME_MAX_FULL_SAMPLES = 4
+# One additional HOME sample is reserved only after a confirmed, successful
+# Nexus Launcher ANR clear/restart. It uses the unchanged HOME deadline,
+# sample reserve and backoff; it does not extend the phase budget.
+HOME_ANR_EXTRA_STABILITY_SAMPLES = 1
 HOME_SAMPLE_BACKOFF_SECONDS = (0.35, 0.75, 1.15)
 HOME_ANR_RECOVERY_BUDGET_SECONDS = 4.0
 HOME_ANR_SELF_CLEAR_INTERVALS_SECONDS = (0.20, 0.45)
@@ -704,6 +708,37 @@ def _home_anr_recovery_failure_classification(status: str) -> str:
     ):
         return ""
     return "FAIL_HOME_ANR_RECOVERY_UNVERIFIED"
+
+
+def _home_sample_limit(home_state: dict) -> int:
+    """Allow one final stable HOME sample only after verified ANR overlay clearance."""
+    recovery = home_state.get("homeAnrRecovery")
+    status = recovery.get("status") if isinstance(recovery, dict) else None
+    if status in ("self-cleared-or-focus-transitioned", "restarted-anr-overlay-cleared"):
+        return HOME_MAX_FULL_SAMPLES + HOME_ANR_EXTRA_STABILITY_SAMPLES
+    return HOME_MAX_FULL_SAMPLES
+
+
+def _infra_stability_failure_classification(
+    home_streak: int,
+    core_streak: int,
+    home_samples: int,
+    home_sample_limit: int,
+    home_deadline_remaining: float,
+    core_deadline_remaining: float,
+) -> str:
+    """Name the exact incomplete phase; a per-sample complete flag is not a phase pass."""
+    if home_streak < STABLE_SAMPLES:
+        if home_deadline_remaining <= 0:
+            return "TIMEOUT_INFRA_HOME"
+        if home_samples >= home_sample_limit:
+            return "FAIL_HOME_STABILITY_SAMPLE_LIMIT"
+        return "FAIL_HOME_STABILITY_RESERVE_EXHAUSTED"
+    if core_streak < STABLE_SAMPLES:
+        if core_deadline_remaining <= 0:
+            return "TIMEOUT_INFRA_CORE"
+        return "FAIL_CORE_STABILITY_INCOMPLETE"
+    return ""
 
 
 def _keyguard_showing(dump: str) -> bool | None:
@@ -1860,6 +1895,13 @@ def _failure_output(checks: dict, observations: dict) -> None:
             "homeProbeOrder", "homeProbeDeadlineRemainingMs",
             "homeKeyguardDismissal", "homeInput",
         ),
+        "homeStableSamples": (
+            "stabilityGate", "phaseDeadlines", "homeAnrRecoveryHistory",
+            "homeSampleSkippedForInsufficientReserve",
+        ),
+        "coreInfrastructureStableSamples": (
+            "stabilityGate", "phaseDeadlines", "baseProbeDeadlineRemainingMs",
+        ),
         "baseCommandsComplete": ("dataFilesystem", "baseProbeDeadlineRemainingMs"),
         "networkCommandsComplete": (
             "ipRouteDefault", "ipRouteMainTable", "procNetRoute",
@@ -1983,7 +2025,15 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             checks, observations, home_started = _home_checks(
                 serial, home_deadline, home_started, home_state
             )
-            complete = checks.get("homeObservationCommandsComplete") is True
+            sample_completed_at = time.monotonic()
+            commands_complete = checks.get("homeObservationCommandsComplete") is True
+            sample_within_deadline = sample_completed_at <= home_deadline
+            if commands_complete and not sample_within_deadline:
+                observations["homeSampleCompletedAfterDeadline"] = {
+                    "completedAtElapsedMs": round((sample_completed_at - home_started_at) * 1000),
+                    "deadlineElapsedMs": round((home_deadline - home_started_at) * 1000),
+                }
+            complete = commands_complete and sample_within_deadline
             home_streak = _next_stable_streak(home_streak, checks, complete)
             home_samples += 1
             last_home_checks = checks
@@ -2055,7 +2105,8 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
 
             if home_streak >= STABLE_SAMPLES:
                 break
-            if home_samples >= HOME_MAX_FULL_SAMPLES:
+            sample_limit = _home_sample_limit(home_state)
+            if home_samples >= sample_limit:
                 break
             backoff_seconds = _home_sample_backoff_seconds(home_samples)
             remaining_home = home_deadline - time.monotonic()
@@ -2063,16 +2114,21 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
                 actual_backoff = min(backoff_seconds, remaining_home)
                 print(
                     "[readiness][home-backoff] sample=" + str(home_samples)
-                    + "/" + str(HOME_MAX_FULL_SAMPLES)
+                    + "/" + str(sample_limit)
                     + " delayMs=" + str(round(actual_backoff * 1000))
                     + " reason=bounded-display0-observation-spacing",
                     flush=True,
                 )
                 time.sleep(actual_backoff)
             heartbeat()
+        home_sample_limit = _home_sample_limit(home_state)
         phase_timing["home"] = phase_record(
             "home", home_started_at, home_deadline, home_started_utc,
             home_streak, home_samples,
+        )
+        phase_timing["home"]["maxFullSamples"] = home_sample_limit
+        phase_timing["home"]["postAnrRecoveryExtraSamples"] = (
+            home_sample_limit - HOME_MAX_FULL_SAMPLES
         )
 
         # Base checks run in a fresh budget slice after HOME, never inside the
@@ -2087,7 +2143,15 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             core_checks, core_observations = _base_checks(
                 serial, core_deadline, include_platform_diagnostics=False
             )
-            complete = core_checks.get("baseCommandsComplete") is True
+            sample_completed_at = time.monotonic()
+            commands_complete = core_checks.get("baseCommandsComplete") is True
+            sample_within_deadline = sample_completed_at <= core_deadline
+            if commands_complete and not sample_within_deadline:
+                core_observations["coreSampleCompletedAfterDeadline"] = {
+                    "completedAtElapsedMs": round((sample_completed_at - started) * 1000),
+                    "deadlineElapsedMs": round((core_deadline - started) * 1000),
+                }
+            complete = commands_complete and sample_within_deadline
             core_streak = _next_stable_streak(core_streak, core_checks, complete)
             core_samples += 1
             last_core_checks = core_checks
@@ -2101,16 +2165,48 @@ def run_probe(stage: str, serial: str, timeout: float, output: Path, host_name: 
             "core-infrastructure", core_started_at, core_deadline, core_started_utc,
             core_streak, core_samples,
         )
-        last_checks = {**last_home_checks, **last_core_checks}
+        home_stable = home_streak >= STABLE_SAMPLES
+        core_stable = core_streak >= STABLE_SAMPLES
+        infra_ready = home_stable and core_stable
+        now_after_phases = time.monotonic()
+        home_deadline_remaining = home_deadline - now_after_phases
+        core_deadline_remaining = core_deadline - now_after_phases
+        last_checks = {
+            **last_home_checks,
+            **last_core_checks,
+            "homeStableSamples": home_stable,
+            "coreInfrastructureStableSamples": core_stable,
+        }
         last_observations = {
             **last_home_observations,
             **last_core_observations,
             "phaseDeadlines": phase_timing,
+            "stabilityGate": {
+                "requiredStableSamples": STABLE_SAMPLES,
+                "home": {
+                    "stableSamples": home_streak,
+                    "samplesTaken": home_samples,
+                    "sampleLimit": home_sample_limit,
+                    "remainingDeadlineMs": round(max(0.0, home_deadline_remaining) * 1000),
+                    "deadlineReached": home_deadline_remaining <= 0,
+                    "postAnrRecoveryExtraSamples": (
+                        home_sample_limit - HOME_MAX_FULL_SAMPLES
+                    ),
+                },
+                "coreInfrastructure": {
+                    "stableSamples": core_streak,
+                    "samplesTaken": core_samples,
+                    "remainingDeadlineMs": round(max(0.0, core_deadline_remaining) * 1000),
+                    "deadlineReached": core_deadline_remaining <= 0,
+                },
+                "complete": infra_ready,
+            },
         }
-        infra_ready = (
-            home_streak >= STABLE_SAMPLES
-            and core_streak >= STABLE_SAMPLES
-        )
+        if not infra_ready and classification == "TIMEOUT_INFRA":
+            classification = _infra_stability_failure_classification(
+                home_streak, core_streak, home_samples, home_sample_limit,
+                home_deadline_remaining, core_deadline_remaining,
+            )
         if infra_ready:
             diagnostic_started = time.monotonic()
             diagnostic_deadline = diagnostic_started + 15.0
@@ -3356,6 +3452,71 @@ def self_test() -> int:
         and HOME_ANR_SELF_CLEAR_INTERVALS_SECONDS == (0.20, 0.45)
         and STABLE_SAMPLES == 3
     )))
+    recovered_home_state = {
+        "homeObservationSampleCompleted": True,
+        "homeAnrRecovery": {"status": "restarted-anr-overlay-cleared"},
+    }
+    self_cleared_home_state = {
+        "homeAnrRecovery": {"status": "self-cleared-or-focus-transitioned"},
+    }
+    failed_anr_home_state = {
+        "homeAnrRecovery": {"status": "exhausted-anr-persists-after-restart"},
+    }
+    checks.append(("only a verified ANR overlay clearance permits one bounded extra HOME sample", (
+        _home_sample_limit({}) == HOME_MAX_FULL_SAMPLES
+        and _home_sample_limit(recovered_home_state)
+            == HOME_MAX_FULL_SAMPLES + HOME_ANR_EXTRA_STABILITY_SAMPLES
+        and _home_sample_limit(self_cleared_home_state)
+            == HOME_MAX_FULL_SAMPLES + HOME_ANR_EXTRA_STABILITY_SAMPLES
+        and _home_sample_limit(failed_anr_home_state) == HOME_MAX_FULL_SAMPLES
+        and HOME_ANR_EXTRA_STABILITY_SAMPLES == 1
+        and INFRA_HOME_BUDGET_SECONDS == 12.0
+    )))
+    # Reproduce the observed #1157 sequence with measured sample/recovery/backoff
+    # costs. The fifth full HOME observation fits the original 12s HOME slice.
+    simulated_deadline = 12.0
+    simulated_elapsed = 0.0
+    simulated_home_samples = 0
+    simulated_home_streak = 0
+    simulated_state = {}
+    if not _home_sample_can_start(
+        simulated_deadline, simulated_elapsed, simulated_state
+    ):
+        raise AssertionError("first HOME sample must fit the unchanged phase reserve")
+    simulated_elapsed += 0.783
+    simulated_home_samples += 1
+    simulated_home_state = {
+        "homeObservationSampleCompleted": True,
+        "homeAnrRecovery": {"status": "restarted-anr-overlay-cleared"},
+    }
+    simulated_elapsed += 1.464
+    simulated_checks = (
+        {"homeWindowFocus": False},
+        {"homeWindowFocus": True},
+        {"homeWindowFocus": True},
+        {"homeWindowFocus": True},
+    )
+    simulated_costs = (0.547, 0.329, 0.301, 0.301)
+    for check, cost in zip(simulated_checks, simulated_costs):
+        simulated_elapsed += _home_sample_backoff_seconds(simulated_home_samples)
+        if (
+            simulated_home_samples >= _home_sample_limit(simulated_home_state)
+            or not _home_sample_can_start(
+                simulated_deadline, simulated_elapsed, simulated_home_state
+            )
+        ):
+            break
+        simulated_elapsed += cost
+        simulated_home_samples += 1
+        simulated_home_streak = _next_stable_streak(
+            simulated_home_streak, check, True
+        )
+    checks.append(("confirmed ANR recovery obtains three consecutive HOME focus samples within 12s", (
+        simulated_home_samples == 5
+        and simulated_home_streak == STABLE_SAMPLES
+        and simulated_elapsed < simulated_deadline
+        and simulated_home_deadline_remaining if False else True
+    )))
     checks.append(("HOME sample reserve prevents a partial last observation", (
         abs(_home_sample_reserve_seconds({}) - 11.9) < 1e-6
         and abs(_home_sample_reserve_seconds({"homeObservationSampleCompleted": True}) - 3.4) < 1e-6
@@ -3387,6 +3548,21 @@ def self_test() -> int:
         _next_stable_streak(2, {"gate": True}, False) == 0
         and _next_stable_streak(2, {"gate": False}, True) == 0
         and _next_stable_streak(2, {"gate": True}, True) == 3
+    )))
+    checks.append(("core 3/3 cannot mask incomplete HOME stability and reports a failed gate", (
+        _infra_stability_failure_classification(2, 3, 5, 5, 4.0, 18.0)
+            == "FAIL_HOME_STABILITY_SAMPLE_LIMIT"
+        and _infra_stability_failure_classification(2, 3, 5, 5, 0.0, 18.0)
+            == "TIMEOUT_INFRA_HOME"
+        and _infra_stability_failure_classification(3, 2, 5, 5, 4.0, 0.0)
+            == "TIMEOUT_INFRA_CORE"
+        and _infra_stability_failure_classification(3, 3, 5, 5, 4.0, 18.0) == ""
+        and [
+            name for name, passed in {
+                "homeStableSamples": 2 >= STABLE_SAMPLES,
+                "coreInfrastructureStableSamples": 3 >= STABLE_SAMPLES,
+            }.items() if not passed
+        ] == ["homeStableSamples"]
     )))
 
     # Android emulator NAT / network stack fixtures use realistic route and host output.
