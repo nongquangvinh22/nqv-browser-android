@@ -246,6 +246,204 @@ def lint(snippet):
     return errors
 
 
+
+def _module_level_assignment_count(tree, identifier):
+    count = 0
+    for statement in tree.body:
+        targets = (
+            statement.targets if isinstance(statement, ast.Assign)
+            else [statement.target] if isinstance(statement, ast.AnnAssign)
+            else []
+        )
+        for target in targets:
+            count += sum(
+                isinstance(node, ast.Name)
+                and isinstance(node.ctx, ast.Store)
+                and node.id == identifier
+                for node in ast.walk(target)
+            )
+    return count
+
+
+def launcher_runtime_binding_contract_errors(embedded_source, module_source, label):
+    """Keep the extracted launcher runtime and its shared policy exports in one binding contract."""
+    errors = []
+    try:
+        embedded_tree = ast.parse(embedded_source, filename=label + ":embedded-launcher")
+        module_tree = ast.parse(module_source, filename=label + ":launcher-policy")
+    except SyntaxError as error:
+        return [f"{label}: launcher dependency contract could not parse source: {error}"]
+
+    regex_imports = [
+        alias
+        for statement in module_tree.body if isinstance(statement, ast.Import)
+        for alias in statement.names
+        if alias.name == "re" and alias.asname is None
+    ]
+    if len(regex_imports) != 1:
+        errors.append(
+            f"{label}: ui_observation_recovery.py must bind 're' exactly once; "
+            f"found {len(regex_imports)}"
+        )
+
+    sample_constant = "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
+    sample_definitions = _module_level_assignment_count(module_tree, sample_constant)
+    if sample_definitions != 1:
+        errors.append(
+            f"{label}: {sample_constant} must be defined exactly once in "
+            f"ui_observation_recovery.py; found {sample_definitions}"
+        )
+
+    policy_imports = [
+        node for node in embedded_tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "ui_observation_recovery"
+    ]
+    if len(policy_imports) != 1:
+        errors.append(
+            f"{label}: embedded launcher runtime must have exactly one "
+            f"from ui_observation_recovery import; found {len(policy_imports)}"
+        )
+    imported_launcher_names = set()
+    for statement in policy_imports:
+        imported_launcher_names.update(
+            alias.name for alias in statement.names if alias.name.startswith("LAUNCHER_")
+        )
+    loaded_launcher_names = {
+        node.id for node in ast.walk(embedded_tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id.startswith("LAUNCHER_")
+    }
+    missing_imports = sorted(loaded_launcher_names - imported_launcher_names)
+    if missing_imports:
+        errors.append(
+            f"{label}: embedded launcher runtime loads policy name(s) not imported "
+            f"from ui_observation_recovery.py: {missing_imports!r}"
+        )
+
+    missing_exports = sorted(
+        name for name in imported_launcher_names
+        if _module_level_assignment_count(module_tree, name) != 1
+    )
+    if missing_exports:
+        errors.append(
+            f"{label}: launcher policy import(s) must resolve to exactly one module-level "
+            f"constant definition: {missing_exports!r}"
+        )
+    return errors
+
+
+def launcher_runtime_binding_mutation_self_test(harness_path, module_path, snippets):
+    """Mutate the real launcher imports/exports and prove the shared preflight rejects each break."""
+    errors = []
+    try:
+        module_source = module_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"Launcher binding self-test could not read live policy source: {error}"]
+
+    candidates = [
+        snippet for snippet in snippets
+        if "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS" in snippet.source
+    ]
+    if len(candidates) != 1:
+        return [
+            "Launcher binding self-test expected exactly one extracted runtime using "
+            "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS; "
+            f"found {len(candidates)}"
+        ]
+    runtime = candidates[0]
+    label = runtime.filename + f":line-{runtime.line}"
+    live_contract_errors = launcher_runtime_binding_contract_errors(
+        runtime.source, module_source, label
+    )
+    if live_contract_errors:
+        errors.extend(live_contract_errors)
+        return errors
+
+    # Mutation 1: dropping the real policy module's import must be caught by Pyflakes
+    # even though another, separate shell heredoc imports re.
+    regex_import = "import re\n"
+    if module_source.count(regex_import) != 1:
+        return errors + ["Launcher binding mutation fixture could not isolate the unique 'import re'"]
+    module_without_regex = module_source.replace(regex_import, "", 1)
+    regex_mutation_errors = lint(
+        Snippet(str(module_path), 1, "missing-regex-import-mutation", module_without_regex)
+    )
+    if not any("undefined name 're'" in item for item in regex_mutation_errors):
+        errors.append(
+            "Launcher binding mutation escaped: removing ui_observation_recovery.py's "
+            "'import re' was not reported as an undefined name"
+        )
+
+    # Mutation 2: removing the module constant must fail the cross-file export contract.
+    constant_assignment = "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS = 0.2\n"
+    if module_source.count(constant_assignment) != 1:
+        return errors + ["Launcher binding mutation fixture could not isolate the sample interval definition"]
+    module_without_constant = module_source.replace(constant_assignment, "", 1)
+    constant_mutation_errors = launcher_runtime_binding_contract_errors(
+        runtime.source, module_without_constant, label + ":missing-constant-mutation"
+    )
+    if not any(
+        "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS must be defined exactly once" in item
+        for item in constant_mutation_errors
+    ):
+        errors.append(
+            "Launcher binding mutation escaped: removing the shared sample interval "
+            "definition was not rejected by the cross-file contract"
+        )
+
+    # Mutation 3: removing the import from the extracted shell runtime must trigger
+    # both the real undefined-name linter and the cross-file binding check.
+    import_line = "    LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS,\n"
+    if runtime.source.count(import_line) != 1:
+        return errors + ["Launcher binding mutation fixture could not isolate the sample interval import"]
+    runtime_without_import = runtime.source.replace(import_line, "", 1)
+    runtime_mutation_errors = lint(
+        Snippet(runtime.filename, runtime.line, "missing-launcher-import-mutation", runtime_without_import)
+    )
+    if not any(
+        "undefined name 'LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS'" in item
+        for item in runtime_mutation_errors
+    ):
+        errors.append(
+            "Launcher binding mutation escaped: removing the extracted runtime import "
+            "did not produce an undefined-name diagnostic"
+        )
+    contract_mutation_errors = launcher_runtime_binding_contract_errors(
+        runtime_without_import, module_source, label + ":missing-import-mutation"
+    )
+    if not any(
+        "loads policy name(s) not imported" in item
+        and "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS" in item
+        for item in contract_mutation_errors
+    ):
+        errors.append(
+            "Launcher binding mutation escaped: cross-file contract accepted a missing policy import"
+        )
+
+    # Positive controls: the live shared module and extracted runtime retain their bindings.
+    module_lint_errors = lint(
+        Snippet(str(module_path), 1, "live-launcher-policy", module_source)
+    )
+    if any("undefined name 're'" in item for item in module_lint_errors):
+        errors.append("Launcher binding positive control still reports 're' undefined")
+    runtime_lint_errors = lint(
+        Snippet(runtime.filename, runtime.line, "live-launcher-runtime", runtime.source)
+    )
+    if any(
+        "undefined name 'LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS'" in item
+        for item in runtime_lint_errors
+    ):
+        errors.append("Launcher binding positive control still reports sample interval undefined")
+
+    if not errors:
+        print(
+            "[preflight][launcher-runtime-bindings] PASS one shared sample-interval export, "
+            "one policy import, and missing re/import/constant mutations rejected.",
+            flush=True,
+        )
+    return errors
+
 def self_test():
     use_before_import = "result = Path('x')\nfrom pathlib import Path\n"
     try:
@@ -312,6 +510,17 @@ def main():
     for snippet in snippets:
         errors.extend(lint(snippet))
 
+    required_launcher_inputs = {
+        Path(".github/scripts/verify-emulator-ui.sh"),
+        Path(".github/scripts/ui_observation_recovery.py"),
+    }
+    if required_launcher_inputs.issubset({Path(raw_path) for raw_path in args.paths}):
+        errors.extend(launcher_runtime_binding_mutation_self_test(
+            Path(".github/scripts/verify-emulator-ui.sh"),
+            Path(".github/scripts/ui_observation_recovery.py"),
+            snippets,
+        ))
+
     if errors:
         print("PYTHON PREFLIGHT FAILED:")
         for error in errors:
@@ -322,7 +531,7 @@ def main():
         "PYTHON PREFLIGHT PASS: "
         + str(len(snippets))
         + " embedded Python payload(s) compiled; checked undefined-name and unbound-local diagnostics, "
-        "module-level use-before-import ordering, and preflight self-tests."
+        "module-level use-before-import ordering, launcher cross-module bindings, and preflight mutation self-tests."
     )
     for snippet in snippets:
         print(f"  PASS {snippet.filename}:{snippet.line} ({snippet.kind})")

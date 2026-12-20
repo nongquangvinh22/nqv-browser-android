@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import re
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
 LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0
+# One short, deadline-bounded sample before retrying a transient non-idle input state.
+LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS = 0.2
 LAUNCHER_OBSERVATION_ATTEMPTS = 2
 LAUNCHER_MIN_ATTEMPT_SECONDS = 3.25
 LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0
@@ -522,6 +525,8 @@ def run_fixtures() -> int:
     # Two real launcher attempts fit the unchanged 12s dump window. Recovery
     # and a final state recheck are reserved before any subprocess is spawned.
     assert LAUNCHER_OBSERVATION_TIMEOUT_SECONDS == 12.0
+    assert math.isfinite(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS)
+    assert 0.0 < LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS <= 0.25
     assert LAUNCHER_OBSERVATION_ATTEMPTS == 2
     assert LAUNCHER_COMMAND_TIMEOUT_SECONDS == 4.0
     first_attempt = launcher_attempt_timeout(12.0, 2)
