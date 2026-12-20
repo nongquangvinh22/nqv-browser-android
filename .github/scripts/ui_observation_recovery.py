@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import math
 import re
 from pathlib import Path
@@ -1064,21 +1065,46 @@ def validate_launcher_readiness_contract() -> None:
             )
         return replace_ast_node(source, matches[0], replacement_source)
 
-    def expect_mutation_rejected(actual, mutate, checker, label, expected_reason):
+    def expect_mutation_rejected(
+        actual, mutate, checker, label, expected_reason, branch_evidence="contract"
+    ):
         changed = mutate(actual)
+        delta = list(difflib.unified_diff(
+            actual.splitlines(), changed.splitlines(),
+            fromfile="live", tofile="mutated", n=1, lineterm=""
+        ))
+        selected_node_diff = " | ".join(delta[:12])[:1800] or "<AST mutation produced no textual delta>"
+        evidence = (
+            "mutation=" + label
+            + "; branch=" + branch_evidence
+            + "; selectedNodeDiff=" + selected_node_diff
+        )
         try:
             checker(changed)
         except AssertionError as rejection:
             diagnostic = str(rejection)
-            if (
-                diagnostic != expected_reason
-                and not diagnostic.startswith(expected_reason + "; case=")
-            ):
+            reason_matches = (
+                diagnostic == expected_reason
+                or diagnostic.startswith(expected_reason + "; case=")
+            )
+            if not reason_matches:
                 raise AssertionError(
-                    label + " mutation rejected for the wrong reason: " + diagnostic
+                    label + " mutation rejected for the wrong reason; "
+                    + evidence
+                    + "; expectedReason=" + repr(expected_reason)
+                    + "; actualException=AssertionError; actualReason=" + diagnostic
                 ) from rejection
+            print(
+                "[launcher-mutation] PASS; " + evidence
+                + "; observedReason=" + diagnostic,
+                flush=True,
+            )
         else:
-            raise AssertionError(label + " mutation escaped its live contract checker")
+            raise AssertionError(
+                label + " mutation escaped its live contract checker; " + evidence
+                + "; expectedReason=" + repr(expected_reason)
+                + "; actualException=<none>"
+            )
 
     # Exercise the semantic resolver with the declaration forms the live contract
     # is designed to support, including Final/AnnAssign and a derived budget.
@@ -1963,7 +1989,8 @@ def validate_launcher_readiness_contract() -> None:
             touch_state = (
                 "active" if last["status"] == active else
                 "conflict" if last["status"] == conflict else
-                "unreported"
+                "unreported" if last["status"] in (pending, inbound) else
+                "not-applicable"
             )
             return (
                 "case=" + case_name
@@ -1974,6 +2001,7 @@ def validate_launcher_readiness_contract() -> None:
                 + "; stable_count_after_expected=" + str(stable_after)
                 + "; reserve_remaining_ms=" + str(max(0, round((4.5 - elapsed) * 1000)))
                 + "; calls=" + str(calls)
+                + "; branch=wait_for_launcher_observation_readiness/non-ready-else"
                 + "; error=" + repr(error)
             )
 
@@ -2021,6 +2049,34 @@ def validate_launcher_readiness_contract() -> None:
             raise AssertionError(
                 "persistent active touch must fail only when the existing reserve can no longer fit two complete probes; "
                 + case_evidence("persistent-active-until-reserve-exhausted", persistent_sequence, calls, elapsed, error)
+            )
+
+        invalid_after_stable_sequence = [
+            ready_a,
+            {"status": "launcher-window-not-focused-or-dialog-present", "pid": "1219",
+             "signature": "signature-A"},
+            ready_a,
+        ]
+        record, calls, elapsed, error = execute_case(invalid_after_stable_sequence)
+        expected_invalid_branch = (
+            "Launcher readiness became invalid after the first stable sample"
+        )
+        if (
+            record is not None or calls != 2 or error is None
+            or expected_invalid_branch not in error
+        ):
+            raise AssertionError(
+                "invalid-after-stable mutation did not preserve dedicated stable-count guard; case="
+                + "ready-then-foreign-window-focus"
+                + "; normalizedTouchState=not-applicable"
+                + "; status=launcher-window-not-focused-or-dialog-present"
+                + "; signature=signature-A"
+                + "; stable_count_before_invalid=1"
+                + "; reserve_remaining_ms=" + str(max(0, round((4.5 - elapsed) * 1000)))
+                + "; calls=" + str(calls)
+                + "; branch=wait_for_launcher_observation_readiness/non-ready-else/if-stable-count-positive"
+                + "; expectedException=" + repr(expected_invalid_branch)
+                + "; actualException=" + repr(error)
             )
 
         pid_sequence = [ready_a, ready_other_pid]
@@ -2263,9 +2319,6 @@ def validate_launcher_readiness_contract() -> None:
         ('stable_count > 0 and record["signature"] != previous_signature',
          "Launcher owner/focus/input change fail-closed",
          "Launcher owner/focus/input change between stable samples must fail closed"),
-        ("stable_count > 0",
-         "Launcher invalid-after-stable fail-closed",
-         "a non-ready Launcher sample after the first stable sample must fail closed"),
     ):
         expect_mutation_rejected(
             wait_src,
@@ -2277,6 +2330,20 @@ def validate_launcher_readiness_contract() -> None:
             wait_contract, label, reason,
         )
         track(label)
+
+    expect_mutation_rejected(
+        wait_src,
+        lambda actual: mutate_raise_guard_if_test(
+            actual, "stable_count > 0", "False"
+        ),
+        lambda changed: launcher_wait_behavior_contract(
+            changed, sample_src, probe_budget_src
+        ),
+        "Launcher invalid-after-stable fail-closed",
+        "invalid-after-stable mutation did not preserve dedicated stable-count guard",
+        branch_evidence="wait_for_launcher_observation_readiness -> non-ready else -> raise-bearing if stable_count > 0",
+    )
+    track("Launcher invalid-after-stable fail-closed")
 
     expect_mutation_rejected(
         probe_budget_src,
@@ -2314,6 +2381,46 @@ def validate_launcher_readiness_contract() -> None:
         "transient Launcher touch state must continue polling until two stable ready samples",
     )
     track("touch-active-polling")
+
+    def mutate_wait_transient_stable_reset(source):
+        tree = ast.parse(source)
+        expected_test = ast.parse(
+            'record["status"] in retryable_transient_statuses', mode="eval"
+        ).body
+        branches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected_test, include_attributes=False)
+        ]
+        if len(branches) != 1:
+            raise AssertionError(
+                "Launcher transient-reset mutation expected one live transient branch, found "
+                + str(len(branches))
+            )
+        assignments = [
+            node for statement in branches[0].body for node in ast.walk(statement)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "stable_count"
+                    for target in node.targets)
+            and isinstance(node.value, ast.Constant) and node.value.value == 0
+        ]
+        if len(assignments) != 1:
+            raise AssertionError(
+                "Launcher transient-reset mutation expected one stable_count=0 assignment "
+                + "inside the retryable transient branch, found " + str(len(assignments))
+            )
+        return replace_ast_node(source, assignments[0].value, "stable_count")
+
+    expect_mutation_rejected(
+        wait_src,
+        mutate_wait_transient_stable_reset,
+        lambda changed: launcher_wait_behavior_contract(changed, sample_src, probe_budget_src),
+        "remove transient-after-ready stability reset",
+        "transient input after one ready sample must reset stability and reacquire two consecutive samples",
+        branch_evidence="transient-input branch; selected Assign(stable_count=0); mutant becomes stable_count=stable_count",
+    )
+    track("transient-after-ready-reset")
 
     def mutate_wait_transient_conflict(source):
         tree = ast.parse(source)
@@ -2686,7 +2793,7 @@ def validate_launcher_readiness_contract() -> None:
         "per-dump-cap-4s", "callsite-per-dump-cap-4s", "callsite-two-dump-limit",
         "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection",
         "foreign-dialog-focus", "touch-active-rejected", "touch-active-polling",
-        "touch-conflict-polling",
+        "transient-after-ready-reset", "touch-conflict-polling",
     }
     if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
         raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))
