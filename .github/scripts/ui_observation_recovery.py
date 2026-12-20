@@ -1422,6 +1422,17 @@ def validate_launcher_readiness_contract() -> None:
                     ps_filter_nodes.append(node)
         if len(ps_filter_nodes) != 1:
             raise AssertionError("Launcher ps evidence must be filtered to Launcher and UIAutomator processes")
+        ps_output_sections = [
+            literal for literal in literals if "__NQV_PS_BEGIN__" in literal
+        ]
+        if (
+            len(ps_output_sections) != 1
+            or '"$ps_fields"' not in ps_output_sections[0]
+            or '"$ps_output"' in ps_output_sections[0]
+        ):
+            raise AssertionError(
+                "Launcher ps probe must emit only the filtered Launcher/UIAutomator process table, not raw ps -A output"
+            )
 
         calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                  and isinstance(node.func, ast.Name)
@@ -1447,8 +1458,43 @@ def validate_launcher_readiness_contract() -> None:
                     if isinstance(node, ast.Name)}
         if not {"activity_dump", "activity_process_dump"}.issubset(am_names):
             raise AssertionError("Launcher PID resolution must corroborate Activity and conditional ActivityManager process records")
-        if not isinstance(keywords.get("ps_dump"), ast.Name) or keywords["ps_dump"].id != "ps_dump":
-            raise AssertionError("Launcher PID resolution must receive the independent filtered ps process table")
+        ps_section_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Tuple)
+                and len(target.elts) == 2
+                and isinstance(target.elts[0], ast.Name)
+                and target.elts[0].id == "ps_dump"
+                and isinstance(target.elts[1], ast.Name)
+                and target.elts[1].id == "ps_rc"
+                for target in node.targets
+            )
+        ]
+        expected_ps_section = ast.parse(
+            '_launcher_probe_section(raw, "PS")', mode="eval"
+        ).body
+        expected_ps_dump_value = ast.parse(
+            'ps_dump or ""', mode="eval"
+        ).body
+        expected_ps_probe_ok = ast.parse("ps_rc == 0", mode="eval").body
+        ps_dump_value = keywords.get("ps_dump")
+        ps_probe_ok_value = keywords.get("ps_probe_ok")
+        if (
+            len(ps_section_assignments) != 1
+            or ast.dump(
+                ps_section_assignments[0].value, include_attributes=False
+            ) != ast.dump(expected_ps_section, include_attributes=False)
+            or ps_dump_value is None
+            or ast.dump(ps_dump_value, include_attributes=False)
+            != ast.dump(expected_ps_dump_value, include_attributes=False)
+            or ps_probe_ok_value is None
+            or ast.dump(ps_probe_ok_value, include_attributes=False)
+            != ast.dump(expected_ps_probe_ok, include_attributes=False)
+        ):
+            raise AssertionError(
+                "Launcher PID resolution must receive the parsed filtered PS section and its probe status"
+            )
         stale_bindings = assigned_values(tree, "stale_pids")
         if (len(stale_bindings) != 1 or not isinstance(stale_bindings[0], ast.Subscript)
             or not isinstance(stale_bindings[0].value, ast.Name) or stale_bindings[0].value.id != "process_identity"
@@ -1822,6 +1868,15 @@ def validate_launcher_readiness_contract() -> None:
                                  + contains + ", found " + str(len(matches)))
         return replace_ast_node(source, matches[0], repr(replacement))
 
+    def mutate_shell_literal_fragment(source, contains, old_fragment, new_fragment):
+        tree = ast.parse(source)
+        matches = [node for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                   and isinstance(node.value, str) and contains in node.value]
+        if len(matches) != 1 or matches[0].value.count(old_fragment) != 1:
+            raise AssertionError("Launcher shell-output mutation expected one unique fragment " + old_fragment)
+        replacement = matches[0].value.replace(old_fragment, new_fragment, 1)
+        return replace_ast_node(source, matches[0], repr(replacement))
+
     expect_mutation_rejected(
         probe_src,
         lambda actual: mutate_shell_literal(
@@ -1849,6 +1904,16 @@ def validate_launcher_readiness_contract() -> None:
         "Launcher ps evidence must be filtered to Launcher and UIAutomator processes",
     )
     track("ps-process-filter")
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: mutate_shell_literal_fragment(
+            actual, "__NQV_PS_BEGIN__", '"$ps_fields"', '"$ps_output"'
+        ),
+        lambda changed: package_contract(policy, changed),
+        "emit raw ps -A output instead of the filtered process table",
+        "Launcher ps probe must emit only the filtered Launcher/UIAutomator process table, not raw ps -A output",
+    )
+    track("ps-process-filter-output")
 
     expect_mutation_rejected(
         sample_src,
@@ -2130,6 +2195,7 @@ def validate_launcher_readiness_contract() -> None:
         "Launcher invalid-after-stable fail-closed",
         "launcher-probe-fair-share", "launcher-probe-minimum",
         "activity-process-dump-fallback-only", "uia-path-cache", "ps-process-filter",
+        "ps-process-filter-output",
         "PID-change-reset", "owner-focus-input-reset",
         "pidof-evidence", "pidof-package-binding", "shared-package-value",
         "get-state", "readiness-reserve-4.5s", "total-timeout-12s",
