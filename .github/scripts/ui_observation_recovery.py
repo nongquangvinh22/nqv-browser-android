@@ -1232,9 +1232,29 @@ def validate_launcher_readiness_contract() -> None:
                             if isinstance(handler.type, ast.Attribute)
                             and isinstance(handler.type.value, ast.Name) and handler.type.value.id == "subprocess"
                             and handler.type.attr == "TimeoutExpired"]
-        if len(get_state_calls) != 1 or not any(any(call is get_state_calls[0] for call in ast.walk(handler))
-                                                for handler in timeout_handlers):
-            raise AssertionError("Launcher ADB transport get-state must be a bounded diagnostic only after composite probe timeout")
+        transport_diagnostic_branches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and any(
+                isinstance(child, ast.Name) and child.id == "transport_markers"
+                for child in ast.walk(node.test)
+            )
+            and any(
+                any(call is get_state_calls[1] for call in ast.walk(statement))
+                for statement in node.body
+            )
+        ]
+        if (
+            len(get_state_calls) != 2
+            or not any(
+                any(call is get_state_calls[0] for call in ast.walk(handler))
+                for handler in timeout_handlers
+            )
+            or len(transport_diagnostic_branches) != 1
+        ):
+            raise AssertionError(
+                "Launcher ADB get-state calls must remain bounded diagnostics for composite timeout and explicit transport errors only"
+            )
 
         for command in ("dumpsys activity activities", "dumpsys activity processes",
                         "dumpsys window displays", "dumpsys input",
@@ -1647,7 +1667,7 @@ def validate_launcher_readiness_contract() -> None:
         lambda actual: mutate_local_assignment(actual, "per_probe_budget", "available"),
         probe_budget_contract,
         "remove Launcher fair sharing across required samples",
-        "Launcher probe budget must share remaining time fairly across stable samples: (4.5, 2, 4.15, 2.075)",
+        "Launcher probe budget must share remaining time fairly across stable samples: (4.5, 2, 2.5, 2.075)",
     )
     track("launcher-probe-fair-share")
     expect_mutation_rejected(
@@ -1785,8 +1805,8 @@ def validate_launcher_readiness_contract() -> None:
             and isinstance(node.args[0].elts[0], ast.Constant)
             and node.args[0].elts[0].value == "get-state"
         ]
-        if len(calls) != 1:
-            raise AssertionError("Launcher get-state mutation must identify one live ADB call")
+        if len(calls) != 2:
+            raise AssertionError("Launcher get-state mutation must identify both bounded diagnostic calls")
         return calls[0].args[0].elts[0]
 
     expect_mutation_rejected(
