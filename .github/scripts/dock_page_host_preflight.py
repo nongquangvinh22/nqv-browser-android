@@ -85,6 +85,8 @@ def main() -> None:
         "fun isPassiveActivityRootChild(",
         "fun childCanReceiveTouch(",
         "fun childCanReceiveFocus(",
+        "data class FocusRestoreCandidate(",
+        "fun resolveFocusRestoreCandidate(",
     )
     missing_policy = [item for item in required_policy if item not in policy]
     if missing_policy:
@@ -110,6 +112,7 @@ def main() -> None:
         "content.isFocusableInTouchMode = true",
         "(content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS",
         "content.requestFocus(View.FOCUS_DOWN)",
+        'restoreDockPageDescendantFocusAfterLayout("dock-page-shown", content)',
         "NqvLiquidTouchStyler.install(surface, nativeSurfaceLimit = 8)",
         "toolbarRoot.bringToFront()",
     )
@@ -138,8 +141,19 @@ def main() -> None:
     if missing_runtime_owner:
         fail("passive-host/focused-descendant policy is incomplete: " + repr(missing_runtime_owner))
 
+    modal_track_start = source.find("    private fun trackAcceptanceDialog(")
+    modal_track_end = source.find("\n    private fun rectSnapshot(", modal_track_start)
+    if modal_track_start < 0 or modal_track_end <= modal_track_start:
+        fail("trackAcceptanceDialog() could not be isolated")
+    modal_track = source[modal_track_start:modal_track_end]
+    if "dockPageFocusBeforeDialog = dockPageFocusedDescendant()" not in modal_track or 'restoreDockPageDescendantFocusAfterLayout(' not in modal_track:
+        fail("modal dismissal must restore the focused dock descendant captured before the dialog")
+    if "DOCK_PAGE_FOCUS_RESTORE_FAILED" not in source:
+        fail("failed descendant restoration must remain observable instead of silently passing")
+
     required_runtime_wiring = (
         "private fun dockPageFocusedDescendant(): View?",
+        "private fun restoreDockPageDescendantFocusAfterLayout(",
         "dockPageHost.findFocus()",
         '"dockPageFocusedDescendantHasFocus"',
         '"dockPageFocusedDescendantInstanceId"',
@@ -164,6 +178,8 @@ def main() -> None:
     if close_start < 0 or close_end <= close_start:
         fail("closeDockPage() could not be isolated")
     close_method = source[close_start:close_end]
+    if 'restoreDockPageDescendantFocusAfterLayout(' not in close_method or 'previous.focusedDescendant' not in close_method:
+        fail("stacked dock-page close must restore its saved dynamic child before accepting the restored page")
     focus_restore = close_method.find("restoredWebView.requestFocus()")
     focus_refresh = close_method.find('scheduleNavigationAcceptanceSnapshotCacheRefresh("dock-page-closed")')
     if focus_restore < 0 or focus_refresh <= focus_restore:
@@ -171,6 +187,9 @@ def main() -> None:
 
     required_focus_tests = (
         "passiveDockPageHostIsNeverResolvedAsFocusOwner",
+        "restoredDockPagePrefersItsSavedLiveDescendantOverFallbackTargets",
+        "dockPageFocusRestoreSkipsStaleHostHiddenDisabledAndDetachedTargets",
+        "dockPageFocusRestoreFailsClosedWhenHostIsNotPassiveOrChildIdentityIsMissing",
         "focusedDockPageDescendantUsesItsOwnIdentityInsteadOfPassiveHost",
         "legacyPassiveDockPageOwnerAndUnfocusedDockChildFailClosed",
         "dockPageDescendantCannotBorrowHostIdentityOrPassWhenHidden",

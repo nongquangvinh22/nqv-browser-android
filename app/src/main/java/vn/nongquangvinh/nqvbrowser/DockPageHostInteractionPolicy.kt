@@ -28,6 +28,40 @@ internal object DockPageHostInteractionPolicy {
         val focusableInTouchMode: Boolean
     )
 
+    data class FocusRestoreCandidate(
+        val identity: Long,
+        val isHost: Boolean,
+        val descendantOfHost: Boolean,
+        val attachedToHost: Boolean,
+        val visible: Boolean,
+        val enabled: Boolean,
+        val focusable: Boolean,
+        val focusableInTouchMode: Boolean
+    )
+
+    /**
+     * Choose the first live focus target in priority order, but only below a passive
+     * Activity-root host. A stale/detached saved View and the host itself are never valid.
+     */
+    fun resolveFocusRestoreCandidate(
+        host: HostState,
+        candidates: List<FocusRestoreCandidate>
+    ): Long? {
+        if (!isPassiveActivityRootChild(host) || !host.descendantFocusabilityAfterDescendants) {
+            return null
+        }
+        return candidates.firstOrNull { candidate ->
+            candidate.identity > 0L &&
+                !candidate.isHost &&
+                candidate.descendantOfHost &&
+                candidate.attachedToHost &&
+                candidate.visible &&
+                candidate.enabled &&
+                candidate.focusable &&
+                candidate.focusableInTouchMode
+        }?.identity
+    }
+
     fun isPassiveActivityRootChild(host: HostState): Boolean =
         host.parentIsActivityRoot &&
             !host.clickable &&

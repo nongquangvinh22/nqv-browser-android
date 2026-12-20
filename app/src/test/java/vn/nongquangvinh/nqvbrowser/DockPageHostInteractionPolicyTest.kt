@@ -1,5 +1,6 @@
 package vn.nongquangvinh.nqvbrowser
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,4 +83,105 @@ class DockPageHostInteractionPolicyTest {
         assertFalse(DockPageHostInteractionPolicy.isPassiveActivityRootChild(focusFirstHost))
         assertFalse(DockPageHostInteractionPolicy.childCanReceiveFocus(focusFirstHost, child))
     }
+    @Test
+    fun restoredDockPagePrefersItsSavedLiveDescendantOverFallbackTargets() {
+        val passiveHost = DockPageHostInteractionPolicy.HostState(
+            parentIsActivityRoot = true,
+            clickable = false,
+            focusable = false,
+            focusableInTouchMode = false,
+            descendantFocusabilityAfterDescendants = true,
+            hostItselfFocused = false
+        )
+        val savedChild = DockPageHostInteractionPolicy.FocusRestoreCandidate(
+            identity = 702L,
+            isHost = false,
+            descendantOfHost = true,
+            attachedToHost = true,
+            visible = true,
+            enabled = true,
+            focusable = true,
+            focusableInTouchMode = true
+        )
+        val fallbackChild = savedChild.copy(identity = 703L)
+        assertEquals(
+            702L,
+            DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
+                passiveHost,
+                listOf(savedChild, fallbackChild)
+            )
+        )
+    }
+
+    @Test
+    fun dockPageFocusRestoreSkipsStaleHostHiddenDisabledAndDetachedTargets() {
+        val passiveHost = DockPageHostInteractionPolicy.HostState(
+            parentIsActivityRoot = true,
+            clickable = false,
+            focusable = false,
+            focusableInTouchMode = false,
+            descendantFocusabilityAfterDescendants = true,
+            hostItselfFocused = false
+        )
+        val valid = DockPageHostInteractionPolicy.FocusRestoreCandidate(
+            identity = 707L,
+            isHost = false,
+            descendantOfHost = true,
+            attachedToHost = true,
+            visible = true,
+            enabled = true,
+            focusable = true,
+            focusableInTouchMode = true
+        )
+        val hostCandidate = valid.copy(identity = 701L, isHost = true, descendantOfHost = false)
+        val detached = valid.copy(identity = 702L, attachedToHost = false)
+        val hidden = valid.copy(identity = 703L, visible = false)
+        val disabled = valid.copy(identity = 704L, enabled = false)
+        val notFocusable = valid.copy(identity = 705L, focusable = false)
+        val notFocusableInTouchMode = valid.copy(identity = 706L, focusableInTouchMode = false)
+        assertEquals(
+            707L,
+            DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
+                passiveHost,
+                listOf(hostCandidate, detached, hidden, disabled, notFocusable, notFocusableInTouchMode, valid)
+            )
+        )
+    }
+
+    @Test
+    fun dockPageFocusRestoreFailsClosedWhenHostIsNotPassiveOrChildIdentityIsMissing() {
+        val host = DockPageHostInteractionPolicy.HostState(
+            parentIsActivityRoot = true,
+            clickable = false,
+            focusable = false,
+            focusableInTouchMode = false,
+            descendantFocusabilityAfterDescendants = true,
+            hostItselfFocused = false
+        )
+        val valid = DockPageHostInteractionPolicy.FocusRestoreCandidate(
+            identity = 702L,
+            isHost = false,
+            descendantOfHost = true,
+            attachedToHost = true,
+            visible = true,
+            enabled = true,
+            focusable = true,
+            focusableInTouchMode = true
+        )
+        assertEquals(
+            null,
+            DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
+                host.copy(hostItselfFocused = true),
+                listOf(valid)
+            )
+        )
+        assertEquals(
+            null,
+            DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
+                host,
+                listOf(valid.copy(identity = 0L))
+            )
+        )
+    }
+
 }

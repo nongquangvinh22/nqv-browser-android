@@ -2869,7 +2869,12 @@ open class MainActivity : android.app.Activity() {
     private lateinit var webContainer: FrameLayout
     private lateinit var dockPageHost: FrameLayout
     private var dockPageTitle: String? = null
-    private data class DockPageEntry(val surface: View, val title: String, val label: CharSequence?)
+    private data class DockPageEntry(
+        val surface: View,
+        val title: String,
+        val label: CharSequence?,
+        val focusedDescendant: View?
+    )
     private val dockPageStack = mutableListOf<DockPageEntry>()
     private lateinit var addressInput: EditText
     private lateinit var blockStatus: TextView
@@ -3614,6 +3619,7 @@ open class MainActivity : android.app.Activity() {
         onDismiss: (() -> Unit)? = null
     ) {
         val shouldTrack = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val dockPageFocusBeforeDialog = dockPageFocusedDescendant()
         if (shouldTrack) acceptanceModalDialogs[dialog] = kind
         suspendUnderlyingWebViewAccessibility(dialog)
 
@@ -3677,7 +3683,6 @@ open class MainActivity : android.app.Activity() {
             runCatching { onDismiss?.invoke() }.onFailure { error ->
                 android.util.Log.e("NQV-Dialog", "ON_DISMISS_CALLBACK_FAILED kind=$dismissedKind", error)
             }
-            scheduleNavigationAcceptanceSnapshotCacheRefresh("dialog-dismissed-" + kind)
             val dismissedResumeGeneration = activityResumeGeneration
             uiHandler.post {
                 if (dismissedResumeGeneration == activityResumeGeneration &&
@@ -3691,12 +3696,25 @@ open class MainActivity : android.app.Activity() {
                             navigationAcceptanceActivityResumed && !activityInBackground &&
                             !isFinishing && !isDestroyed
                         ) {
-                            scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
-                                "dialog-dismissed-focus-restore-" + kind,
-                                dismissedResumeGeneration,
-                                advanceUiStateRevision = false,
-                                publishPendingReadiness = false
-                            )
+                            val dockPageCanResumeFocus = dockPageIsVisible() &&
+                                !addressInput.hasFocus() &&
+                                omniboxSuggestionsPopup?.isShowing != true &&
+                                homeSuggestionsPopup?.isShowing != true &&
+                                !acceptanceModalDialogs.keys.any { it.isShowing }
+                            if (dockPageCanResumeFocus) {
+                                restoreDockPageDescendantFocusAfterLayout(
+                                    "dialog-dismissed-" + kind,
+                                    dockPageFocusBeforeDialog,
+                                    dismissedResumeGeneration
+                                )
+                            } else {
+                                scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                                    "dialog-dismissed-focus-restore-" + kind,
+                                    dismissedResumeGeneration,
+                                    advanceUiStateRevision = false,
+                                    publishPendingReadiness = false
+                                )
+                            }
                         }
                     }
                 }
@@ -11761,6 +11779,160 @@ open class MainActivity : android.app.Activity() {
         return focused.takeIf { it !== dockPageHost && it.isFocused }
     }
 
+
+    private fun isDockPageDescendant(view: View): Boolean {
+        var parent: android.view.ViewParent? = view.parent
+        while (parent is View) {
+            if (parent === dockPageHost) return true
+            parent = parent.parent
+        }
+        return false
+    }
+
+    /**
+     * Restore focus only to a live, focusable descendant of the passive dock-page host.
+     * The saved child wins when a stacked page/modal is dismissed; a currently attached
+     * focusable descendant is the fallback. DockPageHost itself is never a target.
+     */
+    private fun restoreDockPageDescendantFocusAfterLayout(
+        reason: String,
+        preferred: View? = null,
+        resumeGeneration: Int = activityResumeGeneration
+    ) {
+        if (!dockPageIsVisible()) return
+        val host = dockPageHost
+        host.postOnAnimation {
+            if (resumeGeneration != activityResumeGeneration ||
+                !dockPageIsVisible() ||
+                !host.isAttachedToWindow ||
+                !host.isShown ||
+                !window.decorView.hasWindowFocus() ||
+                acceptanceModalDialogs.keys.any { it.isShowing } ||
+                addressInput.hasFocus() ||
+                omniboxSuggestionsPopup?.isShowing == true ||
+                homeSuggestionsPopup?.isShowing == true
+            ) {
+                android.util.Log.i(
+                    "NQV-NavigationState",
+                    "DOCK_PAGE_FOCUS_RESTORE_DEFERRED|reason=" + reason +
+                        "|resumeGeneration=" + resumeGeneration
+                )
+                return@postOnAnimation
+            }
+
+            val hostState = DockPageHostInteractionPolicy.HostState(
+                parentIsActivityRoot = host.parent === root,
+                clickable = host.isClickable,
+                focusable = host.isFocusable,
+                focusableInTouchMode = host.isFocusableInTouchMode,
+                descendantFocusabilityAfterDescendants =
+                    host.descendantFocusability == ViewGroup.FOCUS_AFTER_DESCENDANTS,
+                hostItselfFocused = host.isFocused
+            )
+            val preferredTargets = ArrayList<View>()
+            val interactiveTargets = ArrayList<View>()
+            val containerTargets = ArrayList<View>()
+
+            fun collectTargets(view: View) {
+                if (view !== host &&
+                    view.isAttachedToWindow &&
+                    view.isShown &&
+                    view.visibility == View.VISIBLE &&
+                    view.isEnabled &&
+                    view.isFocusable &&
+                    view.isFocusableInTouchMode
+                ) {
+                    if (view.isClickable || view.isLongClickable) {
+                        interactiveTargets += view
+                    } else {
+                        containerTargets += view
+                    }
+                }
+                if (view is ViewGroup) {
+                    for (index in 0 until view.childCount) {
+                        collectTargets(view.getChildAt(index))
+                    }
+                }
+            }
+
+            if (preferred != null && isDockPageDescendant(preferred)) {
+                preferredTargets += preferred
+            }
+            for (index in 0 until host.childCount) {
+                collectTargets(host.getChildAt(index))
+            }
+
+            val orderedTargets = ArrayList<View>()
+            orderedTargets.addAll(preferredTargets)
+            orderedTargets.addAll(interactiveTargets)
+            orderedTargets.addAll(containerTargets)
+            val identityToView = LinkedHashMap<Long, View>()
+            val candidateStates = ArrayList<DockPageHostInteractionPolicy.FocusRestoreCandidate>()
+            orderedTargets.forEach { candidate ->
+                val identity = (System.identityHashCode(candidate).toLong() and 0xffffffffL)
+                    .coerceAtLeast(1L)
+                if (!identityToView.containsKey(identity)) {
+                    identityToView[identity] = candidate
+                    candidateStates += DockPageHostInteractionPolicy.FocusRestoreCandidate(
+                        identity = identity,
+                        isHost = candidate === host,
+                        descendantOfHost = isDockPageDescendant(candidate),
+                        attachedToHost = candidate.isAttachedToWindow,
+                        visible = candidate.isShown && candidate.visibility == View.VISIBLE,
+                        enabled = candidate.isEnabled,
+                        focusable = candidate.isFocusable,
+                        focusableInTouchMode = candidate.isFocusableInTouchMode
+                    )
+                }
+            }
+            val selectedIdentity = DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
+                hostState,
+                candidateStates
+            )
+            val target = selectedIdentity?.let(identityToView::get)
+            val requestAccepted = target?.let {
+                it.requestFocus(View.FOCUS_DOWN) || it.requestFocusFromTouch()
+            } == true
+            val focused = dockPageFocusedDescendant()
+            val focusRestored = focused != null &&
+                focused !== host &&
+                isDockPageDescendant(focused)
+            val selectedIdentityForLog = selectedIdentity ?: 0L
+            val focusedIdentityForLog = focused?.let {
+                (System.identityHashCode(it).toLong() and 0xffffffffL).coerceAtLeast(1L)
+            } ?: 0L
+
+            android.util.Log.i(
+                "NQV-NavigationState",
+                "DOCK_PAGE_FOCUS_RESTORE|reason=" + reason +
+                    "|target=" + (target?.javaClass?.simpleName.orEmpty()) +
+                    "|targetInstance=" + selectedIdentityForLog +
+                    "|requestAccepted=" + requestAccepted +
+                    "|focusedDescendant=" + (focused?.javaClass?.simpleName.orEmpty()) +
+                    "|focusedInstance=" + focusedIdentityForLog +
+                    "|hostOwnsFocus=" + host.isFocused +
+                    "|restored=" + focusRestored
+            )
+            if (focusRestored) {
+                scheduleNavigationAcceptanceSnapshotCacheRefreshAfterFocus(
+                    "dock-page-focus-restored-" + reason,
+                    resumeGeneration,
+                    advanceUiStateRevision = false,
+                    publishPendingReadiness = false
+                )
+            } else {
+                android.util.Log.e(
+                    "NQV-NavigationState",
+                    "DOCK_PAGE_FOCUS_RESTORE_FAILED|reason=" + reason +
+                        "|hostOwnsFocus=" + host.isFocused
+                )
+                scheduleNavigationAcceptanceSnapshotCacheRefresh(
+                    "dock-page-focus-restore-failed-" + reason
+                )
+            }
+        }
+    }
+
     /**
      * Native backdrop material for full-screen dock pages. A separate LiquidGlassView
      * owns only the surface pixels; all real text, scrolling and controls stay in the
@@ -11840,7 +12012,14 @@ open class MainActivity : android.app.Activity() {
         if (dockPageIsVisible() && dockPageTitle != title) {
             val existingSurface = dockPageHost.getChildAt(0)
             if (existingSurface != null) {
-                dockPageStack.add(DockPageEntry(existingSurface, dockPageTitle.orEmpty(), dockPageHost.contentDescription))
+                dockPageStack.add(
+                    DockPageEntry(
+                        existingSurface,
+                        dockPageTitle.orEmpty(),
+                        dockPageHost.contentDescription,
+                        dockPageFocusedDescendant()
+                    )
+                )
             }
         }
         dockPageTitle = title
@@ -11915,6 +12094,7 @@ open class MainActivity : android.app.Activity() {
         dockPageHost.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         dockPageHost.visibility = View.VISIBLE
         content.requestFocus(View.FOCUS_DOWN)
+        restoreDockPageDescendantFocusAfterLayout("dock-page-shown", content)
         android.util.Log.i(
             "NQV-NavigationState",
             "DOCK_PAGE_FOCUS_TARGET|title=${Uri.encode(title)}" +
@@ -11946,6 +12126,10 @@ open class MainActivity : android.app.Activity() {
             dockPageHost.contentDescription = previous.label
             dockPageHost.addView(previous.surface, FrameLayout.LayoutParams(-1, -1))
             dockPageHost.visibility = View.VISIBLE
+            restoreDockPageDescendantFocusAfterLayout(
+                "dock-page-stack-pop-" + previous.title,
+                previous.focusedDescendant
+            )
             android.util.Log.i(
                 "NQV-NavigationState",
                 "DOCK_PAGE_RESTORED|title=" + Uri.encode(previous.title) + "|stackDepth=" + dockPageStack.size
@@ -14251,7 +14435,12 @@ open class MainActivity : android.app.Activity() {
         )
         if (!hasFocus || activityInBackground || isFinishing || isDestroyed || !::root.isInitialized) return
 
-        if (privateMode) {
+        if (dockPageIsVisible()) {
+            restoreDockPageDescendantFocusAfterLayout(
+                "window-focus",
+                dockPageFocusedDescendant()
+            )
+        } else if (privateMode) {
             schedulePrivateNavigationSnapshotFocusRecovery(
                 "window-focus", activityResumeGeneration
             )
