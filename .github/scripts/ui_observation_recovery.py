@@ -1376,7 +1376,7 @@ def run_fixtures() -> int:
         "launcher-ps-process-match", mutated_ps_binding,
         lambda policy: require_policy(
             policy["resolve_launcher_process_identity"](
-                launcher_package=launcher_pkg,
+                launcher_package=launcher_pkg_fixture,
                 pidof_output="", pidof_returncode=1,
                 activity_manager_dump=(
                     "ProcessRecord{aa 4730:com.google.android.apps.nexuslauncher/u0a180}"
@@ -1397,7 +1397,7 @@ def run_fixtures() -> int:
         "launcher-pidof-conflict", mutated_pidof_conflict,
         lambda policy: require_policy(
             policy["resolve_launcher_process_identity"](
-                launcher_package=launcher_pkg,
+                launcher_package=launcher_pkg_fixture,
                 pidof_output="4730", pidof_returncode=0,
                 activity_manager_dump=(
                     "ProcessRecord{bb 5002:com.google.android.apps.nexuslauncher/u0a180}"
@@ -1460,7 +1460,6 @@ def run_fixtures() -> int:
     assert failures == 2 and attempts_remaining == 0
     assert remaining >= LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS
 
-    launcher_pkg = "com.google.android.apps.nexuslauncher"
     drawer_resources = [
         "com.google.android.apps.nexuslauncher:id/apps_view",
         "com.google.android.apps.nexuslauncher:id/apps_recycler_view",
@@ -1469,9 +1468,9 @@ def run_fixtures() -> int:
         "com.google.android.apps.nexuslauncher:id/workspace",
         "com.google.android.apps.nexuslauncher:id/hotseat",
     ]
-    packages = [launcher_pkg, launcher_pkg]
+    packages = [launcher_pkg_fixture, launcher_pkg_fixture]
     assert classify_launcher_hierarchy(
-        launcher_package=launcher_pkg,
+        launcher_package=launcher_pkg_fixture,
         node_packages=packages,
         resource_ids=workspace_resources,
         visible_text="Search",
@@ -1480,7 +1479,7 @@ def run_fixtures() -> int:
     assert launcher_drawer_outcome("home", 2) == "drawer-not-open"
 
     assert classify_launcher_hierarchy(
-        launcher_package=launcher_pkg,
+        launcher_package=launcher_pkg_fixture,
         node_packages=packages,
         resource_ids=drawer_resources,
         visible_text="Search apps",
@@ -1489,7 +1488,7 @@ def run_fixtures() -> int:
     assert launcher_drawer_outcome("app-drawer-target-visible", 1) == "pass"
     assert launcher_drawer_outcome("unknown", 1) == "observation-unavailable"
     assert classify_launcher_hierarchy(
-        launcher_package=launcher_pkg,
+        launcher_package=launcher_pkg_fixture,
         node_packages=["com.android.systemui"],
         resource_ids=drawer_resources,
         visible_text="NQV Brow",
