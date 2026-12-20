@@ -199,11 +199,14 @@ internal object AcceptanceActivityOwnerStateContract {
         // A valid address/IME transition adopts its new focus owner. For an unchanged
         // owner whose focus flags changed, retain the captured flags so the dedicated
         // focus validator reports the real snapshot failure instead of hiding it.
+        // Every successful rebase adopts the current sample timestamp so independent
+        // cache generations normalize to the same immutable owner value.
         val normalizedFocusState = if (inputFocusTransition) current else captured
         return captured.copy(
             lifecycleGeneration = current.lifecycleGeneration,
             ownerStateSequence = current.ownerStateSequence,
             uiStateRevision = current.uiStateRevision,
+            observedAtElapsedRealtimeMs = current.observedAtElapsedRealtimeMs,
             activityWindowHasFocus = normalizedFocusState.activityWindowHasFocus,
             focusOwnerKind = normalizedFocusState.focusOwnerKind,
             focusOwnerInstanceId = normalizedFocusState.focusOwnerInstanceId,

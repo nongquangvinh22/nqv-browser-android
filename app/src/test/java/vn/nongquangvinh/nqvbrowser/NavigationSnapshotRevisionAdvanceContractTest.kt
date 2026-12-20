@@ -195,6 +195,85 @@ class NavigationSnapshotRevisionAdvanceContractTest {
         assertEquals("same-owner-cache-revision-advanced", imeDecision.reason)
     }
 
+
+    @Test
+    fun addressToWebViewFocusTransitionCoalescesForSameOwner() {
+        val focusedAddress = owner(
+            ownerStateSequence = 70L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 901L,
+            addressInputHasFocus = true,
+            observedAt = 1_000L
+        )
+        val restoredWebView = focusedAddress.copy(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "webview",
+            focusOwnerInstanceId = focusedAddress.webViewInstanceId.toLong(),
+            addressInputHasFocus = false,
+            imeVisible = false,
+            observedAtElapsedRealtimeMs = 1_050L
+        )
+        val decision = evaluate(
+            captured = cache(265L, cacheOwner = focusedAddress),
+            current = cache(266L, cacheOwner = restoredWebView, capturedAt = 1_050L),
+            liveOwner = restoredWebView
+        )
+        assertTrue("same-owner address -> WebView focus transition must coalesce: $decision", decision.allowed)
+        assertTrue(decision.revisionAdvanced)
+        assertEquals("same-owner-cache-revision-advanced", decision.reason)
+    }
+
+    @Test
+    fun imeToAddressFocusTransitionCoalescesForSameEditText() {
+        val focusedIme = owner(
+            ownerStateSequence = 70L,
+            focusOwnerKind = "ime",
+            focusOwnerInstanceId = 901L,
+            imeVisible = true,
+            addressInputHasFocus = true,
+            observedAt = 1_000L
+        )
+        val focusedAddress = focusedIme.copy(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "address",
+            imeVisible = false,
+            observedAtElapsedRealtimeMs = 1_050L
+        )
+        val decision = evaluate(
+            captured = cache(265L, cacheOwner = focusedIme),
+            current = cache(266L, cacheOwner = focusedAddress, capturedAt = 1_050L),
+            liveOwner = focusedAddress
+        )
+        assertTrue("same EditText IME -> address transition must coalesce: $decision", decision.allowed)
+        assertTrue(decision.revisionAdvanced)
+        assertEquals("same-owner-cache-revision-advanced", decision.reason)
+    }
+
+    @Test
+    fun addressImeTransitionCannotSwitchEditTextOwner() {
+        val focusedAddress = owner(
+            ownerStateSequence = 70L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 901L,
+            addressInputHasFocus = true,
+            observedAt = 1_000L
+        )
+        val replacementIme = focusedAddress.copy(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "ime",
+            focusOwnerInstanceId = 902L,
+            imeVisible = true,
+            observedAtElapsedRealtimeMs = 1_050L
+        )
+        val decision = evaluate(
+            captured = cache(265L, cacheOwner = focusedAddress),
+            current = cache(266L, cacheOwner = replacementIme, capturedAt = 1_050L),
+            liveOwner = replacementIme
+        )
+        assertFalse("address -> IME must retain the same EditText identity: $decision", decision.allowed)
+        assertEquals("focus-modal-ime-state-changed", decision.reason)
+    }
+
     @Test
     fun focusModalImeAndProfileChangesRemainFailClosed() {
         val invalidAddressFocus = owner(
@@ -213,6 +292,22 @@ class NavigationSnapshotRevisionAdvanceContractTest {
             addressInputHasFocus = true,
             observedAt = 1_050L
         )
+        val lostActivityWindowFocus = owner(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 901L,
+            activityWindowHasFocus = false,
+            addressInputHasFocus = true,
+            observedAt = 1_050L
+        )
+        val imeWithoutAddressOwner = owner(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "ime",
+            focusOwnerInstanceId = 901L,
+            imeVisible = true,
+            addressInputHasFocus = false,
+            observedAt = 1_050L
+        )
         val withModal = owner(
             ownerStateSequence = 71L,
             focusOwnerKind = "modal",
@@ -229,6 +324,14 @@ class NavigationSnapshotRevisionAdvanceContractTest {
             current = cache(10L, cacheOwner = invalidImeOwner, capturedAt = 1_050L),
             liveOwner = invalidImeOwner
         )
+        val lostActivityWindowDecision = evaluate(
+            current = cache(10L, cacheOwner = lostActivityWindowFocus, capturedAt = 1_050L),
+            liveOwner = lostActivityWindowFocus
+        )
+        val detachedImeDecision = evaluate(
+            current = cache(10L, cacheOwner = imeWithoutAddressOwner, capturedAt = 1_050L),
+            liveOwner = imeWithoutAddressOwner
+        )
         val modalDecision = evaluate(
             current = cache(10L, cacheOwner = withModal, capturedAt = 1_050L),
             liveOwner = withModal
@@ -243,10 +346,14 @@ class NavigationSnapshotRevisionAdvanceContractTest {
         )
         assertFalse(invalidAddressDecision.allowed)
         assertFalse(invalidImeDecision.allowed)
+        assertFalse(lostActivityWindowDecision.allowed)
+        assertFalse(detachedImeDecision.allowed)
         assertFalse(modalDecision.allowed)
         assertFalse(profileDecision.allowed)
         assertEquals("focus-modal-ime-state-changed", invalidAddressDecision.reason)
         assertEquals("focus-modal-ime-state-changed", invalidImeDecision.reason)
+        assertEquals("focus-modal-ime-state-changed", lostActivityWindowDecision.reason)
+        assertEquals("focus-modal-ime-state-changed", detachedImeDecision.reason)
         assertEquals("focus-modal-ime-state-changed", modalDecision.reason)
         assertEquals("profile-mode-changed", profileDecision.reason)
     }

@@ -357,6 +357,34 @@ def require_order(label: str, content: str, markers: tuple[str, ...]) -> None:
         raise SystemExit(f"{label} contract is out of order: {list(zip(markers, positions))!r}")
 
 
+
+def focus_rebase_timestamp_mutation_self_test(owner_state_source: str) -> None:
+    """Ensure focus rebases normalize the owner sample time, not only focus identity."""
+    marker = compact_kotlin(
+        "observedAtElapsedRealtimeMs = current.observedAtElapsedRealtimeMs"
+    )
+    if marker not in compact_kotlin(owner_state_source):
+        raise SystemExit(
+            "Activity owner rebase must normalize observedAtElapsedRealtimeMs to the current sample"
+        )
+
+    baseline = compact_kotlin("""
+        return captured.copy(
+            ownerStateSequence = current.ownerStateSequence,
+            observedAtElapsedRealtimeMs = current.observedAtElapsedRealtimeMs
+        )
+    """)
+    regressed = compact_kotlin(
+        baseline.replace(
+            marker,
+            compact_kotlin("observedAtElapsedRealtimeMs = captured.observedAtElapsedRealtimeMs"),
+            1,
+        )
+    )
+    if marker not in baseline or marker in regressed:
+        raise SystemExit("Owner timestamp mutation fixture did not detect stale-sample normalization")
+
+
 def main() -> int:
     assert_repository_has_no_legacy_revision_contract()
     activity = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
@@ -364,6 +392,7 @@ def main() -> int:
     advance = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContract.kt")
     owner_state = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt")
     owner_rebase = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotCacheOwnerRebaseContract.kt")
+    focus_rebase_timestamp_mutation_self_test(owner_state)
     publisher_test = read("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisherTest.kt")
     advance_test = read("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContractTest.kt")
 
@@ -469,6 +498,15 @@ def main() -> int:
     ):
         raise SystemExit("Owner-rebase failure reasons must not be decorated with source prefixes")
 
+    require(
+        "Owner transition normalization uses current sample time",
+        owner_state,
+        (
+            "val normalizedFocusState = if (inputFocusTransition) current else captured",
+            "observedAtElapsedRealtimeMs = current.observedAtElapsedRealtimeMs",
+            "ownerStateSequence = current.ownerStateSequence",
+        ),
+    )
     require(
         "Owner rebase fail-closed policy",
         owner_rebase,
@@ -607,6 +645,9 @@ def main() -> int:
             "assertEquals(publicationRequestId, result.snapshot?.value)",
             "fun activityProcessTabPageAndUiMutationsRemainFailClosed()",
             "fun approvedAddressAndImeFocusTransitionsCoalesceForSameOwner()",
+            "fun addressToWebViewFocusTransitionCoalescesForSameOwner()",
+            "fun imeToAddressFocusTransitionCoalescesForSameEditText()",
+            "fun addressImeTransitionCannotSwitchEditTextOwner()",
             "fun focusModalImeAndProfileChangesRemainFailClosed()",
             "fun staleUnreadyWrongNonceAndRevisionRegressionRemainFailClosed()",
         ),
