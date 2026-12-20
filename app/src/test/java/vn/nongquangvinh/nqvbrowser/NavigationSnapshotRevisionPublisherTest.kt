@@ -304,7 +304,9 @@ class NavigationSnapshotRevisionPublisherTest {
             assertTrue("simulated Main Looper did not become busy", mainLooperEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
             val publishedProgress = java.util.concurrent.atomic.AtomicReference(progressStarted)
             val publishedSnapshot = java.util.concurrent.atomic.AtomicReference<CacheSnapshot?>(null)
-            val terminal = receiver.submit {
+            val terminal: NavigationSnapshotRevisionPublisher.Result<CacheSnapshot> =
+                receiver.submit(
+                    java.util.concurrent.Callable<NavigationSnapshotRevisionPublisher.Result<CacheSnapshot>> {
                 NavigationSnapshotRevisionPublisher.publishStable(
                     maxAttempts = 1,
                     readLatest = { candidate },
@@ -358,7 +360,8 @@ class NavigationSnapshotRevisionPublisherTest {
                         )
                     }
                 }
-            }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                ).get(2, java.util.concurrent.TimeUnit.SECONDS)
 
             assertTrue(terminal.published)
             assertEquals("published", publishedProgress.get().state)
