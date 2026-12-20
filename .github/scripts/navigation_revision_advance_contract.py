@@ -442,7 +442,7 @@ def main() -> int:
         advance_test,
         ("owner(webViewInstanceId = 991, ownerStateSequence = 71L)",),
     )
-    if "owner(webViewInstanceId = 991L" in compact_kotlin(advance_test):
+    if compact_kotlin("owner(webViewInstanceId = 991L") in compact_kotlin(advance_test):
         raise SystemExit("WebView identity fixture must use Int; do not suffix it as a Long revision")
 
     expect_type(
