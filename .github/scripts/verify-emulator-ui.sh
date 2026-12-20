@@ -5321,6 +5321,11 @@ def _validate_dispatch_receipt(
     return {
         "accepted": not problems,
         "problems": problems,
+        # Preserve the nonce and receiver kind that were validated above. The
+        # terminal-snapshot validator consumes these top-level fields as its
+        # binding between the independently persisted receipt and payload.
+        "requestId": receipt.get("requestId"),
+        "kind": receipt.get("kind"),
         "fields": fields,
         "activity": fields.get("activity"),
         "process": fields.get("process"),
@@ -5567,17 +5572,69 @@ def _test_terminal_published_receipt_snapshot_fixture():
     package = "vn.nongquangvinh.nqvbrowser"
     process_instance = "864ac256-054b-4fc6-9286-c469a0321300"
     tab_id = "0d83a1b7-b7fc-4907-9a46-f00359485a18"
-    dispatch_validation = {
-        "accepted": True, "queued": False, "published": True,
-        "requestId": request_id, "kind": "navigation", "outcome": "published",
-        "activity": "MainActivity", "process": package,
-        "processInstanceId": process_instance, "pid": 14799, "instance": 230502294,
+    dispatch_receipt = {
+        "requestId": request_id,
+        "kind": "navigation",
+        "outcome": "published",
+        "detail": (
+            "published|activity=MainActivity|instance=230502294|pid=14799|process=" + package
+        ),
+        "accepted": True,
+        "queued": False,
+        "published": True,
+        "receiverProcess": package,
+        "receiverPid": 14799,
+        "processInstanceId": process_instance,
+        "receiverThread": "NQV-Acceptance-main",
+        "receiverInstanceId": 99223344,
     }
     readiness = {
         "pid": 14799, "processInstanceId": process_instance,
-        "activityInstanceId": 230502294, "cacheRevision": 18,
+        "activityInstanceId": 230502294, "receiverThread": "NQV-Acceptance-main",
+        "receiverInstanceId": 99223344, "cacheRevision": 18,
         "uiStateRevision": 18, "tabId": tab_id, "pageKind": "home",
     }
+    # Exercise the production receipt parser, rather than constructing an
+    # already-normalized dictionary that hides missing propagated identity fields.
+    dispatch_validation = _validate_dispatch_delivery(
+        dispatch_receipt, 100, request_id, "navigation", "MainActivity", package
+    )
+    dispatch_validation = _validate_dispatch_against_readiness(dispatch_validation, readiness)
+    if (
+        not dispatch_validation.get("accepted")
+        or dispatch_validation.get("requestId") != request_id
+        or dispatch_validation.get("kind") != "navigation"
+    ):
+        raise AssertionError(
+            "validated dispatch receipt did not preserve exact top-level nonce/kind: "
+            + repr(dispatch_validation)
+        )
+
+    wrong_nonce_validation = _validate_dispatch_delivery(
+        dict(dispatch_receipt, requestId="wrong-request"),
+        100, request_id, "navigation", "MainActivity", package,
+    )
+    wrong_nonce_terminal = _validate_terminal_published_navigation_snapshot(
+        {}, request_id, "MainActivity", package, wrong_nonce_validation, readiness
+    )
+    if (
+        wrong_nonce_validation.get("accepted") is not False
+        or "dispatch-receipt-request-id-mismatch" not in wrong_nonce_terminal
+    ):
+        raise AssertionError("wrong receipt nonce must remain fail-closed at terminal proof")
+
+    wrong_kind_validation = _validate_dispatch_delivery(
+        dict(dispatch_receipt, kind="ui-tree"),
+        100, request_id, "navigation", "MainActivity", package,
+    )
+    wrong_kind_terminal = _validate_terminal_published_navigation_snapshot(
+        {}, request_id, "MainActivity", package, wrong_kind_validation, readiness
+    )
+    if (
+        wrong_kind_validation.get("accepted") is not False
+        or "dispatch-receipt-kind-mismatch" not in wrong_kind_terminal
+    ):
+        raise AssertionError("wrong receiver kind must remain fail-closed at terminal proof")
     snapshot = {
         "requestId": request_id, "ready": True,
         "activity": "MainActivity", "activityInstanceId": 230502294,
@@ -5772,6 +5829,8 @@ def _test_terminal_published_receipt_snapshot_fixture():
 
     print(
         "[acceptance][navigation-terminal-publication-fixture] PASS "
+        "receipt-parser-preserves-validated-requestId-kind; "
+        "wrong-receipt-nonce-kind=FAIL_CLOSED; "
         "cold-relaunch=pid14799/activity230502294/revision18->20; "
         "broadcast=1803ms/1800ms-timeout; queued-or-stuck=no-replay; "
         "published-receipt+same-nonce-ready-snapshot=terminal-without-progress; "
