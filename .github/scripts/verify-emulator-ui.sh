@@ -313,9 +313,12 @@ from ui_observation_recovery import (
     APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
     APP_VIEW_OWNER_PROBE_MAX_SECONDS,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
+    LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
     LAUNCHER_MIN_ATTEMPT_SECONDS,
     LAUNCHER_OBSERVATION_ATTEMPTS,
     LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
+    LAUNCHER_RETRY_BACKOFF_SECONDS,
+    LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS,
     LAUNCHER_MAX_GESTURES,
     MAX_PROGRESS_GRACE_GRANTS_PER_SECTION,
     UI_OBSERVATION_GRACE_CUSHION_SECONDS,
@@ -326,11 +329,14 @@ from ui_observation_recovery import (
     app_view_marker_budget_ready,
     app_view_owner_probe_timeout,
     classify_launcher_hierarchy,
+    classify_launcher_hierarchy_payload,
     classify_postmortem,
     classify_ui_observation_outcome,
     diagnostic_timeout_budget,
     launcher_attempt_timeout,
     launcher_drawer_outcome,
+    launcher_observation_readiness,
+    launcher_retry_recovery_decision,
     ui_attempt_timeout,
     ui_observation_app_view_progress_eligible,
     ui_observation_progress_grace_available,
@@ -2858,16 +2864,306 @@ def resumed_browser_activity_component():
         return None, "Could not inspect resumed Activity: " + repr(error)
 
 
+
+
+def _launcher_probe_section(output, name):
+    begin = "__NQV_" + name + "_BEGIN__"
+    end = "__NQV_" + name + "_RC__"
+    if begin + "\n" not in output:
+        return "", None
+    payload = output.split(begin + "\n", 1)[1]
+    match = re.search(r"\n" + re.escape(end) + r"(\d+)\s*(?:\n|$)", payload)
+    if match is None:
+        return payload, None
+    return payload[:match.start()].strip(), int(match.group(1))
+
+
+def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
+    """One bounded guest snapshot of launcher PID, Activity, Window, Input and UIA worker state."""
+    started = time.monotonic()
+    remaining = min(deadline - started, check_acceptance_deadline("launcher-readiness:" + label))
+    if remaining <= 0.05:
+        return {
+            "status": "launcher-readiness-deadline-exhausted",
+            "pid": "", "signature": "", "stalePids": (),
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+    try:
+        state_result = _adb_raw(["get-state"], timeout=min(0.25, remaining))
+    except subprocess.TimeoutExpired as error:
+        return {
+            "status": "adb-transport-timeout",
+            "pid": "", "signature": "", "stalePids": (),
+            "error": repr(error),
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+    adb_state = (state_result.stdout or "").strip()
+    if state_result.returncode != 0 or adb_state != "device":
+        return {
+            "status": "adb-transport-unavailable",
+            "pid": "", "signature": "", "stalePids": (),
+            "adbState": adb_state,
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+
+    probe_script = "\n".join((
+        "printf '\\n__NQV_PID_BEGIN__\\n'; pidof -s com.google.android.apps.nexuslauncher; printf '\\n__NQV_PID_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n'; dumpsys activity activities; printf '\\n__NQV_ACTIVITY_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_WINDOW_BEGIN__\\n'; dumpsys window displays; printf '\\n__NQV_WINDOW_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_INPUT_BEGIN__\\n'; dumpsys input; printf '\\n__NQV_INPUT_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_UIA_BEGIN__\\n'; command -v uiautomator; printf '\\n__NQV_UIA_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_PS_BEGIN__\\n'; ps -A -o PID,ARGS; printf '\\n__NQV_PS_RC__%s\\n' \"$?\"",
+    ))
+    shell_remaining = min(
+        deadline - time.monotonic(),
+        check_acceptance_deadline("launcher-readiness-shell:" + label),
+    )
+    if shell_remaining <= 0.05:
+        return {
+            "status": "launcher-readiness-deadline-exhausted",
+            "pid": "", "signature": "", "stalePids": (),
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+    try:
+        result = _adb_raw(
+            ["shell", "sh", "-c", probe_script],
+            timeout=min(float(command_timeout), shell_remaining),
+        )
+        raw = result.stdout or ""
+    except subprocess.TimeoutExpired as error:
+        return {
+            "status": "launcher-readiness-probe-timeout",
+            "pid": "", "signature": "", "stalePids": (),
+            "error": repr(error),
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+
+    pid_text, pid_rc = _launcher_probe_section(raw, "PID")
+    activity_dump, activity_rc = _launcher_probe_section(raw, "ACTIVITY")
+    window_dump, window_rc = _launcher_probe_section(raw, "WINDOW")
+    input_dump, input_rc = _launcher_probe_section(raw, "INPUT")
+    uia_path, uia_rc = _launcher_probe_section(raw, "UIA")
+    ps_dump, ps_rc = _launcher_probe_section(raw, "PS")
+    stale_pids = []
+    if ps_rc == 0:
+        for line in ps_dump.splitlines():
+            if "com.android.commands.uiautomator.Launcher" not in line:
+                continue
+            match = re.match(r"^\s*(\d+)\s+", line)
+            if match:
+                pid = int(match.group(1))
+                if pid > 1 and pid not in stale_pids:
+                    stale_pids.append(pid)
+    status, signature = launcher_observation_readiness(
+        launcher_package="com.google.android.apps.nexuslauncher",
+        adb_state=adb_state,
+        launcher_pid=(pid_text if pid_rc == 0 else ""),
+        activity_dump=activity_dump,
+        window_dump=window_dump,
+        input_dump=input_dump,
+        uiautomator_probe_returncode=(uia_rc if uia_rc is not None else 127),
+        uiautomator_probe_output=uia_path,
+        stale_uiautomator_pids=stale_pids,
+        activity_probe_ok=activity_rc == 0,
+        window_probe_ok=window_rc == 0,
+        input_probe_ok=input_rc == 0,
+    )
+    if ps_rc != 0:
+        status, signature = "uiautomator-worker-probe-failed", ""
+    if result.returncode != 0 and status == "ready":
+        status, signature = "launcher-readiness-shell-command-failed", ""
+    record = {
+        "status": status,
+        "pid": pid_text.strip() if pid_rc == 0 else "",
+        "signature": signature,
+        "stalePids": tuple(stale_pids),
+        "adbState": adb_state,
+        "activityProbeRc": activity_rc,
+        "windowProbeRc": window_rc,
+        "inputProbeRc": input_rc,
+        "uiaProbeRc": uia_rc,
+        "psProbeRc": ps_rc,
+        "uiaPath": uia_path.strip(),
+        "elapsedMs": round((time.monotonic() - started) * 1000),
+    }
+    print(
+        "[acceptance][launcher-readiness] label=" + label
+        + " status=" + status
+        + " pid=" + (record["pid"] or "<missing>")
+        + " staleUiAutomatorPids=" + repr(record["stalePids"])
+        + " elapsedMs=" + str(record["elapsedMs"]),
+        flush=True,
+    )
+    return record
+
+
+def terminate_launcher_uiautomator_workers(pids, deadline):
+    """TERM only observed UIAutomator Launcher PIDs; never kill NexusLauncher."""
+    results = []
+    for pid in pids:
+        remaining = min(deadline - time.monotonic(), check_acceptance_deadline("launcher-uiautomator-term"))
+        if remaining <= 0.05:
+            return False, results
+        try:
+            result = _adb_raw(
+                ["shell", "kill", "-TERM", str(int(pid))],
+                timeout=min(0.35, remaining),
+            )
+            results.append({
+                "pid": int(pid),
+                "rc": result.returncode,
+                "output": (result.stdout or "")[-300:],
+            })
+            if result.returncode != 0:
+                return False, results
+        except Exception as error:
+            results.append({"pid": int(pid), "error": repr(error)})
+            return False, results
+    return True, results
+
+
+def wait_for_launcher_observation_readiness(label):
+    """Require a fresh, complete launcher readiness record before UIAutomator starts."""
+    deadline = time.monotonic() + 4.5
+    record = probe_launcher_observation_readiness(
+        "before-dump:" + label, deadline, command_timeout=1.6
+    )
+    if record["status"] == "uiautomator-worker-stale":
+        terminated, details = terminate_launcher_uiautomator_workers(
+            record["stalePids"], deadline
+        )
+        print(
+            "[acceptance][launcher-uiautomator-recovery] pre-dump term="
+            + repr(details) + " confirmed=" + str(terminated),
+            flush=True,
+        )
+        if not terminated:
+            raise UiObservationUnavailableError(
+                "TIMEOUT_UI_OBSERVATION: stale UIAutomator worker could not be terminated before launcher dump"
+            )
+        record = probe_launcher_observation_readiness(
+            "before-dump-after-worker-cleanup:" + label, deadline, command_timeout=1.4
+        )
+    if record["status"] in (
+        "input-touch-state-not-idle-or-unreported",
+        "input-pending-event",
+        "input-inbound-queue-not-empty",
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining > LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS + 0.1:
+            time.sleep(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS)
+            record = probe_launcher_observation_readiness(
+                "before-dump-idle-recheck:" + label, deadline, command_timeout=1.4
+            )
+    if record["status"] != "ready":
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: external launcher is not ready for UIAutomator; "
+            + repr(record)
+        )
+    return record
+
+
+def recover_launcher_observation_after_timeout(label, baseline, operation_deadline):
+    """Recover one timed-out dump only after PID, focus, input-idle and worker state revalidate."""
+    recovery_started = time.monotonic()
+    recovery_deadline = min(
+        operation_deadline,
+        recovery_started + LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS
+        - LAUNCHER_RETRY_BACKOFF_SECONDS[0],
+    )
+    record = probe_launcher_observation_readiness(
+        "after-dump-timeout:" + label,
+        recovery_deadline,
+        command_timeout=1.35,
+    )
+    if record["status"] == "uiautomator-worker-stale":
+        terminated, details = terminate_launcher_uiautomator_workers(
+            record["stalePids"], recovery_deadline
+        )
+        print(
+            "[acceptance][launcher-uiautomator-recovery] after-timeout term="
+            + repr(details) + " confirmed=" + str(terminated),
+            flush=True,
+        )
+        if not terminated:
+            record = {**record, "status": "uiautomator-worker-termination-failed"}
+        else:
+            record = probe_launcher_observation_readiness(
+                "after-dump-timeout-after-worker-cleanup:" + label,
+                recovery_deadline,
+                command_timeout=1.1,
+            )
+    decision = launcher_retry_recovery_decision(
+        baseline_pid=baseline.get("pid", ""),
+        baseline_signature=baseline.get("signature", ""),
+        status=record["status"],
+        current_pid=record.get("pid", ""),
+        current_signature=record.get("signature", ""),
+        stale_uiautomator_pids=record.get("stalePids", ()),
+    )
+    allowed = decision == "retry-allowed"
+    print(
+        "[acceptance][launcher-uiautomator-recovery] decision=" + decision
+        + " retryAllowed=" + str(allowed)
+        + " elapsedMs=" + str(round((time.monotonic() - recovery_started) * 1000)),
+        flush=True,
+    )
+    if allowed:
+        remaining = operation_deadline - time.monotonic()
+        delay = min(LAUNCHER_RETRY_BACKOFF_SECONDS[0], max(0.0, remaining))
+        if delay:
+            time.sleep(delay)
+    return {"allowed": allowed, "decision": decision, "probe": record}
+
+
+def final_launcher_state_recheck(label, operation_deadline):
+    remaining = min(
+        LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
+        operation_deadline - time.monotonic(),
+    )
+    if remaining <= 0.05:
+        print(
+            "[acceptance][launcher-final-recheck] label=" + label
+            + " status=deadline-exhausted",
+            flush=True,
+        )
+        return {"status": "deadline-exhausted"}
+    record = probe_launcher_observation_readiness(
+        "final-after-timeout:" + label,
+        time.monotonic() + remaining,
+        command_timeout=max(0.1, remaining - 0.2),
+    )
+    print(
+        "[acceptance][launcher-final-recheck] label=" + label
+        + " status=" + record["status"]
+        + " pid=" + (record.get("pid") or "<missing>")
+        + " elapsedMs=" + str(record.get("elapsedMs", 0)),
+        flush=True,
+    )
+    return record
+
+
 def uiautomator_snapshot(
     remote_prefix, attempts=4, command_timeout=6.0, total_timeout=24.0,
     retry_transient_only=False, minimum_attempt_seconds=1.25,
-    reserved_after_seconds=0.0
+    reserved_after_seconds=0.0, launcher_baseline=None
 ):
     """Return a validated accessibility hierarchy, recovering transient UiAutomation owner loss.
     Each attempt uses a unique remote/local XML path so an empty or stale dump can never be
     mistaken for the current screen. Retries are bounded by both this operation and the
     active acceptance phase; no assertion or UI target is skipped.
     """
+    launcher_mode = remote_prefix == "nqv-launcher-window"
+    if launcher_mode and (
+        attempts != LAUNCHER_OBSERVATION_ATTEMPTS
+        or launcher_baseline is None
+        or total_timeout != LAUNCHER_OBSERVATION_TIMEOUT_SECONDS
+    ):
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: external launcher observation requires the two-attempt "
+            "12s budget and a pre-dump live readiness record"
+        )
+    attempt_count = LAUNCHER_OBSERVATION_ATTEMPTS if launcher_mode else attempts
     check_acceptance_deadline("uiautomator-recovery-start:" + remote_prefix)
     phase_remaining = check_acceptance_deadline("uiautomator-recovery-budget:" + remote_prefix)
     operation_budget = min(
@@ -2888,25 +3184,32 @@ def uiautomator_snapshot(
     # and make the following privacy/cookie checks run against the normal profile.
     # No UI assertion is skipped.
     backoffs = (
-        (0.5, 1.0, 1.5) if retry_transient_only
+        LAUNCHER_RETRY_BACKOFF_SECONDS if launcher_mode
+        else (0.5, 1.0, 1.5) if retry_transient_only
         else (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0)
     )
     last_error = "no snapshot attempt completed"
     bridge_recovery_attempted = False
     stale_worker_recovery_attempted = False
     attempts_started = 0
-    for attempt in range(attempts):
+    for attempt in range(attempt_count):
         remaining = recovery_deadline - time.monotonic()
         if remaining <= 0.05:
             break
-        attempt_timeout = ui_attempt_timeout(
-            remaining, attempts - attempt, command_timeout,
-            minimum_attempt_seconds=minimum_attempt_seconds
+        attempt_timeout = (
+            launcher_attempt_timeout(
+                remaining, attempt_count - attempt, command_timeout
+            )
+            if launcher_mode else
+            ui_attempt_timeout(
+                remaining, attempt_count - attempt, command_timeout,
+                minimum_attempt_seconds=minimum_attempt_seconds
+            )
         )
         if attempt_timeout is None:
             last_error = (
                 f"fair per-attempt budget unavailable: remaining={remaining:.3f}s "
-                f"attempts_remaining={attempts - attempt}; no observation attempt was started"
+                f"attempts_remaining={attempt_count - attempt}; no observation attempt was started"
             )
             print("[acceptance][uiautomator-recovery] " + last_error, flush=True)
             break
@@ -2951,8 +3254,24 @@ def uiautomator_snapshot(
                 raise RuntimeError(
                     f"invalid UIAutomator hierarchy root={root.tag!r} children={len(root)} bytes={len(xml_bytes)}"
                 )
+            if launcher_mode:
+                launcher_packages = [
+                    node.attrib.get("package", "") for node in root.iter("node")
+                ]
+                hierarchy_status = classify_launcher_hierarchy_payload(
+                    payload_bytes=len(xml_bytes),
+                    root_tag=root.tag,
+                    child_count=len(root),
+                    launcher_package="com.google.android.apps.nexuslauncher",
+                    node_packages=launcher_packages,
+                )
+                if hierarchy_status != "valid-launcher-hierarchy":
+                    raise UiObservationUnavailableError(
+                        "TIMEOUT_UI_OBSERVATION: launcher hierarchy rejected as "
+                        + hierarchy_status
+                    )
             print(
-                f"[acceptance][uiautomator] valid snapshot attempt={attempt + 1}/{attempts} " +
+                f"[acceptance][uiautomator] valid snapshot attempt={attempt + 1}/{attempt_count} " +
                 f"bytes={len(xml_bytes)} source={remote_prefix}",
                 flush=True
             )
@@ -2962,13 +3281,38 @@ def uiautomator_snapshot(
         except Exception as error:
             last_error = (
                 repr(error) + f"; dump={dump_output!r}; pull={pull_output!r}; " +
-                f"attempt={attempt + 1}/{attempts}"
+                f"attempt={attempt + 1}/{attempt_count}"
             )
             print(
-                f"[acceptance][uiautomator-recovery] attempt={attempt + 1}/{attempts} " +
+                f"[acceptance][uiautomator-recovery] attempt={attempt + 1}/{attempt_count} " +
                 f"error={last_error[-1200:]}",
                 flush=True
             )
+            if launcher_mode:
+                lower_error = last_error.lower()
+                retryable_observation_error = (
+                    isinstance(error, subprocess.TimeoutExpired)
+                    or "null root node returned by uitestautomationbridge" in lower_error
+                    or "failed to stat remote object" in lower_error
+                    or "empty/short uiautomator xml" in lower_error
+                    or any(marker in lower_error for marker in ADB_TRANSIENT_ERRORS)
+                )
+                if retryable_observation_error and attempt + 1 < attempt_count:
+                    recovery = recover_launcher_observation_after_timeout(
+                        remote_prefix, launcher_baseline, recovery_deadline
+                    )
+                    if recovery["allowed"]:
+                        launcher_baseline = recovery["probe"]
+                        continue
+                    last_error += "; launcher recovery rejected retry: " + recovery["decision"]
+                elif retryable_observation_error:
+                    final_record = final_launcher_state_recheck(
+                        remote_prefix, recovery_deadline
+                    )
+                    last_error += "; final launcher state after timeout: " + repr(final_record)
+                else:
+                    last_error += "; launcher hierarchy/read failure is not retryable"
+                break
             if retry_transient_only:
                 lower_error = last_error.lower()
                 retryable_observation_error = (
@@ -3051,15 +3395,15 @@ def uiautomator_snapshot(
                     local_path.unlink()
             except OSError:
                 pass
-        if attempt + 1 < attempts:
+        if attempt + 1 < attempt_count and not launcher_mode:
             remaining = recovery_deadline - time.monotonic()
             if remaining > 0.05:
                 time.sleep(min(backoffs[min(attempt, len(backoffs) - 1)], remaining))
     unavailable = (
-        f"No valid UIAutomator hierarchy after {attempts_started}/{attempts} started attempt(s) "
+        f"No valid UIAutomator hierarchy after {attempts_started}/{attempt_count} started attempt(s) "
         f"within {operation_budget:.1f}s: {last_error}"
     )
-    if attempts_started == 0:
+    if attempts_started == 0 or launcher_mode:
         raise UiObservationUnavailableError(unavailable)
     raise RuntimeError(unavailable)
 
@@ -6649,6 +6993,15 @@ def _test_ui_observation_budget_1071():
     grace_policy = member(policy_source, "def ui_observation_grace_seconds(", "\ndef app_view_owner_probe_timeout(")
     fallback_policy = member(policy_source, "def app_view_fallback_budget_ready(", "\ndef classify_ui_observation_outcome(")
     marker_policy = member(policy_source, "def app_view_marker_budget_ready(", "\ndef app_view_fallback_budget_ready(")
+    launcher_observation_member = member(source, "def observe_launcher_hierarchy(label):", "\ndef launcher_state_from_hierarchy(")
+    launcher_attempt_policy = member(policy_source, "def launcher_attempt_timeout(", "\ndef _field_values(")
+    launcher_readiness_policy = member(policy_source, "def launcher_observation_readiness(", "\ndef launcher_retry_recovery_decision(")
+    launcher_retry_policy = member(policy_source, "def launcher_retry_recovery_decision(", "\ndef classify_launcher_hierarchy_payload(")
+    launcher_hierarchy_policy = member(policy_source, "def classify_launcher_hierarchy_payload(", "\ndef classify_launcher_hierarchy(")
+    launcher_probe_member = member(source, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):", "\ndef terminate_launcher_uiautomator_workers(")
+    launcher_wait_member = member(source, "def wait_for_launcher_observation_readiness(label):", "\ndef recover_launcher_observation_after_timeout(")
+    launcher_recovery_member = member(source, "def recover_launcher_observation_after_timeout(label, baseline, operation_deadline):", "\ndef final_launcher_state_recheck(")
+    launcher_snapshot_member = member(source, "def uiautomator_snapshot(", "\ndef _validate_acceptance_readiness(")
 
     grace_formula = (
         "required = (\n"
@@ -7189,12 +7542,94 @@ def _test_ui_observation_budget_1071():
         "ui_observation_plan", "ui_observation_grace_seconds",
         "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
         "app_view_owner_probe_timeout",
+        "launcher_attempt_timeout", "launcher_observation_readiness",
+        "launcher_retry_recovery_decision", "classify_launcher_hierarchy_payload",
     ):
         if helper_name not in policy_definitions:
             raise AssertionError(
                 "ui_observation_recovery.py is missing imported live policy helper " + helper_name
             )
+    for required, member_source, reason in (
+        ("LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS", launcher_attempt_policy,
+         "launcher attempt policy must reserve recovery before the last attempt"),
+        ("LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS", launcher_attempt_policy,
+         "last launcher attempt must preserve a final focus/input recheck"),
+        ("if not input_focus:", launcher_readiness_policy,
+         "launcher readiness must require InputDispatcher focus"),
+        ("if stale_uiautomator_pids:", launcher_readiness_policy,
+         "launcher readiness must reject stale UIAutomator workers"),
+        ("current_pid != baseline_pid:", launcher_retry_policy,
+         "launcher recovery must reject a changed process identity"),
+        ("current_signature != baseline_signature:", launcher_retry_policy,
+         "launcher recovery must reject changed Activity/window/input state"),
+        ("if launcher_package not in node_packages:", launcher_hierarchy_policy,
+         "launcher hierarchy must belong to the external launcher package"),
+    ):
+        if required not in member_source:
+            raise AssertionError(reason)
 
+    require_call_count(
+        launcher_observation_member, "wait_for_launcher_observation_readiness", 1,
+        "external launcher observation must perform a fresh pre-dump readiness gate",
+    )
+    require_call_count(
+        launcher_observation_member, "uiautomator_snapshot", 1,
+        "launcher hierarchy must come from UIAutomator, never an app-owned snapshot",
+    )
+    if "launcher_baseline=readiness" not in launcher_observation_member:
+        raise AssertionError("launcher UIAutomator call must consume the validated pre-dump owner/focus baseline")
+    if "application_ui_tree_snapshot" in launcher_observation_member:
+        raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
+    for required in (
+        "get-state", "pidof -s com.google.android.apps.nexuslauncher",
+        "dumpsys activity activities", "dumpsys window displays",
+        "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+    ):
+        if required not in launcher_probe_member:
+            raise AssertionError("launcher readiness probe is missing " + required)
+    for required in (
+        "launcher_attempt_timeout(", "recover_launcher_observation_after_timeout(",
+        "final_launcher_state_recheck(", "classify_launcher_hierarchy_payload(",
+        "attempts != LAUNCHER_OBSERVATION_ATTEMPTS",
+        "total_timeout != LAUNCHER_OBSERVATION_TIMEOUT_SECONDS",
+    ):
+        if required not in launcher_snapshot_member:
+            raise AssertionError("launcher snapshot policy is missing " + required)
+    if "launcher_retry_recovery_decision(" not in launcher_recovery_member:
+        raise AssertionError("launcher recovery must revalidate same PID, window focus and InputDispatcher")
+    if "terminate_launcher_uiautomator_workers(" not in launcher_wait_member:
+        raise AssertionError("pre-dump launcher readiness must clean up a specifically identified stale UIAutomator worker")
+    require_call_count(
+        launcher_observation_member, "wait_for_launcher_observation_readiness", 1,
+        "external launcher observation must perform a fresh pre-dump readiness gate",
+    )
+    require_call_count(
+        launcher_observation_member, "uiautomator_snapshot", 1,
+        "launcher hierarchy must come from UIAutomator, never an app-owned snapshot",
+    )
+    if "launcher_baseline=readiness" not in launcher_observation_member:
+        raise AssertionError("launcher UIAutomator call must consume the validated pre-dump owner/focus baseline")
+    if "application_ui_tree_snapshot" in launcher_observation_member:
+        raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
+    for required in (
+        "get-state", "pidof -s com.google.android.apps.nexuslauncher",
+        "dumpsys activity activities", "dumpsys window displays",
+        "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+    ):
+        if required not in launcher_probe_member:
+            raise AssertionError("launcher readiness probe is missing " + required)
+    for required in (
+        "launcher_attempt_timeout(", "recover_launcher_observation_after_timeout(",
+        "final_launcher_state_recheck(", "classify_launcher_hierarchy_payload(",
+        "attempts != LAUNCHER_OBSERVATION_ATTEMPTS",
+        "total_timeout != LAUNCHER_OBSERVATION_TIMEOUT_SECONDS",
+    ):
+        if required not in launcher_snapshot_member:
+            raise AssertionError("launcher snapshot policy is missing " + required)
+    if "launcher_retry_recovery_decision(" not in launcher_recovery_member:
+        raise AssertionError("launcher recovery must revalidate same PID, window focus and InputDispatcher")
+    if "terminate_launcher_uiautomator_workers(" not in launcher_wait_member:
+        raise AssertionError("pre-dump launcher readiness must clean up a specifically identified stale UIAutomator worker")
     require_call_count(
         receiver_readiness_poll_member, "_validate_acceptance_readiness", 1,
         "receiver readiness poll must call its live process/Activity validator once",
@@ -18085,8 +18520,9 @@ def save_launcher_hierarchy(root, name):
 
 def observe_launcher_hierarchy(label):
     try:
-        # #1018 measured 2.359s for the dump alone, before XML pull/parse. Three
-        # observations each receive at least 3.25s within a 12s state deadline.
+        # HOME first has stable resumed evidence; this adds fresh WM/Input focus,
+        # UIAutomator executable and no-stale-worker validation before any dump.
+        readiness = wait_for_launcher_observation_readiness(label)
         return uiautomator_snapshot(
             "nqv-launcher-window",
             attempts=LAUNCHER_OBSERVATION_ATTEMPTS,
@@ -18094,6 +18530,7 @@ def observe_launcher_hierarchy(label):
             total_timeout=LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
             retry_transient_only=True,
             minimum_attempt_seconds=LAUNCHER_MIN_ATTEMPT_SECONDS,
+            launcher_baseline=readiness,
         )
     except Exception as error:
         activity_dump = ""

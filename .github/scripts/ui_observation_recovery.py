@@ -7,9 +7,12 @@ import math
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
 LAUNCHER_OBSERVATION_TIMEOUT_SECONDS = 12.0
-LAUNCHER_OBSERVATION_ATTEMPTS = 3
+LAUNCHER_OBSERVATION_ATTEMPTS = 2
 LAUNCHER_MIN_ATTEMPT_SECONDS = 3.25
 LAUNCHER_COMMAND_TIMEOUT_SECONDS = 4.0
+LAUNCHER_RETRY_BACKOFF_SECONDS = (0.25,)
+LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS = 3.5
+LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS = 1.0
 LAUNCHER_MAX_GESTURES = 2
 
 # A complete generic hierarchy attempt must include dump + pull + XML parse.
@@ -197,13 +200,225 @@ def classify_ui_observation_outcome(
 
 def launcher_attempt_timeout(remaining_seconds: float, attempts_remaining: int,
                              command_timeout: float = LAUNCHER_COMMAND_TIMEOUT_SECONDS) -> float | None:
-    """Reserve enough per attempt for a measured ~2.36s dump plus XML pull/parse."""
+    """Budget a complete dump while retaining recovery or final-state recheck time."""
+    if attempts_remaining <= 0:
+        raise ValueError("attempts_remaining must be positive")
+    reserve = (
+        LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS
+        if attempts_remaining > 1
+        else LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS
+    )
+    attempt_budget = max(0.0, float(remaining_seconds) - reserve)
     return ui_attempt_timeout(
-        remaining_seconds,
+        attempt_budget,
         attempts_remaining,
         command_timeout,
         minimum_attempt_seconds=LAUNCHER_MIN_ATTEMPT_SECONDS,
     )
+
+
+
+
+def _field_values(dump: str, field: str) -> list[str]:
+    pattern = re.compile(
+        r"^\s*" + re.escape(field) + r"\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    return [
+        match.group(1).strip()
+        for line in dump.splitlines()
+        if (match := pattern.match(line))
+    ]
+
+
+def _record_has_package(value: str, package: str) -> bool:
+    return bool(re.search(re.escape(package) + r"/", value, re.IGNORECASE))
+
+
+def _launcher_input_focus_line(dump: str, package: str) -> str:
+    lines = dump.splitlines()
+    section = re.compile(r"^\s*FocusedWindows?\s*:\s*(.*?)\s*$", re.IGNORECASE)
+    direct = re.compile(
+        r"^\s*(?:FocusedWindow|Focused\s+Window|Input\s+Focus)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    display_id = re.compile(r"\bdisplayId\s*=\s*(\d+)\b", re.IGNORECASE)
+    for index, line in enumerate(lines):
+        direct_match = direct.match(line)
+        if direct_match:
+            value = direct_match.group(1)
+            display = display_id.search(value)
+            if _record_has_package(value, package) and (
+                display is None or display.group(1) == "0"
+            ):
+                return line.strip()
+            continue
+        section_match = section.match(line)
+        if section_match is None:
+            continue
+        value = section_match.group(1)
+        display = display_id.search(value)
+        if _record_has_package(value, package) and (
+            display is None or display.group(1) == "0"
+        ):
+            return line.strip()
+        header_indent = len(line) - len(line.lstrip())
+        for candidate in lines[index + 1:]:
+            if candidate.strip():
+                candidate_indent = len(candidate) - len(candidate.lstrip())
+                if candidate_indent <= header_indent:
+                    break
+                candidate_display = display_id.search(candidate)
+                if (
+                    candidate_display is not None
+                    and candidate_display.group(1) == "0"
+                    and _record_has_package(candidate, package)
+                ):
+                    return candidate.strip()
+    return ""
+
+
+def launcher_observation_readiness(
+    *,
+    launcher_package: str,
+    adb_state: str,
+    launcher_pid: str,
+    activity_dump: str,
+    window_dump: str,
+    input_dump: str,
+    uiautomator_probe_returncode: int,
+    uiautomator_probe_output: str,
+    stale_uiautomator_pids: tuple[int, ...] | list[int] = (),
+    activity_probe_ok: bool = True,
+    window_probe_ok: bool = True,
+    input_probe_ok: bool = True,
+) -> tuple[str, str]:
+    """Require resumed/focused Launcher, idle InputDispatcher and executable UIA."""
+    if adb_state.strip().casefold() != "device":
+        return "adb-transport-unavailable", ""
+    pid_match = re.fullmatch(r"\s*(\d+)\s*", launcher_pid or "")
+    if pid_match is None or int(pid_match.group(1)) <= 1:
+        return "launcher-process-missing", ""
+    if not all((activity_probe_ok, window_probe_ok, input_probe_ok)):
+        return "launcher-readiness-probe-failed", ""
+    if (
+        uiautomator_probe_returncode != 0
+        or "uiautomator" not in uiautomator_probe_output.casefold()
+    ):
+        return "uiautomator-runner-unavailable", ""
+    if stale_uiautomator_pids:
+        return "uiautomator-worker-stale", ""
+
+    resumed_pattern = re.compile(
+        r"^\s*(?:topResumedActivity|mTopResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*(.*?)\s*$",
+        re.IGNORECASE,
+    )
+    resumed = [
+        match.group(1).strip()
+        for line in activity_dump.splitlines()
+        if (match := resumed_pattern.match(line))
+    ]
+    if not any(_record_has_package(value, launcher_package) for value in resumed):
+        return "launcher-not-resumed", ""
+
+    current_focus = _field_values(window_dump, "mCurrentFocus")
+    if not current_focus:
+        current_focus = _field_values(window_dump, "mFocusedWindow") or _field_values(
+            window_dump, "FocusedWindow"
+        )
+    if any("application not responding" in value.casefold() for value in current_focus):
+        if any(launcher_package.casefold() in value.casefold() for value in current_focus):
+            return "launcher-anr", ""
+        return "unexpected-focused-anr", ""
+    focused_app = _field_values(window_dump, "mFocusedApp")
+    if (
+        len(current_focus) != 1
+        or not _record_has_package(current_focus[0], launcher_package)
+        or len(focused_app) != 1
+        or not _record_has_package(focused_app[0], launcher_package)
+    ):
+        return "launcher-window-not-focused-or-dialog-present", ""
+
+    dispatch_enabled = _field_values(input_dump, "DispatchEnabled")
+    dispatch_frozen = _field_values(input_dump, "DispatchFrozen")
+    if dispatch_enabled not in (["1"], ["true"]) or dispatch_frozen not in (["0"], ["false"]):
+        return "input-dispatch-disabled-or-frozen", ""
+    input_focus = _launcher_input_focus_line(input_dump, launcher_package)
+    if not input_focus:
+        return "input-focus-not-owned-by-launcher", ""
+
+    pending = _field_values(input_dump, "PendingEvent")
+    inbound = _field_values(input_dump, "InboundQueue")
+    if pending and any(value.casefold() not in ("<none>", "none") for value in pending):
+        return "input-pending-event", ""
+    if inbound and any(value.casefold() not in ("<empty>", "empty") for value in inbound):
+        return "input-inbound-queue-not-empty", ""
+    touch_lines = [
+        line.strip() for line in input_dump.splitlines()
+        if re.search(r"TouchStates|TouchedWindows|touched windows", line, re.IGNORECASE)
+    ]
+    touch_payload = "\n".join(touch_lines)
+    if (
+        not touch_lines
+        or not re.search(
+            r"(?:<none>|none|no touched windows|empty)",
+            touch_payload,
+            re.IGNORECASE,
+        )
+    ):
+        return "input-touch-state-not-idle-or-unreported", ""
+
+    signature = "\n".join((
+        next((line.strip() for line in activity_dump.splitlines() if resumed_pattern.match(line)), ""),
+        "mCurrentFocus=" + current_focus[0],
+        "mFocusedApp=" + focused_app[0],
+        "InputFocus=" + input_focus,
+        "DispatchEnabled=" + dispatch_enabled[0],
+        "DispatchFrozen=" + dispatch_frozen[0],
+        "PendingEvent=" + (pending[0] if pending else "<not-reported>"),
+        "InboundQueue=" + (inbound[0] if inbound else "<not-reported>"),
+        "TouchState=" + touch_payload,
+    ))
+    return "ready", signature
+
+
+def launcher_retry_recovery_decision(
+    *,
+    baseline_pid: str,
+    baseline_signature: str,
+    status: str,
+    current_pid: str,
+    current_signature: str,
+    stale_uiautomator_pids: tuple[int, ...] | list[int] = (),
+) -> str:
+    """Retry only when Launcher PID, resumed/window/input owner and UIA worker are stable."""
+    if status != "ready":
+        return status or "launcher-readiness-unknown"
+    if stale_uiautomator_pids:
+        return "uiautomator-worker-still-running"
+    if not baseline_pid or current_pid != baseline_pid:
+        return "launcher-process-identity-changed"
+    if not baseline_signature or current_signature != baseline_signature:
+        return "launcher-owner-or-input-state-changed"
+    return "retry-allowed"
+
+
+def classify_launcher_hierarchy_payload(
+    *,
+    payload_bytes: int,
+    root_tag: str,
+    child_count: int,
+    launcher_package: str,
+    node_packages: list[str],
+) -> str:
+    """Reject empty, malformed and foreign/stale window trees before launcher assertions."""
+    if payload_bytes < 128:
+        return "empty-hierarchy"
+    if root_tag != "hierarchy" or child_count <= 0:
+        return "invalid-hierarchy"
+    if launcher_package not in node_packages:
+        return "foreign-or-stale-hierarchy"
+    return "valid-launcher-hierarchy"
 
 
 def classify_launcher_hierarchy(
@@ -303,6 +518,139 @@ def run_fixtures() -> int:
     assert ui_attempt_timeout(2.4, 10, 14.0) == 2.4
     assert ui_attempt_timeout(3.0, 1, 14.0) == 3.0
     assert ui_attempt_timeout(0.0, 1, 14.0) is None
+
+    # Two real launcher attempts fit the unchanged 12s dump window. Recovery
+    # and a final state recheck are reserved before any subprocess is spawned.
+    assert LAUNCHER_OBSERVATION_TIMEOUT_SECONDS == 12.0
+    assert LAUNCHER_OBSERVATION_ATTEMPTS == 2
+    assert LAUNCHER_COMMAND_TIMEOUT_SECONDS == 4.0
+    first_attempt = launcher_attempt_timeout(12.0, 2)
+    assert first_attempt == 4.0
+    after_first_timeout_and_recheck = 12.0 - 4.0 - 2.0 - 0.25
+    assert launcher_attempt_timeout(after_first_timeout_and_recheck, 1) == 4.0
+    worst_case_after_recovery = 12.0 - 4.0 - LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS
+    assert launcher_attempt_timeout(worst_case_after_recovery, 1) == 3.5
+    assert worst_case_after_recovery - 3.5 >= LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS
+    assert launcher_attempt_timeout(6.5, 2) is None
+    assert launcher_attempt_timeout(2.695, 1) is None
+
+    launcher_pkg_fixture = "com.google.android.apps.nexuslauncher"
+    launcher_activity_fixture = (
+        "topResumedActivity=ActivityRecord{654 u0 "
+        "com.google.android.apps.nexuslauncher/.NexusLauncherActivity t7}"
+    )
+    launcher_window_fixture = (
+        "mCurrentFocus=Window{aa u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"
+        "mFocusedApp=ActivityRecord{654 u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity t7}"
+    )
+    launcher_input_fixture = (
+        "DispatchEnabled: 1\nDispatchFrozen: 0\nFocusedWindows:\n"
+        "  displayId=0, name='aa com.google.android.apps.nexuslauncher/.NexusLauncherActivity'\n"
+        "TouchStatesByDisplay:\n  0: <no touched windows>"
+    )
+    ready_status, ready_signature = launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    assert ready_status == "ready" and ready_signature
+    assert launcher_retry_recovery_decision(
+        baseline_pid="4730", baseline_signature=ready_signature, status="ready",
+        current_pid="4730", current_signature=ready_signature,
+    ) == "retry-allowed"
+    assert launcher_retry_recovery_decision(
+        baseline_pid="4730", baseline_signature=ready_signature, status="ready",
+        current_pid="4999", current_signature=ready_signature,
+    ) == "launcher-process-identity-changed"
+    assert launcher_retry_recovery_decision(
+        baseline_pid="4730", baseline_signature=ready_signature, status="ready",
+        current_pid="4730", current_signature=ready_signature + "-changed",
+    ) == "launcher-owner-or-input-state-changed"
+    assert launcher_retry_recovery_decision(
+        baseline_pid="4730", baseline_signature=ready_signature, status="ready",
+        current_pid="4730", current_signature=ready_signature,
+        stale_uiautomator_pids=[881],
+    ) == "uiautomator-worker-still-running"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="offline", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "adb-transport-unavailable"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=127,
+        uiautomator_probe_output="",
+    )[0] == "uiautomator-runner-unavailable"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "launcher-process-missing"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump="topResumedActivity=ActivityRecord{654 u0 com.android.launcher3/.Launcher}",
+        window_dump=launcher_window_fixture, input_dump=launcher_input_fixture,
+        uiautomator_probe_returncode=0, uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "launcher-not-resumed"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture.replace("DispatchFrozen: 0", "DispatchFrozen: 1"),
+        uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "input-dispatch-disabled-or-frozen"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture,
+        window_dump="mCurrentFocus=Window{Application Not Responding: " + launcher_pkg_fixture + "}\n" + launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "launcher-anr"
+    dialog_window = (
+        "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n"
+        + "mFocusedApp=" + launcher_window_fixture.split("mFocusedApp=", 1)[1]
+    )
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=dialog_window,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "launcher-window-not-focused-or-dialog-present"
+    busy_input = launcher_input_fixture.replace(
+        "0: <no touched windows>", "0: touched windows: Window{bb}"
+    )
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=busy_input, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "input-touch-state-not-idle-or-unreported"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator", stale_uiautomator_pids=[881],
+    )[0] == "uiautomator-worker-stale"
+    assert classify_launcher_hierarchy_payload(
+        payload_bytes=0, root_tag="", child_count=0,
+        launcher_package=launcher_pkg_fixture, node_packages=[],
+    ) == "empty-hierarchy"
+    assert classify_launcher_hierarchy_payload(
+        payload_bytes=1024, root_tag="view", child_count=2,
+        launcher_package=launcher_pkg_fixture, node_packages=[launcher_pkg_fixture],
+    ) == "invalid-hierarchy"
+    assert classify_launcher_hierarchy_payload(
+        payload_bytes=1024, root_tag="hierarchy", child_count=2,
+        launcher_package=launcher_pkg_fixture, node_packages=["com.android.systemui"],
+    ) == "foreign-or-stale-hierarchy"
+    assert classify_launcher_hierarchy_payload(
+        payload_bytes=1024, root_tag="hierarchy", child_count=2,
+        launcher_package=launcher_pkg_fixture, node_packages=[launcher_pkg_fixture],
+    ) == "valid-launcher-hierarchy"
 
     # First grace is available; every later section grace requires fresh measured progress.
     assert ui_observation_progress_grace_available(False, 0, 0, 0)
@@ -634,61 +982,111 @@ def run_fixtures() -> int:
         ), progress_cap_reason,
     )
 
+    mutated_launcher_reserve = policy_mutation(
+        "reserve = (\n        LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS\n        if attempts_remaining > 1\n        else LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS\n    )",
+        "reserve = 0.0",
+        "launcher-recovery-reserve",
+    )
+    launcher_reserve_reason = "launcher dump must reserve recovery and final recheck budget"
+    expect_policy_rejection(
+        "launcher-recovery-reserve", mutated_launcher_reserve,
+        lambda policy: require_policy(
+            policy["launcher_attempt_timeout"](6.5, 2) is None
+            and policy["launcher_attempt_timeout"](2.695, 1) is None,
+            launcher_reserve_reason,
+        ), launcher_reserve_reason,
+    )
+
+    mutated_launcher_input = policy_mutation(
+        "if not input_focus:",
+        "if False:",
+        "launcher-input-focus",
+    )
+    launcher_input_reason = "missing InputDispatcher focus owner must block launcher observation"
+    expect_policy_rejection(
+        "launcher-input-focus", mutated_launcher_input,
+        lambda policy: require_policy(
+            policy["launcher_observation_readiness"](
+                launcher_package="com.google.android.apps.nexuslauncher",
+                adb_state="device", launcher_pid="4730",
+                activity_dump="topResumedActivity=com.google.android.apps.nexuslauncher/.NexusLauncherActivity",
+                window_dump="mCurrentFocus=Window{aa u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}\n"
+                    "mFocusedApp=ActivityRecord{aa u0 com.google.android.apps.nexuslauncher/.NexusLauncherActivity}",
+                input_dump="DispatchEnabled: 1\nDispatchFrozen: 0\nTouchStatesByDisplay: 0: <no touched windows>",
+                uiautomator_probe_returncode=0, uiautomator_probe_output="/system/bin/uiautomator",
+            )[0] != "ready",
+            launcher_input_reason,
+        ), launcher_input_reason,
+    )
+
+    mutated_launcher_hierarchy = policy_mutation(
+        "if launcher_package not in node_packages:",
+        "if False:",
+        "launcher-hierarchy-owner",
+    )
+    launcher_hierarchy_reason = "foreign or stale launcher hierarchy must not pass owner validation"
+    expect_policy_rejection(
+        "launcher-hierarchy-owner", mutated_launcher_hierarchy,
+        lambda policy: require_policy(
+            policy["classify_launcher_hierarchy_payload"](
+                payload_bytes=1024, root_tag="hierarchy", child_count=2,
+                launcher_package="com.google.android.apps.nexuslauncher",
+                node_packages=["com.android.systemui"],
+            ) == "foreign-or-stale-hierarchy",
+            launcher_hierarchy_reason,
+        ), launcher_hierarchy_reason,
+    )
+
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
         "progress-evidence", "progress-grant-cap", "app-view-empty-progress",
+        "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 9:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 12:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
 
-    # Measured #1018: the dump consumed 2.359s; the old 3s outer wait gave a
-    # single 2.4s attempt no time to pull/parse XML, then less than MIN_UI_ATTEMPT.
-    first_allowance = launcher_attempt_timeout(
-        LAUNCHER_OBSERVATION_TIMEOUT_SECONDS,
-        LAUNCHER_OBSERVATION_ATTEMPTS,
-    )
+    # Measured #1018/#1145: the two dumps are capped at 4s each. A slow first
+    # timeout is followed by bounded cleanup/readiness recheck, then a real
+    # second attempt; the final attempt still leaves 1s for state diagnostics.
+    first_allowance = launcher_attempt_timeout(12.0, 2)
     assert first_allowance == 4.0 and first_allowance >= 2.359 + 0.5
-    remaining = LAUNCHER_OBSERVATION_TIMEOUT_SECONDS
-    attempts_remaining = LAUNCHER_OBSERVATION_ATTEMPTS
-    observations = iter((
-        ("transient-empty-after-slow-dump", 2.359 + 0.35),
-        ("valid-hierarchy", 2.1),
-    ))
-    recovered = False
-    attempts_started = 0
-    for _ in range(LAUNCHER_OBSERVATION_ATTEMPTS):
+    remaining = 12.0
+    attempts_remaining = 2
+    observations = iter((("first-dump-timeout", 4.0), ("valid-hierarchy", 2.1)))
+    outcomes = []
+    for _ in range(2):
         allowance = launcher_attempt_timeout(remaining, attempts_remaining)
-        if allowance is None:
-            break
+        assert allowance is not None
         outcome, elapsed = next(observations)
-        attempts_started += 1
         assert elapsed <= allowance
+        outcomes.append(outcome)
         remaining -= elapsed
         attempts_remaining -= 1
-        if outcome == "valid-hierarchy":
-            recovered = True
-            break
-        remaining -= 0.5  # state-aware transient-observation backoff
-    assert recovered and attempts_started == 2
+        if attempts_remaining:
+            remaining -= 2.0  # bounded worker cleanup + full identity/focus/input recheck
+            remaining -= LAUNCHER_RETRY_BACKOFF_SECONDS[0]
+    assert outcomes == ["first-dump-timeout", "valid-hierarchy"]
+    assert attempts_remaining == 0
+    assert remaining >= LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS
 
-    # A persistent transport/observation failure does not fabricate a hierarchy.
-    remaining = LAUNCHER_OBSERVATION_TIMEOUT_SECONDS
-    attempts_remaining = LAUNCHER_OBSERVATION_ATTEMPTS
+    # Persistent failures use exactly two attempts; no third nominal attempt is
+    # advertised or silently starved, and no valid hierarchy is ever fabricated.
+    remaining = 12.0
+    attempts_remaining = 2
     failures = 0
-    for elapsed in (2.359 + 0.35, 2.359 + 0.35, 2.359 + 0.35):
+    for elapsed in (4.0, 3.5):
         allowance = launcher_attempt_timeout(remaining, attempts_remaining)
-        if allowance is None:
-            break
-        assert elapsed <= allowance
+        assert allowance is not None and elapsed <= allowance
         failures += 1
         remaining -= elapsed
         attempts_remaining -= 1
         if attempts_remaining:
-            remaining -= 0.5
-    assert failures == 3
+            remaining -= LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS
+    assert failures == 2 and attempts_remaining == 0
+    assert remaining >= LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS
 
     launcher_pkg = "com.google.android.apps.nexuslauncher"
     drawer_resources = [
@@ -803,8 +1201,10 @@ def run_fixtures() -> int:
         "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
         "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "
+        "launcher two-attempt/4s reserve + final-state recheck; "
+        "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=9/9 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=12/12 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
