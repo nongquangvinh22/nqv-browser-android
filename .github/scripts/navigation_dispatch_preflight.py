@@ -570,22 +570,24 @@ def _kotlin_function_signature_and_body(
 def _navigation_progress_writer_contract_violations(
     signature: str, body: str
 ) -> list[str]:
+    """Return precise semantic violations for the live Kotlin progress writer."""
     violations: list[str] = []
     if 'callbackEvent: String = "none"' not in signature:
         violations.append("callbackEvent default must be none in the declaration signature")
+
     required_body = (
-        ('"started" -> now', "callback start clock must be the actual callback event time"),
+        ('"started" -> now',
+         "callback start clock must be the actual callback event time"),
         ('"finished" -> if (callbackStartedAt != null) now',
-         "callback finish clock must follow a proven callback start"),
-        ('"callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL',
-         "callback start timestamp must remain distinct and nullable"),
-        ('"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
-         "callback finish timestamp must remain distinct and nullable"),
-        ('"callbackEvent", callbackEvent', "callback event must be persisted"),
-        ('"receiverElapsedRealtimeMs"', "queue timing must read receiver ingress"),
-        ('"queueWaitMeasuredFrom"', "queue timing origin must be explicit"),
+         "callback finish clock must use the actual callback completion time"),
+        ('"callbackEvent", callbackEvent',
+         "callback event must be persisted"),
+        ('"receiverElapsedRealtimeMs"',
+         "queue timing must read receiver ingress"),
+        ('"queueWaitMeasuredFrom"',
+         "queue timing origin must be explicit"),
         ('(publisherStartedAt - queuedAt).coerceAtLeast(0L)',
-         "queue wait must use the monotonic startedAt-minus-queuedAt interval"),
+         "queue wait must use the monotonic publisherStartedAt-minus-queuedAt interval"),
         ('if (receiverEnteredAt > 0L) {',
          "receiver-entry origin must only be claimed when a positive ingress timestamp was read"),
         ('callbackEvent !in setOf("none", "started", "finished")',
@@ -600,106 +602,167 @@ def _navigation_progress_writer_contract_violations(
     for token, reason in required_body:
         if token not in body:
             violations.append(reason)
+
     if not re.search(
         r'\.put\("callbackStartedAtElapsedRealtimeMs",\s*callbackStartedAt\s*\?:\s*JSONObject\.NULL\s*\)',
         body,
     ):
-        violations.append("callback-start payload must serialize only the callback-event clock")
+        violations.append(
+            "callback-start payload must serialize only the callback-event clock"
+        )
     if not re.search(
         r'\.put\("callbackFinishedAtElapsedRealtimeMs",\s*callbackFinishedAt\s*\?:\s*JSONObject\.NULL\s*\)',
         body,
     ):
-        violations.append("callback-finish payload must serialize only the callback-event clock")
+        violations.append(
+            "callback-finish payload must serialize only the callback-event clock"
+        )
     return violations
+
+
+def _replace_writer_mutation_exactly_once(
+    source: str, needle: str, replacement: str, label: str
+) -> str:
+    """Apply one live source mutation, rejecting stale or ambiguous anchors."""
+    matches = source.count(needle)
+    if matches != 1:
+        fail(
+            f"progress writer mutation {label} expected exactly one live match; "
+            f"found={matches}; anchor={needle!r}"
+        )
+    mutated = source.replace(needle, replacement, 1)
+    if mutated == source:
+        fail(f"progress writer mutation {label} did not change its source")
+    return mutated
 
 
 def _test_navigation_progress_writer_contract_mutations(
     signature: str, body: str
 ) -> None:
-    baseline = _navigation_progress_writer_contract_violations(signature, body)
-    if baseline:
-        fail("live progress writer violates callback/queue clock contract: " + repr(baseline))
+    baseline_violations = _navigation_progress_writer_contract_violations(
+        signature, body
+    )
+    if baseline_violations:
+        fail(
+            "live progress writer violates callback/queue clock contract: "
+            + repr(baseline_violations)
+        )
 
-    mutations = (
+    # label, source-scope, exact-live-anchor, replacement, exact expected violation.
+    mutation_specs = (
         (
             "callback-event-default",
-            signature.replace(
-                'callbackEvent: String = "none"',
-                'callbackEvent: String = "started"',
-                1,
-            ),
-            body,
-            "callbackEvent default must be none",
+            "signature",
+            'callbackEvent: String = "none"',
+            'callbackEvent: String = "started"',
+            "callbackEvent default must be none in the declaration signature",
         ),
         (
-            "publisher-start-leaks-into-callback-clock",
-            signature,
-            body.replace('"started" -> now', '"started" -> startedAt', 1),
+            "publisher-start-as-callback-start",
+            "body",
+            '"started" -> now',
+            '"started" -> publisherStartedAt',
             "callback start clock must be the actual callback event time",
+        ),
+        (
+            "publisher-start-as-callback-finish",
+            "body",
+            '"finished" -> if (callbackStartedAt != null) now',
+            '"finished" -> if (callbackStartedAt != null) publisherStartedAt',
+            "callback finish clock must use the actual callback completion time",
         ),
         (
             "queue-clock-origin",
-            signature,
-            body.replace(
-                '(publisherStartedAt - queuedAt).coerceAtLeast(0L)',
-                '(now - queuedAt).coerceAtLeast(0L)',
-                1,
-            ),
-            "queue wait must use the monotonic startedAt-minus-queuedAt interval",
+            "body",
+            '(publisherStartedAt - queuedAt).coerceAtLeast(0L)',
+            '(now - queuedAt).coerceAtLeast(0L)',
+            "queue wait must use the monotonic publisherStartedAt-minus-queuedAt interval",
         ),
         (
-            "generic-publisher-clock-to-callback-payload",
-            signature,
-            body.replace(
-                '.put("callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL)',
-                '.put("callbackStartedAtElapsedRealtimeMs", publisherStartedAt)',
-                1,
-            ),
+            "publisher-clock-to-callback-start-payload",
+            "body",
+            '.put("callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL)',
+            '.put("callbackStartedAtElapsedRealtimeMs", publisherStartedAt)',
             "callback-start payload must serialize only the callback-event clock",
         ),
         (
-            "generic-publisher-clock-as-callback-event",
-            signature,
-            body.replace('"started" -> now', '"started" -> publisherStartedAt', 1),
-            "callback start clock must be the actual callback event time",
+            "publisher-clock-to-callback-finish-payload",
+            "body",
+            '.put("callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL)',
+            '.put("callbackFinishedAtElapsedRealtimeMs", publisherStartedAt)',
+            "callback-finish payload must serialize only the callback-event clock",
         ),
         (
             "worker-forged-callback-event",
-            signature,
-            body.replace(
-                'Looper.myLooper() !== Looper.getMainLooper()',
-                'Looper.myLooper() === Looper.getMainLooper()',
-                1,
-            ),
+            "body",
+            'callbackEvent != "none" && Looper.myLooper() !== Looper.getMainLooper()',
+            'callbackEvent != "none" && Looper.myLooper() === Looper.getMainLooper()',
             "callback clocks must be rejected outside the Main Looper",
         ),
         (
             "unobserved-receiver-entry",
-            signature,
-            body.replace(
-                'if (receiverEnteredAt > 0L) {',
-                'if (receiverEnteredAt >= 0L) {',
-                1,
-            ),
+            "body",
+            'if (receiverEnteredAt > 0L) {',
+            'if (receiverEnteredAt >= 0L) {',
             "receiver-entry origin must only be claimed when a positive ingress timestamp was read",
         ),
-    )
-    for label, mutated_signature, mutated_body, expected in mutations:
-        violations = _navigation_progress_writer_contract_violations(
-            mutated_signature, mutated_body
-        )
-        if expected not in violations:
-            fail(
-                f"progress writer mutation escaped semantic validation: {label}; "
-                f"violations={violations!r}"
-            )
-    print(
-        "[preflight][navigation-progress-writer-mutations] PASS "
-        "signature-default; callback-vs-publisher-clock; queue-origin; "
-        "MainLooper-only-events; observed-ingress-origin",
-        flush=True,
+        (
+            "unrecognized-callback-event",
+            "body",
+            'callbackEvent !in setOf("none", "started", "finished")',
+            'callbackEvent !in setOf("none", "started")',
+            "callback event values must be constrained",
+        ),
+        (
+            "callback-start-state-mismatch",
+            "body",
+            'callbackEvent == "started" && state != "started"',
+            'callbackEvent == "started" && state == "started"',
+            "started callback event must match started progress state",
+        ),
+        (
+            "callback-finish-state-mismatch",
+            "body",
+            'callbackEvent == "finished" && state !in setOf("published", "write-failed")',
+            'callbackEvent == "finished" && state in setOf("published", "write-failed")',
+            "finished callback event must match a terminal progress state",
+        ),
     )
 
+    for label, scope, needle, replacement, expected_violation in mutation_specs:
+        original = signature if scope == "signature" else body
+        mutated = _replace_writer_mutation_exactly_once(
+            original, needle, replacement, label
+        )
+        if mutated == original:
+            fail(f"progress writer mutation {label} produced an unchanged source")
+        mutated_signature = mutated if scope == "signature" else signature
+        mutated_body = mutated if scope == "body" else body
+        if mutated_signature == signature and mutated_body == body:
+            fail(f"progress writer mutation {label} did not alter the writer")
+
+        actual_violations = _navigation_progress_writer_contract_violations(
+            mutated_signature, mutated_body
+        )
+        expected_violations = {expected_violation}
+        actual_violation_set = set(actual_violations)
+        if (
+            len(actual_violations) != len(actual_violation_set)
+            or actual_violation_set != expected_violations
+        ):
+            fail(
+                f"progress writer mutation {label} did not produce its exact semantic "
+                f"violation set; expected={sorted(expected_violations)!r}; "
+                f"actual={actual_violations!r}"
+            )
+
+    print(
+        "[preflight][navigation-progress-writer-mutations] PASS "
+        "11 mutations; each exact-one-match; changed-source; exact-single-violation; "
+        "signature/default; start/finish clocks and payloads; queue-origin; "
+        "MainLooper-only-events; ingress-origin; event/state pairing",
+        flush=True,
+    )
 
 def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     """Validate the actual rebase contract and its nonce AtomicFile publish path."""
