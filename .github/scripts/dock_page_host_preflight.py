@@ -165,6 +165,8 @@ def main() -> None:
     required_runtime_wiring = (
         "private fun dockPageFocusedDescendant(): View?",
         "private fun restoreDockPageDescendantFocusAfterLayout(",
+        "resumeGeneration: Long = activityResumeGeneration",
+        "val identityToView = LinkedHashMap<Long, View>()",
         "dockPageHost.findFocus()",
         '"dockPageFocusedDescendantHasFocus"',
         '"dockPageFocusedDescendantInstanceId"',

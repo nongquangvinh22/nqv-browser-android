@@ -11797,7 +11797,7 @@ open class MainActivity : android.app.Activity() {
     private fun restoreDockPageDescendantFocusAfterLayout(
         reason: String,
         preferred: View? = null,
-        resumeGeneration: Int = activityResumeGeneration
+        resumeGeneration: Long = activityResumeGeneration
     ) {
         if (!dockPageIsVisible()) return
         val host = dockPageHost
