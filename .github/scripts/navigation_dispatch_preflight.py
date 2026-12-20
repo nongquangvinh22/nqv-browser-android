@@ -1173,11 +1173,69 @@ def validate_navigation_dispatch_budget_contract(source: str) -> None:
             fail("lifecycle observation phase/reserve contract is missing: " + token)
 
 
+def validate_immutable_cache_navigation_publication_contract() -> None:
+    main_path = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
+    try:
+        main = main_path.read_text(encoding="utf-8")
+    except OSError as error:
+        fail("could not read immutable navigation-cache publication source: " + repr(error))
+    writer = _kotlin_block_after(
+        main, "private fun writeAcceptanceSnapshotProgress(", "snapshot progress writer"
+    )
+    dispatcher = _kotlin_block_after(
+        main, "private fun dispatchAcceptanceSnapshotToMain(", "Main-Looper snapshot dispatcher"
+    )
+    publisher = _kotlin_block_after(
+        main, "private fun publishCachedNavigationSnapshot(", "immutable-cache publisher"
+    )
+    required_writer = (
+        "callbackEvent: String = \"none\"",
+        'callbackEvent == "started"',
+        'callbackEvent == "finished"',
+        '"callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL',
+        '"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
+        '"receiverElapsedRealtimeMs"',
+        '"queueWaitMeasuredFrom"',
+    )
+    missing = [token for token in required_writer if token not in writer]
+    if missing:
+        fail("progress writer does not separate Main-Looper callback clocks from publisher start: " + repr(missing))
+    if 'if (startedAt > 0L) startedAt else JSONObject.NULL' in writer:
+        fail("generic progress startedAt must never be copied to callbackStartedAt")
+
+    gate_claim = dispatcher.find("if (!dispatchGate.claimStart())")
+    callback_start = dispatcher.find('callbackEvent = "started"')
+    if gate_claim < 0 or callback_start < gate_claim:
+        fail("Main-Looper callback start must be recorded only after dispatchGate.claimStart()")
+    if 'callbackEvent = "finished"' not in main:
+        fail("Main-Looper callback completion must have an explicit finish event")
+
+    start_marker = publisher.find('activity, "navigation", requestId, "started"')
+    redundant_queue_marker = publisher.find('activity, "navigation", requestId, "queued"')
+    if start_marker < 0 or redundant_queue_marker >= 0:
+        fail("immutable-cache publisher must write one receiver-side started marker, not queued+started progress I/O")
+    if "terminalRequiresMainLooperCallback=false" not in publisher:
+        fail("immutable-cache terminal route must explicitly declare no Main-Looper callback dependency")
+    for token in (
+        "NavigationSnapshotRevisionPublisher.publishStable(",
+        "NavigationSnapshotCacheOwnerRebaseContract.evaluate(",
+        "acceptanceSnapshotOwnerFailures(",
+        "acceptanceSnapshotFocusOwnerFailures(",
+        "acceptanceSnapshotFocusOwnerChanged(",
+        '.put("requestId", requestId)',
+        '.put("snapshotCacheRevision", candidate.revision)',
+        "SNAPSHOT_OWNER_CONFIRM_LINEARIZED",
+    ):
+        if token not in publisher:
+            fail("immutable-cache terminal publication lost strict identity/revision/owner confirmation: " + token)
+
+
 def main() -> None:
     source = embedded_python_source()
     validate_snapshot_logcat_boundary(source)
     validate_navigation_dispatch_budget_contract(source)
     validate_terminal_publication_reader_contract(source)
+    validate_immutable_cache_navigation_publication_contract()
     validate_network_final_gate(source)
     validate_owner_lifecycle_rebase_source()
     validate_missing_dependency_mutations(source)

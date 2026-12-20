@@ -1958,6 +1958,70 @@ def _queued_main_looper_start_deadline_seconds(progress):
     return value / 1000.0
 
 
+def _immutable_cache_publication_progress_valid(
+    progress, expected_request_id, readiness, snapshot_readiness,
+    expected_activity, expected_process,
+):
+    """Validate receiver-side cache publication without inventing a Main-Looper callback."""
+    if not isinstance(progress, dict):
+        return False
+    if (
+        progress.get("requestId") != expected_request_id
+        or progress.get("kind") != "navigation"
+        or str(progress.get("state", "")).casefold() != "started"
+        or progress.get("activity") != expected_activity
+        or progress.get("processName") != expected_process
+        or progress.get("processId") != readiness.get("pid")
+        or progress.get("activityInstanceId") != readiness.get("activityInstanceId")
+        or progress.get("processInstanceId") != readiness.get("processInstanceId")
+        or progress.get("activityResumed") is not True
+        or progress.get("activityForeground") is not True
+        or progress.get("activityInBackground") is not False
+        or progress.get("activityFinishing") is not False
+        or progress.get("activityDestroyed") is not False
+        or progress.get("activeTabId") != snapshot_readiness.get("tabId")
+        or progress.get("pageKind") != snapshot_readiness.get("pageKind")
+        or progress.get("uiStateRevision") != snapshot_readiness.get("uiStateRevision")
+        or progress.get("writerThread") != "NQV-Acceptance-main"
+        or progress.get("startedThread") != "NQV-Acceptance-main"
+        or progress.get("queuedThread") != "NQV-Acceptance-main"
+        or progress.get("callbackStartedAtElapsedRealtimeMs") not in (None, 0)
+        or progress.get("callbackFinishedAtElapsedRealtimeMs") not in (None, 0)
+        or progress.get("callbackEvent", "none") not in ("none", None, "")
+        or progress.get("queueWaitMeasuredFrom") != "receiver-entry"
+    ):
+        return False
+    detail = str(progress.get("detail", ""))
+    if (
+        "source=immutable-main-thread-cache" not in detail
+        or "publishThread=NQV-Acceptance-main" not in detail
+        or "terminalRequiresMainLooperCallback=false" not in detail
+    ):
+        return False
+    cache_match = re.search(r"(?:^|[;| ])cacheRevision=(\d+)(?:$|[;| ])", detail)
+    if cache_match is None:
+        return False
+    try:
+        expected_revision = int(snapshot_readiness.get("cacheRevision"))
+        progress_revision = int(cache_match.group(1))
+        queued_at = int(progress.get("queuedAtElapsedRealtimeMs"))
+        started_at = int(progress.get("startedAtElapsedRealtimeMs"))
+        queue_wait = int(progress.get("queueWaitMs"))
+        lifecycle_generation = int(progress.get("activityLifecycleGeneration"))
+        owner_sequence = int(progress.get("activityOwnerStateSequence"))
+    except (TypeError, ValueError):
+        return False
+    return (
+        expected_revision > 0
+        and progress_revision == expected_revision
+        and queued_at > 0
+        and started_at >= queued_at
+        and queue_wait == started_at - queued_at
+        and lifecycle_generation > 0
+        and owner_sequence > 0
+    )
+
+
 def _test_navigation_main_looper_watchdog_observation_fixtures():
     request_id = "settings-close-enter-url-fixture-203"
     owner = {
@@ -1983,6 +2047,98 @@ def _test_navigation_main_looper_watchdog_observation_fixtures():
     deadline = _queued_main_looper_start_deadline_seconds(queued)
     if deadline != 2.2:
         raise AssertionError("Queued Main-Looper request must honor its declared 2200ms start deadline")
+
+    # Exact Emulator #1115 reproduction: the broadcast timed out, but the
+    # receiver had begun publishing the validated immutable cache itself. The
+    # 832ms is receiver-ingress-to-cache-publish elapsed time, not MainLooper wait.
+    cache_request_id = "3828147331-a1"
+    cache_readiness = {
+        "pid": 4624,
+        "processInstanceId": "process-1115",
+        "activityInstanceId": 110239673,
+    }
+    cache_snapshot_readiness = {
+        "cacheRevision": 145,
+        "uiStateRevision": 96,
+        "tabId": "10da937b",
+        "pageKind": "home",
+    }
+    immutable_started = {
+        "requestId": cache_request_id,
+        "kind": "navigation",
+        "state": "started",
+        "detail": (
+            "source=immutable-main-thread-cache; publishThread=NQV-Acceptance-main; "
+            "attempt=1; cacheRevision=145; terminalRequiresMainLooperCallback=false"
+        ),
+        "activity": "MainActivity",
+        "activityInstanceId": 110239673,
+        "activityResumed": True,
+        "activityForeground": True,
+        "activityInBackground": False,
+        "activityFinishing": False,
+        "activityDestroyed": False,
+        "activityLifecycleGeneration": 3,
+        "activityOwnerStateSequence": 163,
+        "uiStateRevision": 96,
+        "activeTabId": "10da937b",
+        "pageKind": "home",
+        "processId": 4624,
+        "processName": "vn.nongquangvinh.nqvbrowser",
+        "processInstanceId": "process-1115",
+        "queuedAtElapsedRealtimeMs": 529157,
+        "startedAtElapsedRealtimeMs": 529989,
+        "finishedAtElapsedRealtimeMs": 0,
+        "callbackStartedAtElapsedRealtimeMs": None,
+        "callbackFinishedAtElapsedRealtimeMs": None,
+        "callbackEvent": "none",
+        "queueWaitMeasuredFrom": "receiver-entry",
+        "queuedThread": "NQV-Acceptance-main",
+        "startedThread": "NQV-Acceptance-main",
+        "writerThread": "NQV-Acceptance-main",
+        "queueWaitMs": 832,
+    }
+    if not _immutable_cache_publication_progress_valid(
+        immutable_started, cache_request_id, cache_readiness,
+        cache_snapshot_readiness, "MainActivity", "vn.nongquangvinh.nqvbrowser",
+    ):
+        raise AssertionError("Emulator #1115 immutable-cache/callback=0/queueWait=832 fixture was rejected")
+    if _queued_main_looper_start_deadline_seconds(immutable_started) is not None:
+        raise AssertionError("immutable-cache publisher must not receive a queued Main-Looper callback deadline")
+    cache_observation = _classify_navigation_dispatch_observation(
+        {"requestId": cache_request_id, "kind": "navigation", "state": "receiver-entered"},
+        None, immutable_started, None, None, True, cache_request_id,
+        observation_uncertain=True, no_entry_confirmed=False,
+    )
+    if cache_observation != "receiver-processing" or _navigation_dispatch_retry_allowed(
+        cache_observation, 1, 2, 5.0
+    ):
+        raise AssertionError("timed-out immutable-cache dispatch must keep the same nonce and avoid replay")
+
+    for field, bad_value in (
+        ("requestId", "3828147331-other"),
+        ("processId", 4625),
+        ("activityInstanceId", 110239674),
+        ("activeTabId", "another-tab"),
+        ("uiStateRevision", 97),
+        ("callbackStartedAtElapsedRealtimeMs", 529990),
+    ):
+        mutated = dict(immutable_started)
+        mutated[field] = bad_value
+        if _immutable_cache_publication_progress_valid(
+            mutated, cache_request_id, cache_readiness,
+            cache_snapshot_readiness, "MainActivity", "vn.nongquangvinh.nqvbrowser",
+        ):
+            raise AssertionError("immutable-cache route accepted mismatched identity/state: " + field)
+    bad_revision = dict(
+        immutable_started,
+        detail=immutable_started["detail"].replace("cacheRevision=145", "cacheRevision=144"),
+    )
+    if _immutable_cache_publication_progress_valid(
+        bad_revision, cache_request_id, cache_readiness,
+        cache_snapshot_readiness, "MainActivity", "vn.nongquangvinh.nqvbrowser",
+    ):
+        raise AssertionError("immutable-cache route accepted stale cache revision")
 
     # Model Settings dismissal followed by URL navigation. The same nonce and
     # owner identity must reach started -> published; no cached/stale URL is accepted.
@@ -2048,8 +2204,9 @@ def _test_navigation_main_looper_watchdog_observation_fixtures():
     )
     print(
         "[acceptance][navigation-main-looper-watchdog-fixtures] PASS "
-        "settings-close-enter-url; declared-start-deadline=2200ms; "
-        "busy-main-fails-with-stack-and-cache-diagnostics",
+        "settings-close-enter-url; queued-main-looper-deadline=2200ms; "
+        "immutable-cache=receiver-terminal/no-main-callback; exact-queueWait=832ms; "
+        "requestId/owner/cache-revision-fail-closed; stale-cache+busy-main-fails",
         flush=True,
     )
 
@@ -14924,13 +15081,18 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         # Preserve the same nonce for a bounded second observation window.
         poll_window = 1.30 if observation_cat_timeouts else (0.52 if receiver_entered else 0.10)
         current_progress = observation_files.get("progress")
-        declared_main_start_seconds = None
+        current_progress_state = (
+            str(current_progress.get("state", "")).casefold()
+            if isinstance(current_progress, dict) else ""
+        )
         if (
             isinstance(current_progress, dict)
             and current_progress.get("requestId") == request_id
             and current_progress.get("kind") == "navigation"
-            and str(current_progress.get("state", "")).casefold() in ("queued", "started")
+            and current_progress_state == "queued"
         ):
+            # Only queued means the actual Main-Looper Runnable has not started.
+            # Preserve the app-declared 2200ms watchdog and the existing reserve.
             declared_main_start_seconds = _queued_main_looper_start_deadline_seconds(
                 current_progress
             )
@@ -14940,10 +15102,6 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     f"request={request_id}; progress={current_progress!r}; "
                     "refusing to guess how long the Activity is allowed to remain queued"
                 )
-            # The app has explicitly published its start deadline (currently 2200ms).
-            # Extend only this accepted, current-nonce queued request by that measured
-            # window plus 800ms for progress cat and the existing PID/owner reserve.
-            # The phase/suite deadline remains a hard upper bound.
             watchdog_observation_budget = declared_main_start_seconds + 0.80
             phase_remaining = check_acceptance_deadline(
                 "navigation-main-looper-watchdog-observation:" + request_id
@@ -14961,12 +15119,63 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
             poll_window = max(poll_window, declared_main_start_seconds + 0.25)
             print(
                 "[acceptance][navigation-watchdog-observation] "
-                f"requestId={request_id} state={current_progress.get('state')} "
+                f"requestId={request_id} state=queued "
                 f"declaredStartDeadlineMs={int(declared_main_start_seconds * 1000)} "
                 f"pollWindowMs={int(poll_window * 1000)} "
                 f"pidOwnerReserveMs=550 phaseRemainingMs={int(phase_remaining * 1000)}",
                 flush=True,
             )
+        elif (
+            isinstance(current_progress, dict)
+            and current_progress.get("requestId") == request_id
+            and current_progress.get("kind") == "navigation"
+            and current_progress_state == "started"
+        ):
+            if _immutable_cache_publication_progress_valid(
+                current_progress, request_id, readiness, snapshot_readiness,
+                expected_activity, expected_process,
+            ):
+                # The immutable-cache publisher is already producing the terminal
+                # file on NQV-Acceptance-main. It has no Main-Looper callback deadline;
+                # keep the same nonce and the existing bounded snapshot+receipt poll.
+                detail = str(current_progress.get("detail", ""))
+                cache_revision = re.search(
+                    r"(?:^|[;| ])cacheRevision=(\d+)(?:$|[;| ])", detail
+                ).group(1)
+                print(
+                    "[acceptance][navigation-cache-terminal-pending] "
+                    f"requestId={request_id} cacheRevision={cache_revision} "
+                    f"queueWaitMs={current_progress.get('queueWaitMs')} "
+                    f"callbackStartedAt={current_progress.get('callbackStartedAtElapsedRealtimeMs')} "
+                    f"pollWindowMs={int(poll_window * 1000)}; require same-nonce snapshot+accepted receipt",
+                    flush=True,
+                )
+            else:
+                callback_started = current_progress.get("callbackStartedAtElapsedRealtimeMs")
+                try:
+                    callback_started = int(callback_started or 0)
+                except (TypeError, ValueError):
+                    callback_started = 0
+                if not (
+                    callback_started > 0
+                    and current_progress.get("activity") == expected_activity
+                    and current_progress.get("processName") == expected_process
+                    and current_progress.get("processId") == readiness.get("pid")
+                    and current_progress.get("activityInstanceId") == readiness.get("activityInstanceId")
+                    and current_progress.get("processInstanceId") == readiness.get("processInstanceId")
+                    and current_progress.get("startedThread") == "main"
+                ):
+                    raise RuntimeError(
+                        "navigation-progress-started-source-unverified: "
+                        f"request={request_id}; progress={current_progress!r}; "
+                        "started must be a validated immutable-cache publisher or an actual Main-Looper callback"
+                    )
+                print(
+                    "[acceptance][navigation-main-looper-started] "
+                    f"requestId={request_id} callbackStartedAt={callback_started} "
+                    f"pollWindowMs={int(poll_window * 1000)}",
+                    flush=True,
+                )
         # Apply the measured lifecycle window after BOTH broadcast success and timeout.
         # A valid ACK does not make a timed-out cat result final; a terminal sidecar
         # may be arriving concurrently and must be observed under the same nonce.

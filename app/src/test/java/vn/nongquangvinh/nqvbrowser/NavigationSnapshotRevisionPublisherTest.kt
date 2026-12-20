@@ -229,6 +229,156 @@ class NavigationSnapshotRevisionPublisherTest {
     }
 
     @Test
+    fun immutableCacheTimeoutPublishesTerminalOnAcceptanceThreadWithoutMainLooperCallback() {
+        data class CacheSnapshot(
+            val requestId: String,
+            val cacheRevision: Long,
+            val activityInstanceId: Int,
+            val processId: Int,
+            val processInstanceId: String,
+            val lifecycleGeneration: Long,
+            val ownerStateSequence: Long,
+            val uiStateRevision: Long,
+            val tabId: String,
+            val pageKind: String,
+            val url: String,
+            val title: String,
+            val focused: Boolean
+        )
+        data class Progress(
+            val requestId: String,
+            val state: String,
+            val callbackStartedAtElapsedRealtimeMs: Long?,
+            val callbackFinishedAtElapsedRealtimeMs: Long?,
+            val queueWaitMs: Long,
+            val cacheRevision: Long,
+            val writerThread: String
+        )
+
+        val requestId = "3828147331-a1"
+        val activityInstance = 110239673
+        val pid = 4624
+        val processInstance = "process-1115"
+        val cacheRevision = 145L
+        val candidate = NavigationSnapshotRevisionPublisher.VersionedSnapshot(
+            cacheRevision,
+            CacheSnapshot(
+                requestId = "nqv-live-navigation-cache",
+                cacheRevision = cacheRevision,
+                activityInstanceId = activityInstance,
+                processId = pid,
+                processInstanceId = processInstance,
+                lifecycleGeneration = 3L,
+                ownerStateSequence = 163L,
+                uiStateRevision = 96L,
+                tabId = "10da937b",
+                pageKind = "home",
+                url = "https://example.test/home",
+                title = "NQV Browser",
+                focused = true
+            )
+        )
+        val progressStarted = Progress(
+            requestId = requestId,
+            state = "started",
+            callbackStartedAtElapsedRealtimeMs = null,
+            callbackFinishedAtElapsedRealtimeMs = null,
+            queueWaitMs = 832L,
+            cacheRevision = cacheRevision,
+            writerThread = "NQV-Acceptance-main"
+        )
+
+        val mainLooperRelease = java.util.concurrent.CountDownLatch(1)
+        val mainLooperEntered = java.util.concurrent.CountDownLatch(1)
+        val mainLooper = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "main")
+        }
+        val receiver = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "NQV-Acceptance-main")
+        }
+        try {
+            mainLooper.submit {
+                mainLooperEntered.countDown()
+                mainLooperRelease.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            assertTrue("simulated Main Looper did not become busy", mainLooperEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
+            val publishedProgress = java.util.concurrent.atomic.AtomicReference(progressStarted)
+            val publishedSnapshot = java.util.concurrent.atomic.AtomicReference<CacheSnapshot?>(null)
+            val terminal = receiver.submit {
+                NavigationSnapshotRevisionPublisher.publishStable(
+                    maxAttempts = 1,
+                    readLatest = { candidate },
+                    isUsable = {
+                        val cache = it.value
+                        cache.requestId == "nqv-live-navigation-cache" &&
+                            cache.cacheRevision == cacheRevision &&
+                            it.revision == cacheRevision &&
+                            cache.activityInstanceId == activityInstance &&
+                            cache.processId == pid &&
+                            cache.processInstanceId == processInstance &&
+                            cache.lifecycleGeneration == 3L &&
+                            cache.ownerStateSequence == 163L &&
+                            cache.uiStateRevision == 96L &&
+                            cache.tabId == "10da937b" &&
+                            cache.pageKind == "home" &&
+                            cache.focused
+                    },
+                    write = { stableCandidate, _ ->
+                        assertEquals("NQV-Acceptance-main", Thread.currentThread().name)
+                        assertTrue("immutable-cache publish must not await Main Looper", mainLooperRelease.count > 0L)
+                        publishedSnapshot.set(stableCandidate.value.copy(requestId = requestId))
+                    },
+                    confirm = { stableCandidate, _ ->
+                        val cache = stableCandidate.value
+                        val valid = stableCandidate.revision == cacheRevision &&
+                            cache.cacheRevision == cacheRevision &&
+                            cache.activityInstanceId == activityInstance &&
+                            cache.processId == pid &&
+                            cache.processInstanceId == processInstance &&
+                            cache.lifecycleGeneration == 3L &&
+                            cache.ownerStateSequence == 163L &&
+                            cache.uiStateRevision == 96L &&
+                            cache.tabId == "10da937b" &&
+                            cache.focused
+                        NavigationSnapshotRevisionPublisher.Confirmation(
+                            if (valid) NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE
+                            else NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                            cacheRevision
+                        )
+                    },
+                    discardStale = { _, _, _ -> error("valid immutable cache must not be discarded") }
+                ).also { result ->
+                    if (result.published) {
+                        publishedProgress.set(
+                            progressStarted.copy(
+                                state = "published",
+                                callbackStartedAtElapsedRealtimeMs = null,
+                                callbackFinishedAtElapsedRealtimeMs = null
+                            )
+                        )
+                    }
+                }
+            }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+
+            assertTrue(terminal.published)
+            assertEquals("published", publishedProgress.get().state)
+            assertEquals(requestId, publishedProgress.get().requestId)
+            assertEquals(832L, publishedProgress.get().queueWaitMs)
+            assertNull(publishedProgress.get().callbackStartedAtElapsedRealtimeMs)
+            assertNull(publishedProgress.get().callbackFinishedAtElapsedRealtimeMs)
+            assertEquals(requestId, publishedSnapshot.get()?.requestId)
+            assertEquals(cacheRevision, publishedSnapshot.get()?.cacheRevision)
+            assertEquals(activityInstance, publishedSnapshot.get()?.activityInstanceId)
+            assertEquals(pid, publishedSnapshot.get()?.processId)
+            assertEquals(processInstance, publishedSnapshot.get()?.processInstanceId)
+        } finally {
+            mainLooperRelease.countDown()
+            receiver.shutdownNow()
+            mainLooper.shutdownNow()
+        }
+    }
+
+    @Test
     fun coldRelaunchBackgroundRecoveryPublishesFreshCacheWhileMainLooperIsBusy() {
         data class RecoveryCache(
             val cacheRequestId: String,
