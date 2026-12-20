@@ -2870,18 +2870,18 @@ def resumed_browser_activity_component():
 
 
 
-LAUNCHER_READINESS_PROBE_MIN_SECONDS = 1.25
-LAUNCHER_READINESS_PROBE_MAX_SECONDS = 2.5
-LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS = 0.15
+NQV_PROBE_MIN_SECONDS = 1.25
+NQV_PROBE_MAX_SECONDS = 2.5
+NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS = 0.15
 
 
 def launcher_readiness_probe_timeout(
     remaining_seconds,
     samples_remaining,
-    minimum_probe_seconds=LAUNCHER_READINESS_PROBE_MIN_SECONDS,
-    maximum_probe_seconds=LAUNCHER_READINESS_PROBE_MAX_SECONDS,
+    minimum_probe_seconds=NQV_PROBE_MIN_SECONDS,
+    maximum_probe_seconds=NQV_PROBE_MAX_SECONDS,
     sample_interval_seconds=LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS,
-    diagnostic_reserve_seconds=LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
+    diagnostic_reserve_seconds=NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
 ):
     """Allocate a fair, complete probe budget while reserving later stable samples and diagnosis."""
     values = (
@@ -2927,7 +2927,7 @@ def _launcher_probe_section(output, name):
 
 def probe_launcher_observation_readiness(
     label, deadline, command_timeout=2.5, cached_uia_path=None,
-    minimum_probe_seconds=LAUNCHER_READINESS_PROBE_MIN_SECONDS
+    minimum_probe_seconds=NQV_PROBE_MIN_SECONDS
 ):
     """One bounded, staged guest snapshot of fresh Launcher process, Activity, Window and Input state."""
     started = time.monotonic()
@@ -3257,7 +3257,7 @@ def wait_for_launcher_observation_readiness(label):
                 + " status=insufficient-budget"
                 + " samplesRemaining=" + str(samples_remaining)
                 + " remainingMs=" + str(remaining_ms)
-                + " minimumPerProbeMs=" + str(round(LAUNCHER_READINESS_PROBE_MIN_SECONDS * 1000))
+                + " minimumPerProbeMs=" + str(round(NQV_PROBE_MIN_SECONDS * 1000))
                 + " lastSampleCostMs=" + str(last_record.get("sampleCostMs", 0)),
                 flush=True,
             )
@@ -3265,7 +3265,7 @@ def wait_for_launcher_observation_readiness(label):
                 "TIMEOUT_UI_OBSERVATION: launcher readiness could not reserve a complete "
                 + str(samples_remaining) + "-sample stability sequence plus diagnostic reserve; "
                 + "remainingMs=" + str(remaining_ms)
-                + "; minimumPerProbeMs=" + str(round(LAUNCHER_READINESS_PROBE_MIN_SECONDS * 1000))
+                + "; minimumPerProbeMs=" + str(round(NQV_PROBE_MIN_SECONDS * 1000))
                 + "; lastSample=" + repr(last_record)
             )
 
@@ -3533,9 +3533,9 @@ def final_launcher_state_recheck(label, operation_deadline, baseline=None):
         remaining,
         1,
         minimum_probe_seconds=0.1,
-        maximum_probe_seconds=max(0.1, remaining - LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS),
+        maximum_probe_seconds=max(0.1, remaining - NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS),
         sample_interval_seconds=0.0,
-        diagnostic_reserve_seconds=LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
+        diagnostic_reserve_seconds=NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
     )
     if probe_budget is None:
         return {
@@ -7988,9 +7988,9 @@ def _test_ui_observation_budget_1071():
     def require_launcher_probe_budget_contract(actual):
         namespace = {
             "math": math,
-            "LAUNCHER_READINESS_PROBE_MIN_SECONDS": 1.25,
-            "LAUNCHER_READINESS_PROBE_MAX_SECONDS": 2.5,
-            "LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS": 0.15,
+            "NQV_PROBE_MIN_SECONDS": 1.25,
+            "NQV_PROBE_MAX_SECONDS": 2.5,
+            "NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS": 0.15,
             "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
         }
         try:
