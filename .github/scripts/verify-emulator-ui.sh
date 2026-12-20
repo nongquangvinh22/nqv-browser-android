@@ -2880,13 +2880,14 @@ def _launcher_probe_section(output, name):
 
 
 def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
-    """One bounded guest snapshot of launcher PID, Activity, Window, Input and UIA worker state."""
+    """One bounded guest snapshot of Launcher process, Activity, Window, Input and UIA state."""
     started = time.monotonic()
     remaining = min(deadline - started, check_acceptance_deadline("launcher-readiness:" + label))
     if remaining <= 0.05:
         return {
             "status": "launcher-readiness-deadline-exhausted",
             "pid": "", "signature": "", "stalePids": (),
+            "processEvidence": {},
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
     try:
@@ -2895,7 +2896,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         return {
             "status": "adb-transport-timeout",
             "pid": "", "signature": "", "stalePids": (),
-            "error": repr(error),
+            "processEvidence": {}, "error": repr(error),
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
     adb_state = (state_result.stdout or "").strip()
@@ -2903,13 +2904,14 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         return {
             "status": "adb-transport-unavailable",
             "pid": "", "signature": "", "stalePids": (),
-            "adbState": adb_state,
+            "processEvidence": {}, "adbState": adb_state,
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
 
     probe_script = "\n".join((
         "printf '\\n__NQV_PID_BEGIN__\\n'; pidof -s com.google.android.apps.nexuslauncher; printf '\\n__NQV_PID_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_ACTIVITY_BEGIN__\\n'; dumpsys activity activities; printf '\\n__NQV_ACTIVITY_RC__%s\\n' \"$?\"",
+        "printf '\\n__NQV_ACTIVITY_PROCESSES_BEGIN__\\n'; dumpsys activity processes; printf '\\n__NQV_ACTIVITY_PROCESSES_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_WINDOW_BEGIN__\\n'; dumpsys window displays; printf '\\n__NQV_WINDOW_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_INPUT_BEGIN__\\n'; dumpsys input; printf '\\n__NQV_INPUT_RC__%s\\n' \"$?\"",
         "printf '\\n__NQV_UIA_BEGIN__\\n'; command -v uiautomator; printf '\\n__NQV_UIA_RC__%s\\n' \"$?\"",
@@ -2923,6 +2925,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         return {
             "status": "launcher-readiness-deadline-exhausted",
             "pid": "", "signature": "", "stalePids": (),
+            "processEvidence": {},
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
     try:
@@ -2935,30 +2938,34 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         return {
             "status": "launcher-readiness-probe-timeout",
             "pid": "", "signature": "", "stalePids": (),
-            "error": repr(error),
+            "processEvidence": {}, "error": repr(error),
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
 
     pid_text, pid_rc = _launcher_probe_section(raw, "PID")
     activity_dump, activity_rc = _launcher_probe_section(raw, "ACTIVITY")
+    activity_process_dump, activity_process_rc = _launcher_probe_section(raw, "ACTIVITY_PROCESSES")
     window_dump, window_rc = _launcher_probe_section(raw, "WINDOW")
     input_dump, input_rc = _launcher_probe_section(raw, "INPUT")
     uia_path, uia_rc = _launcher_probe_section(raw, "UIA")
     ps_dump, ps_rc = _launcher_probe_section(raw, "PS")
-    stale_pids = []
-    if ps_rc == 0:
-        for line in ps_dump.splitlines():
-            if "com.android.commands.uiautomator.Launcher" not in line:
-                continue
-            match = re.match(r"^\s*(\d+)\s+", line)
-            if match:
-                pid = int(match.group(1))
-                if pid > 1 and pid not in stale_pids:
-                    stale_pids.append(pid)
+    process_identity = resolve_launcher_process_identity(
+        launcher_package="com.google.android.apps.nexuslauncher",
+        pidof_output=pid_text if pid_rc == 0 else "",
+        pidof_returncode=pid_rc if pid_rc is not None else 127,
+        activity_manager_dump="\n".join((
+            activity_dump,
+            activity_process_dump if activity_process_rc == 0 else "",
+        )),
+        ps_dump=ps_dump,
+        ps_probe_ok=ps_rc == 0,
+    )
+    stale_pids = process_identity["staleUiAutomatorPids"]
     status, signature = launcher_observation_readiness(
         launcher_package="com.google.android.apps.nexuslauncher",
         adb_state=adb_state,
-        launcher_pid=(pid_text if pid_rc == 0 else ""),
+        launcher_pid=process_identity["pid"],
+        launcher_process_status=process_identity["status"],
         activity_dump=activity_dump,
         window_dump=window_dump,
         input_dump=input_dump,
@@ -2969,17 +2976,18 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         window_probe_ok=window_rc == 0,
         input_probe_ok=input_rc == 0,
     )
-    if ps_rc != 0:
-        status, signature = "uiautomator-worker-probe-failed", ""
     if result.returncode != 0 and status == "ready":
         status, signature = "launcher-readiness-shell-command-failed", ""
     record = {
         "status": status,
-        "pid": pid_text.strip() if pid_rc == 0 else "",
+        "pid": process_identity["pid"],
+        "pidSource": process_identity["source"],
+        "processEvidence": process_identity["evidence"],
         "signature": signature,
         "stalePids": tuple(stale_pids),
         "adbState": adb_state,
         "activityProbeRc": activity_rc,
+        "activityProcessesProbeRc": activity_process_rc,
         "windowProbeRc": window_rc,
         "inputProbeRc": input_rc,
         "uiaProbeRc": uia_rc,
@@ -2987,11 +2995,18 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         "uiaPath": uia_path.strip(),
         "elapsedMs": round((time.monotonic() - started) * 1000),
     }
+    evidence = record["processEvidence"]
     print(
         "[acceptance][launcher-readiness] label=" + label
         + " status=" + status
-        + " pid=" + (record["pid"] or "<missing>")
+        + " pid=" + (record["pid"] or "<unresolved>")
+        + " pidSource=" + record["pidSource"]
+        + " pidofState=" + str(evidence.get("pidofState", "unknown"))
+        + " amsPids=" + repr(evidence.get("activityManagerPids", ()))
+        + " psFormat=" + str(evidence.get("psFormat", "unknown"))
+        + " psPids=" + repr(evidence.get("psPids", ()))
         + " staleUiAutomatorPids=" + repr(record["stalePids"])
+        + " activityProcessesRc=" + str(activity_process_rc)
         + " elapsedMs=" + str(record["elapsedMs"]),
         flush=True,
     )
@@ -3024,44 +3039,110 @@ def terminate_launcher_uiautomator_workers(pids, deadline):
 
 
 def wait_for_launcher_observation_readiness(label):
-    """Require a fresh, complete launcher readiness record before UIAutomator starts."""
+    """Wait within the existing 4.5s reserve for two identical, corroborated process/owner samples."""
     deadline = time.monotonic() + 4.5
-    record = probe_launcher_observation_readiness(
-        "before-dump:" + label, deadline, command_timeout=1.6
-    )
-    if record["status"] == "uiautomator-worker-stale":
-        terminated, details = terminate_launcher_uiautomator_workers(
-            record["stalePids"], deadline
-        )
-        print(
-            "[acceptance][launcher-uiautomator-recovery] pre-dump term="
-            + repr(details) + " confirmed=" + str(terminated),
-            flush=True,
-        )
-        if not terminated:
-            raise UiObservationUnavailableError(
-                "TIMEOUT_UI_OBSERVATION: stale UIAutomator worker could not be terminated before launcher dump"
-            )
-        record = probe_launcher_observation_readiness(
-            "before-dump-after-worker-cleanup:" + label, deadline, command_timeout=1.4
-        )
-    if record["status"] in (
-        "input-touch-state-not-idle-or-unreported",
-        "input-pending-event",
-        "input-inbound-queue-not-empty",
-    ):
+    stable_samples = 2
+    stable_count = 0
+    previous_pid = ""
+    previous_signature = ""
+    last_record = {"status": "launcher-readiness-not-sampled", "pid": "", "signature": ""}
+    record = last_record
+
+    while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
-        if remaining > LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS + 0.1:
-            time.sleep(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS)
-            record = probe_launcher_observation_readiness(
-                "before-dump-idle-recheck:" + label, deadline, command_timeout=1.4
-            )
-    if record["status"] != "ready":
-        raise UiObservationUnavailableError(
-            "TIMEOUT_UI_OBSERVATION: external launcher is not ready for UIAutomator; "
-            + repr(record)
+        record = probe_launcher_observation_readiness(
+            "before-dump:" + label,
+            deadline,
+            command_timeout=min(1.6, max(0.1, remaining - 0.05)),
         )
-    return record
+        last_record = record
+        if record["status"] == "uiautomator-worker-stale":
+            terminated, details = terminate_launcher_uiautomator_workers(
+                record["stalePids"], deadline
+            )
+            print(
+                "[acceptance][launcher-uiautomator-recovery] pre-dump term="
+                + repr(details) + " confirmed=" + str(terminated),
+                flush=True,
+            )
+            if not terminated:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: observed stale UIAutomator worker could not be terminated; "
+                    + repr(record)
+                )
+            record = probe_launcher_observation_readiness(
+                "before-dump-after-worker-cleanup:" + label,
+                deadline,
+                command_timeout=min(1.3, max(0.1, deadline - time.monotonic() - 0.05)),
+            )
+            last_record = record
+
+        if record["status"] == "ready":
+            stable_count, pid_changed = launcher_readiness_sample_progress(
+                previous_pid=previous_pid,
+                previous_signature=previous_signature,
+                status=record["status"],
+                current_pid=record["pid"],
+                current_signature=record["signature"],
+                stable_count=stable_count,
+            )
+            if pid_changed:
+                print(
+                    "[acceptance][launcher-readiness] process PID changed during initial "
+                    "settling; restarting stable sample count",
+                    flush=True,
+                )
+            previous_pid = record["pid"]
+            previous_signature = record["signature"]
+            print(
+                "[acceptance][launcher-readiness-poll] label=" + label
+                + " stable=" + str(stable_count) + "/" + str(stable_samples)
+                + " pid=" + previous_pid
+                + " pidSource=" + str(record.get("pidSource", "unknown")),
+                flush=True,
+            )
+            if stable_count >= stable_samples:
+                return record
+        else:
+            stable_count = 0
+            previous_pid = ""
+            previous_signature = ""
+            print(
+                "[acceptance][launcher-readiness-poll] label=" + label
+                + " status=" + record["status"]
+                + " pidEvidence=" + repr(record.get("processEvidence", {}))
+                + " remainingMs=" + str(round(max(0.0, deadline - time.monotonic()) * 1000)),
+                flush=True,
+            )
+            terminal_statuses = {
+                "adb-transport-unavailable",
+                "launcher-anr",
+                "unexpected-focused-anr",
+                "launcher-window-not-focused-or-dialog-present",
+                "input-dispatch-disabled-or-frozen",
+                "input-focus-not-owned-by-launcher",
+                "uiautomator-runner-unavailable",
+                "launcher-ps-probe-failed",
+                "launcher-ps-format-unrecognized",
+                "uiautomator-worker-probe-failed",
+                "launcher-readiness-shell-command-failed",
+            }
+            if record["status"] in terminal_statuses:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: terminal launcher readiness failure; "
+                    + repr(record)
+                )
+
+        remaining = deadline - time.monotonic()
+        if remaining > 0.01:
+            time.sleep(min(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS, remaining))
+
+    raise UiObservationUnavailableError(
+        "TIMEOUT_UI_OBSERVATION: launcher process/owner evidence did not stabilize "
+        "within the existing 4.5s readiness reserve; lastSample=" + repr(last_record)
+        + "; finalSample=" + repr(record)
+        + "; no UIAutomator dump was started"
+    )
 
 
 def recover_launcher_observation_after_timeout(label, baseline, operation_deadline):
@@ -7545,6 +7626,8 @@ def _test_ui_observation_budget_1071():
         "app_view_owner_probe_timeout",
         "launcher_attempt_timeout", "launcher_observation_readiness",
         "launcher_retry_recovery_decision", "classify_launcher_hierarchy_payload",
+        "parse_launcher_ps_processes", "resolve_launcher_process_identity",
+        "launcher_readiness_sample_progress",
     ):
         if helper_name not in policy_definitions:
             raise AssertionError(
@@ -7583,8 +7666,10 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
     for required in (
         "get-state", "pidof -s com.google.android.apps.nexuslauncher",
-        "dumpsys activity activities", "dumpsys window displays",
-        "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+        "dumpsys activity activities", "dumpsys activity processes",
+        "dumpsys window displays", "dumpsys input", "command -v uiautomator",
+        "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
+        "stable_samples = 2", "launcher_readiness_sample_progress(",
     ):
         if required not in launcher_probe_member:
             raise AssertionError("launcher readiness probe is missing " + required)
@@ -7614,8 +7699,10 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
     for required in (
         "get-state", "pidof -s com.google.android.apps.nexuslauncher",
-        "dumpsys activity activities", "dumpsys window displays",
-        "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
+        "dumpsys activity activities", "dumpsys activity processes",
+        "dumpsys window displays", "dumpsys input", "command -v uiautomator",
+        "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
+        "stable_samples = 2", "launcher_readiness_sample_progress(",
     ):
         if required not in launcher_probe_member:
             raise AssertionError("launcher readiness probe is missing " + required)

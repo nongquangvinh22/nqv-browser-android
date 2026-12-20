@@ -281,6 +281,224 @@ def _launcher_input_focus_line(dump: str, package: str) -> str:
     return ""
 
 
+
+
+def _launcher_process_name_matches(value: str, launcher_package: str) -> bool:
+    """Match the full launcher process name, including an Android named process suffix."""
+    pattern = (
+        r"(?<![A-Za-z0-9_.])" + re.escape(launcher_package)
+        + r"(?::[A-Za-z0-9_.-]+)?(?=$|[/\s])"
+    )
+    return bool(re.search(pattern, value))
+
+
+def _launcher_activity_process_pids(
+    activity_manager_dump: str, launcher_package: str
+) -> tuple[int, ...]:
+    """Read process IDs only from ActivityManager ProcessRecord rows for this package."""
+    found = set()
+    for line in activity_manager_dump.splitlines():
+        if "ProcessRecord" not in line or not _launcher_process_name_matches(
+            line, launcher_package
+        ):
+            continue
+        match = re.search(r"ProcessRecord\{\s*\S+\s+(\d+)\s*[:\s]", line)
+        if match is None:
+            match = re.search(r"\bpid\s*[=:]\s*(\d+)\b", line, re.IGNORECASE)
+        if match is None:
+            continue
+        pid = int(match.group(1))
+        if pid > 1:
+            found.add(pid)
+    return tuple(sorted(found))
+
+
+def parse_launcher_ps_processes(ps_dump: str, launcher_package: str) -> dict:
+    """Parse Android ps by its emitted header, supporting API-level column layouts."""
+    lines = [line for line in ps_dump.splitlines() if line.strip()]
+    header_index = next((
+        index for index, line in enumerate(lines)
+        if "PID" in [field.upper() for field in line.split()]
+    ), None)
+    launcher_pids = set()
+    stale_uiautomator_pids = set()
+    rows_seen = 0
+    parser = "header-columns"
+
+    if header_index is not None:
+        columns = [field.upper() for field in lines[header_index].split()]
+        pid_column = columns.index("PID")
+        command_column = next((
+            columns.index(field)
+            for field in ("ARGS", "CMDLINE", "COMMAND", "CMD", "NAME")
+            if field in columns
+        ), None)
+        if command_column is None:
+            return {
+                "format": "header-without-command-column",
+                "pids": (), "staleUiAutomatorPids": (), "rows": 0,
+            }
+        for line in lines[header_index + 1:]:
+            fields = line.split(None, max(len(columns) - 1, 0))
+            if len(fields) <= max(pid_column, command_column):
+                continue
+            try:
+                pid = int(fields[pid_column])
+            except (TypeError, ValueError):
+                continue
+            if pid <= 1:
+                continue
+            rows_seen += 1
+            command = " ".join(fields[command_column:])
+            if _launcher_process_name_matches(command, launcher_package):
+                launcher_pids.add(pid)
+            if "com.android.commands.uiautomator.Launcher" in command:
+                stale_uiautomator_pids.add(pid)
+    else:
+        # Android variants without a header still expose PID in the first column.
+        # Keep this fallback explicit in evidence rather than guessing fixed columns.
+        parser = "headerless-pid-command"
+        for line in lines:
+            match = re.match(r"^\s*(\d+)\s+(.+?)\s*$", line)
+            if match is None:
+                continue
+            pid = int(match.group(1))
+            if pid <= 1:
+                continue
+            rows_seen += 1
+            command = match.group(2)
+            if _launcher_process_name_matches(command, launcher_package):
+                launcher_pids.add(pid)
+            if "com.android.commands.uiautomator.Launcher" in command:
+                stale_uiautomator_pids.add(pid)
+
+    return {
+        "format": parser,
+        "pids": tuple(sorted(launcher_pids)),
+        "staleUiAutomatorPids": tuple(sorted(stale_uiautomator_pids)),
+        "rows": rows_seen,
+    }
+
+
+def resolve_launcher_process_identity(
+    *,
+    launcher_package: str,
+    pidof_output: str,
+    pidof_returncode: int,
+    activity_manager_dump: str,
+    ps_dump: str,
+    ps_probe_ok: bool = True,
+) -> dict:
+    """Resolve a live Launcher PID by cross-checking ActivityManager, ps and pidof."""
+    pidof_tokens = (pidof_output or "").split()
+    pidof_pids = set()
+    if pidof_returncode == 0 and pidof_tokens:
+        try:
+            parsed = {int(token) for token in pidof_tokens}
+        except ValueError:
+            pidof_state = "invalid-output"
+        else:
+            pidof_pids = {pid for pid in parsed if pid > 1}
+            pidof_state = "matched" if pidof_pids else "invalid-output"
+    elif pidof_returncode == 1 and not pidof_tokens:
+        pidof_state = "no-match"
+    elif pidof_returncode in (126, 127):
+        pidof_state = "unsupported"
+    elif pidof_returncode == 0:
+        pidof_state = "empty-success-output"
+    else:
+        pidof_state = "command-error"
+
+    activity_pids = set(
+        _launcher_activity_process_pids(activity_manager_dump, launcher_package)
+    )
+    ps_record = parse_launcher_ps_processes(ps_dump, launcher_package)
+    ps_pids = set(ps_record["pids"])
+    stale_pids = tuple(ps_record["staleUiAutomatorPids"])
+    evidence = {
+        "pidofState": pidof_state,
+        "pidofPids": tuple(sorted(pidof_pids))[:4],
+        "activityManagerPids": tuple(sorted(activity_pids))[:4],
+        "psFormat": ps_record["format"],
+        "psRows": ps_record["rows"],
+        "psPids": tuple(sorted(ps_pids))[:4],
+        "staleUiAutomatorPids": stale_pids,
+    }
+
+    if not ps_probe_ok:
+        return {
+            "status": "launcher-ps-probe-failed", "pid": "",
+            "source": "none", "evidence": evidence,
+            "staleUiAutomatorPids": stale_pids,
+        }
+    if ps_record["format"] == "header-without-command-column":
+        return {
+            "status": "launcher-ps-format-unrecognized", "pid": "",
+            "source": "none", "evidence": evidence,
+            "staleUiAutomatorPids": stale_pids,
+        }
+
+    # ActivityManager binds the resumed package to a process. ps independently
+    # proves that PID still exists. pidof is corroborating, not the sole authority.
+    candidates = activity_pids & ps_pids
+    source = "activity-manager+ps"
+    if not activity_pids:
+        candidates = pidof_pids & ps_pids
+        source = "pidof+ps"
+    if pidof_pids and candidates and pidof_pids.isdisjoint(candidates):
+        return {
+            "status": "launcher-process-evidence-conflict", "pid": "",
+            "source": source, "evidence": evidence,
+            "staleUiAutomatorPids": stale_pids,
+        }
+    if pidof_pids:
+        corroborated_pidof = candidates & pidof_pids
+        if corroborated_pidof:
+            candidates = corroborated_pidof
+            source += "+pidof"
+    if len(candidates) == 1:
+        return {
+            "status": "ready", "pid": str(next(iter(candidates))),
+            "source": source, "evidence": evidence,
+            "staleUiAutomatorPids": stale_pids,
+        }
+    if len(candidates) > 1:
+        return {
+            "status": "launcher-process-identity-ambiguous", "pid": "",
+            "source": source, "evidence": evidence,
+            "staleUiAutomatorPids": stale_pids,
+        }
+    status = (
+        "launcher-process-evidence-conflict"
+        if activity_pids or ps_pids or pidof_pids
+        else "launcher-process-missing"
+    )
+    return {
+        "status": status, "pid": "", "source": "none",
+        "evidence": evidence, "staleUiAutomatorPids": stale_pids,
+    }
+
+
+def launcher_readiness_sample_progress(
+    *,
+    previous_pid: str,
+    previous_signature: str,
+    status: str,
+    current_pid: str,
+    current_signature: str,
+    stable_count: int,
+) -> tuple[int, bool]:
+    """Count only consecutive identical ready samples; a PID change resets stability."""
+    if status != "ready" or not current_pid or not current_signature:
+        return 0, False
+    if not previous_pid:
+        return 1, False
+    if current_pid != previous_pid:
+        return 1, True
+    if current_signature != previous_signature:
+        return 1, False
+    return stable_count + 1, False
+
 def launcher_observation_readiness(
     *,
     launcher_package: str,
@@ -293,12 +511,15 @@ def launcher_observation_readiness(
     uiautomator_probe_output: str,
     stale_uiautomator_pids: tuple[int, ...] | list[int] = (),
     activity_probe_ok: bool = True,
+    launcher_process_status: str = "ready",
     window_probe_ok: bool = True,
     input_probe_ok: bool = True,
 ) -> tuple[str, str]:
     """Require resumed/focused Launcher, idle InputDispatcher and executable UIA."""
     if adb_state.strip().casefold() != "device":
         return "adb-transport-unavailable", ""
+    if launcher_process_status != "ready":
+        return launcher_process_status, ""
     pid_match = re.fullmatch(r"\s*(\d+)\s*", launcher_pid or "")
     if pid_match is None or int(pid_match.group(1)) <= 1:
         return "launcher-process-missing", ""
@@ -372,6 +593,7 @@ def launcher_observation_readiness(
         return "input-touch-state-not-idle-or-unreported", ""
 
     signature = "\n".join((
+        "LauncherProcessPid=" + launcher_pid,
         next((line.strip() for line in activity_dump.splitlines() if resumed_pattern.match(line)), ""),
         "mCurrentFocus=" + current_focus[0],
         "mFocusedApp=" + focused_app[0],
@@ -564,6 +786,87 @@ def run_fixtures() -> int:
         baseline_pid="4730", baseline_signature=ready_signature, status="ready",
         current_pid="4730", current_signature=ready_signature,
     ) == "retry-allowed"
+
+    process_dump_fixture = (
+        "ACTIVITY MANAGER RUNNING PROCESSES\n"
+        "  *APP* UID 10180 ProcessRecord{aa 4730:com.google.android.apps.nexuslauncher/u0a180}\n"
+    )
+    ps_header_fixture = (
+        "PID ARGS\n"
+        "4730 com.google.android.apps.nexuslauncher\n"
+        "881 com.android.commands.uiautomator.Launcher\n"
+    )
+    pidof_empty_but_process_alive = resolve_launcher_process_identity(
+        launcher_package=launcher_pkg_fixture,
+        pidof_output="", pidof_returncode=1,
+        activity_manager_dump=process_dump_fixture,
+        ps_dump=ps_header_fixture,
+    )
+    assert pidof_empty_but_process_alive["status"] == "ready"
+    assert pidof_empty_but_process_alive["pid"] == "4730"
+    assert pidof_empty_but_process_alive["source"] == "activity-manager+ps"
+    assert pidof_empty_but_process_alive["evidence"]["pidofState"] == "no-match"
+    assert pidof_empty_but_process_alive["staleUiAutomatorPids"] == (881,)
+
+    # API 37 ps layouts may add user/PPID/state columns; parse PID and ARGS by header.
+    ps_api37_fixture = (
+        "UID PID PPID C STIME TTY TIME ARGS\n"
+        "u0_a180 4730 1 0 00:00 ? 00:00:02 com.google.android.apps.nexuslauncher\n"
+        "u0_a000 881 1 0 00:00 ? 00:00:00 com.android.commands.uiautomator.Launcher\n"
+    )
+    api37_parsed = parse_launcher_ps_processes(ps_api37_fixture, launcher_pkg_fixture)
+    assert api37_parsed["format"] == "header-columns"
+    assert api37_parsed["pids"] == (4730,)
+    assert api37_parsed["staleUiAutomatorPids"] == (881,)
+
+    # During restart, pidof may report the old PID while AMS and ps agree on new.
+    restarted_process_dump = (
+        "ProcessRecord{bb 5002:com.google.android.apps.nexuslauncher/u0a180}\n"
+    )
+    restarted_ps = "PID ARGS\n5002 com.google.android.apps.nexuslauncher\n"
+    restart_mismatch = resolve_launcher_process_identity(
+        launcher_package=launcher_pkg_fixture,
+        pidof_output="4730", pidof_returncode=0,
+        activity_manager_dump=restarted_process_dump, ps_dump=restarted_ps,
+    )
+    assert restart_mismatch["status"] == "launcher-process-evidence-conflict"
+    restart_consistent = resolve_launcher_process_identity(
+        launcher_package=launcher_pkg_fixture,
+        pidof_output="5002", pidof_returncode=0,
+        activity_manager_dump=restarted_process_dump, ps_dump=restarted_ps,
+    )
+    assert restart_consistent["status"] == "ready"
+    assert restart_consistent["pid"] == "5002"
+    restarted_progress, pid_changed = launcher_readiness_sample_progress(
+        previous_pid="4730", previous_signature=ready_signature,
+        status="ready", current_pid="5002", current_signature=ready_signature,
+        stable_count=1,
+    )
+    assert restarted_progress == 1 and pid_changed is True
+
+    stale_pid_conflict = resolve_launcher_process_identity(
+        launcher_package=launcher_pkg_fixture,
+        pidof_output="4730", pidof_returncode=0,
+        activity_manager_dump=process_dump_fixture,
+        ps_dump="PID ARGS\n4999 com.google.android.apps.nexuslauncher\n",
+    )
+    assert stale_pid_conflict["status"] == "launcher-process-evidence-conflict"
+    no_launcher_process = resolve_launcher_process_identity(
+        launcher_package=launcher_pkg_fixture,
+        pidof_output="", pidof_returncode=1,
+        activity_manager_dump="No running process records\n",
+        ps_dump="PID ARGS\n1 init\n2 kthreadd\n",
+    )
+    assert no_launcher_process["status"] == "launcher-process-missing"
+    assert launcher_readiness_sample_progress(
+        previous_pid="", previous_signature="", status="ready",
+        current_pid="4730", current_signature=ready_signature, stable_count=0,
+    ) == (1, False)
+    assert launcher_readiness_sample_progress(
+        previous_pid="4730", previous_signature=ready_signature,
+        status="ready", current_pid="4730",
+        current_signature=ready_signature, stable_count=1,
+    ) == (2, False)
     assert launcher_retry_recovery_decision(
         baseline_pid="4730", baseline_signature=ready_signature, status="ready",
         current_pid="4999", current_signature=ready_signature,
@@ -591,6 +894,13 @@ def run_fixtures() -> int:
     )[0] == "uiautomator-runner-unavailable"
     assert launcher_observation_readiness(
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )[0] == "launcher-process-missing"
+    assert launcher_observation_readiness(
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="",
+        launcher_process_status="launcher-process-missing",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
@@ -1042,13 +1352,56 @@ def run_fixtures() -> int:
         ), launcher_hierarchy_reason,
     )
 
+    mutated_ps_binding = policy_mutation(
+        "if _launcher_process_name_matches(command, launcher_package):",
+        "if False:",
+        "launcher-ps-process-match",
+    )
+    ps_binding_reason = "API 37 ps command columns must corroborate a live launcher PID"
+    expect_policy_rejection(
+        "launcher-ps-process-match", mutated_ps_binding,
+        lambda policy: require_policy(
+            policy["resolve_launcher_process_identity"](
+                launcher_package=launcher_pkg,
+                pidof_output="", pidof_returncode=1,
+                activity_manager_dump=(
+                    "ProcessRecord{aa 4730:com.google.android.apps.nexuslauncher/u0a180}"
+                ),
+                ps_dump="PID ARGS\n4730 com.google.android.apps.nexuslauncher\n",
+            )["status"] == "ready",
+            ps_binding_reason,
+        ), ps_binding_reason,
+    )
+
+    mutated_pidof_conflict = policy_mutation(
+        "if pidof_pids and candidates and pidof_pids.isdisjoint(candidates):",
+        "if False:",
+        "launcher-pidof-conflict",
+    )
+    pidof_conflict_reason = "a stale pidof PID must not override a different live ActivityManager/ps PID"
+    expect_policy_rejection(
+        "launcher-pidof-conflict", mutated_pidof_conflict,
+        lambda policy: require_policy(
+            policy["resolve_launcher_process_identity"](
+                launcher_package=launcher_pkg,
+                pidof_output="4730", pidof_returncode=0,
+                activity_manager_dump=(
+                    "ProcessRecord{bb 5002:com.google.android.apps.nexuslauncher/u0a180}"
+                ),
+                ps_dump="PID ARGS\n5002 com.google.android.apps.nexuslauncher\n",
+            )["status"] == "launcher-process-evidence-conflict",
+            pidof_conflict_reason,
+        ), pidof_conflict_reason,
+    )
+
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
         "progress-evidence", "progress-grant-cap", "app-view-empty-progress",
         "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
+        "launcher-ps-process-match", "launcher-pidof-conflict",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 12:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 14:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -1209,7 +1562,7 @@ def run_fixtures() -> int:
         "launcher two-attempt/4s reserve + final-state recheck; "
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=12/12 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=14/14 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
