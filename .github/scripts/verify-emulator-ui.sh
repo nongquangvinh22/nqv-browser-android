@@ -348,18 +348,23 @@ from ui_observation_recovery import (
     ui_observation_plan,
 )
 from menu_scroll_policy import (
+    MENU_SCROLL_CONTRACT_REASONS,
     menu_action_target_center,
     menu_scroll_center_x,
+    menu_scroll_contract_reason,
     menu_scroll_next_direction,
     menu_scroll_reset_progress_for_direction,
     menu_scroll_signature_changed,
     menu_scroll_vertical_gesture,
     run_fixtures as run_menu_scroll_policy_fixtures,
+    validate_menu_scroll_contract_reasons,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 run_menu_scroll_policy_fixtures()
-print("[acceptance][menu-scroll-policy] PASS center-corridor=middle-half; retry=2-per-direction; both-directions-stall=terminal", flush=True)
+if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
+    raise AssertionError("live harness and menu policy reason-map keys diverged")
+print("[acceptance][menu-scroll-policy] PASS center-corridor=middle-half; retry=2-per-direction; both-directions-stall=terminal; specific-reasons=15", flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True, write_through=True)
@@ -7689,7 +7694,7 @@ def _test_ui_observation_budget_1071():
             and node.func.id == "record_ui_observation_progress"
         ]
         if len(calls) != 2:
-            raise AssertionError("menu scroll must record target visibility and measured viewport changes exactly once each")
+            raise AssertionError(menu_scroll_contract_reason("progress_call_count"))
         signature_assignments = [
             node.value
             for node in ast.walk(tree)
@@ -7707,18 +7712,14 @@ def _test_ui_observation_budget_1071():
             or ast.dump(signature_assignments[0], include_attributes=False)
             != ast.dump(expected_signature_call, include_attributes=False)
         ):
-            raise AssertionError(
-                "menu scroll must require an earlier signature and a true signature change before crediting viewport progress"
-            )
+            raise AssertionError(menu_scroll_contract_reason("progress_signature_source"))
         _require_progress_call_in_if(
-            actual,
-            "point is not None",
-            "menu scroll must credit only a visible target",
+            actual, "point is not None",
+            menu_scroll_contract_reason("progress_visible_target"),
         )
         _require_progress_call_in_if(
-            actual,
-            "signature_changed",
-            "menu scroll must require an earlier signature and a true signature change before crediting viewport progress",
+            actual, "signature_changed",
+            menu_scroll_contract_reason("progress_changed_viewport"),
         )
 
     def require_menu_scroll_gesture_contract(actual):
@@ -7755,39 +7756,29 @@ def _test_ui_observation_budget_1071():
             and node.targets[0].id == "x"
         ]
         if len(center_calls) != 1 or len(x_assignments) != 1:
-            raise AssertionError(
-                "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback"
-            )
+            raise AssertionError(menu_scroll_contract_reason("center_corridor"))
         if (
             not isinstance(x_assignments[0].value, ast.Call)
             or not isinstance(x_assignments[0].value.func, ast.Name)
             or x_assignments[0].value.func.id != "menu_scroll_center_x"
         ):
-            raise AssertionError(
-                "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback"
-            )
+            raise AssertionError(menu_scroll_contract_reason("center_corridor"))
         if len(recovery_calls) != 1:
-            raise AssertionError(
-                "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall"
-            )
+            raise AssertionError(menu_scroll_contract_reason("bounded_direction_recovery"))
         if len(vertical_calls) != 1:
-            raise AssertionError(
-                "menu swipes must derive both Y coordinates from the measured, safe ScrollView viewport"
-            )
+            raise AssertionError(menu_scroll_contract_reason("vertical_gesture_count"))
         vertical_args = vertical_calls[0].args
-        expected_vertical_args = ["bounds", "direction", "screen_size", "safe_inset"]
+        expected_geometry_args = ["bounds", "direction", "screen_size"]
         if (
-            len(vertical_args) != len(expected_vertical_args)
+            len(vertical_args) != 4
             or any(not isinstance(arg, ast.Name) or arg.id != expected
-                   for arg, expected in zip(vertical_args, expected_vertical_args))
+                   for arg, expected in zip(vertical_args[:3], expected_geometry_args))
         ):
-            raise AssertionError(
-                "menu vertical gesture must use live bounds, direction, screen size, and safe inset"
-            )
+            raise AssertionError(menu_scroll_contract_reason("vertical_live_geometry"))
+        if not isinstance(vertical_args[3], ast.Name) or vertical_args[3].id != "safe_inset":
+            raise AssertionError(menu_scroll_contract_reason("safe_viewport_inset"))
         if len(reset_calls) != 1:
-            raise AssertionError(
-                "menu scroll progress must clear only the direction that moved and retain the opposite-edge proof"
-            )
+            raise AssertionError(menu_scroll_contract_reason("directional_edge_proof"))
         reset_args = reset_calls[0].args
         expected_reset_args = ["no_progress_by_direction", "last_swipe_direction", "signature_changed"]
         if (
@@ -7795,9 +7786,7 @@ def _test_ui_observation_budget_1071():
             or any(not isinstance(arg, ast.Name) or arg.id != expected
                    for arg, expected in zip(reset_args, expected_reset_args))
         ):
-            raise AssertionError(
-                "menu scroll must preserve per-direction no-progress state across reverse movement"
-            )
+            raise AssertionError(menu_scroll_contract_reason("directional_reset_arguments"))
 
     def require_menu_action_route_contract(actual):
         tree = parse_live_member(actual, "measured menu action route")
@@ -7814,9 +7803,7 @@ def _test_ui_observation_budget_1071():
             and node.func.id in {"locate_menu_action", "exact_visible_center"}
         ]
         if len(calls) != 1 or legacy:
-            raise AssertionError(
-                "menu action taps must use one measured ScrollView lookup and must not fall back to screen-relative/global locators"
-            )
+            raise AssertionError(menu_scroll_contract_reason("tap_measured_viewport_route"))
         keyword_map = {item.arg: item.value for item in calls[0].keywords if item.arg}
         if (
             not isinstance(keyword_map.get("exact_only"), ast.Constant)
@@ -7824,10 +7811,7 @@ def _test_ui_observation_budget_1071():
             or not isinstance(keyword_map.get("return_observation"), ast.Constant)
             or keyword_map["return_observation"].value is not True
         ):
-            raise AssertionError(
-                "menu tap must consume the exact target and hierarchy from one fresh viewport observation"
-            )
-
+            raise AssertionError(menu_scroll_contract_reason("tap_exact_fresh_observation"))
         route_assignments = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Assign)
@@ -7888,18 +7872,14 @@ def _test_ui_observation_budget_1071():
             or len(tap_calls) != 1
             or len(menu_dismissals) != 1
         ):
-            raise AssertionError(
-                "menu action must tap once at the exact point from the measured viewport and verify menu dismissal"
-            )
+            raise AssertionError(menu_scroll_contract_reason("tap_single_point_and_dismiss"))
         if not (
             route_assignments[0].lineno
             < point_assignments[0].lineno
             < tap_calls[0].lineno
             < menu_dismissals[0].lineno
         ):
-            raise AssertionError(
-                "menu action dispatch must follow fresh viewport resolution and precede verified menu dismissal"
-            )
+            raise AssertionError(menu_scroll_contract_reason("tap_dispatch_order"))
 
     def require_progress_recorder_contract(actual):
         tree = parse_live_member(actual, "observation progress recorder")
@@ -8756,7 +8736,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_progress, require_menu_scroll_progress_contract,
         "Measured menu scroll progress",
-        "menu scroll must require an earlier signature and a true signature change before crediting viewport progress",
+        menu_scroll_contract_reason("progress_signature_source"),
     )
 
 
@@ -8767,7 +8747,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_edge, require_menu_scroll_gesture_contract,
         "Menu scrollbar-edge gesture",
-        "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback",
+        menu_scroll_contract_reason("center_corridor"),
     )
 
     mutated_menu_recovery = mutate_exactly_once(
@@ -8779,7 +8759,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_recovery, require_menu_scroll_gesture_contract,
         "Menu unbounded no-progress retry",
-        "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall",
+        menu_scroll_contract_reason("bounded_direction_recovery"),
     )
 
     mutated_menu_unsafe_vertical = mutate_unique_call_argument(
@@ -8792,7 +8772,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_unsafe_vertical, require_menu_scroll_gesture_contract,
         "Menu gesture outside safe viewport",
-        "menu swipes must derive both Y coordinates from the measured, safe ScrollView viewport",
+        menu_scroll_contract_reason("safe_viewport_inset"),
     )
 
     mutated_menu_edge_state = mutate_unique_assignment_call(
@@ -8806,7 +8786,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_edge_state, require_menu_scroll_gesture_contract,
         "Menu edge proof reset after reverse movement",
-        "menu scroll progress must clear only the direction that moved and retain the opposite-edge proof",
+        menu_scroll_contract_reason("directional_edge_proof"),
     )
 
     mutated_menu_action_route = mutate_unique_call_target(
@@ -8819,7 +8799,7 @@ def _test_ui_observation_budget_1071():
     require_mutation_rejected_by(
         mutated_menu_action_route, require_menu_action_route_contract,
         "Menu tap bypasses measured viewport",
-        "menu action taps must use one measured ScrollView lookup and must not fall back to screen-relative/global locators",
+        menu_scroll_contract_reason("tap_measured_viewport_route"),
     )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy

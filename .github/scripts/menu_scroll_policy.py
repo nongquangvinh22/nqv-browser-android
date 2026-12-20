@@ -2,6 +2,65 @@
 """Measured viewport, safe gesture, and bounded recovery policy for the native menu."""
 from __future__ import annotations
 
+# Stable diagnostics shared by the live-harness AST mutations and policy fixtures.
+MENU_SCROLL_CONTRACT_REASONS = {
+    "progress_call_count": "menu scroll must record target visibility and measured viewport changes exactly once each",
+    "progress_signature_source": "menu scroll must require an earlier signature and a true signature change before crediting viewport progress",
+    "progress_visible_target": "menu scroll must credit only a visible target",
+    "progress_changed_viewport": "menu scroll must credit viewport progress only when the measured signature changed",
+    "center_corridor": "menu swipe must use one measured center-corridor coordinate, not a scrollbar-edge fallback",
+    "bounded_direction_recovery": "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall",
+    "vertical_gesture_count": "menu scroll must derive exactly one vertical gesture from the measured safe ScrollView viewport",
+    "vertical_live_geometry": "menu vertical gesture must use live bounds, direction, and screen size",
+    "safe_viewport_inset": "menu safe-viewport gesture must pass the live positive safe inset and keep both endpoints within the display-safe area",
+    "directional_edge_proof": "menu scroll must clear only the direction that moved and retain the opposite-edge no-progress proof",
+    "directional_reset_arguments": "menu scroll reset must use the live per-direction counters, last swipe direction, and measured signature-change result",
+    "tap_measured_viewport_route": "menu action taps must use one measured ScrollView lookup and must not fall back to screen-relative/global locators",
+    "tap_exact_fresh_observation": "menu tap must consume the exact target and hierarchy from one fresh viewport observation",
+    "tap_single_point_and_dismiss": "menu action must tap once at the exact point from the measured viewport and verify menu dismissal",
+    "tap_dispatch_order": "menu action dispatch must follow fresh viewport resolution and precede verified menu dismissal",
+}
+
+
+def menu_scroll_contract_reason(key: str) -> str:
+    """Return one dedicated reason; unknown keys never fall back to a generic message."""
+    if not isinstance(key, str) or key not in MENU_SCROLL_CONTRACT_REASONS:
+        raise KeyError("unknown menu-scroll contract reason: " + repr(key))
+    return MENU_SCROLL_CONTRACT_REASONS[key]
+
+
+def validate_menu_scroll_contract_reasons() -> frozenset[str]:
+    """Reject missing, duplicate, empty, or generic menu-scroll reason mappings."""
+    required = {
+        "progress_call_count", "progress_signature_source", "progress_visible_target",
+        "progress_changed_viewport", "center_corridor", "bounded_direction_recovery",
+        "vertical_gesture_count", "vertical_live_geometry", "safe_viewport_inset",
+        "directional_edge_proof", "directional_reset_arguments",
+        "tap_measured_viewport_route", "tap_exact_fresh_observation",
+        "tap_single_point_and_dismiss", "tap_dispatch_order",
+    }
+    actual = set(MENU_SCROLL_CONTRACT_REASONS)
+    if actual != required:
+        raise AssertionError("menu-scroll contract reason coverage mismatch: " + repr(sorted(actual ^ required)))
+    values = list(MENU_SCROLL_CONTRACT_REASONS.values())
+    if any(not isinstance(value, str) or not value.strip() for value in values):
+        raise AssertionError("menu-scroll contract reasons must be non-empty strings")
+    if len(set(values)) != len(values):
+        raise AssertionError("menu-scroll contract reasons must be unique per violated invariant")
+    generic = ("contract mismatch", "live contract mismatch", "menu scroll live contract")
+    if any(any(fragment in value.casefold() for fragment in generic) for value in values):
+        raise AssertionError("menu-scroll contract reasons must never use a generic mismatch reason")
+    required_fragments = {
+        "safe_viewport_inset": ("positive safe inset", "display-safe area"),
+        "directional_edge_proof": ("only the direction", "opposite-edge"),
+        "tap_measured_viewport_route": ("measured ScrollView lookup", "screen-relative/global locators"),
+    }
+    for key, fragments in required_fragments.items():
+        value = menu_scroll_contract_reason(key)
+        if any(fragment not in value for fragment in fragments):
+            raise AssertionError("menu-scroll reason is not specific enough for " + key + ": " + value)
+    return frozenset(actual)
+
 
 def _bounds(values, label):
     if not isinstance(values, (tuple, list)) or len(values) != 4:
@@ -183,6 +242,7 @@ def menu_scroll_next_direction(
 
 def run_fixtures() -> None:
     """Positive and fail-closed geometry fixtures shared by Android CI and Emulator UI."""
+    validate_menu_scroll_contract_reasons()
     bounds = [38, 466, 1042, 2129]
     screen = (1080, 2400)
     safe = 72  # 24dp at the 480dpi emulator fixture scale
@@ -244,19 +304,36 @@ def run_fixtures() -> None:
     else:
         raise AssertionError("duplicate exact clickable menu rows must be rejected")
 
-    # A viewport that overlaps the fixed dock or a system edge is not a gesture target.
-    for invalid_bounds in (
-        [38, 466, 1042, 2420],
-        [38, 0, 1042, 600],
-        [38, 466, 1042, 700],
-        [10, 466, 110, 2129],
-    ):
+    # Safe-inset and viewport failures retain their own specific reasons.
+    try:
+        menu_scroll_vertical_gesture(bounds, 1, screen, 0)
+    except ValueError as error:
+        if str(error) != "safe display inset must be a positive integer":
+            raise AssertionError("zero safe inset was rejected for the wrong reason: " + str(error)) from error
+    else:
+        raise AssertionError("zero safe inset must be rejected")
+
+    def expect_geometry_rejection(invalid_bounds, expected_reason):
         try:
             menu_scroll_vertical_gesture(invalid_bounds, 1, screen, safe)
-        except ValueError:
-            pass
+        except ValueError as error:
+            if str(error) != expected_reason:
+                raise AssertionError("menu viewport was rejected for the wrong reason: " + str(error)) from error
         else:
-            raise AssertionError("unsafe, clipped, or too-short menu viewport must be rejected")
+            raise AssertionError("unsafe menu viewport escaped its geometry contract")
+
+    expect_geometry_rejection(
+        [38, 466, 1042, 2420], "menu ScrollView escapes the safe display bounds"
+    )
+    expect_geometry_rejection(
+        [38, 0, 1042, 600], "menu ScrollView escapes the safe display bounds"
+    )
+    expect_geometry_rejection(
+        [38, 466, 1042, 700], "menu ScrollView has no usable gesture viewport"
+    )
+    expect_geometry_rejection(
+        [10, 466, 110, 2129], "menu scroll center escapes the safe display corridor"
+    )
 
     # An unchanged measured viewport earns no progress; both edges terminate recovery.
     initial_signature = (("Trang chủ", 500, 620), tuple(bounds))

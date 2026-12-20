@@ -7,7 +7,11 @@ import difflib
 import math
 import re
 from pathlib import Path
-from menu_scroll_policy import run_fixtures as run_menu_scroll_policy_fixtures
+from menu_scroll_policy import (
+    menu_scroll_contract_reason,
+    run_fixtures as run_menu_scroll_policy_fixtures,
+    validate_menu_scroll_contract_reasons,
+)
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
@@ -2824,6 +2828,11 @@ def validate_launcher_readiness_contract() -> None:
 
 def run_fixtures() -> int:
     run_menu_scroll_policy_fixtures()
+    reason_keys = validate_menu_scroll_contract_reasons()
+    if not {"safe_viewport_inset", "directional_edge_proof", "tap_measured_viewport_route"}.issubset(reason_keys):
+        raise AssertionError("menu-scroll recovery preflight is missing a dedicated safe/edge/tap reason")
+    if "positive safe inset" not in menu_scroll_contract_reason("safe_viewport_inset"):
+        raise AssertionError("menu-scroll recovery preflight lost the safe-inset-specific reason")
     print("[fixtures][menu-scroll-policy] PASS measured viewport; unchanged signatures; both directions; stale/duplicate/dock/safe rejection", flush=True)
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
     # With 10 nominal attempts but only one complete minimum-size attempt left,
