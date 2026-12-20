@@ -1242,17 +1242,49 @@ def validate_launcher_readiness_contract() -> None:
         if pidof_templates[0][2].count("pidof -s ") != 1 or "pid_output" not in pidof_templates[0][2] or "pid_rc" not in pidof_templates[0][2]:
             raise AssertionError("Launcher pidof must preserve separately delimited output and return-code markers")
 
-        get_state_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                           and isinstance(node.func, ast.Name) and node.func.id == "_adb_raw"
-                           and node.args and isinstance(node.args[0], ast.List)
-                           and len(node.args[0].elts) == 1 and isinstance(node.args[0].elts[0], ast.Constant)
-                           and node.args[0].elts[0].value == "get-state"]
-        timeout_handlers = [handler for node in ast.walk(tree) if isinstance(node, ast.Try)
-                            for handler in node.handlers
-                            if isinstance(handler.type, ast.Attribute)
-                            and isinstance(handler.type.value, ast.Name) and handler.type.value.id == "subprocess"
-                            and handler.type.attr == "TimeoutExpired"]
-        transport_diagnostic_branches = [
+        get_state_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_adb_raw"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+            and len(node.args[0].elts) == 1
+            and isinstance(node.args[0].elts[0], ast.Constant)
+            and node.args[0].elts[0].value == "get-state"
+        ]
+        parent_by_node = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+
+        def ancestors(node):
+            result = []
+            current = node
+            while current in parent_by_node:
+                current = parent_by_node[current]
+                result.append(current)
+            return result
+
+        def belongs_to_body(node, owner, statements):
+            current = node
+            while current in parent_by_node and parent_by_node[current] is not owner:
+                current = parent_by_node[current]
+            return (
+                parent_by_node.get(current) is owner
+                and any(current is statement for statement in statements)
+            )
+
+        timeout_handlers = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.ExceptHandler)
+            and isinstance(node.type, ast.Attribute)
+            and isinstance(node.type.value, ast.Name)
+            and node.type.value.id == "subprocess"
+            and node.type.attr == "TimeoutExpired"
+        ]
+        transport_error_branches = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.If)
             and any(
@@ -1260,20 +1292,96 @@ def validate_launcher_readiness_contract() -> None:
                 for child in ast.walk(node.test)
             )
             and any(
-                any(call is get_state_calls[1] for call in ast.walk(statement))
-                for statement in node.body
+                isinstance(child, ast.Compare)
+                and isinstance(child.left, ast.Attribute)
+                and isinstance(child.left.value, ast.Name)
+                and child.left.value.id == "result"
+                and child.left.attr == "returncode"
+                and len(child.ops) == 1
+                and isinstance(child.ops[0], ast.NotEq)
+                and len(child.comparators) == 1
+                and isinstance(child.comparators[0], ast.Constant)
+                and child.comparators[0].value == 0
+                for child in ast.walk(node.test)
             )
         ]
+        timeout_diagnostic_calls = [
+            call for call in get_state_calls
+            if any(
+                isinstance(parent, ast.ExceptHandler)
+                and parent in timeout_handlers
+                and belongs_to_body(call, parent, parent.body)
+                for parent in ancestors(call)
+            )
+        ]
+        transport_diagnostic_calls = [
+            call for call in get_state_calls
+            if any(
+                belongs_to_body(call, branch, branch.body)
+                for branch in transport_error_branches
+            )
+        ]
+
+        expected_diagnostic_timeout = ast.parse(
+            "min(0.12, diagnostic_remaining)", mode="eval"
+        ).body
+        bounded_timeout_calls = [
+            call for call in get_state_calls
+            if len(call.keywords) == 1
+            and call.keywords[0].arg == "timeout"
+            and ast.dump(call.keywords[0].value, include_attributes=False)
+            == ast.dump(expected_diagnostic_timeout, include_attributes=False)
+        ]
+        remaining_diagnostic_bindings = assigned_values(
+            tree, "diagnostic_remaining"
+        )
+        bounded_remaining_bindings = [
+            value for value in remaining_diagnostic_bindings
+            if isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "min"
+            and len(value.args) == 2
+            and isinstance(value.args[0], ast.BinOp)
+            and isinstance(value.args[0].left, ast.Name)
+            and value.args[0].left.id == "deadline"
+            and isinstance(value.args[0].op, ast.Sub)
+            and isinstance(value.args[0].right, ast.Call)
+            and isinstance(value.args[0].right.func, ast.Attribute)
+            and isinstance(value.args[0].right.func.value, ast.Name)
+            and value.args[0].right.func.value.id == "time"
+            and value.args[0].right.func.attr == "monotonic"
+            and isinstance(value.args[1], ast.Call)
+            and isinstance(value.args[1].func, ast.Name)
+            and value.args[1].func.id == "check_acceptance_deadline"
+        ]
+
+        def has_diagnostic_floor_guard(call):
+            return any(
+                isinstance(parent, ast.If)
+                and ast.dump(parent.test, include_attributes=False)
+                == ast.dump(
+                    ast.parse("diagnostic_remaining >= 0.02", mode="eval").body,
+                    include_attributes=False,
+                )
+                and belongs_to_body(call, parent, parent.body)
+                for parent in ancestors(call)
+            )
+
+        guarded_calls = timeout_diagnostic_calls + transport_diagnostic_calls
         if (
             len(get_state_calls) != 2
-            or not any(
-                any(call is get_state_calls[0] for call in ast.walk(handler))
-                for handler in timeout_handlers
-            )
-            or len(transport_diagnostic_branches) != 1
+            or len(timeout_diagnostic_calls) != 1
+            or len(transport_error_branches) != 1
+            or len(transport_diagnostic_calls) != 1
+            or len({id(call) for call in guarded_calls}) != 2
+            or {id(call) for call in guarded_calls} != {id(call) for call in get_state_calls}
+            or len(bounded_timeout_calls) != 2
+            or len(remaining_diagnostic_bindings) != 2
+            or len(bounded_remaining_bindings) != 2
+            or not all(has_diagnostic_floor_guard(call) for call in get_state_calls)
         ):
             raise AssertionError(
-                "Launcher ADB get-state calls must remain bounded diagnostics for composite timeout and explicit transport errors only"
+                "Launcher ADB get-state calls must be confined to the composite-timeout and explicit-transport-error branches, with deadline-clamped diagnostic budgets only"
             )
 
         for command in ("dumpsys activity activities", "dumpsys activity processes",
@@ -1836,7 +1944,7 @@ def validate_launcher_readiness_contract() -> None:
         ),
         lambda changed: package_contract(policy, changed),
         "remove ADB get-state transport verification",
-        "Launcher probe must verify the ADB transport state before guest process inspection",
+        "Launcher ADB get-state calls must be confined to the composite-timeout and explicit-transport-error branches, with deadline-clamped diagnostic budgets only",
     )
     track("get-state")
 
