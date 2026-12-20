@@ -2,6 +2,7 @@
 """Static preflight for passive DockPageHost and live descendant touch/focus routing."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +24,16 @@ HOST_BINDINGS = (
 
 def fail(message: str) -> None:
     raise SystemExit("DOCK PAGE HOST PREFLIGHT FAILED: " + message)
+
+
+def missing_test_fixtures(test_source: str, names: tuple[str, ...]) -> list[str]:
+    """Require a real @Test-annotated Kotlin function, not a comment/string match."""
+    missing: list[str] = []
+    for name in names:
+        pattern = r"@Test(?:\s*\([^)]*\))?\s*fun\s+" + re.escape(name) + r"\s*\("
+        if re.search(pattern, test_source) is None:
+            missing.append(name)
+    return missing
 
 
 def is_passive(host: dict[str, bool]) -> bool:
@@ -185,11 +196,10 @@ def main() -> None:
     if focus_restore < 0 or focus_refresh <= focus_restore:
         fail("final dock close must request WebView focus before scheduling the new cache")
 
-    required_focus_tests = (
+    # These fixtures assert snapshot owner selection/identity and therefore belong
+    # to AcceptanceSnapshotFocusOwnerContractTest.kt, not the interaction-policy suite.
+    required_focus_owner_tests = (
         "passiveDockPageHostIsNeverResolvedAsFocusOwner",
-        "restoredDockPagePrefersItsSavedLiveDescendantOverFallbackTargets",
-        "dockPageFocusRestoreSkipsStaleHostHiddenDisabledAndDetachedTargets",
-        "dockPageFocusRestoreFailsClosedWhenHostIsNotPassiveOrChildIdentityIsMissing",
         "focusedDockPageDescendantUsesItsOwnIdentityInsteadOfPassiveHost",
         "legacyPassiveDockPageOwnerAndUnfocusedDockChildFailClosed",
         "dockPageDescendantCannotBorrowHostIdentityOrPassWhenHidden",
@@ -197,23 +207,42 @@ def main() -> None:
         "focusedModalChildRemainsOwnerAboveVisibleDockPage",
         "addressAndImeTransitionsRemainValidWhenDockPageIsVisible",
     )
-    missing_focus_tests = [item for item in required_focus_tests if item not in focus_owner_tests]
-    if missing_focus_tests:
-        fail("dock-page focus-owner fixtures are missing: " + repr(missing_focus_tests))
+    missing_focus_owner_tests = missing_test_fixtures(focus_owner_tests, required_focus_owner_tests)
+    if missing_focus_owner_tests:
+        fail("snapshot focus-owner Kotlin fixtures are missing: " + repr(missing_focus_owner_tests))
 
-    required_tests = (
+    # Descendant restoration is a separate pure policy. Keep its executable
+    # behavior tests in DockPageHostInteractionPolicyTest.kt, where that policy lives.
+    required_restore_policy_tests = (
+        "restoredDockPagePrefersItsSavedLiveDescendantOverFallbackTargets",
+        "dockPageFocusRestoreSkipsStaleHostHiddenDisabledAndDetachedTargets",
+        "dockPageFocusRestoreFailsClosedWhenHostIsNotPassiveOrChildIdentityIsMissing",
+    )
+    missing_restore_policy_tests = missing_test_fixtures(tests, required_restore_policy_tests)
+    if missing_restore_policy_tests:
+        fail("dock-page descendant-restore policy fixtures are missing: " + repr(missing_restore_policy_tests))
+
+    required_interaction_tests = (
         "focusableNonClickableHostFailsPassiveContractButDoesNotClaimToBlockTouch",
         "passiveRootHostRoutesTouchAndFocusToItsDynamicChildren",
         "clickableHostOrHostFirstFocusCannotMasqueradeAsPassiveDescendantRouting",
+    )
+    missing_interaction_tests = missing_test_fixtures(tests, required_interaction_tests)
+    if missing_interaction_tests:
+        fail("passive-host interaction Kotlin fixtures are missing: " + repr(missing_interaction_tests))
+
+    required_interaction_contracts = (
         "assertFalse(DockPageHostInteractionPolicy.isPassiveActivityRootChild(focusHijackingHost))",
         "assertTrue(DockPageHostInteractionPolicy.childCanReceiveTouch(focusHijackingHost, child))",
         "assertFalse(DockPageHostInteractionPolicy.childCanReceiveFocus(focusHijackingHost, child))",
         "assertTrue(DockPageHostInteractionPolicy.childCanReceiveTouch(passiveHost, child))",
         "assertTrue(DockPageHostInteractionPolicy.childCanReceiveFocus(passiveHost, child))",
     )
-    missing_tests = [item for item in required_tests if item not in tests]
-    if missing_tests:
-        fail("positive/negative Kotlin fixtures are missing: " + repr(missing_tests))
+    missing_interaction_contracts = [
+        item for item in required_interaction_contracts if item not in tests
+    ]
+    if missing_interaction_contracts:
+        fail("positive/negative passive-host interaction assertions are missing: " + repr(missing_interaction_contracts))
 
     focusable_host = {
         "parent_is_root": True, "clickable": False, "focusable": True,

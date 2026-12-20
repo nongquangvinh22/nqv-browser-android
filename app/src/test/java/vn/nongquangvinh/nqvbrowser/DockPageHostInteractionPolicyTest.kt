@@ -139,11 +139,23 @@ class DockPageHostInteractionPolicyTest {
         val disabled = valid.copy(identity = 704L, enabled = false)
         val notFocusable = valid.copy(identity = 705L, focusable = false)
         val notFocusableInTouchMode = valid.copy(identity = 706L, focusableInTouchMode = false)
+        val staleIdentity = valid.copy(identity = 0L)
+        val outsideHost = valid.copy(identity = 708L, descendantOfHost = false)
         assertEquals(
             707L,
             DockPageHostInteractionPolicy.resolveFocusRestoreCandidate(
                 passiveHost,
-                listOf(hostCandidate, detached, hidden, disabled, notFocusable, notFocusableInTouchMode, valid)
+                listOf(
+                    hostCandidate,
+                    staleIdentity,
+                    outsideHost,
+                    detached,
+                    hidden,
+                    disabled,
+                    notFocusable,
+                    notFocusableInTouchMode,
+                    valid
+                )
             )
         )
     }
