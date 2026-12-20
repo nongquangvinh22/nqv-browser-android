@@ -1123,6 +1123,27 @@ open class MainActivity : android.app.Activity() {
             detail: String = "",
             callbackEvent: String = "none"
         ): Boolean {
+            val progressTag = if (kind == "navigation") "NQV-NavigationState" else "NQV-ViewSnapshot"
+            if (
+                callbackEvent !in setOf("none", "started", "finished") ||
+                (callbackEvent == "started" && state != "started") ||
+                (callbackEvent == "finished" && state !in setOf("published", "write-failed"))
+            ) {
+                android.util.Log.e(
+                    progressTag,
+                    "SNAPSHOT_PROGRESS_INVALID_CALLBACK_EVENT|kind=$kind|requestId=$requestId|" +
+                        "state=$state|event=$callbackEvent"
+                )
+                return false
+            }
+            if (callbackEvent != "none" && Looper.myLooper() !== Looper.getMainLooper()) {
+                android.util.Log.e(
+                    progressTag,
+                    "SNAPSHOT_PROGRESS_CALLBACK_OUTSIDE_MAIN_LOOPER|kind=$kind|requestId=$requestId|" +
+                        "event=$callbackEvent|thread=" + Thread.currentThread().name
+                )
+                return false
+            }
             val progressFile = java.io.File(
                 activity.cacheDir,
                 "nqv-$kind-progress-$requestId.json"

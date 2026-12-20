@@ -550,6 +550,133 @@ def _kotlin_block_after(source: str, declaration: str, label: str) -> str:
     return _kotlin_braced_region(source, opening, label)
 
 
+
+
+def _kotlin_function_signature_and_body(
+    source: str, declaration: str, label: str
+) -> tuple[str, str]:
+    """Separate a Kotlin function signature from its balanced lexical body."""
+    start = source.find(declaration)
+    if start < 0:
+        raise ValueError(f"{label}: declaration missing")
+    opening = source.find("{", start + len(declaration))
+    if opening < 0:
+        raise ValueError(f"{label}: body missing")
+    signature = source[start:opening]
+    body = _kotlin_braced_region(source, opening, label)
+    return signature, body
+
+
+def _navigation_progress_writer_contract_violations(
+    signature: str, body: str
+) -> list[str]:
+    violations: list[str] = []
+    if 'callbackEvent: String = "none"' not in signature:
+        violations.append("callbackEvent default must be none in the declaration signature")
+    required_body = (
+        ('"started" -> now', "callback start clock must be the actual callback event time"),
+        ('"finished" -> if (callbackStartedAt != null) now',
+         "callback finish clock must follow a proven callback start"),
+        ('"callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL',
+         "callback start timestamp must remain distinct and nullable"),
+        ('"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
+         "callback finish timestamp must remain distinct and nullable"),
+        ('"callbackEvent", callbackEvent', "callback event must be persisted"),
+        ('"receiverElapsedRealtimeMs"', "queue timing must read receiver ingress"),
+        ('"queueWaitMeasuredFrom"', "queue timing origin must be explicit"),
+        ('(startedAt - queuedAt).coerceAtLeast(0L)',
+         "queue wait must use the monotonic startedAt-minus-queuedAt interval"),
+        ('if (receiverEnteredAt > 0L) {',
+         "receiver-entry origin must only be claimed when a positive ingress timestamp was read"),
+        ('callbackEvent !in setOf("none", "started", "finished")',
+         "callback event values must be constrained"),
+        ('callbackEvent != "none" && Looper.myLooper() !== Looper.getMainLooper()',
+         "callback clocks must be rejected outside the Main Looper"),
+        ('callbackEvent == "started" && state != "started"',
+         "started callback event must match started progress state"),
+        ('callbackEvent == "finished" && state !in setOf("published", "write-failed")',
+         "finished callback event must match a terminal progress state"),
+    )
+    for token, reason in required_body:
+        if token not in body:
+            violations.append(reason)
+    if 'if (startedAt > 0L) startedAt else JSONObject.NULL' in body:
+        violations.append("generic publisher startedAt must never populate callbackStartedAt")
+    return violations
+
+
+def _test_navigation_progress_writer_contract_mutations(
+    signature: str, body: str
+) -> None:
+    baseline = _navigation_progress_writer_contract_violations(signature, body)
+    if baseline:
+        fail("live progress writer violates callback/queue clock contract: " + repr(baseline))
+
+    mutations = (
+        (
+            "callback-event-default",
+            signature.replace(
+                'callbackEvent: String = "none"',
+                'callbackEvent: String = "started"',
+                1,
+            ),
+            body,
+            "callbackEvent default must be none",
+        ),
+        (
+            "publisher-start-leaks-into-callback-clock",
+            signature,
+            body.replace('"started" -> now', '"started" -> startedAt', 1),
+            "callback start clock must be the actual callback event time",
+        ),
+        (
+            "queue-clock-origin",
+            signature,
+            body.replace(
+                '(startedAt - queuedAt).coerceAtLeast(0L)',
+                '(now - queuedAt).coerceAtLeast(0L)',
+                1,
+            ),
+            "queue wait must use the monotonic startedAt-minus-queuedAt interval",
+        ),
+        (
+            "worker-forged-callback-event",
+            signature,
+            body.replace(
+                'Looper.myLooper() !== Looper.getMainLooper()',
+                'Looper.myLooper() === Looper.getMainLooper()',
+                1,
+            ),
+            "callback clocks must be rejected outside the Main Looper",
+        ),
+        (
+            "unobserved-receiver-entry",
+            signature,
+            body.replace(
+                'if (receiverEnteredAt > 0L) {',
+                'if (receiverEnteredAt >= 0L) {',
+                1,
+            ),
+            "receiver-entry origin must only be claimed when a positive ingress timestamp was read",
+        ),
+    )
+    for label, mutated_signature, mutated_body, expected in mutations:
+        violations = _navigation_progress_writer_contract_violations(
+            mutated_signature, mutated_body
+        )
+        if expected not in violations:
+            fail(
+                f"progress writer mutation escaped semantic validation: {label}; "
+                f"violations={violations!r}"
+            )
+    print(
+        "[preflight][navigation-progress-writer-mutations] PASS "
+        "signature-default; callback-vs-publisher-clock; queue-origin; "
+        "MainLooper-only-events; observed-ingress-origin",
+        flush=True,
+    )
+
+
 def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
     """Validate the actual rebase contract and its nonce AtomicFile publish path."""
     violations: list[str] = []
@@ -1179,32 +1306,16 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
         main = main_path.read_text(encoding="utf-8")
     except OSError as error:
         fail("could not read immutable navigation-cache publication source: " + repr(error))
-    writer = _kotlin_block_after(
+    writer_signature, writer = _kotlin_function_signature_and_body(
         main, "private fun writeAcceptanceSnapshotProgress(", "snapshot progress writer"
     )
+    _test_navigation_progress_writer_contract_mutations(writer_signature, writer)
     dispatcher = _kotlin_block_after(
         main, "private fun dispatchAcceptanceSnapshotToMain(", "Main-Looper snapshot dispatcher"
     )
     publisher = _kotlin_block_after(
         main, "private fun publishCachedNavigationSnapshot(", "immutable-cache publisher"
     )
-    required_writer = (
-        "callbackEvent: String = \"none\"",
-        '"started" -> now',
-        '"finished" -> if (callbackStartedAt != null) now',
-        '"callbackStartedAtElapsedRealtimeMs", callbackStartedAt ?: JSONObject.NULL',
-        '"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
-        '"receiverElapsedRealtimeMs"',
-        '"queueWaitMeasuredFrom"',
-        '"(startedAt - queuedAt).coerceAtLeast(0L)"',
-        'if (receiverEnteredAt > 0L) {',
-    )
-    missing = [token for token in required_writer if token not in writer]
-    if missing:
-        fail("progress writer does not separate Main-Looper callback clocks from publisher start: " + repr(missing))
-    if 'if (startedAt > 0L) startedAt else JSONObject.NULL' in writer:
-        fail("generic progress startedAt must never be copied to callbackStartedAt")
-
     gate_claim = dispatcher.find("if (!dispatchGate.claimStart())")
     callback_start = dispatcher.find('callbackEvent = "started"', gate_claim)
     if gate_claim < 0 or callback_start < gate_claim:
