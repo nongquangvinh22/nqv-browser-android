@@ -2870,6 +2870,49 @@ def resumed_browser_activity_component():
 
 
 
+LAUNCHER_READINESS_PROBE_MIN_SECONDS = 1.25
+LAUNCHER_READINESS_PROBE_MAX_SECONDS = 2.5
+LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS = 0.15
+
+
+def launcher_readiness_probe_timeout(
+    remaining_seconds,
+    samples_remaining,
+    minimum_probe_seconds=LAUNCHER_READINESS_PROBE_MIN_SECONDS,
+    maximum_probe_seconds=LAUNCHER_READINESS_PROBE_MAX_SECONDS,
+    sample_interval_seconds=LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS,
+    diagnostic_reserve_seconds=LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
+):
+    """Allocate a fair, complete probe budget while reserving later stable samples and diagnosis."""
+    values = (
+        remaining_seconds, minimum_probe_seconds, maximum_probe_seconds,
+        sample_interval_seconds, diagnostic_reserve_seconds,
+    )
+    if any(not math.isfinite(float(value)) for value in values):
+        raise ValueError("Launcher readiness probe budgets must be finite")
+    if type(samples_remaining) is not int or samples_remaining <= 0:
+        raise ValueError("Launcher readiness samples_remaining must be a positive integer")
+    if (
+        minimum_probe_seconds <= 0
+        or maximum_probe_seconds < minimum_probe_seconds
+        or sample_interval_seconds < 0
+        or diagnostic_reserve_seconds < 0
+    ):
+        raise ValueError("Launcher readiness probe budget bounds are invalid")
+    inter_sample_reserve = (samples_remaining - 1) * sample_interval_seconds
+    available = (
+        float(remaining_seconds)
+        - inter_sample_reserve
+        - float(diagnostic_reserve_seconds)
+    )
+    if available <= 0:
+        return None
+    per_probe_budget = available / samples_remaining
+    if per_probe_budget < minimum_probe_seconds:
+        return None
+    return min(float(maximum_probe_seconds), per_probe_budget)
+
+
 def _launcher_probe_section(output, name):
     begin = "__NQV_" + name + "_BEGIN__"
     end = "__NQV_" + name + "_RC__"
@@ -2882,67 +2925,169 @@ def _launcher_probe_section(output, name):
     return payload[:match.start()].strip(), int(match.group(1))
 
 
-def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
-    """One bounded guest snapshot of Launcher process, Activity, Window, Input and UIA state."""
+def probe_launcher_observation_readiness(
+    label, deadline, command_timeout=2.5, cached_uia_path=None,
+    minimum_probe_seconds=LAUNCHER_READINESS_PROBE_MIN_SECONDS
+):
+    """One bounded, staged guest snapshot of fresh Launcher process, Activity, Window and Input state."""
     started = time.monotonic()
-    remaining = min(deadline - started, check_acceptance_deadline("launcher-readiness:" + label))
-    if remaining <= 0.05:
+    deadline_remaining = min(
+        deadline - started,
+        check_acceptance_deadline("launcher-readiness:" + label),
+    )
+    probe_budget = min(float(command_timeout), max(0.0, deadline_remaining))
+    if probe_budget < minimum_probe_seconds:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
         return {
-            "status": "launcher-readiness-deadline-exhausted",
+            "status": "launcher-readiness-probe-budget-exhausted",
             "pid": "", "signature": "", "stalePids": (),
-            "processEvidence": {},
-            "elapsedMs": round((time.monotonic() - started) * 1000),
-        }
-    try:
-        state_result = _adb_raw(["get-state"], timeout=min(0.25, remaining))
-    except subprocess.TimeoutExpired as error:
-        return {
-            "status": "adb-transport-timeout",
-            "pid": "", "signature": "", "stalePids": (),
-            "processEvidence": {}, "error": repr(error),
-            "elapsedMs": round((time.monotonic() - started) * 1000),
-        }
-    adb_state = (state_result.stdout or "").strip()
-    if state_result.returncode != 0 or adb_state != "device":
-        return {
-            "status": "adb-transport-unavailable",
-            "pid": "", "signature": "", "stalePids": (),
-            "processEvidence": {}, "adbState": adb_state,
-            "elapsedMs": round((time.monotonic() - started) * 1000),
+            "processEvidence": {}, "probeBudgetMs": round(probe_budget * 1000),
+            "deadlineRemainingMs": round(max(0.0, deadline_remaining) * 1000),
+            "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
         }
 
-    probe_script = "\n".join((
-        f"printf '\\n__NQV_PID_BEGIN__\\n'; pidof -s {LAUNCHER_PACKAGE}; printf '\\n__NQV_PID_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n'; dumpsys activity activities; printf '\\n__NQV_ACTIVITY_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_ACTIVITY_PROCESSES_BEGIN__\\n'; dumpsys activity processes; printf '\\n__NQV_ACTIVITY_PROCESSES_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_WINDOW_BEGIN__\\n'; dumpsys window displays; printf '\\n__NQV_WINDOW_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_INPUT_BEGIN__\\n'; dumpsys input; printf '\\n__NQV_INPUT_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_UIA_BEGIN__\\n'; command -v uiautomator; printf '\\n__NQV_UIA_RC__%s\\n' \"$?\"",
-        "printf '\\n__NQV_PS_BEGIN__\\n'; ps -A -o PID,ARGS; printf '\\n__NQV_PS_RC__%s\\n' \"$?\"",
+    probe_script_lines = [
+        "printf '\\n__NQV_STAGE__PIDOF__\\n';",
+        f"pid_output=$(pidof -s {LAUNCHER_PACKAGE} 2>&1); pid_rc=$?;",
+        "printf '\\n__NQV_PID_BEGIN__\\n%s\\n__NQV_PID_RC__%s\\n' \"$pid_output\" \"$pid_rc\";",
+        "printf '\\n__NQV_STAGE__ACTIVITY_ACTIVITIES__\\n';",
+        "activity_dump=$(dumpsys activity activities 2>&1); activity_rc=$?;",
+        "activity_fields=$(printf '%s\\n' \"$activity_dump\" | grep -E '^[[:space:]]*(topResumedActivity|mTopResumedActivity|mResumedActivity|ResumedActivity)[[:space:]]*[:=]|ProcessRecord.*" + LAUNCHER_PACKAGE + "' || true);",
+        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n%s\\n__NQV_ACTIVITY_RC__%s\\n' \"$activity_fields\" \"$activity_rc\";",
+        "if [ -z \"$pid_output\" ] || [ \"$pid_rc\" -ne 0 ]; then",
+        "  printf '\\n__NQV_STAGE__ACTIVITY_PROCESSES__\\n';",
+        "  activity_processes_dump=$(dumpsys activity processes 2>&1); activity_processes_rc=$?;",
+        "  activity_process_fields=$(printf '%s\\n' \"$activity_processes_dump\" | grep -E 'ProcessRecord.*" + LAUNCHER_PACKAGE + "' || true);",
+        "  printf '\\n__NQV_ACTIVITY_PROCESSES_BEGIN__\\n%s\\n__NQV_ACTIVITY_PROCESSES_RC__%s\\n' \"$activity_process_fields\" \"$activity_processes_rc\";",
+        "else",
+        "  activity_processes_rc=0;",
+        "  printf '\\n__NQV_ACTIVITY_PROCESSES_BEGIN__\\n\\n__NQV_ACTIVITY_PROCESSES_RC__0\\n';",
+        "fi;",
+        "printf '\\n__NQV_STAGE__WINDOW__\\n';",
+        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?;",
+        "window_fields=$(printf '%s\\n' \"$window_dump\" | grep -Ei '^[[:space:]]*(mCurrentFocus|mFocusedApp|mFocusedWindow|FocusedWindow)[[:space:]]*[:=]' || true);",
+        "printf '\\n__NQV_WINDOW_BEGIN__\\n%s\\n__NQV_WINDOW_RC__%s\\n' \"$window_fields\" \"$window_rc\";",
+        "printf '\\n__NQV_STAGE__INPUT__\\n';",
+        "input_dump=$(dumpsys input 2>&1); input_rc=$?;",
+        "printf '\\n__NQV_INPUT_BEGIN__\\n%s\\n__NQV_INPUT_RC__%s\\n' \"$input_dump\" \"$input_rc\";",
+    ]
+    if not cached_uia_path:
+        probe_script_lines.extend((
+            "printf '\\n__NQV_STAGE__UIA__\\n';",
+            "uia_path=$(command -v uiautomator 2>&1); uia_rc=$?;",
+            "printf '\\n__NQV_UIA_BEGIN__\\n%s\\n__NQV_UIA_RC__%s\\n' \"$uia_path\" \"$uia_rc\";",
+        ))
+    probe_script_lines.extend((
+        "printf '\\n__NQV_STAGE__PS__\\n';",
+        "ps_output=$(ps -A -o PID,ARGS 2>&1); ps_rc=$?;",
+        "ps_fields=$(printf '%s\\n' \"$ps_output\" | grep -E '(^|[[:space:]])PID([[:space:]]|$)|" + LAUNCHER_PACKAGE + "|com\\.android\\.commands\\.uiautomator\\.Launcher' || true);",
+        "printf '\\n__NQV_PS_BEGIN__\\n%s\\n__NQV_PS_RC__%s\\n' \"$ps_fields\" \"$ps_rc\";",
     ))
+    probe_script = "\n".join(probe_script_lines)
+
     shell_remaining = min(
         deadline - time.monotonic(),
         check_acceptance_deadline("launcher-readiness-shell:" + label),
     )
-    if shell_remaining <= 0.05:
+    effective_timeout = min(float(command_timeout), max(0.0, shell_remaining))
+    if effective_timeout < minimum_probe_seconds:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
         return {
-            "status": "launcher-readiness-deadline-exhausted",
+            "status": "launcher-readiness-probe-budget-exhausted",
             "pid": "", "signature": "", "stalePids": (),
-            "processEvidence": {},
-            "elapsedMs": round((time.monotonic() - started) * 1000),
+            "processEvidence": {}, "probeBudgetMs": round(effective_timeout * 1000),
+            "deadlineRemainingMs": round(max(0.0, shell_remaining) * 1000),
+            "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
         }
+
     try:
         result = _adb_raw(
             ["shell", "sh", "-c", probe_script],
-            timeout=min(float(command_timeout), shell_remaining),
+            timeout=effective_timeout,
         )
         raw = result.stdout or ""
     except subprocess.TimeoutExpired as error:
-        return {
-            "status": "launcher-readiness-probe-timeout",
+        partial_output = getattr(error, "stdout", None) or getattr(error, "output", None) or ""
+        if isinstance(partial_output, bytes):
+            partial_output = partial_output.decode("utf-8", "replace")
+        partial_output = str(partial_output)
+        stages = re.findall(r"__NQV_STAGE__([A-Z0-9_]+)__", partial_output)
+        command_stage = stages[-1] if stages else "unknown"
+        diagnostic_state = "not-run"
+        diagnostic_error = ""
+        diagnostic_output = ""
+        try:
+            diagnostic_remaining = min(
+                deadline - time.monotonic(),
+                check_acceptance_deadline("launcher-readiness-timeout-diagnostic:" + label),
+            )
+        except Exception as diagnostic_deadline_error:
+            diagnostic_remaining = 0.0
+            diagnostic_error = repr(diagnostic_deadline_error)
+        if diagnostic_remaining >= 0.02:
+            try:
+                state_result = _adb_raw(
+                    ["get-state"], timeout=min(0.12, diagnostic_remaining)
+                )
+                diagnostic_output = (state_result.stdout or "").strip()
+                diagnostic_state = (
+                    diagnostic_output.splitlines()[0].strip()
+                    if state_result.returncode == 0 and diagnostic_output
+                    else "unavailable"
+                )
+                if state_result.returncode != 0:
+                    diagnostic_error = "get-state rc=" + str(state_result.returncode)
+            except subprocess.TimeoutExpired as diagnostic_timeout:
+                diagnostic_state = "timeout"
+                diagnostic_error = repr(diagnostic_timeout)
+            except Exception as diagnostic_failure:
+                diagnostic_state = "error"
+                diagnostic_error = repr(diagnostic_failure)
+        else:
+            diagnostic_state = "reserve-exhausted"
+        if diagnostic_state == "device":
+            timeout_status = "launcher-probe-command-timeout"
+        elif diagnostic_state == "timeout":
+            timeout_status = "adb-transport-timeout"
+        else:
+            timeout_status = "adb-transport-unavailable"
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        record = {
+            "status": timeout_status,
             "pid": "", "signature": "", "stalePids": (),
-            "processEvidence": {}, "error": repr(error),
-            "elapsedMs": round((time.monotonic() - started) * 1000),
+            "processEvidence": {}, "adbState": diagnostic_state,
+            "commandStage": command_stage,
+            "commandTimeoutMs": round(effective_timeout * 1000),
+            "probeBudgetMs": round(float(command_timeout) * 1000),
+            "deadlineRemainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+            "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
+            "partialProbeOutput": partial_output[-1200:],
+            "transportDiagnosticOutput": diagnostic_output[-300:],
+            "transportDiagnosticError": diagnostic_error,
+            "error": repr(error),
+        }
+        print(
+            "[acceptance][launcher-readiness-timeout] label=" + label
+            + " status=" + timeout_status
+            + " commandStage=" + command_stage
+            + " probeBudgetMs=" + str(record["probeBudgetMs"])
+            + " commandTimeoutMs=" + str(record["commandTimeoutMs"])
+            + " sampleCostMs=" + str(elapsed_ms)
+            + " remainingMs=" + str(record["deadlineRemainingMs"])
+            + " adbState=" + diagnostic_state
+            + " error=" + repr(error),
+            flush=True,
+        )
+        return record
+    except OSError as error:
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        return {
+            "status": "adb-transport-command-error",
+            "pid": "", "signature": "", "stalePids": (),
+            "processEvidence": {}, "commandStage": "adb-shell-launch",
+            "probeBudgetMs": round(float(command_timeout) * 1000),
+            "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
+            "error": repr(error),
         }
 
     pid_text, pid_rc = _launcher_probe_section(raw, "PID")
@@ -2950,30 +3095,63 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
     activity_process_dump, activity_process_rc = _launcher_probe_section(raw, "ACTIVITY_PROCESSES")
     window_dump, window_rc = _launcher_probe_section(raw, "WINDOW")
     input_dump, input_rc = _launcher_probe_section(raw, "INPUT")
-    uia_path, uia_rc = _launcher_probe_section(raw, "UIA")
+    if cached_uia_path:
+        uia_path, uia_rc = str(cached_uia_path), 0
+    else:
+        uia_path, uia_rc = _launcher_probe_section(raw, "UIA")
     ps_dump, ps_rc = _launcher_probe_section(raw, "PS")
+
+    transport_markers = (
+        "device offline", "device not found", "no devices/emulators found",
+        "unauthorized", "cannot connect to daemon", "more than one device/emulator",
+    )
+    if result.returncode != 0 and any(marker in raw.casefold() for marker in transport_markers):
+        transport_state = "unavailable"
+        try:
+            diagnostic_remaining = min(
+                deadline - time.monotonic(),
+                check_acceptance_deadline("launcher-readiness-transport-diagnostic:" + label),
+            )
+            if diagnostic_remaining >= 0.02:
+                state_result = _adb_raw(
+                    ["get-state"], timeout=min(0.12, diagnostic_remaining)
+                )
+                transport_state = (state_result.stdout or "").strip() or "unavailable"
+        except Exception:
+            pass
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        return {
+            "status": "adb-transport-unavailable",
+            "pid": "", "signature": "", "stalePids": (),
+            "processEvidence": {}, "adbState": transport_state,
+            "commandStage": "adb-shell-transport",
+            "probeBudgetMs": round(float(command_timeout) * 1000),
+            "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
+            "partialProbeOutput": raw[-1200:],
+        }
+
     process_identity = resolve_launcher_process_identity(
         launcher_package=LAUNCHER_PACKAGE,
         pidof_output=pid_text if pid_rc == 0 else "",
         pidof_returncode=pid_rc if pid_rc is not None else 127,
         activity_manager_dump="\n".join((
-            activity_dump,
+            activity_dump or "",
             activity_process_dump if activity_process_rc == 0 else "",
         )),
-        ps_dump=ps_dump,
+        ps_dump=ps_dump or "",
         ps_probe_ok=ps_rc == 0,
     )
     stale_pids = process_identity["staleUiAutomatorPids"]
     status, signature = launcher_observation_readiness(
         launcher_package=LAUNCHER_PACKAGE,
-        adb_state=adb_state,
+        adb_state="device",
         launcher_pid=process_identity["pid"],
         launcher_process_status=process_identity["status"],
-        activity_dump=activity_dump,
-        window_dump=window_dump,
-        input_dump=input_dump,
+        activity_dump=activity_dump or "",
+        window_dump=window_dump or "",
+        input_dump=input_dump or "",
         uiautomator_probe_returncode=(uia_rc if uia_rc is not None else 127),
-        uiautomator_probe_output=uia_path,
+        uiautomator_probe_output=uia_path or "",
         stale_uiautomator_pids=stale_pids,
         activity_probe_ok=activity_rc == 0,
         window_probe_ok=window_rc == 0,
@@ -2981,6 +3159,7 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
     )
     if result.returncode != 0 and status == "ready":
         status, signature = "launcher-readiness-shell-command-failed", ""
+    elapsed_ms = round((time.monotonic() - started) * 1000)
     record = {
         "status": status,
         "pid": process_identity["pid"],
@@ -2988,15 +3167,19 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         "processEvidence": process_identity["evidence"],
         "signature": signature,
         "stalePids": tuple(stale_pids),
-        "adbState": adb_state,
+        "adbState": "device",
         "activityProbeRc": activity_rc,
         "activityProcessesProbeRc": activity_process_rc,
         "windowProbeRc": window_rc,
         "inputProbeRc": input_rc,
         "uiaProbeRc": uia_rc,
         "psProbeRc": ps_rc,
-        "uiaPath": uia_path.strip(),
-        "elapsedMs": round((time.monotonic() - started) * 1000),
+        "uiaPath": (uia_path or "").strip() if uia_rc == 0 else "",
+        "commandStage": "complete",
+        "commandTimeoutMs": round(effective_timeout * 1000),
+        "probeBudgetMs": round(float(command_timeout) * 1000),
+        "deadlineRemainingMs": round(max(0.0, deadline - time.monotonic()) * 1000),
+        "sampleCostMs": elapsed_ms, "elapsedMs": elapsed_ms,
     }
     evidence = record["processEvidence"]
     print(
@@ -3010,7 +3193,10 @@ def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):
         + " psPids=" + repr(evidence.get("psPids", ()))
         + " staleUiAutomatorPids=" + repr(record["stalePids"])
         + " activityProcessesRc=" + str(activity_process_rc)
-        + " elapsedMs=" + str(record["elapsedMs"]),
+        + " uiaCached=" + str(bool(cached_uia_path))
+        + " probeBudgetMs=" + str(record["probeBudgetMs"])
+        + " sampleCostMs=" + str(elapsed_ms)
+        + " remainingMs=" + str(record["deadlineRemainingMs"]),
         flush=True,
     )
     return record
@@ -3042,30 +3228,84 @@ def terminate_launcher_uiautomator_workers(pids, deadline):
 
 
 def wait_for_launcher_observation_readiness(label):
-    """Wait within the existing 4.5s reserve for two identical, corroborated process/owner samples."""
+    """Wait within the unchanged 4.5s reserve for two identical, corroborated process/owner samples."""
     deadline = time.monotonic() + 4.5
     stable_samples = 2
     stable_count = 0
     previous_pid = ""
     previous_signature = ""
+    cached_uia_path = ""
+    transient_failures = 0
+    stale_cleanup_attempted = False
+    probe_attempts = 0
     last_record = {"status": "launcher-readiness-not-sampled", "pid": "", "signature": ""}
     record = last_record
 
     while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
+        remaining = min(
+            deadline - time.monotonic(),
+            check_acceptance_deadline("launcher-readiness-budget:" + label),
+        )
+        samples_remaining = stable_samples - stable_count
+        probe_budget = launcher_readiness_probe_timeout(
+            remaining, samples_remaining
+        )
+        if probe_budget is None:
+            remaining_ms = round(max(0.0, remaining) * 1000)
+            print(
+                "[acceptance][launcher-readiness-budget] label=" + label
+                + " status=insufficient-budget"
+                + " samplesRemaining=" + str(samples_remaining)
+                + " remainingMs=" + str(remaining_ms)
+                + " minimumPerProbeMs=" + str(round(LAUNCHER_READINESS_PROBE_MIN_SECONDS * 1000))
+                + " lastSampleCostMs=" + str(last_record.get("sampleCostMs", 0)),
+                flush=True,
+            )
+            raise UiObservationUnavailableError(
+                "TIMEOUT_UI_OBSERVATION: launcher readiness could not reserve a complete "
+                + str(samples_remaining) + "-sample stability sequence plus diagnostic reserve; "
+                + "remainingMs=" + str(remaining_ms)
+                + "; minimumPerProbeMs=" + str(round(LAUNCHER_READINESS_PROBE_MIN_SECONDS * 1000))
+                + "; lastSample=" + repr(last_record)
+            )
+
+        probe_attempts += 1
+        remaining_before_ms = round(max(0.0, remaining) * 1000)
+        probe_budget_ms = round(probe_budget * 1000)
         record = probe_launcher_observation_readiness(
             "before-dump:" + label,
             deadline,
-            command_timeout=min(1.6, max(0.1, remaining - 0.05)),
+            command_timeout=probe_budget,
+            cached_uia_path=cached_uia_path or None,
         )
+        remaining_after_ms = round(max(0.0, deadline - time.monotonic()) * 1000)
+        record.update({
+            "samplesRemainingBefore": samples_remaining,
+            "remainingMsBefore": remaining_before_ms,
+            "perProbeBudgetMs": probe_budget_ms,
+            "sampleCostMs": record.get("sampleCostMs", record.get("elapsedMs", 0)),
+            "remainingMsAfter": remaining_after_ms,
+            "probeAttempt": probe_attempts,
+        })
         last_record = record
+        if record.get("uiaPath"):
+            cached_uia_path = str(record["uiaPath"])
+
         if record["status"] == "uiautomator-worker-stale":
+            if stable_count > 0 or stale_cleanup_attempted:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: stale UIAutomator worker recurred during "
+                    "Launcher stable-sample acquisition; " + repr(record)
+                )
             terminated, details = terminate_launcher_uiautomator_workers(
                 record["stalePids"], deadline
             )
+            stale_cleanup_attempted = True
             print(
                 "[acceptance][launcher-uiautomator-recovery] pre-dump term="
-                + repr(details) + " confirmed=" + str(terminated),
+                + repr(details) + " confirmed=" + str(terminated)
+                + " sampleCostMs=" + str(record.get("sampleCostMs", 0))
+                + " remainingMs=" + str(round(max(0.0, deadline - time.monotonic()) * 1000)),
                 flush=True,
             )
             if not terminated:
@@ -3073,14 +3313,22 @@ def wait_for_launcher_observation_readiness(label):
                     "TIMEOUT_UI_OBSERVATION: observed stale UIAutomator worker could not be terminated; "
                     + repr(record)
                 )
-            record = probe_launcher_observation_readiness(
-                "before-dump-after-worker-cleanup:" + label,
-                deadline,
-                command_timeout=min(1.3, max(0.1, deadline - time.monotonic() - 0.05)),
-            )
+            record["status"] = "uiautomator-worker-cleaned"
             last_record = record
-
-        if record["status"] == "ready":
+        elif record["status"] == "ready":
+            if stable_count > 0 and record["pid"] != previous_pid:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: Launcher PID changed between consecutive stable samples; "
+                    + "previousPid=" + previous_pid + "; currentPid=" + str(record["pid"])
+                    + "; " + repr(record)
+                )
+            if stable_count > 0 and record["signature"] != previous_signature:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: Launcher owner/focus/input signature changed between "
+                    "consecutive stable samples; previousSignature=" + repr(previous_signature)
+                    + "; currentSignature=" + repr(record["signature"])
+                    + "; " + repr(record)
+                )
             stable_count, pid_changed = launcher_readiness_sample_progress(
                 previous_pid=previous_pid,
                 previous_signature=previous_signature,
@@ -3090,10 +3338,9 @@ def wait_for_launcher_observation_readiness(label):
                 stable_count=stable_count,
             )
             if pid_changed:
-                print(
-                    "[acceptance][launcher-readiness] process PID changed during initial "
-                    "settling; restarting stable sample count",
-                    flush=True,
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: Launcher PID identity changed during stability acquisition; "
+                    + repr(record)
                 )
             previous_pid = record["pid"]
             previous_signature = record["signature"]
@@ -3101,44 +3348,77 @@ def wait_for_launcher_observation_readiness(label):
                 "[acceptance][launcher-readiness-poll] label=" + label
                 + " stable=" + str(stable_count) + "/" + str(stable_samples)
                 + " pid=" + previous_pid
-                + " pidSource=" + str(record.get("pidSource", "unknown")),
+                + " pidSource=" + str(record.get("pidSource", "unknown"))
+                + " sampleCostMs=" + str(record.get("sampleCostMs", 0))
+                + " perProbeBudgetMs=" + str(probe_budget_ms)
+                + " remainingMs=" + str(remaining_after_ms),
                 flush=True,
             )
             if stable_count >= stable_samples:
                 return record
         else:
-            stable_count = 0
-            previous_pid = ""
-            previous_signature = ""
             print(
                 "[acceptance][launcher-readiness-poll] label=" + label
                 + " status=" + record["status"]
+                + " commandStage=" + str(record.get("commandStage", "not-applicable"))
                 + " pidEvidence=" + repr(record.get("processEvidence", {}))
-                + " remainingMs=" + str(round(max(0.0, deadline - time.monotonic()) * 1000)),
+                + " sampleCostMs=" + str(record.get("sampleCostMs", 0))
+                + " perProbeBudgetMs=" + str(probe_budget_ms)
+                + " remainingMs=" + str(remaining_after_ms),
                 flush=True,
             )
-            terminal_statuses = {
-                "adb-transport-unavailable",
-                "launcher-anr",
-                "unexpected-focused-anr",
-                "launcher-window-not-focused-or-dialog-present",
-                "input-dispatch-disabled-or-frozen",
-                "input-focus-not-owned-by-launcher",
-                "uiautomator-runner-unavailable",
-                "launcher-ps-probe-failed",
-                "launcher-ps-format-unrecognized",
-                "uiautomator-worker-probe-failed",
-                "launcher-readiness-shell-command-failed",
-            }
-            if record["status"] in terminal_statuses:
+            if stable_count > 0:
                 raise UiObservationUnavailableError(
-                    "TIMEOUT_UI_OBSERVATION: terminal launcher readiness failure; "
+                    "TIMEOUT_UI_OBSERVATION: Launcher readiness became invalid after the first "
+                    "stable sample; consecutive owner/focus/input proof was lost; " + repr(record)
+                )
+            retryable_transient_statuses = {
+                "input-touch-state-not-idle-or-unreported",
+                "input-pending-event",
+                "input-inbound-queue-not-empty",
+                "uiautomator-worker-cleaned",
+            }
+            if record["status"] not in retryable_transient_statuses:
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: terminal Launcher readiness failure; "
                     + repr(record)
                 )
+            if record["status"] != "uiautomator-worker-cleaned":
+                transient_failures += 1
+                if transient_failures > 1:
+                    raise UiObservationUnavailableError(
+                        "TIMEOUT_UI_OBSERVATION: transient Launcher input state did not settle "
+                        "after one bounded backoff; " + repr(record)
+                    )
 
-        remaining = deadline - time.monotonic()
-        if remaining > 0.01:
-            time.sleep(min(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS, remaining))
+        remaining_after = min(
+            deadline - time.monotonic(),
+            check_acceptance_deadline("launcher-readiness-next-sample:" + label),
+        )
+        next_samples_remaining = stable_samples - stable_count
+        next_budget = launcher_readiness_probe_timeout(
+            remaining_after - LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS,
+            next_samples_remaining,
+        )
+        if next_budget is None:
+            raise UiObservationUnavailableError(
+                "TIMEOUT_UI_OBSERVATION: insufficient remaining budget for the next complete "
+                + str(next_samples_remaining) + "-sample Launcher stability sequence; "
+                + "remainingMs=" + str(round(max(0.0, remaining_after) * 1000))
+                + "; nextPerProbeBudgetMs=unavailable; lastSample=" + repr(last_record)
+            )
+        delay = min(LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS, max(0.0, remaining_after))
+        print(
+            "[acceptance][launcher-readiness-budget] label=" + label
+            + " samplesRemaining=" + str(next_samples_remaining)
+            + " remainingMs=" + str(round(max(0.0, remaining_after) * 1000))
+            + " nextPerProbeBudgetMs=" + str(round(next_budget * 1000))
+            + " backoffMs=" + str(round(delay * 1000))
+            + " lastSampleCostMs=" + str(last_record.get("sampleCostMs", 0)),
+            flush=True,
+        )
+        if delay:
+            time.sleep(delay)
 
     raise UiObservationUnavailableError(
         "TIMEOUT_UI_OBSERVATION: launcher process/owner evidence did not stabilize "
@@ -3149,18 +3429,35 @@ def wait_for_launcher_observation_readiness(label):
 
 
 def recover_launcher_observation_after_timeout(label, baseline, operation_deadline):
-    """Recover one timed-out dump only after PID, focus, input-idle and worker state revalidate."""
+    """Recover one timed-out dump only after bounded PID, focus, input-idle and worker revalidation."""
     recovery_started = time.monotonic()
     recovery_deadline = min(
         operation_deadline,
         recovery_started + LAUNCHER_RETRY_RECOVERY_RESERVE_SECONDS
         - LAUNCHER_RETRY_BACKOFF_SECONDS[0],
     )
-    record = probe_launcher_observation_readiness(
-        "after-dump-timeout:" + label,
-        recovery_deadline,
-        command_timeout=1.35,
+    remaining = min(
+        recovery_deadline - time.monotonic(),
+        check_acceptance_deadline("launcher-recovery-readiness:" + label),
     )
+    probe_budget = launcher_readiness_probe_timeout(remaining, 1)
+    if probe_budget is None:
+        record = {
+            "status": "launcher-recovery-probe-budget-exhausted",
+            "pid": "", "signature": "", "stalePids": (),
+            "processEvidence": {},
+            "remainingMs": round(max(0.0, remaining) * 1000),
+            "perProbeBudgetMs": 0,
+        }
+    else:
+        record = probe_launcher_observation_readiness(
+            "after-dump-timeout:" + label,
+            recovery_deadline,
+            command_timeout=probe_budget,
+            cached_uia_path=baseline.get("uiaPath") or None,
+        )
+        record["perProbeBudgetMs"] = round(probe_budget * 1000)
+        record["remainingMs"] = round(max(0.0, recovery_deadline - time.monotonic()) * 1000)
     if record["status"] == "uiautomator-worker-stale":
         terminated, details = terminate_launcher_uiautomator_workers(
             record["stalePids"], recovery_deadline
@@ -3173,11 +3470,27 @@ def recover_launcher_observation_after_timeout(label, baseline, operation_deadli
         if not terminated:
             record = {**record, "status": "uiautomator-worker-termination-failed"}
         else:
-            record = probe_launcher_observation_readiness(
-                "after-dump-timeout-after-worker-cleanup:" + label,
-                recovery_deadline,
-                command_timeout=1.1,
+            remaining = min(
+                recovery_deadline - time.monotonic(),
+                check_acceptance_deadline("launcher-recovery-after-cleanup:" + label),
             )
+            recheck_budget = launcher_readiness_probe_timeout(remaining, 1)
+            if recheck_budget is None:
+                record = {
+                    **record,
+                    "status": "launcher-recovery-recheck-budget-exhausted",
+                    "remainingMs": round(max(0.0, remaining) * 1000),
+                    "perProbeBudgetMs": 0,
+                }
+            else:
+                record = probe_launcher_observation_readiness(
+                    "after-dump-timeout-after-worker-cleanup:" + label,
+                    recovery_deadline,
+                    command_timeout=recheck_budget,
+                    cached_uia_path=baseline.get("uiaPath") or None,
+                )
+                record["perProbeBudgetMs"] = round(recheck_budget * 1000)
+                record["remainingMs"] = round(max(0.0, recovery_deadline - time.monotonic()) * 1000)
     decision = launcher_retry_recovery_decision(
         baseline_pid=baseline.get("pid", ""),
         baseline_signature=baseline.get("signature", ""),
@@ -3190,6 +3503,9 @@ def recover_launcher_observation_after_timeout(label, baseline, operation_deadli
     print(
         "[acceptance][launcher-uiautomator-recovery] decision=" + decision
         + " retryAllowed=" + str(allowed)
+        + " perProbeBudgetMs=" + str(record.get("perProbeBudgetMs", 0))
+        + " sampleCostMs=" + str(record.get("sampleCostMs", 0))
+        + " remainingMs=" + str(record.get("remainingMs", 0))
         + " elapsedMs=" + str(round((time.monotonic() - recovery_started) * 1000)),
         flush=True,
     )
@@ -3201,7 +3517,7 @@ def recover_launcher_observation_after_timeout(label, baseline, operation_deadli
     return {"allowed": allowed, "decision": decision, "probe": record}
 
 
-def final_launcher_state_recheck(label, operation_deadline):
+def final_launcher_state_recheck(label, operation_deadline, baseline=None):
     remaining = min(
         LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
         operation_deadline - time.monotonic(),
@@ -3213,15 +3529,33 @@ def final_launcher_state_recheck(label, operation_deadline):
             flush=True,
         )
         return {"status": "deadline-exhausted"}
+    probe_budget = launcher_readiness_probe_timeout(
+        remaining,
+        1,
+        minimum_probe_seconds=0.1,
+        maximum_probe_seconds=max(0.1, remaining - LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS),
+        sample_interval_seconds=0.0,
+        diagnostic_reserve_seconds=LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS,
+    )
+    if probe_budget is None:
+        return {
+            "status": "final-recheck-probe-budget-exhausted",
+            "remainingMs": round(max(0.0, remaining) * 1000),
+        }
     record = probe_launcher_observation_readiness(
         "final-after-timeout:" + label,
         time.monotonic() + remaining,
-        command_timeout=max(0.1, remaining - 0.2),
+        command_timeout=probe_budget,
+        cached_uia_path=(baseline or {}).get("uiaPath") or None,
+        minimum_probe_seconds=0.1,
     )
+    record["perProbeBudgetMs"] = round(probe_budget * 1000)
     print(
         "[acceptance][launcher-final-recheck] label=" + label
         + " status=" + record["status"]
         + " pid=" + (record.get("pid") or "<missing>")
+        + " perProbeBudgetMs=" + str(record.get("perProbeBudgetMs", 0))
+        + " sampleCostMs=" + str(record.get("sampleCostMs", 0))
         + " elapsedMs=" + str(record.get("elapsedMs", 0)),
         flush=True,
     )
@@ -3392,7 +3726,7 @@ def uiautomator_snapshot(
                     last_error += "; launcher recovery rejected retry: " + recovery["decision"]
                 elif retryable_observation_error:
                     final_record = final_launcher_state_recheck(
-                        remote_prefix, recovery_deadline
+                        remote_prefix, recovery_deadline, baseline=launcher_baseline
                     )
                     last_error += "; final launcher state after timeout: " + repr(final_record)
                 else:
@@ -7084,7 +7418,8 @@ def _test_ui_observation_budget_1071():
     launcher_sample_progress_policy = member(policy_source, "def launcher_readiness_sample_progress(", "\ndef launcher_observation_readiness(")
     launcher_retry_policy = member(policy_source, "def launcher_retry_recovery_decision(", "\ndef classify_launcher_hierarchy_payload(")
     launcher_hierarchy_policy = member(policy_source, "def classify_launcher_hierarchy_payload(", "\ndef classify_launcher_hierarchy(")
-    launcher_probe_member = member(source, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):", "\ndef terminate_launcher_uiautomator_workers(")
+    launcher_budget_member = member(source, "def launcher_readiness_probe_timeout(", "\ndef _launcher_probe_section(")
+    launcher_probe_member = member(source, "def probe_launcher_observation_readiness(\n    label, deadline, command_timeout=2.5, cached_uia_path=None,", "\ndef terminate_launcher_uiautomator_workers(")
     launcher_wait_member = member(source, "def wait_for_launcher_observation_readiness(label):", "\ndef recover_launcher_observation_after_timeout(")
     launcher_recovery_member = member(source, "def recover_launcher_observation_after_timeout(label, baseline, operation_deadline):", "\ndef final_launcher_state_recheck(")
     launcher_snapshot_member = member(source, "def uiautomator_snapshot(", "\ndef _validate_acceptance_readiness(")
@@ -7650,6 +7985,61 @@ def _test_ui_observation_budget_1071():
             )
         return replace_ast_source_node(actual, matches[0].test, replacement)
 
+    def require_launcher_probe_budget_contract(actual):
+        namespace = {
+            "math": math,
+            "LAUNCHER_READINESS_PROBE_MIN_SECONDS": 1.25,
+            "LAUNCHER_READINESS_PROBE_MAX_SECONDS": 2.5,
+            "LAUNCHER_READINESS_PROBE_DIAGNOSTIC_RESERVE_SECONDS": 0.15,
+            "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
+        }
+        try:
+            exec(compile(actual, "<launcher-readiness-probe-budget>", "exec"), namespace, namespace)
+        except Exception as error:
+            raise AssertionError(
+                "Launcher readiness fair-share budget helper must execute independently: " + repr(error)
+            ) from error
+        budget = namespace["launcher_readiness_probe_timeout"]
+        expected_first = budget(4.5, 2)
+        expected_after_one_fast_failure = budget(3.1, 2)
+        expected_one_remaining = budget(2.275, 1)
+        if (
+            expected_first is None or abs(expected_first - 2.075) > 0.001
+            or expected_after_one_fast_failure is None
+            or abs(expected_after_one_fast_failure - 1.375) > 0.001
+            or expected_one_remaining is None
+            or abs(expected_one_remaining - 2.125) > 0.001
+            or budget(2.6, 2) is not None
+            or budget(0.14, 1) is not None
+        ):
+            raise AssertionError(
+                "Launcher readiness fair-share budget must reserve both remaining stable samples and diagnostics"
+            )
+
+    def require_launcher_identity_stability_contract(actual):
+        tree = parse_live_member(actual, "pre-dump launcher PID/owner stability guards")
+        conditions = (
+            (
+                'stable_count > 0 and record["pid"] != previous_pid',
+                "Launcher PID identity change between stability samples must fail closed",
+            ),
+            (
+                'stable_count > 0 and record["signature"] != previous_signature',
+                "Launcher owner/focus/input change between stability samples must fail closed",
+            ),
+        )
+        for condition, reason in conditions:
+            expected = ast.parse(condition, mode="eval").body
+            matches = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.If)
+                and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected, include_attributes=False)
+                and any(isinstance(child, ast.Raise) for statement in node.body for child in ast.walk(statement))
+            ]
+            if len(matches) != 1:
+                raise AssertionError(reason)
+
     def require_launcher_stability_contract(actual):
         tree = parse_live_member(actual, "pre-dump launcher stable-sample gate")
         values = []
@@ -7757,11 +8147,12 @@ def _test_ui_observation_budget_1071():
     if "application_ui_tree_snapshot" in launcher_observation_member:
         raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
     for required in (
-        "get-state", "LAUNCHER_PACKAGE",
+        "get-state", "LAUNCHER_PACKAGE", "commandStage",
         "dumpsys activity activities", "dumpsys activity processes",
         "dumpsys window displays", "dumpsys input", "command -v uiautomator",
         "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
-        "launcher_observation_readiness(",
+        "launcher_observation_readiness(", "cached_uia_path",
+        "sampleCostMs", "probeBudgetMs",
     ):
         if required not in launcher_probe_member:
             raise AssertionError("launcher readiness probe is missing " + required)
@@ -7777,7 +8168,13 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("launcher recovery must revalidate same PID, window focus and InputDispatcher")
     if "terminate_launcher_uiautomator_workers(" not in launcher_wait_member:
         raise AssertionError("pre-dump launcher readiness must clean up a specifically identified stale UIAutomator worker")
+    require_launcher_probe_budget_contract(launcher_budget_member)
+    require_launcher_identity_stability_contract(launcher_wait_member)
     require_launcher_stability_contract(launcher_wait_member)
+    require_call_count(
+        launcher_wait_member, "launcher_readiness_probe_timeout", 2,
+        "launcher readiness must reserve fair per-probe budgets before attempts and backoff",
+    )
     require_call_count(
         receiver_readiness_poll_member, "_validate_acceptance_readiness", 1,
         "receiver readiness poll must call its live process/Activity validator once",
@@ -8250,6 +8647,55 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "WebView focus must be validated when WebView owns interaction",
     )
+    mutated_launcher_fair_share = mutate_exactly_once(
+        launcher_budget_member,
+        "per_probe_budget = available / samples_remaining",
+        "per_probe_budget = available",
+        "Launcher probe fair-share budget",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_fair_share,
+        require_launcher_probe_budget_contract,
+        "Launcher probe fair-share budget",
+        "Launcher readiness fair-share budget must reserve both remaining stable samples and diagnostics",
+    )
+    mutated_launcher_minimum_budget = mutate_exactly_once(
+        launcher_budget_member,
+        "if per_probe_budget < minimum_probe_seconds:",
+        "if False:",
+        "Launcher probe minimum budget",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_minimum_budget,
+        require_launcher_probe_budget_contract,
+        "Launcher probe minimum budget",
+        "Launcher readiness fair-share budget must reserve both remaining stable samples and diagnostics",
+    )
+    mutated_launcher_pid_identity = mutate_launcher_if_test(
+        launcher_wait_member,
+        'stable_count > 0 and record["pid"] != previous_pid',
+        "False",
+        "Launcher PID change fail-closed",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_pid_identity,
+        require_launcher_identity_stability_contract,
+        "Launcher PID change fail-closed",
+        "Launcher PID identity change between stability samples must fail closed",
+    )
+    mutated_launcher_owner_signature = mutate_launcher_if_test(
+        launcher_wait_member,
+        'stable_count > 0 and record["signature"] != previous_signature',
+        "False",
+        "Launcher owner/focus/input change fail-closed",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_owner_signature,
+        require_launcher_identity_stability_contract,
+        "Launcher owner/focus/input change fail-closed",
+        "Launcher owner/focus/input change between stability samples must fail closed",
+    )
+
     mutated_launcher_sample_count = mutate_launcher_assignment(
         launcher_wait_member, "stable_samples", "1",
         "Launcher stable sample count",
@@ -8399,10 +8845,14 @@ def _test_ui_observation_budget_1071():
     expected_harness_mutations.update({
         "Launcher stable sample count",
         "Launcher two-sample return gate",
+        "Launcher probe fair-share budget",
+        "Launcher probe minimum budget",
+        "Launcher PID change fail-closed",
+        "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 27 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 31 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 27 unique live-source mutations: "
+            "Harness mutation matrix must reject all 31 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -8416,14 +8866,14 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=25; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=31; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
         "#1104-5.107s-no-progress=fail-closed/progress=3.643s; "
         f"progress-grace-grants<={MAX_PROGRESS_GRACE_GRANTS_PER_SECTION}; "
         "fail-closed-owner/tab/modal/focus/hierarchy; "
-        "launcher-pre-dump-stability=two-identical-PID-owner-focus-input-samples",
+        "launcher-pre-dump-stability=two-identical-PID-owner-focus-input-samples; fair-probe-budget=2.075s/1.25s-floor/0.15s-diagnostic; cached-static-UIA; staged-ADB-timeout-classification; PID-owner-change-fail-closed",
         flush=True,
     )
 
