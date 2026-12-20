@@ -1034,6 +1034,26 @@ def validate_launcher_readiness_contract() -> None:
             )
         return replace_ast_node(source, matches[0].test, replacement_source)
 
+    def mutate_raise_guard_if_test(source, condition, replacement_source):
+        tree = ast.parse(source)
+        expected = ast.parse(condition, mode="eval").body
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(expected, include_attributes=False)
+            and any(
+                isinstance(child, ast.Raise)
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                "Launcher AST fail-closed mutation expected one raise-bearing if-test for "
+                + condition + ", found " + str(len(matches))
+            )
+        return replace_ast_node(source, matches[0].test, replacement_source)
+
     def mutate_unique_node(source, selector, replacement_source, label):
         tree = ast.parse(source)
         matches = [node for node in ast.walk(tree) if selector(node)]
@@ -2249,7 +2269,11 @@ def validate_launcher_readiness_contract() -> None:
     ):
         expect_mutation_rejected(
             wait_src,
-            lambda actual, test=condition: mutate_if_test(actual, test, "False"),
+            lambda actual, test=condition: (
+                mutate_raise_guard_if_test(actual, test, "False")
+                if test == "stable_count > 0"
+                else mutate_if_test(actual, test, "False")
+            ),
             wait_contract, label, reason,
         )
         track(label)
