@@ -894,8 +894,21 @@ def validate_launcher_readiness_contract() -> None:
         if pidof_templates[0][2].count("pidof -s ") != 1 or "; printf " not in pidof_templates[0][2]:
             raise AssertionError("Launcher pidof must preserve its bounded output and return-code markers")
 
+        get_state_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_adb_raw"
+            and node.args
+            and isinstance(node.args[0], ast.List)
+            and len(node.args[0].elts) == 1
+            and isinstance(node.args[0].elts[0], ast.Constant)
+            and node.args[0].elts[0].value == "get-state"
+        ]
+        if len(get_state_calls) != 1:
+            raise AssertionError("Launcher probe must verify the ADB transport state before guest process inspection")
         for command in (
-            "get-state", "dumpsys activity activities", "dumpsys activity processes",
+            "dumpsys activity activities", "dumpsys activity processes",
             "dumpsys window displays", "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS",
         ):
             if not any(command in literal for literal in literals):
