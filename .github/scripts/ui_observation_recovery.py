@@ -758,8 +758,13 @@ def validate_launcher_readiness_contract() -> None:
         "def recover_launcher_observation_after_timeout(",
     )
     probe_src = member(
-        script, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):",
+        script,
+        "def probe_launcher_observation_readiness(\n    label, deadline, command_timeout=2.5, cached_uia_path=None,",
         "def terminate_launcher_uiautomator_workers(",
+    )
+    probe_budget_src = member(
+        script, "def launcher_readiness_probe_timeout(",
+        "def _launcher_probe_section(",
     )
     sample_src = member(
         policy, "def launcher_readiness_sample_progress(",
@@ -1045,103 +1050,63 @@ def validate_launcher_readiness_contract() -> None:
     def wait_contract(actual):
         tree = ast.parse(actual)
         counts = assigned_values(tree, "stable_samples")
-        if (
-            len(counts) != 1
-            or not isinstance(counts[0], ast.Constant)
-            or counts[0].value != 2
-        ):
-            raise AssertionError(
-                "pre-dump Launcher readiness must require exactly two stable samples"
-            )
+        if len(counts) != 1 or not isinstance(counts[0], ast.Constant) or counts[0].value != 2:
+            raise AssertionError("pre-dump Launcher readiness must require exactly two stable samples")
         ready_test = ast.parse('record["status"] == "ready"', mode="eval").body
-        ready = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and ast.dump(node.test, include_attributes=False)
-            == ast.dump(ready_test, include_attributes=False)
-        ]
-        calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "launcher_readiness_sample_progress"
-        ]
-        if len(ready) != 1 or len(calls) != 1 or not any(
-            child is calls[0]
-            for statement in ready[0].body for child in ast.walk(statement)
+        ready = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                 and ast.dump(node.test, include_attributes=False) == ast.dump(ready_test, include_attributes=False)]
+        progress_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Name) and node.func.id == "launcher_readiness_sample_progress"]
+        if len(ready) != 1 or len(progress_calls) != 1 or not any(
+            child is progress_calls[0] for statement in ready[0].body for child in ast.walk(statement)
         ):
-            raise AssertionError(
-                "only validated ready samples may advance PID/owner/focus/input stability"
-            )
-        threshold = ast.parse(
-            "stable_count >= stable_samples", mode="eval"
-        ).body
-        gates = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and ast.dump(node.test, include_attributes=False)
-            == ast.dump(threshold, include_attributes=False)
-            and any(
-                isinstance(child, ast.Return)
-                and isinstance(child.value, ast.Name)
-                and child.value.id == "record"
-                for statement in node.body for child in ast.walk(statement)
-            )
-        ]
+            raise AssertionError("only validated ready samples may advance PID/owner/focus/input stability")
+        threshold = ast.parse("stable_count >= stable_samples", mode="eval").body
+        gates = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                 and ast.dump(node.test, include_attributes=False) == ast.dump(threshold, include_attributes=False)
+                 and any(isinstance(child, ast.Return) and isinstance(child.value, ast.Name)
+                         and child.value.id == "record"
+                         for statement in node.body for child in ast.walk(statement))]
         if len(gates) != 1:
-            raise AssertionError(
-                "Launcher UIAutomator dump must wait for two consecutive stable samples"
-            )
-        reset_values = {}
-        for statement in ready[0].orelse:
-            for node in ast.walk(statement):
-                if isinstance(node, ast.Assign):
-                    targets, value = node.targets, node.value
-                elif isinstance(node, ast.AnnAssign):
-                    targets, value = [node.target], node.value
-                else:
-                    continue
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        reset_values[target.id] = value
-        for name, value in (
-            ("stable_count", "0"),
-            ("previous_pid", '""'),
-            ("previous_signature", '""'),
-        ):
-            expected = ast.parse(value, mode="eval").body
-            if name not in reset_values or ast.dump(
-                reset_values[name], include_attributes=False
-            ) != ast.dump(expected, include_attributes=False):
-                raise AssertionError(
-                    "non-ready Launcher sample must reset consecutive PID/owner/focus/input stability"
-                )
+            raise AssertionError("Launcher UIAutomator dump must wait for two consecutive stable samples")
+
+        def require_raise(condition, message):
+            expected = ast.parse(condition, mode="eval").body
+            matches = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                       and ast.dump(node.test, include_attributes=False) == ast.dump(expected, include_attributes=False)
+                       and any(isinstance(child, ast.Raise) for statement in node.body for child in ast.walk(statement))]
+            if len(matches) != 1:
+                raise AssertionError(message)
+
+        require_raise('stable_count > 0 and record["pid"] != previous_pid',
+                      "Launcher PID change between stable samples must fail closed")
+        require_raise('stable_count > 0 and record["signature"] != previous_signature',
+                      "Launcher owner/focus/input change between stable samples must fail closed")
+        require_raise("stable_count > 0",
+                      "a non-ready Launcher sample after the first stable sample must fail closed")
+
         deadlines = assigned_values(tree, "deadline")
-        expected_deadline = ast.parse(
-            "time.monotonic() + 4.5", mode="eval"
-        ).body
-        if len(deadlines) != 1 or ast.dump(
-            deadlines[0], include_attributes=False
-        ) != ast.dump(expected_deadline, include_attributes=False):
-            raise AssertionError(
-                "Launcher stable sampling must retain the existing 4.5s reserve"
-            )
-        if not any(
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "time"
-            and node.func.attr == "sleep"
-            and any(
-                isinstance(child, ast.Name)
-                and child.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
-                for child in ast.walk(node)
-            )
-            for node in ast.walk(tree)
-        ):
-            raise AssertionError(
-                "Launcher stable sampling must retain the bounded shared sample interval"
-            )
+        expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
+        if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
+            raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
+        if not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and isinstance(node.func.value, ast.Name) and node.func.value.id == "time"
+                   and node.func.attr == "sleep"
+                   and any(isinstance(child, ast.Name) and child.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
+                           for child in ast.walk(node)) for node in ast.walk(tree)):
+            raise AssertionError("Launcher stable sampling must retain the bounded shared sample interval")
+
+        budget_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name) and node.func.id == "launcher_readiness_probe_timeout"]
+        if len(budget_calls) != 2:
+            raise AssertionError("Launcher readiness must budget current and next samples before backoff")
+        probe_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Name) and node.func.id == "probe_launcher_observation_readiness"]
+        if len(probe_calls) != 1:
+            raise AssertionError("Launcher readiness must launch exactly one bounded probe per sample iteration")
+        timeout_values = [keyword.value for keyword in probe_calls[0].keywords if keyword.arg == "command_timeout"]
+        if len(timeout_values) != 1 or not isinstance(timeout_values[0], ast.Name) or timeout_values[0].id != "probe_budget":
+            raise AssertionError("Launcher readiness must pass its fair per-probe budget, never a remainder-derived subsecond timeout")
 
     def sample_contract(actual):
         tree = ast.parse(actual)
@@ -1222,186 +1187,144 @@ def validate_launcher_readiness_contract() -> None:
                 )
 
     def package_contract(policy_source, probe_source):
-        package = resolve_static_value(
-            policy_source, module_binding(policy_source, "LAUNCHER_PACKAGE")[1]
-        )
+        package = resolve_static_value(policy_source, module_binding(policy_source, "LAUNCHER_PACKAGE")[1])
         if package != "com.google.android.apps.nexuslauncher":
-            raise AssertionError(
-                "LAUNCHER_PACKAGE must identify the configured NexusLauncher package"
-            )
-
+            raise AssertionError("LAUNCHER_PACKAGE must identify the configured NexusLauncher package")
         tree = ast.parse(probe_source)
-        probe_values = assigned_values(tree, "probe_script")
-        if len(probe_values) != 1 or not isinstance(probe_values[0], ast.Call):
-            raise AssertionError(
-                "Launcher readiness must assemble one bounded guest probe script"
-            )
-        join_call = probe_values[0]
-        if (
-            not isinstance(join_call.func, ast.Attribute)
-            or join_call.func.attr != "join"
-            or len(join_call.args) != 1
-        ):
-            raise AssertionError(
-                "Launcher probe must join individually inspectable shell commands"
-            )
-        commands = join_call.args[0]
-        if not isinstance(commands, (ast.Tuple, ast.List)):
-            raise AssertionError(
-                "Launcher shell commands must remain individually inspectable"
-            )
+        lines_values = assigned_values(tree, "probe_script_lines")
+        if len(lines_values) != 1 or not isinstance(lines_values[0], ast.List):
+            raise AssertionError("Launcher readiness must assemble one inspectable staged command list")
+        commands = lines_values[0].elts
+        script_values = assigned_values(tree, "probe_script")
+        if len(script_values) != 1 or not isinstance(script_values[0], ast.Call):
+            raise AssertionError("Launcher readiness must assemble one bounded guest probe script")
+        join_call = script_values[0]
+        if (not isinstance(join_call.func, ast.Attribute) or join_call.func.attr != "join"
+            or len(join_call.args) != 1 or not isinstance(join_call.args[0], ast.Name)
+            or join_call.args[0].id != "probe_script_lines"):
+            raise AssertionError("Launcher probe must join the staged, individually inspectable shell command list")
 
-        literals = [
-            item.value for item in commands.elts
-            if isinstance(item, ast.Constant) and isinstance(item.value, str)
-        ]
+        literals = [node.value for node in ast.walk(tree)
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str)]
         pidof_templates = []
-        for item in commands.elts:
+        for item in commands:
             if not isinstance(item, ast.JoinedStr):
                 continue
-            static_parts = [
-                part.value for part in item.values
-                if isinstance(part, ast.Constant) and isinstance(part.value, str)
-            ]
+            static_parts = [part.value for part in item.values
+                            if isinstance(part, ast.Constant) and isinstance(part.value, str)]
             for index, part in enumerate(item.values[:-1]):
                 if isinstance(part, ast.Constant) and "pidof -s " in part.value:
-                    next_part = item.values[index + 1]
-                    if (
-                        isinstance(next_part, ast.FormattedValue)
-                        and isinstance(next_part.value, ast.Name)
-                    ):
-                        pidof_templates.append(
-                            (item, next_part.value.id, "".join(static_parts))
-                        )
-        if (
-            len(pidof_templates) != 1
-            or pidof_templates[0][1] != "LAUNCHER_PACKAGE"
-        ):
-            raise AssertionError(
-                "Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable"
-            )
-        if (
-            pidof_templates[0][2].count("pidof -s ") != 1
-            or "; printf " not in pidof_templates[0][2]
-        ):
-            raise AssertionError(
-                "Launcher pidof must preserve its bounded output and return-code markers"
-            )
+                    nxt = item.values[index + 1]
+                    if isinstance(nxt, ast.FormattedValue) and isinstance(nxt.value, ast.Name):
+                        pidof_templates.append((item, nxt.value.id, "".join(static_parts)))
+        if len(pidof_templates) != 1 or pidof_templates[0][1] != "LAUNCHER_PACKAGE":
+            raise AssertionError("Launcher probe must execute pidof -s using the shared LAUNCHER_PACKAGE variable")
+        if pidof_templates[0][2].count("pidof -s ") != 1 or "pid_output" not in pidof_templates[0][2] or "pid_rc" not in pidof_templates[0][2]:
+            raise AssertionError("Launcher pidof must preserve separately delimited output and return-code markers")
 
-        get_state_calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_adb_raw"
-            and node.args
-            and isinstance(node.args[0], ast.List)
-            and len(node.args[0].elts) == 1
-            and isinstance(node.args[0].elts[0], ast.Constant)
-            and node.args[0].elts[0].value == "get-state"
-        ]
-        if len(get_state_calls) != 1:
-            raise AssertionError(
-                "Launcher probe must verify the ADB transport state before guest process inspection"
-            )
-        for command in (
-            "dumpsys activity activities", "dumpsys activity processes",
-            "dumpsys window displays", "dumpsys input", "command -v uiautomator",
-            "ps -A -o PID,ARGS",
-        ):
+        get_state_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Name) and node.func.id == "_adb_raw"
+                           and node.args and isinstance(node.args[0], ast.List)
+                           and len(node.args[0].elts) == 1 and isinstance(node.args[0].elts[0], ast.Constant)
+                           and node.args[0].elts[0].value == "get-state"]
+        timeout_handlers = [handler for node in ast.walk(tree) if isinstance(node, ast.Try)
+                            for handler in node.handlers
+                            if isinstance(handler.type, ast.Attribute)
+                            and isinstance(handler.type.value, ast.Name) and handler.type.value.id == "subprocess"
+                            and handler.type.attr == "TimeoutExpired"]
+        if len(get_state_calls) != 1 or not any(any(call is get_state_calls[0] for call in ast.walk(handler))
+                                                for handler in timeout_handlers):
+            raise AssertionError("Launcher ADB transport get-state must be a bounded diagnostic only after composite probe timeout")
+
+        for command in ("dumpsys activity activities", "dumpsys activity processes",
+                        "dumpsys window displays", "dumpsys input",
+                        "command -v uiautomator", "ps -A -o PID,ARGS"):
             if not any(command in literal for literal in literals):
-                raise AssertionError(
-                    "Launcher probe missing process/owner/focus source " + command
-                )
+                raise AssertionError("Launcher probe missing fresh process/owner/focus source " + command)
+        for stage in ("__NQV_STAGE__PIDOF__", "__NQV_STAGE__ACTIVITY_ACTIVITIES__",
+                      "__NQV_STAGE__WINDOW__", "__NQV_STAGE__INPUT__", "__NQV_STAGE__PS__"):
+            if not any(stage in literal for literal in literals):
+                raise AssertionError("Launcher probe missing command-stage evidence " + stage)
 
-        calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in (
-                "resolve_launcher_process_identity", "launcher_observation_readiness"
-            )
-        ]
+        fallback_guard = 'if [ -z "$pid_output" ] || [ "$pid_rc" -ne 0 ]; then'
+        if fallback_guard not in literals or not any("activity_processes_rc=0;" in literal for literal in literals):
+            raise AssertionError("Launcher ActivityManager processes dump must remain a fallback only when pidof is absent or unsuccessful")
+        uia_cache_guards = [node for node in ast.walk(tree) if isinstance(node, ast.If)
+                            and isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
+                            and isinstance(node.test.operand, ast.Name) and node.test.operand.id == "cached_uia_path"
+                            and any(isinstance(child, ast.Constant) and isinstance(child.value, str)
+                                    and "command -v uiautomator" in child.value
+                                    for statement in node.body for child in ast.walk(statement))]
+        if len(uia_cache_guards) != 1:
+            raise AssertionError("Launcher UIAutomator executable path must be resolved once and cached across stable samples")
+        ps_filter_nodes = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp):
+                fragments = [child.value for child in ast.walk(node)
+                             if isinstance(child, ast.Constant) and isinstance(child.value, str)]
+                names = {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+                if ("ps_fields=$(printf" in "".join(fragments) and "grep -E" in "".join(fragments)
+                    and "uiautomator" in "".join(fragments) and "LAUNCHER_PACKAGE" in names):
+                    ps_filter_nodes.append(node)
+        if len(ps_filter_nodes) != 1:
+            raise AssertionError("Launcher ps evidence must be filtered to Launcher and UIAutomator processes")
+
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name)
+                 and node.func.id in ("resolve_launcher_process_identity", "launcher_observation_readiness")]
         by_name = {}
         for call in calls:
             by_name.setdefault(call.func.id, []).append(call)
-        required_names = {
-            "resolve_launcher_process_identity", "launcher_observation_readiness"
-        }
-        if set(by_name) != required_names or any(
-            len(by_name[name]) != 1 for name in by_name
-        ):
-            raise AssertionError(
-                "Launcher probe must resolve PID evidence and validate owner/focus/input exactly once"
-            )
+        required_names = {"resolve_launcher_process_identity", "launcher_observation_readiness"}
+        if set(by_name) != required_names or any(len(by_name[name]) != 1 for name in by_name):
+            raise AssertionError("Launcher probe must resolve PID evidence and validate owner/focus/input exactly once")
         for name, entries in by_name.items():
-            args = [
-                keyword.value for keyword in entries[0].keywords
-                if keyword.arg == "launcher_package"
-            ]
-            if (
-                len(args) != 1
-                or not isinstance(args[0], ast.Name)
-                or args[0].id != "LAUNCHER_PACKAGE"
-            ):
-                raise AssertionError(
-                    name + " must use the shared Launcher package constant"
-                )
+            args = [keyword.value for keyword in entries[0].keywords if keyword.arg == "launcher_package"]
+            if len(args) != 1 or not isinstance(args[0], ast.Name) or args[0].id != "LAUNCHER_PACKAGE":
+                raise AssertionError(name + " must use the shared Launcher package constant")
 
         resolver = by_name["resolve_launcher_process_identity"][0]
         keywords = {keyword.arg: keyword.value for keyword in resolver.keywords}
-        for key, expression in (
-            ("pidof_output", 'pid_text if pid_rc == 0 else ""'),
-            ("pidof_returncode", "pid_rc if pid_rc is not None else 127"),
-        ):
-            if (
-                key not in keywords
-                or ast.dump(keywords[key], include_attributes=False)
-                != ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False)
-            ):
-                raise AssertionError(
-                    "Launcher resolver must receive the actual pidof output and return code"
-                )
-        am_names = {
-            node.id
-            for node in ast.walk(
-                keywords.get("activity_manager_dump", ast.Constant(None))
-            )
-            if isinstance(node, ast.Name)
-        }
+        for key, expression in (("pidof_output", 'pid_text if pid_rc == 0 else ""'),
+                                ("pidof_returncode", "pid_rc if pid_rc is not None else 127")):
+            if key not in keywords or ast.dump(keywords[key], include_attributes=False) != ast.dump(ast.parse(expression, mode="eval").body, include_attributes=False):
+                raise AssertionError("Launcher resolver must receive the actual pidof output and return code")
+        am_names = {node.id for node in ast.walk(keywords.get("activity_manager_dump", ast.Constant(None)))
+                    if isinstance(node, ast.Name)}
         if not {"activity_dump", "activity_process_dump"}.issubset(am_names):
-            raise AssertionError(
-                "Launcher PID resolution must corroborate Activity and ActivityManager process records"
-            )
-        if (
-            not isinstance(keywords.get("ps_dump"), ast.Name)
-            or keywords["ps_dump"].id != "ps_dump"
-        ):
-            raise AssertionError(
-                "Launcher PID resolution must receive the independent ps process table"
-            )
+            raise AssertionError("Launcher PID resolution must corroborate Activity and conditional ActivityManager process records")
+        if not isinstance(keywords.get("ps_dump"), ast.Name) or keywords["ps_dump"].id != "ps_dump":
+            raise AssertionError("Launcher PID resolution must receive the independent filtered ps process table")
         stale_bindings = assigned_values(tree, "stale_pids")
-        if (
-            len(stale_bindings) != 1
-            or not isinstance(stale_bindings[0], ast.Subscript)
-            or not isinstance(stale_bindings[0].value, ast.Name)
-            or stale_bindings[0].value.id != "process_identity"
+        if (len(stale_bindings) != 1 or not isinstance(stale_bindings[0], ast.Subscript)
+            or not isinstance(stale_bindings[0].value, ast.Name) or stale_bindings[0].value.id != "process_identity"
             or not isinstance(stale_bindings[0].slice, ast.Constant)
-            or stale_bindings[0].slice.value != "staleUiAutomatorPids"
-        ):
-            raise AssertionError(
-                "Launcher probe must derive stale UIAutomator PIDs from process identity evidence"
-            )
-        readiness_keywords = {
-            keyword.arg: keyword.value
-            for keyword in by_name["launcher_observation_readiness"][0].keywords
+            or stale_bindings[0].slice.value != "staleUiAutomatorPids"):
+            raise AssertionError("Launcher probe must derive stale UIAutomator PIDs from process identity evidence")
+        readiness_keywords = {keyword.arg: keyword.value for keyword in by_name["launcher_observation_readiness"][0].keywords}
+        if not isinstance(readiness_keywords.get("stale_uiautomator_pids"), ast.Name) or readiness_keywords["stale_uiautomator_pids"].id != "stale_pids":
+            raise AssertionError("Launcher readiness must receive stale UIAutomator process evidence")
+
+    def probe_budget_contract(actual):
+        namespace = {
+            "math": math,
+            "NQV_PROBE_MIN_SECONDS": 1.25,
+            "NQV_PROBE_MAX_SECONDS": 2.5,
+            "NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS": 0.15,
+            "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
         }
-        if (
-            not isinstance(readiness_keywords.get("stale_uiautomator_pids"), ast.Name)
-            or readiness_keywords["stale_uiautomator_pids"].id != "stale_pids"
-        ):
-            raise AssertionError(
-                "Launcher readiness must receive stale UIAutomator process evidence"
-            )
+        try:
+            exec(compile(actual, "<launcher-probe-budget-policy>", "exec"), namespace, namespace)
+        except Exception as error:
+            raise AssertionError("Launcher fair-share probe budget helper must execute independently: " + repr(error)) from error
+        budget = namespace["launcher_readiness_probe_timeout"]
+        for remaining, count, expected in ((4.5, 2, 2.075), (3.1, 2, 1.375), (2.275, 1, 2.125)):
+            actual_budget = budget(remaining, count)
+            if actual_budget is None or abs(actual_budget - expected) > 0.001:
+                raise AssertionError("Launcher probe budget must share remaining time fairly across stable samples: "
+                                     + repr((remaining, count, actual_budget, expected)))
+        if budget(2.6, 2) is not None or budget(0.14, 1) is not None:
+            raise AssertionError("Launcher probe budget must withhold undersized calls before spawning ADB")
 
     def budget_contract(policy_source, wait_source, snapshot_source, observe_source):
         expected_values = {
@@ -1674,6 +1597,7 @@ def validate_launcher_readiness_contract() -> None:
     sample_contract(sample_src)
     signature_contract(readiness_src)
     package_contract(policy, probe_src)
+    probe_budget_contract(probe_budget_src)
     budget_contract(policy, wait_src, snapshot_src, observe_src)
     readiness_behavior_contract(policy)
 
@@ -1700,20 +1624,77 @@ def validate_launcher_readiness_contract() -> None:
         "Launcher UIAutomator dump must wait for two consecutive stable samples",
     )
     track("two-sample-return-gate")
-    for reset_name, replacement_value in (
-        ("stable_count", "1"),
-        ("previous_pid", '"4730"'),
-        ("previous_signature", '"stale-signature"'),
+    for condition, label, reason in (
+        ('stable_count > 0 and record["pid"] != previous_pid',
+         "Launcher PID change fail-closed",
+         "Launcher PID change between stable samples must fail closed"),
+        ('stable_count > 0 and record["signature"] != previous_signature',
+         "Launcher owner/focus/input change fail-closed",
+         "Launcher owner/focus/input change between stable samples must fail closed"),
+        ("stable_count > 0",
+         "Launcher invalid-after-stable fail-closed",
+         "a non-ready Launcher sample after the first stable sample must fail closed"),
     ):
         expect_mutation_rejected(
             wait_src,
-            lambda actual, name=reset_name, value=replacement_value:
-                mutate_nonready_reset(actual, name, value),
-            wait_contract,
-            "remove non-ready reset for " + reset_name,
-            "non-ready Launcher sample must reset consecutive PID/owner/focus/input stability",
+            lambda actual, test=condition: mutate_if_test(actual, test, "False"),
+            wait_contract, label, reason,
         )
-        track("non-ready-reset:" + reset_name)
+        track(label)
+
+    expect_mutation_rejected(
+        probe_budget_src,
+        lambda actual: mutate_local_assignment(actual, "per_probe_budget", "available"),
+        probe_budget_contract,
+        "remove Launcher fair sharing across required samples",
+        "Launcher probe budget must share remaining time fairly across stable samples: (4.5, 2, 4.15, 2.075)",
+    )
+    track("launcher-probe-fair-share")
+    expect_mutation_rejected(
+        probe_budget_src,
+        lambda actual: mutate_if_test(actual, "per_probe_budget < minimum_probe_seconds", "False"),
+        probe_budget_contract,
+        "remove minimum complete Launcher probe floor",
+        "Launcher probe budget must withhold undersized calls before spawning ADB",
+    )
+    track("launcher-probe-minimum")
+
+    def mutate_shell_literal(source, contains, replacement):
+        tree = ast.parse(source)
+        matches = [node for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                   and isinstance(node.value, str) and contains in node.value]
+        if len(matches) != 1:
+            raise AssertionError("Launcher shell-command mutation expected one string literal containing "
+                                 + contains + ", found " + str(len(matches)))
+        return replace_ast_node(source, matches[0], repr(replacement))
+
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: mutate_shell_literal(
+            actual, 'if [ -z "$pid_output" ] || [ "$pid_rc" -ne 0 ]; then',
+            'if [ -z "$pid_output" ]; then',
+        ),
+        lambda changed: package_contract(policy, changed),
+        "run expensive ActivityManager process dump unconditionally on PID failure",
+        "Launcher ActivityManager processes dump must remain a fallback only when pidof is absent or unsuccessful",
+    )
+    track("activity-process-dump-fallback-only")
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: mutate_if_test(actual, "not cached_uia_path", "True"),
+        lambda changed: package_contract(policy, changed),
+        "disable cached UIAutomator executable path",
+        "Launcher UIAutomator executable path must be resolved once and cached across stable samples",
+    )
+    track("uia-path-cache")
+    expect_mutation_rejected(
+        probe_src,
+        lambda actual: mutate_shell_literal(actual, "ps_fields=$(printf", "ps_fields=$ps_output;"),
+        lambda changed: package_contract(policy, changed),
+        "remove Launcher and UIAutomator process filtering",
+        "Launcher ps evidence must be filtered to Launcher and UIAutomator processes",
+    )
+    track("ps-process-filter")
 
     expect_mutation_rejected(
         sample_src,
@@ -1990,12 +1971,17 @@ def validate_launcher_readiness_contract() -> None:
 
     expected_mutations = {
         "stable_samples=2", "two-sample-return-gate",
-        "non-ready-reset:stable_count", "non-ready-reset:previous_pid",
-        "non-ready-reset:previous_signature", "PID-change-reset",
-        "owner-focus-input-reset", "pidof-evidence", "pidof-package-binding",
-        "shared-package-value", "get-state", "readiness-reserve-4.5s",
-        "total-timeout-12s", "per-dump-cap-4s", "callsite-per-dump-cap-4s",
-        "callsite-two-dump-limit", "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection", "foreign-dialog-focus",
+        "Launcher PID change fail-closed",
+        "Launcher owner/focus/input change fail-closed",
+        "Launcher invalid-after-stable fail-closed",
+        "launcher-probe-fair-share", "launcher-probe-minimum",
+        "activity-process-dump-fallback-only", "uia-path-cache", "ps-process-filter",
+        "PID-change-reset", "owner-focus-input-reset",
+        "pidof-evidence", "pidof-package-binding", "shared-package-value",
+        "get-state", "readiness-reserve-4.5s", "total-timeout-12s",
+        "per-dump-cap-4s", "callsite-per-dump-cap-4s", "callsite-two-dump-limit",
+        "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection",
+        "foreign-dialog-focus",
     }
     if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
         raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))
@@ -2003,8 +1989,9 @@ def validate_launcher_readiness_contract() -> None:
         "PASS: Launcher live-source AST/behavior mutations="
         + str(len(mutations)) + "/" + str(len(expected_mutations))
         + "; anchors resolve unique executable nodes; total timeout resolves aliases/Final/AnnAssign/arithmetic"
-        + "; PIDOF/package/get-state; two stable samples; 4.5s readiness reserve; 12s operation; "
-        + "two dumps capped at 4s; PID/owner/focus/input resets; stale UIAutomator; ANR/dialog fail-closed",
+        + "; PIDOF/package; timeout-only ADB transport diagnosis; two stable samples; fair per-probe budget; "
+        + "1.25s floor; 4.5s readiness reserve; 12s operation; conditional ActivityManager fallback; "
+        + "cached UIA path; filtered ps; PID/owner/focus/input changes fail-closed; stale UIAutomator; ANR/dialog fail-closed",
         flush=True,
     )
 
