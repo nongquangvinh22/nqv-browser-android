@@ -13,6 +13,10 @@ import sys
 
 sys.path.insert(0, str(Path(".github/scripts").resolve()))
 from readiness_expiry_preflight import readiness_expiry_preflight_errors
+from navigation_revision_advance_contract import main as validate_shared_navigation_revision_advance_contract
+
+validate_shared_navigation_revision_advance_contract()
+print("[preflight][navigation-revision-advance] PASS shared repository contract", flush=True)
 
 expiry_errors = readiness_expiry_preflight_errors(
     Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
@@ -8221,6 +8225,8 @@ def _test_cold_start_navigation_main_looper_contract():
     if missing_readiness_owner:
         raise AssertionError("Readiness lost foreground/window/tab/page/UI revision invariants: " + repr(missing_readiness_owner))
 
+    # Revision advance and immutable-candidate semantics are validated only by the shared
+    # navigation_revision_advance_contract.py preflight above, not duplicated here.
     cache_contract = (
         "publishCachedNavigationSnapshot(",
         "NAVIGATION_SNAPSHOT_CACHE_MAX_AGE_MS = 15_000L",
@@ -8231,8 +8237,6 @@ def _test_cold_start_navigation_main_looper_contract():
         "navigationAcceptanceSnapshotCacheLock",
         "synchronized(navigationAcceptanceSnapshotCacheLock)",
         'parsed.optLong("snapshotCacheRevision", -1L) == candidate.revision',
-        "navigationAcceptanceSnapshotCache === candidate.value",
-        "revisionAfter != candidate.revision || !cacheTextStillMatches",
         "maxAttempts = 3",
         "atomicFile.startWrite()",
         "atomicFile.finishWrite(output)",
@@ -10439,15 +10443,10 @@ private fun afterProbe() { return }
             "atomicFile.failWrite(output)",
             "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
         )),
-        ("revision confirmation", revision_confirm_block, (
+        ("revision confirmation payload", revision_confirm_block, (
             "synchronized(navigationAcceptanceSnapshotCacheLock)",
-            "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
-            "navigationAcceptanceSnapshotCache === candidate.value",
-            "revisionAfter != candidate.revision || !cacheTextStillMatches",
-            'latest.optLong("snapshotCacheRevision", -1L) == candidate.revision',
             'latest.optString("webViewUrl") == publishedUrl',
             'latest.optString("webViewTitle") == publishedTitle',
-            "ConfirmationState.STABLE",
         )),
         ("stale cleanup", stale_cleanup_block, (
             "android.util.AtomicFile(snapshotFile).delete()",

@@ -7,6 +7,7 @@ semantics here rather than duplicating slightly different inline validators.
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -223,6 +224,88 @@ def expect_type(label: str, actual: str | None, expected: str) -> None:
         raise SystemExit(f"{label} must be {expected}, found {actual!r}")
 
 
+def legacy_revision_contract_markers() -> tuple[str, str]:
+    """Build obsolete marker spellings from fragments for repository-wide detection."""
+    identity = "navigationAcceptanceSnapshotCache" + " === " + "candidate.value"
+    revision_only = (
+        "revisionAfter" + " != " + "candidate.revision" + " || " + "!cacheTextStillMatches"
+    )
+    return identity, revision_only
+
+
+def legacy_revision_marker_hits(source: str) -> list[str]:
+    normalized = "".join(source.split())
+    return [
+        marker
+        for marker in legacy_revision_contract_markers()
+        if "".join(marker.split()) in normalized
+    ]
+
+
+def legacy_revision_contract_mutation_self_test() -> None:
+    identity, revision_only = legacy_revision_contract_markers()
+    mutated_source = (
+        "cache = navigationAcceptanceSnapshotCache === candidate.value\n"
+        "reject = revisionAfter != candidate.revision || !cacheTextStillMatches\n"
+    )
+    if legacy_revision_marker_hits(mutated_source) != [identity, revision_only]:
+        raise SystemExit("Legacy revision-contract mutation fixture escaped detection")
+
+    current_source = (
+        "cacheTextMatchesCandidate = liveCacheText == candidate.value\n"
+        "if (!revisionDecision.allowed) reject()\n"
+        "if (revisionDecision.revisionAdvanced) keepImmutableCandidate()\n"
+    )
+    if legacy_revision_marker_hits(current_source):
+        raise SystemExit("Shared revision-advance semantics were falsely classified as legacy")
+
+
+def assert_repository_has_no_legacy_revision_contract() -> None:
+    """Reject either obsolete condition anywhere in a tracked repository text file."""
+    legacy_revision_contract_mutation_self_test()
+    listing = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ).stdout
+    hits: list[str] = []
+    markers = legacy_revision_contract_markers()
+    for encoded_path in listing.split(b"\0"):
+        if not encoded_path:
+            continue
+        relative = Path(encoded_path.decode("utf-8", errors="strict"))
+        path = ROOT / relative
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if b"\0" in raw:
+            continue
+        source = raw.decode("utf-8", errors="replace")
+        normalized = "".join(source.split())
+        for marker in markers:
+            normalized_marker = "".join(marker.split())
+            offset = normalized.find(normalized_marker)
+            if offset < 0:
+                continue
+            compact_chars = 0
+            original_chars = 0
+            for char in source:
+                original_chars += 1
+                if not char.isspace():
+                    compact_chars += 1
+                if compact_chars >= offset:
+                    break
+            line = source[:original_chars].count("\n") + 1
+            hits.append(f"{relative}:{line}:{marker!r}")
+    if hits:
+        raise SystemExit(
+            "Obsolete duplicated navigation revision-advance contract remains in tracked files: "
+            + repr(hits)
+        )
+
+
 def parser_mutation_self_test() -> None:
     # No trailing comma and arbitrary spacing must preserve the declared type.
     identity = "data class Snapshot( val webViewInstanceId : Int )"
@@ -275,6 +358,7 @@ def require_order(label: str, content: str, markers: tuple[str, ...]) -> None:
 
 
 def main() -> int:
+    assert_repository_has_no_legacy_revision_contract()
     activity = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
     publisher = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisher.kt")
     advance = read("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContract.kt")
