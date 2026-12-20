@@ -502,6 +502,68 @@ def launcher_readiness_sample_progress(
         return 1, False
     return stable_count + 1, False
 
+def _launcher_touch_state_evidence(input_dump: str) -> tuple[str, str]:
+    """Classify touch evidence across legacy and current InputDispatcher dump layouts."""
+    lines = input_dump.splitlines()
+    marker = re.compile(r"^\s*TouchStates(?:ByDisplay)?\s*:\s*(.*?)\s*$", re.IGNORECASE)
+    other_top_level = re.compile(
+        r"^\s*(?:DispatchEnabled|DispatchFrozen|FocusedWindows?|FocusedApplications|"
+        r"PendingEvent|InboundQueue|RecentQueue|CursorStatesByDisplay|DragState|"
+        r"WindowInfos|Connections)\s*[:=]",
+        re.IGNORECASE,
+    )
+    active_evidence = re.compile(
+        r"(?:\bdown\s*=\s*true\b|\bTouchState\b|"
+        r"\bpointerIds\s*=\s*0x[0-9a-f]+\b|\bname\s*=\s*['\"])",
+        re.IGNORECASE,
+    )
+    explicit_idle = re.compile(
+        r"(?:<no displays touched>|no displays touched|<no touched windows>|"
+        r"no touched windows|<none>|(?:^|\s)none(?:$|\s)|<empty>|"
+        r"\bempty\b|Windows\s*:\s*<none>)",
+        re.IGNORECASE,
+    )
+    sections = []
+    for index, line in enumerate(lines):
+        match = marker.match(line)
+        if match is None:
+            continue
+        header_indent = len(line) - len(line.lstrip())
+        parts = [match.group(1).strip()] if match.group(1).strip() else []
+        for candidate in lines[index + 1:]:
+            if not candidate.strip():
+                continue
+            candidate_indent = len(candidate) - len(candidate.lstrip())
+            if candidate_indent <= header_indent or other_top_level.match(candidate):
+                break
+            if marker.match(candidate):
+                break
+            parts.append(candidate.strip())
+        payload = " | ".join(parts)
+        if active_evidence.search(payload):
+            state = "active"
+        elif explicit_idle.search(payload):
+            state = "idle"
+        elif any(re.match(r"^\d+\s*[:=]", part) for part in parts):
+            # A per-display row means a touch-state entry exists; without an
+            # explicit empty marker it must not be treated as idle.
+            state = "active"
+        else:
+            state = "unreported"
+        sections.append((state, payload))
+
+    if not sections:
+        return "unreported", "<not-reported>"
+    states = {state for state, _ in sections if state != "unreported"}
+    if states == {"active", "idle"}:
+        return "conflict", " | ".join(payload for _, payload in sections)
+    if "active" in states:
+        return "active", " | ".join(payload for _, payload in sections)
+    if "idle" in states:
+        return "idle", " | ".join(payload for _, payload in sections)
+    return "unreported", " | ".join(payload for _, payload in sections) or "<not-reported>"
+
+
 def launcher_observation_readiness(
     *,
     launcher_package: str,
@@ -580,21 +642,16 @@ def launcher_observation_readiness(
         return "input-pending-event", ""
     if inbound and any(value.casefold() not in ("<empty>", "empty") for value in inbound):
         return "input-inbound-queue-not-empty", ""
-    touch_lines = [
-        line.strip() for line in input_dump.splitlines()
-        if re.search(r"TouchStates|TouchedWindows|touched windows", line, re.IGNORECASE)
-    ]
-    touch_payload = "\n".join(touch_lines)
-    if (
-        not touch_lines
-        or not re.search(
-            r"(?:<none>|none|no touched windows|empty)",
-            touch_payload,
-            re.IGNORECASE,
-        )
-    ):
-        return "input-touch-state-not-idle-or-unreported", ""
+    touch_state_status, touch_payload = _launcher_touch_state_evidence(input_dump)
+    if touch_state_status == "active":
+        return "input-touch-state-active", ""
+    if touch_state_status == "conflict":
+        return "input-touch-state-conflict", ""
 
+    # Some Android releases omit TouchStates when no touch display is active.
+    # In that format, the independently checked resumed Activity, focused
+    # Launcher window, enabled/unfrozen dispatcher, Launcher input-focus owner
+    # and empty (or unreported) event queues are the corroborating idle proof.
     signature = "\n".join((
         "LauncherProcessPid=" + launcher_pid,
         next((line.strip() for line in activity_dump.splitlines() if resumed_pattern.match(line)), ""),
@@ -605,6 +662,7 @@ def launcher_observation_readiness(
         "DispatchFrozen=" + dispatch_frozen[0],
         "PendingEvent=" + (pending[0] if pending else "<not-reported>"),
         "InboundQueue=" + (inbound[0] if inbound else "<not-reported>"),
+        "TouchStateStatus=" + touch_state_status,
         "TouchState=" + touch_payload,
     ))
     return "ready", signature
@@ -1083,7 +1141,51 @@ def validate_launcher_readiness_contract() -> None:
         require_raise('stable_count > 0 and record["signature"] != previous_signature',
                       "Launcher owner/focus/input change between stable samples must fail closed")
         require_raise("stable_count > 0",
-                      "a non-ready Launcher sample after the first stable sample must fail closed")
+                      "a non-transient non-ready Launcher sample after the first stable sample must fail closed")
+        transient_bindings = assigned_values(tree, "retryable_transient_statuses")
+        expected_transient = {
+            "input-touch-state-active",
+            "input-pending-event",
+            "input-inbound-queue-not-empty",
+        }
+        if (
+            len(transient_bindings) != 1
+            or not isinstance(transient_bindings[0], ast.Set)
+            or {
+                item.value for item in transient_bindings[0].elts
+                if isinstance(item, ast.Constant) and isinstance(item.value, str)
+            } != expected_transient
+        ):
+            raise AssertionError("Launcher readiness must poll transient active touch/event-queue states within the existing reserve")
+        transient_branches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+            == ast.dump(
+                ast.parse('record["status"] in retryable_transient_statuses', mode="eval").body,
+                include_attributes=False,
+            )
+        ]
+        if len(transient_branches) != 1 or not all(
+            any(
+                isinstance(child, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == name for target in child.targets)
+                and ast.dump(child.value, include_attributes=False)
+                == ast.dump(ast.parse(value, mode="eval").body, include_attributes=False)
+                for statement in transient_branches[0].body for child in ast.walk(statement)
+            )
+            for name, value in (
+                ("stable_count", "0"),
+                ("previous_pid", '""'),
+                ("previous_signature", '""'),
+            )
+        ):
+            raise AssertionError("transient input after a ready sample must reset consecutive stability and reacquire two samples")
+        if any(
+            isinstance(node, ast.Name) and node.id == "transient_failures"
+            for node in ast.walk(tree)
+        ):
+            raise AssertionError("Launcher readiness must not cap transient polls at one backoff")
 
         deadlines = assigned_values(tree, "deadline")
         expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
@@ -1187,7 +1289,7 @@ def validate_launcher_readiness_contract() -> None:
         for token in (
             "LauncherProcessPid=", "mCurrentFocus=", "mFocusedApp=", "InputFocus=",
             "DispatchEnabled=", "DispatchFrozen=", "PendingEvent=", "InboundQueue=",
-            "TouchState=",
+            "TouchStateStatus=", "TouchState=",
         ):
             if token not in constants:
                 raise AssertionError(
@@ -1199,7 +1301,7 @@ def validate_launcher_readiness_contract() -> None:
         for name in (
             "launcher_pid", "activity_dump", "resumed_pattern", "current_focus",
             "focused_app", "input_focus", "dispatch_enabled", "dispatch_frozen",
-            "pending", "inbound", "touch_payload",
+            "pending", "inbound", "touch_state_status", "touch_payload",
         ):
             if name not in names:
                 raise AssertionError(
@@ -1729,6 +1831,101 @@ def validate_launcher_readiness_contract() -> None:
             )
         return replace_ast_node(source, values[0], replacement_source)
 
+    def launcher_wait_behavior_contract(wait_source, sample_source, probe_budget_source):
+        class FakeClock:
+            def __init__(self):
+                self.value = 0.0
+            def monotonic(self):
+                return self.value
+            def sleep(self, seconds):
+                self.value += float(seconds)
+
+        def execute_case(sequence):
+            clock = FakeClock()
+            calls = 0
+            class FixtureObservationError(Exception):
+                pass
+
+            def probe(label, deadline, command_timeout=2.5, cached_uia_path=None):
+                nonlocal calls
+                value = sequence[min(calls, len(sequence) - 1)]
+                calls += 1
+                clock.value += 0.137
+                if isinstance(value, str):
+                    value = {
+                        "status": value,
+                        "pid": "1219",
+                        "signature": "fixture-owner-focus-input",
+                    }
+                return {
+                    "status": value["status"],
+                    "pid": value.get("pid", "1219"),
+                    "signature": value.get("signature", "fixture-owner-focus-input"),
+                    "stalePids": (),
+                    "processEvidence": {"pidofState": "matched"},
+                    "uiaPath": "/system/bin/uiautomator",
+                    "sampleCostMs": 137,
+                    "commandStage": "complete",
+                }
+
+            namespace = {
+                "math": math,
+                "time": clock,
+                "NQV_PROBE_MIN_SECONDS": 1.25,
+                "NQV_PROBE_MAX_SECONDS": 2.5,
+                "NQV_PROBE_DIAGNOSTIC_RESERVE_SECONDS": 0.15,
+                "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS": 0.2,
+                "UiObservationUnavailableError": FixtureObservationError,
+                "check_acceptance_deadline": lambda label: 30.0,
+                "probe_launcher_observation_readiness": probe,
+                "print": lambda *args, **kwargs: None,
+            }
+            exec(compile(probe_budget_source, "<launcher-wait-budget>", "exec"), namespace, namespace)
+            exec(compile(sample_source, "<launcher-wait-sample>", "exec"), namespace, namespace)
+            exec(compile(wait_source, "<launcher-wait-state-machine>", "exec"), namespace, namespace)
+            try:
+                record = namespace["wait_for_launcher_observation_readiness"]("fixture")
+                return record, calls, clock.value, None
+            except FixtureObservationError as error:
+                return None, calls, clock.value, str(error)
+
+        active = "input-touch-state-active"
+        ready_a = {"status": "ready", "pid": "1219", "signature": "signature-A"}
+        ready_b = {"status": "ready", "pid": "1219", "signature": "signature-B"}
+        ready_other_pid = {"status": "ready", "pid": "1220", "signature": "signature-A"}
+
+        record, calls, elapsed, error = execute_case([active, active, ready_a, ready_a])
+        if error is not None or record is None or calls != 4:
+            raise AssertionError(
+                "transient Launcher touch state must continue polling until two stable ready samples; "
+                + repr((calls, elapsed, error))
+            )
+
+        record, calls, elapsed, error = execute_case([ready_a, active, ready_a, ready_a])
+        if error is not None or record is None or calls != 4:
+            raise AssertionError(
+                "transient input after one ready sample must reset stability and reacquire two consecutive samples; "
+                + repr((calls, elapsed, error))
+            )
+
+        record, calls, elapsed, error = execute_case([active])
+        if (
+            record is not None or error is None
+            or "insufficient remaining budget for the next complete" not in error
+            or calls < 3 or elapsed >= 4.5
+        ):
+            raise AssertionError(
+                "persistent active touch must fail only when the existing reserve can no longer fit two complete probes; "
+                + repr((calls, elapsed, error))
+            )
+
+        record, calls, elapsed, error = execute_case([ready_a, ready_other_pid])
+        if error is None or "Launcher PID changed between consecutive stable samples" not in error:
+            raise AssertionError("Launcher PID changes between stable samples must remain immediately fail-closed")
+        record, calls, elapsed, error = execute_case([ready_a, ready_b])
+        if error is None or "owner/focus/input signature changed between" not in error:
+            raise AssertionError("Launcher owner/focus/input changes between stable samples must remain immediately fail-closed")
+
     def readiness_behavior_contract(policy_source):
         namespace = {"__name__": "nqv_launcher_readiness_mutation_fixture"}
         exec(compile(policy_source, "<launcher-readiness-policy>", "exec"), namespace, namespace)
@@ -1756,10 +1953,58 @@ def validate_launcher_readiness_contract() -> None:
             "uiautomator_probe_returncode": 0,
             "uiautomator_probe_output": "/system/bin/uiautomator",
         }
+        valid_result = readiness(**common, window_dump=focus)
+        if valid_result[0] != "ready" or not valid_result[1]:
+            raise AssertionError("valid Launcher process/focus/input sample must remain ready and have a non-empty signature")
+
+        modern_idle_input = input_state.replace(
+            "TouchStatesByDisplay:\\n  0: <no touched windows>",
+            "TouchStatesByDisplay: <no displays touched>",
+        )
+        legacy_idle_input = input_state.replace(
+            "TouchStatesByDisplay:\\n  0: <no touched windows>",
+            "TouchStates: <no displays touched>",
+        )
+        for api_input in (modern_idle_input, legacy_idle_input):
+            api_result = readiness(
+                **{**common, "input_dump": api_input}, window_dump=focus
+            )
+            if (
+                api_result[0] != "ready"
+                or not api_result[1]
+                or "TouchStateStatus=idle" not in api_result[1]
+            ):
+                raise AssertionError("explicit Android TouchStates no-displays marker must be recognized as idle")
+
+        unreported_input = input_state.replace(
+            "TouchStatesByDisplay:\\n  0: <no touched windows>", ""
+        )
+        unreported_result = readiness(
+            **{**common, "input_dump": unreported_input}, window_dump=focus
+        )
+        if (
+            unreported_result[0] != "ready"
+            or not unreported_result[1]
+            or "TouchStateStatus=unreported" not in unreported_result[1]
+        ):
+            raise AssertionError("unreported Android touch-state format must use consistent independent focus/input evidence and retain a signature")
+
+        active_input = input_state.replace(
+            "TouchStatesByDisplay:\\n  0: <no touched windows>",
+            "TouchStatesByDisplay:\\n  0 : TouchState: down=true, split=false, deviceId=1, source=0x1002\\n"
+            "    Windows:\\n      0: name='aa " + package + "/.NexusLauncherActivity', pointerIds=0x1",
+        )
+        active_result = readiness(
+            **{**common, "input_dump": active_input}, window_dump=focus
+        )
+        if active_result != ("input-touch-state-active", ""):
+            raise AssertionError("a live per-display pointer/touch window must block Launcher readiness")
+
+        contradictory_input = active_input + "\\nTouchStates: <no displays touched>"
         if readiness(
-            **common, window_dump=focus
-        )[0] != "ready":
-            raise AssertionError("valid Launcher process/focus/input sample must remain ready")
+            **{**common, "input_dump": contradictory_input}, window_dump=focus
+        ) != ("input-touch-state-conflict", ""):
+            raise AssertionError("conflicting active and empty touch reports must fail closed")
         if readiness(
             **common, window_dump=focus, stale_uiautomator_pids=[881]
         )[0] != "uiautomator-worker-stale":
@@ -1800,6 +2045,7 @@ def validate_launcher_readiness_contract() -> None:
     probe_budget_contract(probe_budget_src)
     budget_contract(policy, wait_src, snapshot_src, observe_src)
     readiness_behavior_contract(policy)
+    launcher_wait_behavior_contract(wait_src, sample_src, probe_budget_src)
 
     mutations = []
 
@@ -1858,6 +2104,26 @@ def validate_launcher_readiness_contract() -> None:
         "Launcher probe budget must withhold undersized calls before spawning ADB",
     )
     track("launcher-probe-minimum")
+
+    def mutate_wait_transient_active(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and node.value == "input-touch-state-active"
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Launcher active-touch polling mutation must identify one retryable status")
+        return replace_ast_node(source, matches[0], '"input-touch-state-terminal"')
+
+    expect_mutation_rejected(
+        wait_src,
+        mutate_wait_transient_active,
+        lambda changed: launcher_wait_behavior_contract(changed, sample_src, probe_budget_src),
+        "remove transient Launcher active-touch polling",
+        "transient Launcher touch state must continue polling until two stable ready samples",
+    )
+    track("touch-active-polling")
 
     def mutate_shell_literal(source, contains, replacement):
         tree = ast.parse(source)
@@ -2187,6 +2453,15 @@ def validate_launcher_readiness_contract() -> None:
     )
     track("foreign-dialog-focus")
 
+    expect_mutation_rejected(
+        policy,
+        lambda actual: mutate_if_test(actual, 'touch_state_status == "active"', "False"),
+        readiness_behavior_contract,
+        "remove active Launcher touch-state rejection",
+        "a live per-display pointer/touch window must block Launcher readiness",
+    )
+    track("touch-active-rejected")
+
     expected_mutations = {
         "stable_samples=2", "two-sample-return-gate",
         "Launcher PID change fail-closed",
@@ -2200,7 +2475,7 @@ def validate_launcher_readiness_contract() -> None:
         "get-state", "readiness-reserve-4.5s", "total-timeout-12s",
         "per-dump-cap-4s", "callsite-per-dump-cap-4s", "callsite-two-dump-limit",
         "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection",
-        "foreign-dialog-focus",
+        "foreign-dialog-focus", "touch-active-rejected", "touch-active-polling",
     }
     if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
         raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))

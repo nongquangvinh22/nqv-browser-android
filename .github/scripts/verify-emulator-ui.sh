@@ -3235,7 +3235,6 @@ def wait_for_launcher_observation_readiness(label):
     previous_pid = ""
     previous_signature = ""
     cached_uia_path = ""
-    transient_failures = 0
     stale_cleanup_attempted = False
     probe_attempts = 0
     last_record = {"status": "launcher-readiness-not-sampled", "pid": "", "signature": ""}
@@ -3367,29 +3366,34 @@ def wait_for_launcher_observation_readiness(label):
                 + " remainingMs=" + str(remaining_after_ms),
                 flush=True,
             )
-            if stable_count > 0:
-                raise UiObservationUnavailableError(
-                    "TIMEOUT_UI_OBSERVATION: Launcher readiness became invalid after the first "
-                    "stable sample; consecutive owner/focus/input proof was lost; " + repr(record)
-                )
             retryable_transient_statuses = {
-                "input-touch-state-not-idle-or-unreported",
+                "input-touch-state-active",
                 "input-pending-event",
                 "input-inbound-queue-not-empty",
-                "uiautomator-worker-cleaned",
             }
-            if record["status"] not in retryable_transient_statuses:
+            if record["status"] in retryable_transient_statuses:
+                if stable_count > 0:
+                    print(
+                        "[acceptance][launcher-readiness-reset] label=" + label
+                        + " reason=transient-input-state"
+                        + " discardedStableSamples=" + str(stable_count)
+                        + " status=" + record["status"]
+                        + " pid=" + previous_pid,
+                        flush=True,
+                    )
+                    stable_count = 0
+                    previous_pid = ""
+                    previous_signature = ""
+            else:
+                if stable_count > 0:
+                    raise UiObservationUnavailableError(
+                        "TIMEOUT_UI_OBSERVATION: Launcher readiness became invalid after the first "
+                        "stable sample; consecutive owner/focus/input proof was lost; " + repr(record)
+                    )
                 raise UiObservationUnavailableError(
                     "TIMEOUT_UI_OBSERVATION: terminal Launcher readiness failure; "
                     + repr(record)
                 )
-            if record["status"] != "uiautomator-worker-cleaned":
-                transient_failures += 1
-                if transient_failures > 1:
-                    raise UiObservationUnavailableError(
-                        "TIMEOUT_UI_OBSERVATION: transient Launcher input state did not settle "
-                        "after one bounded backoff; " + repr(record)
-                    )
 
         remaining_after = min(
             deadline - time.monotonic(),
