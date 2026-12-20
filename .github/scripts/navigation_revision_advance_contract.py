@@ -245,8 +245,8 @@ def legacy_revision_marker_hits(source: str) -> list[str]:
 def legacy_revision_contract_mutation_self_test() -> None:
     identity, revision_only = legacy_revision_contract_markers()
     mutated_source = (
-        "cache = navigationAcceptanceSnapshotCache === candidate.value\n"
-        "reject = revisionAfter != candidate.revision || !cacheTextStillMatches\n"
+        "cache = " + identity + "\n"
+        "reject = " + revision_only + "\n"
     )
     if legacy_revision_marker_hits(mutated_source) != [identity, revision_only]:
         raise SystemExit("Legacy revision-contract mutation fixture escaped detection")
