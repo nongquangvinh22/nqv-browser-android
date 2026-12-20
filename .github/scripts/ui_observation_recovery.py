@@ -7,6 +7,7 @@ import difflib
 import math
 import re
 from pathlib import Path
+from menu_scroll_policy import run_fixtures as run_menu_scroll_policy_fixtures
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
@@ -2822,6 +2823,8 @@ def validate_launcher_readiness_contract() -> None:
     )
 
 def run_fixtures() -> int:
+    run_menu_scroll_policy_fixtures()
+    print("[fixtures][menu-scroll-policy] PASS measured viewport; unchanged signatures; both directions; stale/duplicate/dock/safe rejection", flush=True)
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
     # With 10 nominal attempts but only one complete minimum-size attempt left,
     # allocate the real attempt; never divide it into 10 unstartable fragments.

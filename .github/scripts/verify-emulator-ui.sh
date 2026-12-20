@@ -348,9 +348,12 @@ from ui_observation_recovery import (
     ui_observation_plan,
 )
 from menu_scroll_policy import (
+    menu_action_target_center,
     menu_scroll_center_x,
     menu_scroll_next_direction,
+    menu_scroll_reset_progress_for_direction,
     menu_scroll_signature_changed,
+    menu_scroll_vertical_gesture,
     run_fixtures as run_menu_scroll_policy_fixtures,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -7410,6 +7413,7 @@ def _test_ui_observation_budget_1071():
     progress_recorder_member = member(source, "def record_ui_observation_progress(", "\ndef reserve_ui_observation_budget(")
     scroll_member = member(source, "def scroll_until_visible(", "\ndef scroll_menu_until_visible(")
     menu_scroll_member = member(source, "def scroll_menu_until_visible(", "\ndef dismiss_system_anr(")
+    tap_menu_member = member(source, "def tap_menu_action(label, attempts=8):", "\ndef wait_log(")
     route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
     snapshot_readiness_member = member(source, "def _validate_acceptance_snapshot_readiness(", "\ndef _acceptance_readiness_read_budget_available(")
@@ -7731,6 +7735,18 @@ def _test_ui_observation_budget_1071():
             and isinstance(node.func, ast.Name)
             and node.func.id == "menu_scroll_next_direction"
         ]
+        vertical_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "menu_scroll_vertical_gesture"
+        ]
+        reset_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "menu_scroll_reset_progress_for_direction"
+        ]
         x_assignments = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.Assign)
@@ -7753,6 +7769,63 @@ def _test_ui_observation_budget_1071():
         if len(recovery_calls) != 1:
             raise AssertionError(
                 "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall"
+            )
+        if len(vertical_calls) != 1:
+            raise AssertionError(
+                "menu swipes must derive both Y coordinates from the measured, safe ScrollView viewport"
+            )
+        vertical_args = vertical_calls[0].args
+        expected_vertical_args = ["bounds", "direction", "screen_size", "safe_inset"]
+        if (
+            len(vertical_args) != len(expected_vertical_args)
+            or any(not isinstance(arg, ast.Name) or arg.id != expected
+                   for arg, expected in zip(vertical_args, expected_vertical_args))
+        ):
+            raise AssertionError(
+                "menu vertical gesture must use live bounds, direction, screen size, and safe inset"
+            )
+        if len(reset_calls) != 1:
+            raise AssertionError(
+                "menu scroll progress must clear only the direction that moved and retain the opposite-edge proof"
+            )
+        reset_args = reset_calls[0].args
+        expected_reset_args = ["no_progress_by_direction", "last_swipe_direction", "signature_changed"]
+        if (
+            len(reset_args) != len(expected_reset_args)
+            or any(not isinstance(arg, ast.Name) or arg.id != expected
+                   for arg, expected in zip(reset_args, expected_reset_args))
+        ):
+            raise AssertionError(
+                "menu scroll must preserve per-direction no-progress state across reverse movement"
+            )
+
+    def require_menu_action_route_contract(actual):
+        tree = parse_live_member(actual, "measured menu action route")
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "scroll_menu_until_visible"
+        ]
+        legacy = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"locate_menu_action", "exact_visible_center"}
+        ]
+        if len(calls) != 1 or legacy:
+            raise AssertionError(
+                "menu action taps must use one measured ScrollView lookup and must not fall back to screen-relative/global locators"
+            )
+        keyword_map = {item.arg: item.value for item in calls[0].keywords if item.arg}
+        if (
+            not isinstance(keyword_map.get("exact_only"), ast.Constant)
+            or keyword_map["exact_only"].value is not True
+            or not isinstance(keyword_map.get("return_observation"), ast.Constant)
+            or keyword_map["return_observation"].value is not True
+        ):
+            raise AssertionError(
+                "menu tap must consume the exact target and hierarchy from one fresh viewport observation"
             )
 
     def require_progress_recorder_contract(actual):
@@ -8325,6 +8398,7 @@ def _test_ui_observation_budget_1071():
     require_scroll_progress_contract(scroll_member)
     require_menu_scroll_progress_contract(menu_scroll_member)
     require_menu_scroll_gesture_contract(menu_scroll_member)
+    require_menu_action_route_contract(tap_menu_member)
     require_progress_recorder_contract(progress_recorder_member)
     require_section_progress_reset_contract(section_member, "section start progress reset")
     require_section_progress_reset_contract(section_done_member, "section completion progress reset")
@@ -8554,6 +8628,40 @@ def _test_ui_observation_budget_1071():
         mutated_menu_recovery, require_menu_scroll_gesture_contract,
         "Menu unbounded no-progress retry",
         "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall",
+    )
+
+    mutated_menu_unsafe_vertical = mutate_exactly_once(
+        menu_scroll_member,
+        "start_y, end_y = menu_scroll_vertical_gesture(bounds, direction, screen_size, safe_inset)",
+        "start_y, end_y = top + 10, bottom - 10",
+        "Menu gesture outside safe viewport",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_unsafe_vertical, require_menu_scroll_gesture_contract,
+        "Menu gesture outside safe viewport",
+        "menu swipes must derive both Y coordinates from the measured, safe ScrollView viewport",
+    )
+
+    mutated_menu_edge_state = mutate_exactly_once(
+        menu_scroll_member,
+        "no_progress_by_direction = menu_scroll_reset_progress_for_direction(no_progress_by_direction, last_swipe_direction, signature_changed)",
+        "no_progress_by_direction = {-1: 0, 1: 0}",
+        "Menu edge proof reset after reverse movement",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_edge_state, require_menu_scroll_gesture_contract,
+        "Menu edge proof reset after reverse movement",
+        "menu scroll progress must clear only the direction that moved and retain the opposite-edge proof",
+    )
+
+    mutated_menu_action_route = mutate_exactly_once(
+        tap_menu_member, "scroll_menu_until_visible(", "locate_menu_action(",
+        "Menu tap bypasses measured viewport",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_action_route, require_menu_action_route_contract,
+        "Menu tap bypasses measured viewport",
+        "menu action taps must use one measured ScrollView lookup and must not fall back to screen-relative/global locators",
     )
 
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
@@ -13558,46 +13666,6 @@ def exact_visible_center(root, label):
     _, left, top, right, bottom = min(candidates)
     return ((left + right) // 2, (top + bottom) // 2)
 
-def locate_menu_action(label, max_swipes=10):
-    # A reopened sheet may retain its last scroll offset. Search both directions,
-    # refreshing the accessibility tree after every bounded gesture.
-    wm_output = adb("shell", "wm", "size")
-    size = parse_wm_size(wm_output)
-    if size is None:
-        raise RuntimeError("Cannot determine display size while locating menu row: " + wm_output)
-    width, height = size
-    x = width // 2
-    start_down, end_down = int(height * 0.80), int(height * 0.40)
-    start_up, end_up = end_down, start_down
-    last_text = ""
-    last_xml = ""
-    for direction, start_y, end_y in (
-        ("toward-bottom", start_down, end_down),
-        ("toward-top", start_up, end_up),
-    ):
-        for attempt in range(max_swipes + 1):
-            root = ui_tree()
-            point = exact_visible_center(root, label)
-            if point is not None:
-                return point
-            last_text = ui_text(root)
-            last_xml = ET.tostring(root, encoding="unicode")
-            if attempt == max_swipes:
-                break
-            print(
-                f"[acceptance][menu-scroll] target={label!r} direction={direction} "
-                f"gesture={attempt + 1}/{max_swipes}",
-                flush=True
-            )
-            adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "420")
-            time.sleep(0.35)
-    capture("menu-row-not-visible.png")
-    (out / "menu-row-not-visible.txt").write_text(
-        f"Menu action not visible: {label!r}\n\nUI:\n{last_text}\n\nXML:\n{last_xml}",
-        encoding="utf-8"
-    )
-    raise RuntimeError(f"Menu row did not become visible after scrolling both directions: {label}")
-
 def tap_menu_action(label, attempts=8):
     root = ui_tree()
     if destination_is_active(label, root):
@@ -13605,58 +13673,23 @@ def tap_menu_action(label, attempts=8):
         return
 
     ensure_menu_open()
-    locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
-    latest_root = ui_tree()
-    if not menu_is_open(latest_root):
-        ensure_menu_open()
-        latest_root = ui_tree()
-    point = exact_visible_center(latest_root, label)
-    if point is None:
-        locate_menu_action(label, max_swipes=max(6, min(12, attempts + 2)))
-        latest_root = ui_tree()
-        point = exact_visible_center(latest_root, label)
+    point, latest_root = scroll_menu_until_visible(
+        label,
+        max_swipes=max(6, min(12, attempts + 2)),
+        exact_only=True,
+        return_observation=True,
+    )
     if point is None or not menu_is_open(latest_root):
         capture("menu-action-pre-tap-state-failed.png")
         (out / "menu-action-pre-tap-state-failed.txt").write_text(
-            f"target={label!r}\nmenu_open={menu_is_open(latest_root)}\n" +
-            ui_text(latest_root) + "\n\n" + ET.tostring(latest_root, encoding="unicode"),
+            f"target={label!r}\\nmenu_open={menu_is_open(latest_root)}\\n" +
+            ui_text(latest_root) + "\\n\\n" + ET.tostring(latest_root, encoding="unicode"),
             encoding="utf-8"
         )
-        raise RuntimeError(f"Refusing to tap {label!r}: menu or target was not verified.")
+        raise RuntimeError(
+            f"Refusing to tap {label!r}: measured menu viewport or exact target was not verified."
+        )
     x, y = point
-    print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
-    adb("shell", "input", "tap", str(x), str(y))
-    wait_for_menu_state(False, timeout=10.0)
-    if label.casefold() == "trang chủ":
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            root = ui_tree(require_web_dom=True)
-            if start_page_is_active(root):
-                print("[acceptance][state] new-tab start page confirmed", flush=True)
-                return
-            time.sleep(0.25)
-        capture("home-destination-not-ready.png")
-        (out / "home-destination-not-ready.txt").write_text(
-            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
-            encoding="utf-8"
-        )
-        raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
-    if label.casefold() == "cài đặt":
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            root = ui_tree()
-            if destination_is_active(label, root):
-                print("[acceptance][state] Settings dialog confirmed after menu dismissal", flush=True)
-                return
-            time.sleep(0.25)
-        capture("settings-destination-not-ready.png")
-        (out / "settings-destination-not-ready.txt").write_text(
-            "Settings action did not open the expected dialog after menu closure.\\n" +
-            ui_text(root) + "\\n\\n" + ET.tostring(root, encoding="unicode"),
-            encoding="utf-8"
-        )
-        raise RuntimeError("Cài đặt action closed the menu but the Settings dialog did not become ready.")
-    time.sleep(0.5)
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
     deadline = time.monotonic() + timeout
@@ -14296,22 +14329,114 @@ def scroll_until_visible(
     )
 
 
+def _menu_scroll_view(root, target):
+    matches = [
+        node for node in root.iter("node")
+        if node.attrib.get("class") == "android.widget.ScrollView"
+        and node.attrib.get("content-desc", "").strip() == "Danh sách thao tác trong menu"
+        and node.attrib.get("scrollable", "").lower() == "true"
+    ]
+    if len(matches) != 1:
+        evidence = {
+            "classification": "menu-scroll-view-missing-or-ambiguous",
+            "target": target,
+            "matchingScrollViews": len(matches),
+            "uiText": ui_text(root),
+            "xml": ET.tostring(root, encoding="unicode"),
+        }
+        (out / "settings-menu-scroll-view-invalid.json").write_text(
+            json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            "Menu requires exactly one live scrollable ScrollView; found "
+            + str(len(matches)) + " for " + repr(target)
+        )
+    return matches[0]
+
+
+def _menu_action_center_in_viewport(scroll_view, label, viewport_bounds, screen_size, safe_inset):
+    wanted = label.casefold()
+    candidates = []
+    for node in scroll_view.iter("node"):
+        if node is scroll_view or node.attrib.get("clickable", "").lower() != "true":
+            continue
+        if node.attrib.get("visible-to-user", "true").lower() == "false":
+            continue
+        labels = set()
+        for descendant in node.iter("node"):
+            for attribute in ("content-desc", "text"):
+                value = descendant.attrib.get(attribute, "").strip()
+                if value:
+                    labels.add(value.casefold())
+        if wanted not in labels:
+            continue
+        bounds = tuple(
+            int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))
+        )
+        candidates.append({
+            "label": label,
+            "bounds": bounds,
+            "clickable": True,
+            "visible": True,
+        })
+    try:
+        return menu_action_target_center(
+            candidates, label, viewport_bounds, screen_size, safe_inset
+        )
+    except (TypeError, ValueError) as error:
+        diagnostic = {
+            "classification": "menu-target-ambiguous-or-invalid",
+            "target": label,
+            "viewportBounds": viewport_bounds,
+            "screenSize": screen_size,
+            "safeInsetPx": safe_inset,
+            "candidateCount": len(candidates),
+            "candidateBounds": [candidate.get("bounds") for candidate in candidates],
+            "reason": str(error),
+        }
+        (out / "settings-menu-target-resolution-failed.json").write_text(
+            json.dumps(diagnostic, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        raise RuntimeError(
+            "menu-target-ambiguous-or-invalid: " + repr(label) + "; " + str(error)
+        ) from error
+
+
 def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):
-    """Scroll the actual menu ScrollView with measured bounds until its requested row is visible."""
+    """Scroll only the live menu ScrollView and stop on measured viewport progress."""
+    if type(max_swipes) is not int or max_swipes < 0:
+        raise ValueError("menu max_swipes must be a non-negative integer")
+    if not exact_only:
+        raise ValueError("menu action lookup requires an exact visible label")
     trace = []
     previous_signature = None
     no_progress_by_direction = {-1: 0, 1: 0}
     last_swipe_direction = None
-    # The menu may retain its previous scroll offset when reopened. Search both
-    # directions: first toward later rows, then reverse at the first detected edge.
     direction = 1
+
     for attempt in range(max_swipes + 1):
         root = ui_tree(observation_chain_item=needle)
         if not menu_is_open(root):
             raise RuntimeError(
                 "Menu closed while searching for " + needle + "; current UI=" + ui_text(root)[-1800:]
             )
-        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only, root=root)
+        scroll_view = _menu_scroll_view(root, needle)
+        bounds = tuple(
+            int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", ""))
+        )
+        if len(bounds) != 4:
+            raise RuntimeError("Menu ScrollView has invalid bounds: " + repr(scroll_view.attrib))
+        screen_size = parse_wm_size(adb("shell", "wm", "size"))
+        if screen_size is None:
+            raise RuntimeError("Cannot determine physical display size for the menu viewport")
+        safe_inset = _accessibility_safe_edge_px()
+        point = _menu_action_center_in_viewport(
+            scroll_view, needle, bounds, screen_size, safe_inset
+        )
+        visible_text = ui_text(root)
+        xml_text = ET.tostring(root, encoding="unicode")
         if point is not None:
             record_ui_observation_progress("menu-target-visible:" + needle)
             (out / "settings-menu-scroll-trace.txt").write_text(
@@ -14321,27 +14446,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
             (out / "settings-menu-target-visible.xml").write_text(xml_text, encoding="utf-8")
             return (point, root) if return_observation else point
 
-        scroll_view = next((
-            node for node in root.iter("node")
-            if node.attrib.get("class") == "android.widget.ScrollView"
-            and node.attrib.get("content-desc", "").strip() == "Danh sách thao tác trong menu"
-            and node.attrib.get("scrollable", "").lower() == "true"
-        ), None)
-        if scroll_view is None:
-            (out / "settings-menu-scroll-failed.txt").write_text(
-                "The real menu ScrollView is absent or not scrollable.\n" + visible_text +
-                "\n\nAccessibility XML:\n" + xml_text,
-                encoding="utf-8"
-            )
-            raise RuntimeError("Menu action ScrollView is not available while searching for " + needle)
-
-        bounds = [int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", ""))]
-        if len(bounds) != 4:
-            raise RuntimeError("Menu ScrollView has invalid bounds: " + repr(scroll_view.attrib))
         left, top, right, bottom = bounds
-        if right - left < 100 or bottom - top < 300:
-            raise RuntimeError("Menu ScrollView bounds are too small to scroll: " + repr(bounds))
-
         rows = []
         for child in scroll_view.iter("node"):
             if child is scroll_view:
@@ -14352,11 +14457,18 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
             )
             if not label:
                 continue
-            row_bounds = [int(value) for value in re.findall(r"-?\d+", child.attrib.get("bounds", ""))]
-            if len(row_bounds) == 4 and row_bounds[3] > top and row_bounds[1] < bottom:
-                rows.append((row_bounds[1], row_bounds[3], label))
+            row_bounds = tuple(
+                int(value) for value in re.findall(r"-?\d+", child.attrib.get("bounds", ""))
+            )
+            if (
+                len(row_bounds) == 4
+                and row_bounds[2] > row_bounds[0]
+                and row_bounds[3] > top
+                and row_bounds[1] < bottom
+            ):
+                rows.append((row_bounds[1], row_bounds[3], label, row_bounds[0], row_bounds[2]))
         signature = (
-            tuple((label, y1, y2) for y1, y2, label in rows[-8:]),
+            tuple((label, y1, y2, x1, x2) for y1, y2, label, x1, x2 in rows[-8:]),
             bounds,
         )
         signature_changed = menu_scroll_signature_changed(previous_signature, signature)
@@ -14422,28 +14534,42 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
                         + " reason=" + disposition
                     )
         if signature_changed:
-            no_progress_by_direction = {-1: 0, 1: 0}
+            no_progress_by_direction = menu_scroll_reset_progress_for_direction(no_progress_by_direction, last_swipe_direction, signature_changed)
             record_ui_observation_progress(
                 "measured-menu-scroll-changed:" + needle + ":" + str(attempt)
             )
         previous_signature = signature
 
-        # Every menu gesture stays in the middle half of the measured ScrollView.
-        # Never drag on the right edge: that region may hit a scrollbar/rounded glass
-        # boundary rather than the scroll container's content gesture surface.
+        # X stays in the measured center corridor. Both Y values come from the
+        # live ScrollView bounds and safe inset, never whole-screen percentages.
         x = menu_scroll_center_x(bounds)
-        if direction > 0:
-            start_y, end_y = bottom - 120, top + 120
-        else:
-            start_y, end_y = top + 120, bottom - 120
-        if abs(start_y - end_y) < 300:
-            raise RuntimeError("Menu ScrollView has no safe vertical swipe span: " + repr(bounds))
+        start_y, end_y = menu_scroll_vertical_gesture(
+            bounds, direction, screen_size, safe_inset
+        )
+        print(
+            f"[acceptance][menu-scroll] target={needle!r} direction={direction} "
+            f"gesture={attempt + 1}/{max_swipes} bounds={bounds} startY={start_y} endY={end_y}",
+            flush=True,
+        )
         adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "650")
         last_swipe_direction = direction
         time.sleep(0.65)
 
     root = ui_tree(observation_chain_item=needle)
-    point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only, root=root)
+    if not menu_is_open(root):
+        raise RuntimeError("Menu closed at the end of bounded menu scroll lookup: " + needle)
+    scroll_view = _menu_scroll_view(root, needle)
+    bounds = tuple(
+        int(value) for value in re.findall(r"-?\d+", scroll_view.attrib.get("bounds", ""))
+    )
+    screen_size = parse_wm_size(adb("shell", "wm", "size"))
+    if screen_size is None or len(bounds) != 4:
+        raise RuntimeError("Final menu viewport could not be measured: " + repr(bounds))
+    point = _menu_action_center_in_viewport(
+        scroll_view, needle, bounds, screen_size, _accessibility_safe_edge_px()
+    )
+    visible_text = ui_text(root)
+    xml_text = ET.tostring(root, encoding="unicode")
     (out / "settings-menu-scroll-trace.txt").write_text(
         "\n".join(trace) + f"\nFAIL target={needle!r} finalPoint={point}\n",
         encoding="utf-8"
@@ -14455,9 +14581,9 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     capture("settings-menu-scroll-failed.png")
     raise RuntimeError(
         "Could not scroll the menu ScrollView to requested row " + needle +
-        "; trace=" + repr(trace[-6:]) + "; UI=" + visible_text[-1800:]
+        "; trace=" + repr(trace[-6:]) + "; finalPoint=" + repr(point) +
+        "; UI=" + visible_text[-1800:]
     )
-
 
 def dismiss_system_anr(max_attempts=8):
     """Recover a wedged emulator HOME process without dismissing app/test failures."""
