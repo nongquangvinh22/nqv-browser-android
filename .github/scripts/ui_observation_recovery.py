@@ -995,11 +995,19 @@ def validate_launcher_readiness_contract() -> None:
 
     # Exercise the semantic resolver with the declaration forms the live contract
     # is designed to support, including Final/AnnAssign and a derived budget.
-    synthetic_budget = (
-        "BASE_TIMEOUT: Final[float] = 9.0\\n"
-        "RETRY_ALLOWANCE = 3.0\\n"
-        "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS: Final[float] = BASE_TIMEOUT + RETRY_ALLOWANCE\\n"
-    )
+    synthetic_budget = "\n".join((
+        "BASE_TIMEOUT: Final[float] = 9.0",
+        "RETRY_ALLOWANCE = 3.0",
+        "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS: Final[float] = BASE_TIMEOUT + RETRY_ALLOWANCE",
+    )) + "\n"
+    if synthetic_budget.splitlines() != [
+        "BASE_TIMEOUT: Final[float] = 9.0",
+        "RETRY_ALLOWANCE = 3.0",
+        "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS: Final[float] = BASE_TIMEOUT + RETRY_ALLOWANCE",
+    ]:
+        raise AssertionError(
+            "synthetic Launcher timeout fixture must contain three real Python source lines"
+        )
     synthetic_value = resolve_static_value(
         synthetic_budget,
         module_binding(synthetic_budget, "LAUNCHER_OBSERVATION_TIMEOUT_SECONDS")[1],
