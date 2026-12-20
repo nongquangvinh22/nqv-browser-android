@@ -370,8 +370,14 @@ jobs:
               "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
               ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
               "cacheOnly: Boolean = false",
-              "revisionAfter != candidate.revision",
-              "navigationAcceptanceSnapshotCache === candidate.value",
+              "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
+              "val liveCacheText = navigationAcceptanceSnapshotCache",
+              "NavigationSnapshotRevisionAdvanceContract.evaluate(",
+              "cacheTextMatchesCandidate = liveCacheText == candidate.value",
+              "if (!revisionDecision.allowed)",
+              "if (revisionDecision.revisionAdvanced)",
+              "SNAPSHOT_CACHE_CONFIRM_REJECTED|requestId=",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
               "SNAPSHOT_CACHE_REFRESH|reason=",
               "private fun persistNavigationSnapshotReadiness(",
               "SNAPSHOT_READINESS_ENQUEUED|state=",
@@ -426,6 +432,77 @@ jobs:
           missing_navigation = [item for item in navigation_contract if item not in source]
           if missing_navigation:
               raise SystemExit("Resumed Activity/AtomicFile diagnostics are incomplete: " + repr(missing_navigation))
+          # Validate same-owner cache-counter advancement against the live publisher.
+          publish_start = source.find("private fun publishCachedNavigationSnapshot(")
+          confirm_start = source.find("confirm = { candidate, attempt ->", publish_start)
+          confirm_end = source.find("discardStale = { revisionBefore, revisionAfter, reason ->", confirm_start)
+          if publish_start < 0 or confirm_start <= publish_start or confirm_end <= confirm_start:
+              raise SystemExit("Navigation snapshot publisher confirmation boundary is missing")
+          navigation_confirm = source[confirm_start:confirm_end]
+          revision_advance_contract = (
+              "synchronized(navigationAcceptanceSnapshotCacheLock)",
+              "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
+              "val candidateSnapshot = runCatching {",
+              "val liveCacheText = navigationAcceptanceSnapshotCache",
+              "val liveCacheSnapshot = runCatching {",
+              "NavigationSnapshotRevisionAdvanceContract.evaluate(",
+              "captured = candidateSnapshot?.let { cacheVersion(it, candidate.revision) }",
+              "current = liveCacheSnapshot?.let { cacheVersion(it, revisionAfter) }",
+              "expectedCacheRequestId = NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID",
+              "cacheTextMatchesCandidate = liveCacheText == candidate.value",
+              "if (!revisionDecision.allowed) {",
+              "revisionDecision.ownerChanged",
+              "ConfirmationState.OWNER_CHANGED",
+              "ConfirmationState.SNAPSHOT_INVALID",
+              "if (revisionDecision.revisionAdvanced) {",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
+              "val latest = candidateSnapshot",
+              'latest.optLong("snapshotCacheRevision", -1L) == candidate.revision',
+              "val payloadStillValid =",
+              "acceptanceSnapshotFocusOwnerFailures(latest).isEmpty()",
+              "acceptanceSnapshotFocusOwnerChanged(latest, currentOwner).isEmpty()",
+              "writeAndReadOwnerRebase(normalizedOwner)",
+              "ConfirmationState.STABLE",
+          )
+          missing_revision_advance = [item for item in revision_advance_contract if item not in navigation_confirm]
+          if missing_revision_advance:
+              raise SystemExit("Live same-owner revision-advance confirmation is incomplete: " + repr(missing_revision_advance))
+          revision_advance_order = [
+              navigation_confirm.find("val revisionAfter = navigationAcceptanceSnapshotCacheRevision"),
+              navigation_confirm.find("NavigationSnapshotRevisionAdvanceContract.evaluate("),
+              navigation_confirm.find("if (!revisionDecision.allowed) {"),
+              navigation_confirm.find("if (revisionDecision.revisionAdvanced) {"),
+              navigation_confirm.find("val latest = candidateSnapshot"),
+              navigation_confirm.find("val payloadStillValid ="),
+              navigation_confirm.find("ConfirmationState.STABLE"),
+          ]
+          if any(position < 0 for position in revision_advance_order) or revision_advance_order != sorted(revision_advance_order):
+              raise SystemExit("Revision advancement must validate captured/current owner before publishing the immutable candidate")
+          if "ConfirmationState.REVISION_CHANGED" in navigation_confirm or "discardStale(" in navigation_confirm:
+              raise SystemExit("A same-owner cache-revision advance must not enter stale-revision discard/retry")
+
+          revision_advance_test = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionAdvanceContractTest.kt").read_text(encoding="utf-8")
+          revision_advance_test_contract = (
+              "fun exactRevisionNineToTenSameOwnerPublishesInFirstBoundedAttemptWithoutDiscarding()",
+              'val publicationRequestId = "2209761072-a1"',
+              "val capturedCache = cache(9L)",
+              "val currentCache = cache(",
+              "10L,",
+              "maxAttempts = 3",
+              "assertEquals(9L, result.revisionBefore)",
+              "assertEquals(10L, result.revisionAfter)",
+              "assertEquals(1, result.attempts)",
+              "assertEquals(1, writes)",
+              "assertEquals(1, confirmations)",
+              "assertEquals(0, discards)",
+              "assertEquals(publicationRequestId, result.snapshot?.value)",
+              "fun activityProcessTabPageAndUiMutationsRemainFailClosed()",
+              "fun focusModalImeAndProfileChangesRemainFailClosed()",
+              "fun staleUnreadyWrongNonceAndRevisionRegressionRemainFailClosed()",
+          )
+          missing_revision_tests = [item for item in revision_advance_test_contract if item not in revision_advance_test]
+          if missing_revision_tests:
+              raise SystemExit("Exact rev9->10 or strict fail-closed fixtures are missing: " + repr(missing_revision_tests))
           owner_state_source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceActivityOwnerStateContract.kt").read_text(encoding="utf-8")
           owner_state_contract = (
               "internal object AcceptanceActivityOwnerStateContract",
@@ -620,8 +697,10 @@ jobs:
 
           publisher_contract = (
               "maxAttempts in 1..4",
+              "ConfirmationState.STABLE",
               "ConfirmationState.REVISION_CHANGED",
               "ConfirmationState.OWNER_CHANGED",
+              "ConfirmationState.SNAPSHOT_INVALID",
               "atomic-file-write-failed",
               "cache-revision-unstable",
               "discardStale(candidate.revision, confirmation.observedRevision",
@@ -629,6 +708,18 @@ jobs:
           missing_publisher = [item for item in publisher_contract if item not in publisher_source]
           if missing_publisher:
               raise SystemExit("Bounded navigation publisher contract mismatch: " + repr(missing_publisher))
+          publisher_test = Path("app/src/test/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotRevisionPublisherTest.kt").read_text(encoding="utf-8")
+          bounded_failure_test_contract = (
+              "fun continuouslyChangingRevisionFailsClosedAfterBoundedAttempts()",
+              "assertEquals(3, result.attempts)",
+              "assertEquals(3, writes)",
+              "assertEquals(3, discards)",
+              'assertEquals("cache-revision-unstable", result.reason)',
+              "fun ownerOrFocusMismatchIsNeverPublished()",
+          )
+          missing_bounded_failure_tests = [item for item in bounded_failure_test_contract if item not in publisher_test]
+          if missing_bounded_failure_tests:
+              raise SystemExit("Publisher bounded-retry/fail-closed fixtures are missing: " + repr(missing_bounded_failure_tests))
           for marker in (
               "navigationAcceptanceSnapshotCacheLock",
               "synchronized(navigationAcceptanceSnapshotCacheLock)",
