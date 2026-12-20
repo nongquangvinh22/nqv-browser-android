@@ -1936,12 +1936,11 @@ def validate_launcher_readiness_contract() -> None:
 
     def pidof_template(source):
         tree = ast.parse(source)
-        probe_values = assigned_values(tree, "probe_script")
-        if len(probe_values) != 1 or not isinstance(probe_values[0], ast.Call):
-            raise AssertionError("Launcher readiness must assemble one bounded guest probe script")
-        commands = probe_values[0].args[0]
+        command_lists = assigned_values(tree, "probe_script_lines")
+        if len(command_lists) != 1 or not isinstance(command_lists[0], ast.List):
+            raise AssertionError("Launcher readiness must assemble one inspectable staged command list")
         found = [
-            node for node in commands.elts
+            node for node in command_lists[0].elts
             if isinstance(node, ast.JoinedStr)
             and any(
                 isinstance(part, ast.Constant)
@@ -1951,7 +1950,7 @@ def validate_launcher_readiness_contract() -> None:
             )
         ]
         if len(found) != 1:
-            raise AssertionError("Launcher PIDOF mutation must identify exactly one live f-string")
+            raise AssertionError("Launcher PIDOF mutation must identify exactly one live staged f-string")
         return found[0]
 
     expect_mutation_rejected(
