@@ -1149,6 +1149,7 @@ def validate_launcher_readiness_contract() -> None:
         transient_bindings = assigned_values(tree, "retryable_transient_statuses")
         expected_transient = {
             "input-touch-state-active",
+            "input-touch-state-conflict",
             "input-pending-event",
             "input-inbound-queue-not-empty",
         }
@@ -1160,7 +1161,7 @@ def validate_launcher_readiness_contract() -> None:
                 if isinstance(item, ast.Constant) and isinstance(item.value, str)
             } != expected_transient
         ):
-            raise AssertionError("Launcher readiness must poll transient active touch/event-queue states within the existing reserve")
+            raise AssertionError("Launcher readiness must poll transient active/conflicting touch and event-queue states within the existing reserve")
         transient_branches = [
             node for node in ast.walk(tree)
             if isinstance(node, ast.If)
@@ -1894,6 +1895,7 @@ def validate_launcher_readiness_contract() -> None:
                 return None, calls, clock.value, str(error)
 
         active = "input-touch-state-active"
+        conflict = "input-touch-state-conflict"
         pending = "input-pending-event"
         inbound = "input-inbound-queue-not-empty"
         ready_a = {"status": "ready", "pid": "1219", "signature": "signature-A"}
@@ -1925,7 +1927,7 @@ def validate_launcher_readiness_contract() -> None:
                         stable_before_last = 1
                     previous_pid = item["pid"]
                     previous_signature = item["signature"]
-                elif item["status"] in (active, pending, inbound):
+                elif item["status"] in (active, conflict, pending, inbound):
                     stable_before_last = 0
                     previous_pid = ""
                     previous_signature = ""
@@ -1936,12 +1938,12 @@ def validate_launcher_readiness_contract() -> None:
                     stable_after += 1
                 else:
                     stable_after = 1
-            elif last["status"] in (active, pending, inbound):
+            elif last["status"] in (active, conflict, pending, inbound):
                 stable_after = 0
             touch_state = (
                 "active" if last["status"] == active else
-                "idle" if last["status"] in (pending, inbound) else
-                "not-reported"
+                "conflict" if last["status"] == conflict else
+                "unreported"
             )
             return (
                 "case=" + case_name
@@ -1971,15 +1973,16 @@ def validate_launcher_readiness_contract() -> None:
                 + case_evidence("ready-active-ready-ready", after_ready_sequence, calls, elapsed, error)
             )
 
-        for transient_status, case_name in (
-            (pending, "ready-pending-ready-ready"),
-            (inbound, "ready-inbound-queue-ready-ready"),
+        for transient_status, case_name, description in (
+            (pending, "ready-pending-ready-ready", "pending-event queue"),
+            (inbound, "ready-inbound-queue-ready-ready", "inbound event queue"),
+            (conflict, "ready-active-idle-conflict-ready-ready", "conflicting touch-state"),
         ):
             sequence = [ready_a, transient_status, ready_a, ready_a]
             record, calls, elapsed, error = execute_case(sequence)
             if error is not None or record is None or calls != 4:
                 raise AssertionError(
-                    "transient event queue after a ready sample must reset stability and reacquire two samples; "
+                    "transient " + description + " after a ready sample must reset stability and reacquire two samples; "
                     + case_evidence(case_name, sequence, calls, elapsed, error)
                 )
 
@@ -2287,6 +2290,26 @@ def validate_launcher_readiness_contract() -> None:
         "transient Launcher touch state must continue polling until two stable ready samples",
     )
     track("touch-active-polling")
+
+    def mutate_wait_transient_conflict(source):
+        tree = ast.parse(source)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and node.value == "input-touch-state-conflict"
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Launcher conflicting-touch polling mutation must identify one retryable status")
+        return replace_ast_node(source, matches[0], '"input-touch-state-terminal"')
+
+    expect_mutation_rejected(
+        wait_src,
+        mutate_wait_transient_conflict,
+        lambda changed: launcher_wait_behavior_contract(changed, sample_src, probe_budget_src),
+        "remove transient Launcher conflicting touch-state polling",
+        "transient conflicting touch-state after a ready sample must reset stability and reacquire two samples",
+    )
+    track("touch-conflict-polling")
 
     def mutate_shell_literal(source, contains, replacement):
         tree = ast.parse(source)
@@ -2639,6 +2662,7 @@ def validate_launcher_readiness_contract() -> None:
         "per-dump-cap-4s", "callsite-per-dump-cap-4s", "callsite-two-dump-limit",
         "two-dump-limit", "stale-uiautomator", "ANR-dialog-detection",
         "foreign-dialog-focus", "touch-active-rejected", "touch-active-polling",
+        "touch-conflict-polling",
     }
     if set(mutations) != expected_mutations or len(mutations) != len(expected_mutations):
         raise AssertionError("Launcher AST mutation coverage incomplete: " + repr(mutations))

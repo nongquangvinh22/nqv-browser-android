@@ -3368,6 +3368,7 @@ def wait_for_launcher_observation_readiness(label):
             )
             retryable_transient_statuses = {
                 "input-touch-state-active",
+                "input-touch-state-conflict",
                 "input-pending-event",
                 "input-inbound-queue-not-empty",
             }
