@@ -1641,6 +1641,18 @@ def validate_launcher_readiness_contract() -> None:
             **common, window_dump=focus, stale_uiautomator_pids=[881]
         )[0] != "uiautomator-worker-stale":
             raise AssertionError("stale UIAutomator PID must block launcher observation")
+        retry_decision = namespace["launcher_retry_recovery_decision"]
+        if retry_decision(
+            baseline_pid="4730",
+            baseline_signature="fixture-owner-focus-input",
+            status="ready",
+            current_pid="4730",
+            current_signature="fixture-owner-focus-input",
+            stale_uiautomator_pids=[881],
+        ) != "uiautomator-worker-still-running":
+            raise AssertionError(
+                "launcher recovery must not retry while a stale UIAutomator worker remains"
+            )
         anr_focus = (
             "mCurrentFocus=Window{Application Not Responding: " + package + "}\n"
             + focus
@@ -1864,28 +1876,50 @@ def validate_launcher_readiness_contract() -> None:
     )
     track("two-dump-limit")
 
+    def launcher_readiness_function(tree):
+        functions = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "launcher_observation_readiness"
+        ]
+        if len(functions) != 1:
+            raise AssertionError(
+                "Launcher readiness mutation must identify exactly one live readiness function"
+            )
+        return functions[0]
+
     def stale_worker_if(source):
         tree = ast.parse(source)
-        matches = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "stale_uiautomator_pids"
-            and any(
-                isinstance(child, ast.Return)
-                and isinstance(child.value, ast.Constant)
-                and child.value.value == "uiautomator-worker-stale"
-                for statement in node.body for child in ast.walk(statement)
-            )
-        ]
+        readiness_function = launcher_readiness_function(tree)
+        matches = []
+        for node in ast.walk(readiness_function):
+            if not (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Name)
+                and node.test.id == "stale_uiautomator_pids"
+            ):
+                continue
+            status_returns = [
+                child for statement in node.body for child in ast.walk(statement)
+                if isinstance(child, ast.Return)
+                and isinstance(child.value, ast.Tuple)
+                and child.value.elts
+                and isinstance(child.value.elts[0], ast.Constant)
+                and child.value.elts[0].value == "uiautomator-worker-stale"
+            ]
+            if len(status_returns) == 1:
+                matches.append(node)
         if len(matches) != 1:
-            raise AssertionError("stale UIAutomator mutation must identify one live readiness branch")
+            raise AssertionError(
+                "live Launcher readiness function must expose exactly one stale UiAutomator PID fail-closed branch"
+            )
         return matches[0].test
 
     def anr_if_test(source):
         tree = ast.parse(source)
+        readiness_function = launcher_readiness_function(tree)
         matches = [
-            node for node in ast.walk(tree)
+            node for node in ast.walk(readiness_function)
             if isinstance(node, ast.If)
             and any(
                 isinstance(child, ast.Constant)
@@ -1895,13 +1929,16 @@ def validate_launcher_readiness_contract() -> None:
             )
         ]
         if len(matches) != 1:
-            raise AssertionError("ANR mutation must identify one live Application-Not-Responding branch")
+            raise AssertionError(
+                "ANR mutation must identify one live Launcher Application-Not-Responding branch"
+            )
         return matches[0].test
 
     def dialog_focus_test(source):
         tree = ast.parse(source)
+        readiness_function = launcher_readiness_function(tree)
         matches = [
-            node for node in ast.walk(tree)
+            node for node in ast.walk(readiness_function)
             if isinstance(node, ast.If)
             and any(
                 isinstance(child, ast.Call)
@@ -1919,7 +1956,9 @@ def validate_launcher_readiness_contract() -> None:
             )
         ]
         if len(matches) != 1:
-            raise AssertionError("dialog focus mutation must identify one live current-window/focused-app guard")
+            raise AssertionError(
+                "dialog focus mutation must identify one live Launcher current-window/focused-app guard"
+            )
         return matches[0].test
 
     expect_mutation_rejected(
