@@ -863,7 +863,8 @@ def _owner_source_violations(owner: str, main: str, tests: str) -> list[str]:
 
     if "NavigationSnapshotRevisionAdvanceContract.evaluate(" not in confirm:
         violations.append("cache revision advance must be confirmed against both immutable caches and the live owner")
-    if "revisionAfter != candidate.revision || !cacheTextStillMatches" in confirm:
+    obsolete_revision_only_check = "revisionAfter" + " != candidate.revision || " + "!cacheTextStillMatches"
+    if obsolete_revision_only_check in confirm:
         violations.append("bare revision inequality must not discard a same-owner coherent cache candidate")
 
     required_confirm_setup = (

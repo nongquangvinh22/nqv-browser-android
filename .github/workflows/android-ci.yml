@@ -54,6 +54,7 @@ jobs:
             .github/scripts/emulator_readiness_probe.py \
             .github/scripts/navigation_cache_contract.py \
             .github/scripts/navigation_dispatch_preflight.py \
+            .github/scripts/navigation_revision_advance_contract.py \
             .github/scripts/dock_page_host_preflight.py \
             .github/scripts/animation_scale_restore.py \
             .github/scripts/acceptance_readiness_marker_preflight.py
@@ -63,6 +64,8 @@ jobs:
 
       - name: Validate cold-start navigation cache contract before device startup
         run: python3 .github/scripts/navigation_cache_contract.py
+      - name: Validate shared navigation revision-advance contract
+        run: python3 .github/scripts/navigation_revision_advance_contract.py
 
       - name: Test navigation dispatch and startup fixtures before build
         run: python3 .github/scripts/navigation_dispatch_preflight.py
@@ -168,8 +171,9 @@ jobs:
               "metadata.optString(\"processInstanceId\") == NQVBApplication.processInstanceId",
               ".put(\"processInstanceId\", NQVBApplication.processInstanceId)",
               "cacheOnly: Boolean = false",
-              "revisionAfter != candidate.revision",
-              "navigationAcceptanceSnapshotCache === candidate.value",
+              "val revisionAfter = navigationAcceptanceSnapshotCacheRevision",
+              "NavigationSnapshotRevisionAdvanceContract.evaluate(",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
               "SNAPSHOT_CACHE_REFRESH|reason=",
               "MAIN_LOOPER_SLOW_DISPATCH|durationMs=",
               "MAIN_PHASE|phase=",
@@ -301,8 +305,10 @@ jobs:
               raise SystemExit("Focus-owner contract must retain conditional WebView and exact topmost-modal assertions: " + repr(missing_focus_owner))
           publisher_contract = (
               "maxAttempts in 1..4",
+              "ConfirmationState.STABLE",
               "ConfirmationState.REVISION_CHANGED",
               "ConfirmationState.OWNER_CHANGED",
+              "ConfirmationState.SNAPSHOT_INVALID",
               "atomic-file-write-failed",
               "cache-revision-unstable",
               "discardStale(candidate.revision, confirmation.observedRevision",
@@ -315,7 +321,7 @@ jobs:
               "synchronized(navigationAcceptanceSnapshotCacheLock)",
               "SNAPSHOT_CACHE_WRITE_ATTEMPT|requestId=",
               "SNAPSHOT_CACHE_STALE_REVISION_REMOVED|requestId=",
-              "revisionAfter != candidate.revision",
+              "SNAPSHOT_CACHE_REVISION_COALESCED|requestId=",
           ):
               if marker not in source:
                   raise SystemExit("Navigation cache revision/diagnostic contract missing: " + marker)
