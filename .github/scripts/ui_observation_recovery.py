@@ -38,6 +38,13 @@ APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS = (
 )
 
 
+def ui_observation_app_view_progress_eligible(node_count: int) -> bool:
+    """A successfully validated, non-empty app-owned hierarchy is fresh observation progress."""
+    if type(node_count) is not int:
+        raise TypeError("app-view hierarchy node count must be an integer")
+    return node_count > 0
+
+
 def ui_observation_progress_grace_available(
     grace_used: bool,
     progress_count: int,
@@ -400,8 +407,29 @@ def run_fixtures() -> int:
     assert ui_observation_plan(3.324, grace_available=True) == ("uiautomator-grace", 5.426)
     assert ui_observation_plan(3.324, grace_available=False) == ("unavailable", 0.0)
 
-    # Exact Emulator #1104: section reaches 5.107s after its first grant.
-    # No progress stays fail-closed; six confirmed advances earn one complete cycle.
+    # Emulator #1110 exact budget: a 5.908s direct app-view succeeds with 76
+    # validated nodes, consuming 1.412s and leaving 4.496s. The successful fresh
+    # owner-validated hierarchy advances the progress generation, so a second
+    # bounded grace can fund the next full 8.75s UIAutomator cycle.
+    assert ui_observation_plan(5.908, grace_available=False) == ("app-view", 0.0)
+    assert ui_observation_app_view_progress_eligible(76) is True
+    assert ui_observation_app_view_progress_eligible(0) is False
+    progress_after_1110_snapshot = 16
+    assert ui_observation_progress_grace_available(
+        True, progress_after_1110_snapshot, 15, 2
+    ) is True
+    assert ui_observation_plan(4.496, grace_available=False) == ("unavailable", 0.0)
+    route_1110, extension_1110 = ui_observation_plan(
+        4.496,
+        grace_available=ui_observation_progress_grace_available(
+            True, progress_after_1110_snapshot, 15, 2
+        ),
+    )
+    assert route_1110 == "uiautomator-grace"
+    assert abs(extension_1110 - 4.254) < 0.001
+    assert ui_observation_plan(4.496 + extension_1110, grace_available=False) == ("uiautomator", 0.0)
+    # A zero-node or unchanged/non-progress observation must never mint another grant.
+    assert ui_observation_progress_grace_available(True, 15, 15, 2) is False
     assert ui_observation_plan(5.107, grace_available=False) == ("unavailable", 0.0)
     extension_1104 = ui_observation_grace_seconds(5.107, grace_available=True)
     assert extension_1104 is not None and abs(extension_1104 - 3.643) < 0.001
@@ -575,6 +603,22 @@ def run_fixtures() -> int:
         ), progress_evidence_reason,
     )
 
+    mutated_app_view_empty = policy_mutation(
+        "return node_count > 0",
+        "return node_count >= 0",
+        "app-view-empty-progress",
+    )
+    app_view_empty_reason = "empty app-view hierarchy must not advance observation progress"
+    expect_policy_rejection(
+        "app-view-empty-progress",
+        mutated_app_view_empty,
+        lambda policy: require_policy(
+            not policy["ui_observation_app_view_progress_eligible"](0),
+            app_view_empty_reason,
+        ),
+        app_view_empty_reason,
+    )
+
     mutated_progress_cap = policy_mutation(
         "progress_grants_used < max_progress_grants",
         "progress_grants_used <= max_progress_grants",
@@ -593,9 +637,9 @@ def run_fixtures() -> int:
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
-        "progress-evidence", "progress-grant-cap",
+        "progress-evidence", "progress-grant-cap", "app-view-empty-progress",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 8:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 9:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -760,7 +804,7 @@ def run_fixtures() -> int:
         "separate 5s owner+marker window; zero hierarchy cannot become FAIL_ASSERT; "
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=8/8 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=9/9 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

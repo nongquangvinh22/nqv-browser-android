@@ -328,6 +328,7 @@ from ui_observation_recovery import (
     launcher_attempt_timeout,
     launcher_drawer_outcome,
     ui_attempt_timeout,
+    ui_observation_app_view_progress_eligible,
     ui_observation_progress_grace_available,
     ui_observation_grace_seconds,
     ui_observation_plan,
