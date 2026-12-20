@@ -11177,7 +11177,10 @@ open class MainActivity : android.app.Activity() {
         sheet.addView(quick)
 
         val scroll = ScrollView(this).apply {
-            isFillViewport = false
+            // This is a top-level Dialog scroller, not a nested page scroller.
+            // Keep drag ownership here and allow it to intercept gestures from native rows.
+            isFillViewport = true
+            isNestedScrollingEnabled = false
             isSmoothScrollingEnabled = false
             clipToPadding = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -11197,7 +11200,12 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(1), dp(2), dp(1), dp(8)) }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            // Keep the last real action above the bottom edge when scrolled to the end.
+            setPadding(dp(1), dp(2), dp(1), dp(MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP))
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
         scroll.addView(content, FrameLayout.LayoutParams(-1, -2))
         fun divider(beforeSection: String) {
             content.addView(View(this).apply {
@@ -11298,17 +11306,6 @@ open class MainActivity : android.app.Activity() {
         }
         dialog.show()
         applyGlassWindow(dialog, useWindowBackdropBlur = false)
-        scroll.post {
-            val contentHeight = scroll.getChildAt(0)?.height ?: 0
-            val maxScrollY = (contentHeight - scroll.height).coerceAtLeast(0)
-            android.util.Log.i(
-                "NQV-Menu",
-                "MENU_SCROLL_READY|viewportHeight=" + scroll.height
-                    + "|contentHeight=" + contentHeight
-                    + "|maxScrollY=" + maxScrollY
-                    + "|scrollY=" + scroll.scrollY
-            )
-        }
         val maxHeight = minOf(dp(760), (resources.displayMetrics.heightPixels * 0.88f).toInt())
         dialog.window?.apply {
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
@@ -11321,6 +11318,68 @@ open class MainActivity : android.app.Activity() {
                 // Stronger scrim on emulator where compositor blur is unavailable.
                 dimAmount = if (supportsNativeBackdropBlur()) 0.30f else 0.46f
                 y = dp(66)
+            }
+        }
+        // Measure only after the final Dialog window size and insets have been applied.
+        // The same observed values are used to prove that Share and the final action
+        // can be brought into the viewport; no harness-side gesture workaround is needed.
+        scroll.requestLayout()
+        scroll.post {
+            val viewportHeight = (
+                scroll.height - scroll.paddingTop - scroll.paddingBottom
+            ).coerceAtLeast(0)
+            val contentHeight = content.height
+            val metrics = MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)
+
+            fun findMenuText(view: View): TextView? {
+                if (view is TextView && view.text?.toString() == "Chia sẻ liên kết") return view
+                if (view is ViewGroup) {
+                    for (index in 0 until view.childCount) {
+                        findMenuText(view.getChildAt(index))?.let { return it }
+                    }
+                }
+                return null
+            }
+
+            fun descendantBottom(view: View?): Int? {
+                if (view == null || view === content) return null
+                val bounds = android.graphics.Rect()
+                content.offsetDescendantRectToMyCoords(view, bounds)
+                return bounds.bottom
+            }
+
+            val shareView = findMenuText(content)
+            val shareBottom = descendantBottom(shareView)
+            val finalAction = content.getChildAt(content.childCount - 1)
+            val finalActionBottom = descendantBottom(finalAction)
+            val shareReachable = shareBottom?.let(metrics::canRevealChildBottom) == true
+            val finalActionReachable = finalActionBottom?.let(metrics::canRevealChildBottom) == true
+            val geometryPassed = metrics.hasScrollableRange &&
+                shareView != null && shareReachable && finalActionReachable
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_SCROLL_GEOMETRY|windowHeight=" + (dialog.window?.decorView?.height ?: 0) +
+                    "|sheetHeight=" + sheet.height +
+                    "|scrollHeight=" + scroll.height +
+                    "|viewportHeight=" + metrics.viewportHeightPx +
+                    "|contentHeight=" + metrics.contentHeightPx +
+                    "|scrollRange=" + metrics.maxScrollY +
+                    "|bottomClearanceDp=" + MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP +
+                    "|shareExists=" + (shareView != null) +
+                    "|shareBottom=" + (shareBottom ?: -1) +
+                    "|shareReachable=" + shareReachable +
+                    "|finalActionBottom=" + (finalActionBottom ?: -1) +
+                    "|finalActionReachable=" + finalActionReachable +
+                    "|passed=" + geometryPassed
+            )
+            if (!geometryPassed) {
+                android.util.Log.e(
+                    "NQV-Menu",
+                    "MENU_SCROLL_GEOMETRY_INVALID|shareExists=" + (shareView != null) +
+                        "|scrollRange=" + metrics.maxScrollY +
+                        "|shareReachable=" + shareReachable +
+                        "|finalActionReachable=" + finalActionReachable
+                )
             }
         }
         dialog.window?.decorView?.post {
@@ -12072,6 +12131,8 @@ open class MainActivity : android.app.Activity() {
         (content as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         (content as? ScrollView)?.apply {
             isFillViewport = true
+            isNestedScrollingEnabled = false
+            clipToPadding = false
             isSmoothScrollingEnabled = false
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             isFocusable = true

@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
 POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicy.kt"
 TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/DockPageHostInteractionPolicyTest.kt"
+TOUCH_STYLER = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/NqvLiquidTouchStyler.kt"
+TOUCH_STYLING_POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/NqvLiquidTouchStylingPolicy.kt"
+TOUCH_STYLING_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/NqvLiquidTouchStylingPolicyTest.kt"
+MENU_SCROLL_POLICY = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt"
+MENU_SCROLL_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt"
 DOCK_LAYOUT = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicy.kt"
 DOCK_LAYOUT_TEST = ROOT / "app/src/test/java/vn/nongquangvinh/nqvbrowser/BottomDockLayoutPolicyTest.kt"
 FOCUS_OWNER = ROOT / "app/src/main/java/vn/nongquangvinh/nqvbrowser/AcceptanceSnapshotFocusOwnerContract.kt"
@@ -78,16 +83,78 @@ def resolve_focus_owner(
 
 
 def main() -> None:
-    for path in (MAIN, POLICY, TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST, FOCUS_OWNER, FOCUS_OWNER_TEST):
+    for path in (
+        MAIN, POLICY, TEST, TOUCH_STYLER, TOUCH_STYLING_POLICY, TOUCH_STYLING_TEST,
+        MENU_SCROLL_POLICY, MENU_SCROLL_TEST, DOCK_LAYOUT, DOCK_LAYOUT_TEST,
+        FOCUS_OWNER, FOCUS_OWNER_TEST
+    ):
         if not path.is_file():
             fail("required contract source is missing: " + str(path))
     source = MAIN.read_text(encoding="utf-8")
     policy = POLICY.read_text(encoding="utf-8")
     tests = TEST.read_text(encoding="utf-8")
+    touch_styler = TOUCH_STYLER.read_text(encoding="utf-8")
+    touch_styling_policy = TOUCH_STYLING_POLICY.read_text(encoding="utf-8")
+    touch_styling_tests = TOUCH_STYLING_TEST.read_text(encoding="utf-8")
+    menu_scroll_policy = MENU_SCROLL_POLICY.read_text(encoding="utf-8")
+    menu_scroll_tests = MENU_SCROLL_TEST.read_text(encoding="utf-8")
     dock_layout = DOCK_LAYOUT.read_text(encoding="utf-8")
     dock_layout_tests = DOCK_LAYOUT_TEST.read_text(encoding="utf-8")
     focus_owner_source = FOCUS_OWNER.read_text(encoding="utf-8")
     focus_owner_tests = FOCUS_OWNER_TEST.read_text(encoding="utf-8")
+
+    required_touch_styling = (
+        "parent is ScrollView || parent is HorizontalScrollView",
+        "NqvLiquidTouchStylingPolicy.shouldWrapAtomicClickTarget(",
+        "attachPassive(child, springScale = true)",
+        "installInto(child, state, descendantsInsideScrollableContainer)",
+    )
+    missing_touch_styling = [item for item in required_touch_styling if item not in touch_styler]
+    if missing_touch_styling:
+        fail("scrollable descendants must retain native touch dispatch: " + repr(missing_touch_styling))
+    required_touch_policy = (
+        "fun shouldWrapAtomicClickTarget(insideScrollableAncestor: Boolean): Boolean",
+    )
+    missing_touch_policy = [item for item in required_touch_policy if item not in touch_styling_policy]
+    if missing_touch_policy:
+        fail("scroll-aware liquid touch policy is incomplete: " + repr(missing_touch_policy))
+    required_touch_tests = (
+        "atomicClickTargetsRemainUnwrappedInsideVerticalScrollViews",
+        "atomicClickTargetsRemainUnwrappedInsideHorizontalScrollViews",
+        "atomicClickTargetsOutsideScrollViewsKeepGlassWrappers",
+    )
+    missing_touch_tests = missing_test_fixtures(touch_styling_tests, required_touch_tests)
+    if missing_touch_tests:
+        fail("scroll-aware touch policy fixtures are missing: " + repr(missing_touch_tests))
+
+    required_menu_scroll = (
+        "isFillViewport = true",
+        "isNestedScrollingEnabled = false",
+        "MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP",
+        "MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)",
+        '"Chia sẻ liên kết"',
+        '"MENU_SCROLL_GEOMETRY|"',
+        '"MENU_SCROLL_GEOMETRY_INVALID|"',
+    )
+    missing_menu_scroll = [item for item in required_menu_scroll if item not in source]
+    if missing_menu_scroll:
+        fail("menu ScrollView lacks bounded content/last-item geometry wiring: " + repr(missing_menu_scroll))
+    required_menu_policy = (
+        "const val CONTENT_BOTTOM_CLEARANCE_DP = 32",
+        "fun measure(viewportHeightPx: Int, contentHeightPx: Int): Metrics",
+        "fun canRevealChildBottom(childBottomPx: Int): Boolean",
+    )
+    missing_menu_policy = [item for item in required_menu_policy if item not in menu_scroll_policy]
+    if missing_menu_policy:
+        fail("menu scroll geometry policy is incomplete: " + repr(missing_menu_policy))
+    required_menu_tests = (
+        "menuContentHasPositiveScrollRangeAndRevealsShareAndFinalAction",
+        "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
+        "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
+    )
+    missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_tests)
+    if missing_menu_tests:
+        fail("menu geometry/scroll-range fixtures are missing: " + repr(missing_menu_tests))
 
     required_policy = (
         "const val HOST_CLICKABLE = false",

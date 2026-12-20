@@ -19,6 +19,8 @@ import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.AbsSeekBar
 import android.widget.CompoundButton
+import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ProgressBar
@@ -117,7 +119,13 @@ internal object NqvLiquidTouchStyler {
         var nativeSurfacesRemaining: Int
     )
 
-    private fun installInto(parent: ViewGroup, state: InstallState) {
+    private fun installInto(
+        parent: ViewGroup,
+        state: InstallState,
+        insideScrollableAncestor: Boolean = false
+    ) {
+        val descendantsInsideScrollableContainer = insideScrollableAncestor ||
+            parent is ScrollView || parent is HorizontalScrollView
         var index = 0
         while (index < parent.childCount) {
             val child = parent.getChildAt(index)
@@ -142,43 +150,56 @@ internal object NqvLiquidTouchStyler {
                     index++
                 }
                 isAtomicClickTarget(child) -> {
-                    val parentParams = child.layoutParams
-                    val oldBackground = child.background
-                    val wrapper = createContainer(child.context, state)
-                    wrapper.minimumWidth = child.minimumWidth
-                    wrapper.minimumHeight = child.minimumHeight
-                    // The wrapped child already owns its accessible label and click action.
-                    // Exposing the same label on the visual wrapper creates duplicate nodes
-                    // in TalkBack/UIAutomator (for example two identical "Close tab" actions).
-                    wrapper.contentDescription = null
-                    wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    wrapper.isEnabled = child.isEnabled
-                    wrapper.background = oldBackground ?: fallbackSurface(child.context)
-                    if (wrapper is NqvFallbackTouchContainer) {
-                        wrapper.usesStylerFallbackSurface = oldBackground == null
-                    }
-                    child.background = null
-                    wrapper.setOnClickListener {
-                        if (child.isEnabled) child.performClick()
-                    }
-                    // A View cannot be attached to two parents. Detach first, then
-                    // place it inside the glass surface and reinsert at its old index.
-                    parent.removeViewAt(index)
-                    wrapper.addView(
-                        child,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
+                    if (!NqvLiquidTouchStylingPolicy.shouldWrapAtomicClickTarget(
+                            descendantsInsideScrollableContainer
                         )
-                    )
-                    parent.addView(wrapper, index, parentParams)
-                    index++
+                    ) {
+                        // A clickable wrapper inside a ScrollView can become the touch
+                        // target before a drag begins. Keep the original click row in the
+                        // scroll chain and add only a non-consuming halo/spring listener.
+                        attachPassive(child, springScale = true)
+                        index++
+                    } else {
+                        val parentParams = child.layoutParams
+                        val oldBackground = child.background
+                        val wrapper = createContainer(child.context, state)
+                        wrapper.minimumWidth = child.minimumWidth
+                        wrapper.minimumHeight = child.minimumHeight
+                        // The wrapped child already owns its accessible label and click action.
+                        // Exposing the same label on the visual wrapper creates duplicate nodes
+                        // in TalkBack/UIAutomator (for example two identical "Close tab" actions).
+                        wrapper.contentDescription = null
+                        wrapper.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        wrapper.isEnabled = child.isEnabled
+                        wrapper.background = oldBackground ?: fallbackSurface(child.context)
+                        if (wrapper is NqvFallbackTouchContainer) {
+                            wrapper.usesStylerFallbackSurface = oldBackground == null
+                        }
+                        child.background = null
+                        wrapper.setOnClickListener {
+                            if (child.isEnabled) child.performClick()
+                        }
+                        // A View cannot be attached to two parents. Detach first, then
+                        // place it inside the glass surface and reinsert at its old index.
+                        parent.removeViewAt(index)
+                        wrapper.addView(
+                            child,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                        parent.addView(wrapper, index, parentParams)
+                        index++
+                    }
                 }
                 else -> {
                     if (child.isClickable || child.isLongClickable) {
                         attachPassive(child, springScale = child.isClickable)
                     }
-                    if (child is ViewGroup) installInto(child, state)
+                    if (child is ViewGroup) {
+                        installInto(child, state, descendantsInsideScrollableContainer)
+                    }
                     index++
                 }
             }
