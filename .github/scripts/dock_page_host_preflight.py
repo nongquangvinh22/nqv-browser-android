@@ -128,7 +128,7 @@ def main() -> None:
         fail("scroll-aware touch policy fixtures are missing: " + repr(missing_touch_tests))
 
     menu_start = source.find("    private fun showMoreMenu(anchor: View)")
-    menu_end = source.find("\\n    private fun showTabsDialog()", menu_start)
+    menu_end = source.find("private fun showTabsDialog()", menu_start)
     if menu_start < 0 or menu_end <= menu_start:
         fail("showMoreMenu() could not be isolated for geometry validation")
     menu_method = source[menu_start:menu_end]
@@ -180,17 +180,24 @@ def main() -> None:
     missing_menu_policy = [item for item in required_menu_policy if item not in menu_scroll_policy]
     if missing_menu_policy:
         fail("menu scroll geometry policy is incomplete or not fail-closed: " + repr(missing_menu_policy))
-    required_menu_tests = (
+    required_menu_test_fixtures = (
         "menuContentHasPositiveScrollRangeAndRevealsShareAndFinalAction",
         "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
-        "acceptsMeasuredGeometry(",
+    )
+    missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
+    if missing_menu_tests:
+        fail("menu geometry/scroll-range @Test fixtures are missing: " + repr(missing_menu_tests))
+    required_menu_test_contracts = (
+        "MenuScrollLayoutPolicy.acceptsMeasuredGeometry(",
         "shareBottomPx = null",
         "finalActionBottomPx = null",
     )
-    missing_menu_tests = [item for item in required_menu_tests if item not in menu_scroll_tests]
-    if missing_menu_tests:
-        fail("menu geometry/scroll-range fail-closed fixtures are incomplete: " + repr(missing_menu_tests))
+    missing_menu_contracts = [
+        item for item in required_menu_test_contracts if item not in menu_scroll_tests
+    ]
+    if missing_menu_contracts:
+        fail("menu geometry fail-closed assertions are incomplete: " + repr(missing_menu_contracts))
 
     required_policy = (
         "const val HOST_CLICKABLE = false",
