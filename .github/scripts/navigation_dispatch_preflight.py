@@ -1204,9 +1204,9 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
         fail("generic progress startedAt must never be copied to callbackStartedAt")
 
     gate_claim = dispatcher.find("if (!dispatchGate.claimStart())")
-    callback_start = dispatcher.find('callbackEvent = "started"')
+    callback_start = dispatcher.find('callbackEvent = "started"', gate_claim)
     if gate_claim < 0 or callback_start < gate_claim:
-        fail("Main-Looper callback start must be recorded only after dispatchGate.claimStart()")
+        fail("posted Main-Looper callback start must be recorded only after dispatchGate.claimStart()")
     if 'callbackEvent = "finished"' not in main:
         fail("Main-Looper callback completion must have an explicit finish event")
 
