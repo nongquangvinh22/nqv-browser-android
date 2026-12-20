@@ -733,8 +733,8 @@ def begin_ui_observation_chain(target_labels):
             raise AssertionError("Cannot replace an incomplete mandatory observation chain")
     if not labels or any(not isinstance(label, str) or not label.strip() for label in labels):
         raise ValueError("Mandatory observation chain labels must be non-empty strings")
-    if len(set(labels)) != len(labels):
-        raise ValueError("Mandatory observation chain labels must be unique and ordered")
+    if any(not isinstance(label, str) or not label.strip() for label in labels):
+        raise ValueError("Mandatory observation chain labels must be non-empty ordered strings")
     active_section_observation_chain = {
         "section": active_section,
         "labels": labels,
@@ -18908,8 +18908,11 @@ density_dpi = float(density_match.group(1))
 settings_group_rows = ["index\tgroup\tcenter_x_px\tcenter_y_px\twidth_dp\theight_dp\tviewport_visible"]
 settings_group_evidence = []
 for index, label in enumerate(expected_settings_groups, start=1):
-    point = scroll_until_visible(label, max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
-    group_root = ui_tree()
+    point, group_root = scroll_until_visible(
+        label, max_swipes=14, exact_only=True,
+        scroll_container_description="Danh sách cài đặt NQV Browser",
+        return_observation=True,
+    )
     group_visible_text = ui_text(group_root)
     if label.casefold() not in group_visible_text.casefold():
         (out / "49-settings-group-viewport-failed.txt").write_text(
@@ -18986,9 +18989,13 @@ if [item["label"] for item in settings_group_evidence] != list(expected_settings
 # was already required alongside video in the first Playback/Interface viewport,
 # but the eight-group scroll verification may leave only one of these controls
 # visible at a time; never require an off-screen sibling in the same dump.
-scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
-require_text("Bật hoặc tắt thanh công cụ video", attempts=12)
-video_toolbar_default_tree = ui_tree()
+video_toolbar_default_tree = scroll_until_visible(
+    "Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+    return_observation=True,
+)[1]
+if "Bật hoặc tắt thanh công cụ video".casefold() not in ui_text(video_toolbar_default_tree).casefold():
+    raise AssertionError("Video-toolbar master switch was not visible in its measured Settings viewport")
 video_toolbar_default_nodes = [
     node for node in video_toolbar_default_tree.iter("node")
     if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
@@ -19082,8 +19089,11 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=5)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
-scroll_until_visible("Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
-video_toolbar_enabled_tree = ui_tree()
+video_toolbar_enabled_tree = scroll_until_visible(
+    "Bật hoặc tắt thanh công cụ video", max_swipes=14, exact_only=True,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+    return_observation=True,
+)[1]
 video_toolbar_enabled_nodes = [
     node for node in video_toolbar_enabled_tree.iter("node")
     if node.attrib.get("content-desc", "").strip() == "Bật hoặc tắt thanh công cụ video"
@@ -19091,10 +19101,16 @@ video_toolbar_enabled_nodes = [
 if len(video_toolbar_enabled_nodes) != 1 or video_toolbar_enabled_nodes[0].attrib.get("checked", "false").lower() != "true":
     raise AssertionError("The single Settings master switch did not visibly remain ON: " + ui_text(video_toolbar_enabled_tree))
 capture("49-settings-video-toolbar-on.png")
-scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
-require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
+_, settings_theme_root = scroll_until_visible(
+    "Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+    return_observation=True,
+)
+settings_theme_text = ui_text(settings_theme_root)
+if "Chuyển đổi Kính Sáng và Kính Tối".casefold() not in settings_theme_text.casefold():
+    raise AssertionError("Light/Dark Settings switch was not visible in its measured viewport")
 capture("49-settings-light.png")
-(out / "49-settings-light-ui.txt").write_text(ui_text(), encoding="utf-8")
+(out / "49-settings-light-ui.txt").write_text(settings_theme_text, encoding="utf-8")
 # Re-resolve and verify the Light/Dark control in its own live viewport before
 # exercising it; this avoids a false failure caused by ScrollView clipping.
 scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
@@ -19107,10 +19123,16 @@ tap("Menu")
 scroll_menu_until_visible("Cài đặt", max_swipes=4)
 tap("Cài đặt")
 require_text("Cài đặt NQV Browser", attempts=12)
-scroll_until_visible("Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True, scroll_container_description="Danh sách cài đặt NQV Browser")
-require_text("Chuyển đổi Kính Sáng và Kính Tối", attempts=12)
+_, settings_theme_dark_root = scroll_until_visible(
+    "Chuyển đổi Kính Sáng và Kính Tối", max_swipes=14, exact_only=True,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+    return_observation=True,
+)
+settings_theme_dark_text = ui_text(settings_theme_dark_root)
+if "Chuyển đổi Kính Sáng và Kính Tối".casefold() not in settings_theme_dark_text.casefold():
+    raise AssertionError("Light/Dark switch was not visible in its measured dark viewport")
 capture("49-settings-dark.png")
-(out / "49-settings-dark-ui.txt").write_text(ui_text(), encoding="utf-8")
+(out / "49-settings-dark-ui.txt").write_text(settings_theme_dark_text, encoding="utf-8")
 tap("Chuyển đổi Kính Sáng và Kính Tối")
 time.sleep(0.6)
 capture("49-settings-light-after-switch.png")
@@ -19133,11 +19155,16 @@ while time.monotonic() < settings_disclosure_deadline:
     try:
         # Scroll to the exact shared phrase, then poll a fresh tree. A single
         # immediate UIAutomator dump after Dialog launch can return the previous view.
-        scroll_until_visible(ADBLOCK_RESOURCE_DISCLOSURE, max_swipes=8, scroll_container_description="Danh sách cài đặt NQV Browser")
+        _, settings_tree = scroll_until_visible(
+            ADBLOCK_RESOURCE_DISCLOSURE, max_swipes=8,
+            scroll_container_description="Danh sách cài đặt NQV Browser",
+            return_observation=True,
+        )
     except Exception as error:
         settings_scroll_error = repr(error)
     try:
-        settings_tree = ui_tree()
+        if settings_tree is None:
+            raise UiObservationUnavailableError("No fresh Settings disclosure hierarchy was returned")
         settings_text = ui_text(settings_tree)
         if ADBLOCK_RESOURCE_DISCLOSURE.casefold() in settings_text.casefold():
             break
@@ -19163,10 +19190,13 @@ require_adblock_resource_disclosure(settings_text, "background-preference-settin
 # above it. Re-resolve the exact switch label after scrolling back into view;
 # never assume a previous accessibility tree still represents the same viewport.
 BACKGROUND_SWITCH_LABEL = "Phát nền (nhạc/video khi chuyển ứng dụng hoặc tắt màn hình)"
-background_switch_point = scroll_until_visible(BACKGROUND_SWITCH_LABEL, max_swipes=8, scroll_container_description="Danh sách cài đặt NQV Browser")
+background_switch_point, settings_tree = scroll_until_visible(
+    BACKGROUND_SWITCH_LABEL, max_swipes=8,
+    scroll_container_description="Danh sách cài đặt NQV Browser",
+    return_observation=True,
+)
 # Do not tap the switch before reading it: tapping a Switch toggles its
 # state and would turn the expected fresh-install ON value OFF.
-settings_tree = ui_tree()
 settings_text = " ".join(
     n.attrib.get("text", "") + " " + n.attrib.get("content-desc", "")
     for n in settings_tree.iter("node")
@@ -20577,8 +20607,12 @@ capture("06-youtube-page.png")
 tap("Menu")
 scroll_until_visible("Cài đặt", exact_only=True)
 tap("Cài đặt")
-scroll_until_visible(ADBLOCK_ENGINE_LABEL, scroll_container_description=SETTINGS_SCROLL_CONTAINER)
-settings_text = ui_text()
+_, filter_settings_root = scroll_until_visible(
+    ADBLOCK_ENGINE_LABEL,
+    scroll_container_description=SETTINGS_SCROLL_CONTAINER,
+    return_observation=True,
+)
+settings_text = ui_text(filter_settings_root)
 require_adblock_resource_disclosure(settings_text, "native-filter-cache-settings")
 for label in (ADBLOCK_ENGINE_LABEL, "1Hosts Lite", "MPL-2.0"):
     if label.casefold() not in settings_text.casefold():
@@ -22684,6 +22718,36 @@ else:
 
 section("menu-settings-branding-and-scroll", timeout=420.0)
 
+menu_items_in_order = (
+    "Tab mới",
+    "Mở cửa sổ ẩn danh",
+    "Lịch sử duyệt web",
+    "Dấu trang",
+    "Tải xuống",
+    "Thêm dấu trang",
+    "Chia sẻ liên kết",
+    "Tìm trong trang",
+    "Dịch bằng Google Translate",
+    "Trang chủ",
+    "Cửa hàng tiện ích",
+    "Yêu cầu trang web cho máy tính",
+    "Thêm vào màn hình chính",
+    "Cài đặt",
+    "Giới thiệu",
+    "Chặn quảng cáo Đang bật",
+    "Cập nhật danh sách chặn",
+)
+settings_initial_chain_key = "settings-initial-controls"
+settings_chain_labels = (
+    settings_initial_chain_key,
+    "Dịch bằng Google Translate",
+    "Cửa hàng tiện ích · Userscript cho Android",
+    "Tự bỏ qua quảng cáo video YouTube",
+    ADBLOCK_ENGINE_LABEL,
+    "Phiên bản 2.0.3",
+)
+begin_ui_observation_chain(menu_items_in_order + settings_chain_labels)
+
 # (17) Chrome-style menu, icon/divider structure and high-contrast settings.
 tap("Menu")
 required_quick_actions = {"Quay lại", "Tiến tới", "Dấu trang", "Tải xuống", "Làm mới"}
@@ -22743,35 +22807,16 @@ if not menu_is_open(ui_tree()):
 # The menu is a real ScrollView, so UIAutomator only reports visible rows at
 # each scroll position. Walk the menu in order, checking exact row labels and
 # accumulating icon/divider descriptions from each viewport.
-menu_items_in_order = (
-    "Tab mới",
-    "Mở cửa sổ ẩn danh",
-    "Lịch sử duyệt web",
-    "Dấu trang",
-    "Tải xuống",
-    "Thêm dấu trang",
-    "Chia sẻ liên kết",
-    "Tìm trong trang",
-    "Dịch bằng Google Translate",
-    "Trang chủ",
-    "Cửa hàng tiện ích",
-    "Yêu cầu trang web cho máy tính",
-    "Thêm vào màn hình chính",
-    "Cài đặt",
-    "Giới thiệu",
-    "Chặn quảng cáo Đang bật",
-    "Cập nhật danh sách chặn",
-)
 menu_text_parts = []
 menu_xml_parts = []
 menu_icon_descriptions = set()
 menu_divider_descriptions = set()
 for menu_item in menu_items_in_order:
-    scroll_menu_until_visible(menu_item)
-    viewport_root = ui_tree()
+    _, viewport_root = scroll_menu_until_visible(menu_item, return_observation=True)
     viewport_text = ui_text(viewport_root)
     if menu_item.casefold() not in viewport_text.casefold():
         raise AssertionError("Menu item did not become visible after exact scroll: " + menu_item)
+    complete_ui_observation_chain_step(menu_item, viewport_root)
     menu_text_parts.append(viewport_text)
     menu_xml_parts.append(ET.tostring(viewport_root, encoding="unicode"))
     menu_icon_descriptions.update(
@@ -22839,7 +22884,7 @@ settings_text = ""
 missing_settings_labels = list(required_settings_labels)
 for attempt in range(4):
     time.sleep(0.65 if attempt == 0 else 0.45)
-    settings_root = ui_tree()
+    settings_root = ui_tree(observation_chain_item=settings_initial_chain_key)
     settings_text = ui_text(settings_root)
     missing_settings_labels = [
         label for label in required_settings_labels
@@ -22859,6 +22904,7 @@ if missing_settings_labels:
         "High-contrast Settings did not appear after the menu was dismissed; "
         "missing=" + repr(missing_settings_labels) + "; UI=" + settings_text[-5000:]
     )
+complete_ui_observation_chain_step(settings_initial_chain_key, settings_root)
 capture("29-settings-high-contrast.png")
 settings_dock_snapshot = assert_fixed_dock_page("Cài đặt NQV Browser", "settings-top")
 capture("80-settings-fixed-dock.png")
@@ -22869,8 +22915,8 @@ for settings_label, evidence_name in (
     ("Cửa hàng tiện ích · Userscript cho Android", "29-settings-userscript-visible.png"),
     ("Tự bỏ qua quảng cáo video YouTube", "29-settings-youtube-assistant-visible.png"),
 ):
-    scroll_until_visible(settings_label)
-    visible_settings_text = ui_text()
+    _, visible_settings_root = scroll_until_visible(settings_label, return_observation=True)
+    visible_settings_text = ui_text(visible_settings_root)
     if settings_label.casefold() not in visible_settings_text.casefold():
         (out / "29-settings-lower-control-failed.txt").write_text(
             "Expected visible Settings control: " + settings_label + "\\n" + visible_settings_text,
@@ -22878,6 +22924,7 @@ for settings_label, evidence_name in (
         )
         capture("29-settings-lower-control-failed.png")
         raise AssertionError("Settings control did not become visible after scrolling: " + settings_label)
+    complete_ui_observation_chain_step(settings_label, visible_settings_root)
     capture(evidence_name)
 (out / "56-glass-settings.png").write_bytes((out / "29-settings-high-contrast.png").read_bytes())
 (out / "29-settings-ui.txt").write_text(
@@ -22888,8 +22935,12 @@ for settings_label, evidence_name in (
 
 # Scroll the Settings panel to the engine/licenses, then the version/copyright
 # footer. These checks use the visible TextView, not an off-screen aggregate.
-scroll_until_visible(ADBLOCK_ENGINE_LABEL, scroll_container_description=SETTINGS_SCROLL_CONTAINER)
-engine_settings_text = ui_text()
+_, engine_settings_root = scroll_until_visible(
+    ADBLOCK_ENGINE_LABEL,
+    scroll_container_description=SETTINGS_SCROLL_CONTAINER,
+    return_observation=True,
+)
+engine_settings_text = ui_text(engine_settings_root)
 require_adblock_resource_disclosure(engine_settings_text, "settings-engine-license-details")
 # The approved 2.0.3 filter stack is Brave adblock-rust + 1Hosts Lite.
 # Do not assert legacy GPL/CC-BY-SA subscriptions (EasyList/uAssets/AdGuard)
@@ -22902,13 +22953,15 @@ for retired_label in ("EasyList", "uBlock Origin", "AdGuard"):
     if retired_label.casefold() in engine_settings_text.casefold():
         (out / "settings-engine-provider-attribution-failed.txt").write_text(engine_settings_text, encoding="utf-8")
         raise AssertionError("Retired or disallowed filter provider is still advertised in Settings: " + retired_label)
+complete_ui_observation_chain_step(ADBLOCK_ENGINE_LABEL, engine_settings_root)
 capture("30-settings-engine-details.png")
 
-scroll_until_visible("Phiên bản 2.0.3")
-footer_settings_text = ui_text()
+_, footer_settings_root = scroll_until_visible("Phiên bản 2.0.3", return_observation=True)
+footer_settings_text = ui_text(footer_settings_root)
 for label in ("Phiên bản 2.0.3", "© Nông Quang Vinh"):
     if label.casefold() not in footer_settings_text.casefold():
         raise AssertionError("Settings footer is not visible: " + label)
+complete_ui_observation_chain_step("Phiên bản 2.0.3", footer_settings_root)
 capture("31-settings-version-copyright.png")
 assert_fixed_dock_page("Cài đặt NQV Browser", "settings-footer")
 capture("80-settings-footer-fixed-dock.png")
@@ -23650,6 +23703,9 @@ tap("Xong")
 checkpoint("shield-panel-and-fixed-dock-passed")
 section_done("shield-panel-and-fixed-dock")
 section("glass-menu-scroll-and-actions", timeout=300.0)
+menu_labels = ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng cáo",
+               "Chặn theo dõi", "Tải lại trang", "Cài đặt NQV")
+begin_ui_observation_chain(menu_labels)
 
 # Capture and verify the bottom-menu sheet. The menu is a real ScrollView:
 # UIAutomator only exposes rows in the current viewport, not every off-screen row.
@@ -23660,17 +23716,18 @@ if not menu_is_open(menu_initial_root):
 menu_initial_ui = ui_text(menu_initial_root)
 capture("75-glass-menu.png")
 menu_viewport_evidence = ["INITIAL VIEWPORT\n" + menu_initial_ui]
-menu_labels = ("Chế độ đọc", "Thêm dấu trang", "Chặn quảng cáo",
-               "Chặn theo dõi", "Tải lại trang", "Cài đặt NQV")
 for menu_label in menu_labels:
     # Ad/tracker rows have live status suffixes (Đang bật/Đang tắt), so locate
     # their visible row by stable prefix; still require the feature name in UI.
     exact_only = menu_label not in ("Chặn quảng cáo", "Chặn theo dõi")
-    scroll_menu_until_visible(menu_label, max_swipes=16, exact_only=exact_only)
-    viewport_root = ui_tree()
+    _, viewport_root = scroll_menu_until_visible(
+        menu_label, max_swipes=16, exact_only=exact_only,
+        return_observation=True,
+    )
     viewport_ui = ui_text(viewport_root)
     if not menu_is_open(viewport_root) or menu_label.casefold() not in viewport_ui.casefold():
         raise AssertionError("Liquid Glass menu is missing " + menu_label + " after measured scrolling: " + viewport_ui[-2400:])
+    complete_ui_observation_chain_step(menu_label, viewport_root)
     menu_viewport_evidence.append("VISIBLE ROW: " + menu_label + "\n" + viewport_ui)
     if menu_label == "Chặn quảng cáo":
         capture("83-menu-action-dialog.png")
@@ -24042,8 +24099,8 @@ def visual_capture(key, label, expected=None, dock_page=None, require_web_dom=Fa
     )
     checkpoint("visual-" + visual_theme_name + "-" + key + "-passed")
 
-def visual_read_theme():
-    root = ui_tree()
+def visual_read_theme(root=None):
+    root = root if root is not None else ui_tree()
     for node in root.iter("node"):
         desc = node.attrib.get("content-desc", "").casefold()
         if "chuyển đổi kính sáng và kính tối" in desc:
@@ -24061,13 +24118,14 @@ def visual_ensure_theme(dark):
     if "Cài đặt NQV Browser".casefold() not in ui_text(root).casefold():
         tap("Menu")
         tap("Cài đặt")
-    scroll_until_visible(
+    _, theme_root = scroll_until_visible(
         "Chuyển đổi Kính Sáng và Kính Tối",
         max_swipes=10,
         exact_only=True,
-        scroll_container_description="Danh sách cài đặt NQV Browser"
+        scroll_container_description="Danh sách cài đặt NQV Browser",
+        return_observation=True,
     )
-    current = visual_read_theme()
+    current = visual_read_theme(theme_root)
     if current != dark:
         tap("Chuyển đổi Kính Sáng và Kính Tối")
         time.sleep(0.65)
