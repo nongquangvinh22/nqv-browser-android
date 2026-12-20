@@ -1376,8 +1376,14 @@ def validate_launcher_readiness_contract() -> None:
             or len({id(call) for call in guarded_calls}) != 2
             or {id(call) for call in guarded_calls} != {id(call) for call in get_state_calls}
             or len(bounded_timeout_calls) != 2
-            or len(remaining_diagnostic_bindings) != 2
+            or len(remaining_diagnostic_bindings) != 3
             or len(bounded_remaining_bindings) != 2
+            or sum(
+                isinstance(value, ast.Constant)
+                and type(value.value) is float
+                and value.value == 0.0
+                for value in remaining_diagnostic_bindings
+            ) != 1
             or not all(has_diagnostic_floor_guard(call) for call in get_state_calls)
         ):
             raise AssertionError(
