@@ -818,6 +818,16 @@ def run_fixtures() -> int:
     assert api37_parsed["format"] == "header-columns"
     assert api37_parsed["pids"] == (4730,)
     assert api37_parsed["staleUiAutomatorPids"] == (881,)
+    headerless_ps_fixture = (
+        "4730 com.google.android.apps.nexuslauncher\n"
+        "881 com.android.commands.uiautomator.Launcher\n"
+    )
+    headerless_parsed = parse_launcher_ps_processes(
+        headerless_ps_fixture, launcher_pkg_fixture
+    )
+    assert headerless_parsed["format"] == "headerless-pid-command"
+    assert headerless_parsed["pids"] == (4730,)
+    assert headerless_parsed["staleUiAutomatorPids"] == (881,)
 
     # During restart, pidof may report the old PID while AMS and ps agree on new.
     restarted_process_dump = (
@@ -1353,8 +1363,12 @@ def run_fixtures() -> int:
     )
 
     mutated_ps_binding = policy_mutation(
-        "if _launcher_process_name_matches(command, launcher_package):",
-        "if False:",
+        """            command = " ".join(fields[command_column:])
+            if _launcher_process_name_matches(command, launcher_package):
+                launcher_pids.add(pid)""",
+        """            command = " ".join(fields[command_column:])
+            if False:
+                launcher_pids.add(pid)""",
         "launcher-ps-process-match",
     )
     ps_binding_reason = "API 37 ps command columns must corroborate a live launcher PID"
