@@ -3276,14 +3276,113 @@ def run_fixtures() -> int:
     def policy_mutation(token, replacement, label):
         matches = policy_source.count(token)
         if matches != 1:
+            locations = [
+                str(index + 1) for index, line in enumerate(policy_source.splitlines())
+                if token in line
+            ]
             raise AssertionError(
                 label + " mutation expected one live-policy match, got " + str(matches)
+                + "; sourceLines=" + repr(locations)
+                + "; anchor=" + repr(token)
             )
         changed = policy_source.replace(token, replacement, 1)
         if changed == policy_source or token in changed:
             raise AssertionError(label + " mutation did not uniquely alter policy source")
         namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
         exec(compile(changed, "<" + label + ">", "exec"), namespace, namespace)
+        return namespace
+
+    def policy_ast_mutation_return(
+        function_name, guard_name, expected_expression, replacement_expression, label
+    ):
+        """Mutate one context-selected live Return expression, never a substring shared by branches."""
+        tree = ast.parse(policy_source, filename="<live-observation-policy>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(functions) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live function " + function_name
+                + ", found " + str(len(functions))
+            )
+        function = functions[0]
+        guard_indexes = [
+            index for index, statement in enumerate(function.body)
+            if isinstance(statement, ast.If)
+            and isinstance(statement.test, ast.Name)
+            and statement.test.id == guard_name
+        ]
+        if len(guard_indexes) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one direct " + guard_name
+                + " guard in " + function_name + ", found " + str(len(guard_indexes))
+            )
+
+        expected_node = ast.parse(expected_expression, mode="eval").body
+        replacement_node = ast.parse(replacement_expression, mode="eval").body
+        candidates = [
+            (index, statement)
+            for index, statement in enumerate(function.body)
+            if index > guard_indexes[0]
+            and isinstance(statement, ast.Return)
+            and statement.value is not None
+            and ast.dump(statement.value, include_attributes=False)
+                == ast.dump(expected_node, include_attributes=False)
+        ]
+        if len(candidates) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one direct fallback Return after "
+                + guard_name + ", found " + str(len(candidates))
+            )
+
+        target = candidates[0][1].value
+        lines = policy_source.splitlines(keepends=True)
+        target_line = lines[target.lineno - 1]
+        encoded_line = target_line.encode("utf-8")
+        try:
+            selected_source = encoded_line[target.col_offset:target.end_col_offset].decode("utf-8")
+            char_start = len(encoded_line[:target.col_offset].decode("utf-8"))
+            char_end = len(encoded_line[:target.end_col_offset].decode("utf-8"))
+        except UnicodeDecodeError as error:
+            raise AssertionError(label + " AST mutation source range split a UTF-8 character") from error
+        if selected_source != expected_expression:
+            raise AssertionError(
+                label + " AST mutation selected unexpected source: " + repr(selected_source)
+            )
+
+        lines[target.lineno - 1] = (
+            target_line[:char_start] + replacement_expression + target_line[char_end:]
+        )
+        changed = "".join(lines)
+        if changed == policy_source:
+            raise AssertionError(label + " AST mutation did not change production policy source")
+
+        changed_tree = ast.parse(changed, filename="<" + label + ">")
+        changed_functions = [
+            node for node in changed_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(changed_functions) != 1:
+            raise AssertionError(label + " AST mutation changed function uniqueness")
+        changed_function = changed_functions[0]
+        changed_fallbacks = [
+            statement for index, statement in enumerate(changed_function.body)
+            if index > guard_indexes[0]
+            and isinstance(statement, ast.Return)
+            and statement.value is not None
+            and ast.dump(statement.value, include_attributes=False)
+                == ast.dump(replacement_node, include_attributes=False)
+        ]
+        if len(changed_fallbacks) != 1:
+            raise AssertionError(
+                label + " AST mutation did not replace exactly the selected fallback Return"
+            )
+
+        namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
+        exec(compile(changed_tree, "<" + label + ">", "exec"), namespace, namespace)
         return namespace
 
     def require_policy(condition, reason):
@@ -3424,9 +3523,11 @@ def run_fixtures() -> int:
         ), progress_evidence_reason,
     )
 
-    mutated_app_view_empty = policy_mutation(
-        "return node_count > 0",
-        "return node_count >= 0",
+    mutated_app_view_empty = policy_ast_mutation_return(
+        "ui_observation_app_view_progress_eligible",
+        "require_web_dom",
+        "node_count > 0",
+        "node_count >= 0",
         "app-view-empty-progress",
     )
     app_view_empty_reason = "empty app-view hierarchy must not advance observation progress"
@@ -3576,10 +3677,10 @@ def run_fixtures() -> int:
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
         "progress-evidence", "progress-grant-cap", "app-view-empty-progress",
-        "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
+        "app-view-required-dom", "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
         "launcher-ps-process-match", "launcher-pidof-conflict",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 14:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 15:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
