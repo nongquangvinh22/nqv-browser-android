@@ -29,4 +29,17 @@ internal object MenuScrollLayoutPolicy {
             maxScrollY = (content - viewport).coerceAtLeast(0)
         )
     }
+
+    /**
+     * Fail closed until the measured ScrollView can reveal both the required Share row
+     * and the final action. Missing targets or a zero scroll range are never accepted.
+     */
+    fun acceptsMeasuredGeometry(
+        metrics: Metrics,
+        shareBottomPx: Int?,
+        finalActionBottomPx: Int?
+    ): Boolean =
+        metrics.hasScrollableRange &&
+            shareBottomPx?.let(metrics::canRevealChildBottom) == true &&
+            finalActionBottomPx?.let(metrics::canRevealChildBottom) == true
 }

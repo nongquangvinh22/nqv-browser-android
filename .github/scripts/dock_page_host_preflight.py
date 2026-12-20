@@ -127,34 +127,70 @@ def main() -> None:
     if missing_touch_tests:
         fail("scroll-aware touch policy fixtures are missing: " + repr(missing_touch_tests))
 
+    menu_start = source.find("    private fun showMoreMenu(anchor: View)")
+    menu_end = source.find("\\n    private fun showTabsDialog()", menu_start)
+    if menu_start < 0 or menu_end <= menu_start:
+        fail("showMoreMenu() could not be isolated for geometry validation")
+    menu_method = source[menu_start:menu_end]
+
+    # Validate the real post-window-layout measurement, not a standalone log string.
     required_menu_scroll = (
         "isFillViewport = true",
         "isNestedScrollingEnabled = false",
         "MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP",
+        "val viewportHeight = (",
+        "val contentHeight = content.height",
         "MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)",
-        '"Chia sẻ liên kết"',
-        '"MENU_SCROLL_GEOMETRY|"',
-        '"MENU_SCROLL_GEOMETRY_INVALID|"',
+        'action(R.drawable.ic_menu_share, "Chia sẻ liên kết", "Chia sẻ liên kết trang hiện tại")',
+        'view.text?.toString() == "Chia sẻ liên kết"',
+        "val shareView = findMenuText(content)",
+        "val finalAction = content.getChildAt(content.childCount - 1)",
+        "MenuScrollLayoutPolicy.acceptsMeasuredGeometry(",
+        '"MENU_SCROLL_GEOMETRY|windowHeight="',
+        '"MENU_SCROLL_GEOMETRY_INVALID|shareExists="',
+        "if (!geometryPassed) {",
+        "android.util.Log.e(",
     )
-    missing_menu_scroll = [item for item in required_menu_scroll if item not in source]
+    missing_menu_scroll = [item for item in required_menu_scroll if item not in menu_method]
     if missing_menu_scroll:
-        fail("menu ScrollView lacks bounded content/last-item geometry wiring: " + repr(missing_menu_scroll))
+        fail("menu ScrollView lacks real bounded content/last-item geometry wiring: " + repr(missing_menu_scroll))
+
+    window_layout_index = menu_method.find("setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)")
+    measure_post_index = menu_method.find("scroll.post {", window_layout_index)
+    geometry_measure_index = menu_method.find("MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_post_index)
+    geometry_log_index = menu_method.find('"MENU_SCROLL_GEOMETRY|windowHeight="', geometry_measure_index)
+    invalid_branch_index = menu_method.find("if (!geometryPassed) {", geometry_log_index)
+    invalid_log_index = menu_method.find('"MENU_SCROLL_GEOMETRY_INVALID|shareExists="', invalid_branch_index)
+    if min(window_layout_index, measure_post_index, geometry_measure_index, geometry_log_index,
+           invalid_branch_index, invalid_log_index) < 0:
+        fail("menu geometry must be measured after final Dialog sizing and emit a real invalid branch")
+    if not (window_layout_index < measure_post_index < geometry_measure_index < geometry_log_index <
+            invalid_branch_index < invalid_log_index):
+        fail("menu geometry measurement/log/fail-closed ordering is invalid")
+
     required_menu_policy = (
         "const val CONTENT_BOTTOM_CLEARANCE_DP = 32",
         "fun measure(viewportHeightPx: Int, contentHeightPx: Int): Metrics",
         "fun canRevealChildBottom(childBottomPx: Int): Boolean",
+        "fun acceptsMeasuredGeometry(",
+        "metrics.hasScrollableRange",
+        "shareBottomPx?.let(metrics::canRevealChildBottom) == true",
+        "finalActionBottomPx?.let(metrics::canRevealChildBottom) == true",
     )
     missing_menu_policy = [item for item in required_menu_policy if item not in menu_scroll_policy]
     if missing_menu_policy:
-        fail("menu scroll geometry policy is incomplete: " + repr(missing_menu_policy))
+        fail("menu scroll geometry policy is incomplete or not fail-closed: " + repr(missing_menu_policy))
     required_menu_tests = (
         "menuContentHasPositiveScrollRangeAndRevealsShareAndFinalAction",
         "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
+        "acceptsMeasuredGeometry(",
+        "shareBottomPx = null",
+        "finalActionBottomPx = null",
     )
-    missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_tests)
+    missing_menu_tests = [item for item in required_menu_tests if item not in menu_scroll_tests]
     if missing_menu_tests:
-        fail("menu geometry/scroll-range fixtures are missing: " + repr(missing_menu_tests))
+        fail("menu geometry/scroll-range fail-closed fixtures are incomplete: " + repr(missing_menu_tests))
 
     required_policy = (
         "const val HOST_CLICKABLE = false",

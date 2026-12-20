@@ -11354,8 +11354,11 @@ open class MainActivity : android.app.Activity() {
             val finalActionBottom = descendantBottom(finalAction)
             val shareReachable = shareBottom?.let(metrics::canRevealChildBottom) == true
             val finalActionReachable = finalActionBottom?.let(metrics::canRevealChildBottom) == true
-            val geometryPassed = metrics.hasScrollableRange &&
-                shareView != null && shareReachable && finalActionReachable
+            val geometryPassed = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                metrics,
+                shareBottomPx = shareBottom,
+                finalActionBottomPx = finalActionBottom
+            )
             android.util.Log.i(
                 "NQV-Menu",
                 "MENU_SCROLL_GEOMETRY|windowHeight=" + (dialog.window?.decorView?.height ?: 0) +

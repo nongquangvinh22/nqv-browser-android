@@ -14,9 +14,16 @@ class MenuScrollLayoutPolicyTest {
         )
         assertEquals(1200, metrics.maxScrollY)
         assertTrue(metrics.hasScrollableRange)
-        // The share row and the final menu action both remain within the reachable range.
+        // The same production predicate gates the post-layout geometry-ready result.
         assertTrue(metrics.canRevealChildBottom(1030))
         assertTrue(metrics.canRevealChildBottom(1810))
+        assertTrue(
+            MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                metrics,
+                shareBottomPx = 1030,
+                finalActionBottomPx = 1810
+            )
+        )
     }
 
     @Test
@@ -39,5 +46,34 @@ class MenuScrollLayoutPolicyTest {
         assertFalse(unmeasured.hasScrollableRange)
         assertFalse(fits.hasScrollableRange)
         assertFalse(fits.canRevealChildBottom(900))
+        // Missing Share/final-action geometry and zero range must not publish readiness.
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                unmeasured,
+                shareBottomPx = 100,
+                finalActionBottomPx = 200
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                MenuScrollLayoutPolicy.measure(640, 1840),
+                shareBottomPx = null,
+                finalActionBottomPx = 1810
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                MenuScrollLayoutPolicy.measure(640, 1840),
+                shareBottomPx = 1030,
+                finalActionBottomPx = null
+            )
+        )
+        assertFalse(
+            MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                fits,
+                shareBottomPx = 100,
+                finalActionBottomPx = 700
+            )
+        )
     }
 }
