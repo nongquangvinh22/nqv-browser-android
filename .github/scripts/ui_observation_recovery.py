@@ -1049,9 +1049,13 @@ def validate_launcher_readiness_contract() -> None:
         try:
             checker(changed)
         except AssertionError as rejection:
-            if str(rejection) != expected_reason:
+            diagnostic = str(rejection)
+            if (
+                diagnostic != expected_reason
+                and not diagnostic.startswith(expected_reason + "; case=")
+            ):
                 raise AssertionError(
-                    label + " mutation rejected for the wrong reason: " + str(rejection)
+                    label + " mutation rejected for the wrong reason: " + diagnostic
                 ) from rejection
         else:
             raise AssertionError(label + " mutation escaped its live contract checker")
@@ -2056,8 +2060,8 @@ def validate_launcher_readiness_contract() -> None:
             )
             if actual[0] != expected_status or (require_signature and not actual[1]):
                 raise AssertionError(
-                    reason + "; expectedStatus=" + repr(expected_status)
-                    + "; " + evidence
+                    reason + "; " + evidence
+                    + "; expectedStatus=" + repr(expected_status)
                 )
             return actual
         valid_result = assert_case(
