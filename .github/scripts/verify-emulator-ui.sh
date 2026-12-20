@@ -7080,6 +7080,7 @@ def _test_ui_observation_budget_1071():
     launcher_observation_member = member(source, "def observe_launcher_hierarchy(label):", "\ndef launcher_state_from_hierarchy(")
     launcher_attempt_policy = member(policy_source, "def launcher_attempt_timeout(", "\ndef _field_values(")
     launcher_readiness_policy = member(policy_source, "def launcher_observation_readiness(", "\ndef launcher_retry_recovery_decision(")
+    launcher_sample_progress_policy = member(policy_source, "def launcher_readiness_sample_progress(", "\ndef launcher_observation_readiness(")
     launcher_retry_policy = member(policy_source, "def launcher_retry_recovery_decision(", "\ndef classify_launcher_hierarchy_payload(")
     launcher_hierarchy_policy = member(policy_source, "def classify_launcher_hierarchy_payload(", "\ndef classify_launcher_hierarchy(")
     launcher_probe_member = member(source, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):", "\ndef terminate_launcher_uiautomator_workers(")
@@ -7594,6 +7595,29 @@ def _test_ui_observation_budget_1071():
             raise AssertionError(label + " mutation did not apply completely at its intended source location")
         return mutated
 
+    def require_launcher_stability_contract(actual):
+        tree = parse_live_member(actual, "pre-dump launcher stable-sample gate")
+        values = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "stable_samples" for t in n.targets)]
+        if len(values) != 1 or not isinstance(values[0], ast.Constant) or values[0].value != 2:
+            raise AssertionError("pre-dump Launcher readiness must require exactly two consecutive stable samples")
+        condition = ast.parse("stable_count >= stable_samples", mode="eval").body
+        gates = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                 and ast.dump(n.test, include_attributes=False) == ast.dump(condition, include_attributes=False)
+                 and any(isinstance(x, ast.Return) and isinstance(x.value, ast.Name) and x.value.id == "record"
+                         for stmt in n.body for x in ast.walk(stmt))]
+        if len(gates) != 1:
+            raise AssertionError("pre-dump Launcher readiness must not return before two consecutive stable samples")
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "launcher_readiness_sample_progress"]
+        ready_test = ast.parse('record["status"] == "ready"', mode="eval").body
+        ready = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                 and ast.dump(n.test, include_attributes=False) == ast.dump(ready_test, include_attributes=False)]
+        if len(calls) != 1 or len(ready) != 1 or not any(
+            child is calls[0] for stmt in ready[0].body for child in ast.walk(stmt)
+        ):
+            raise AssertionError("only validated ready samples may advance Launcher stability")
+
     def require_fallback_exception_binding(actual):
         binding_count = actual.count("except Exception as fallback_error:")
         cause_count = actual.count("from fallback_error")
@@ -7671,7 +7695,7 @@ def _test_ui_observation_budget_1071():
         "dumpsys activity activities", "dumpsys activity processes",
         "dumpsys window displays", "dumpsys input", "command -v uiautomator",
         "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
-        "stable_samples = 2", "launcher_readiness_sample_progress(",
+        "launcher_observation_readiness(",
     ):
         if required not in launcher_probe_member:
             raise AssertionError("launcher readiness probe is missing " + required)
@@ -7687,39 +7711,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("launcher recovery must revalidate same PID, window focus and InputDispatcher")
     if "terminate_launcher_uiautomator_workers(" not in launcher_wait_member:
         raise AssertionError("pre-dump launcher readiness must clean up a specifically identified stale UIAutomator worker")
-    require_call_count(
-        launcher_observation_member, "wait_for_launcher_observation_readiness", 1,
-        "external launcher observation must perform a fresh pre-dump readiness gate",
-    )
-    require_call_count(
-        launcher_observation_member, "uiautomator_snapshot", 1,
-        "launcher hierarchy must come from UIAutomator, never an app-owned snapshot",
-    )
-    if "launcher_baseline=readiness" not in launcher_observation_member:
-        raise AssertionError("launcher UIAutomator call must consume the validated pre-dump owner/focus baseline")
-    if "application_ui_tree_snapshot" in launcher_observation_member:
-        raise AssertionError("external launcher must never use an NQV app-owned hierarchy fallback")
-    for required in (
-        "get-state", "pidof -s com.google.android.apps.nexuslauncher",
-        "dumpsys activity activities", "dumpsys activity processes",
-        "dumpsys window displays", "dumpsys input", "command -v uiautomator",
-        "ps -A -o PID,ARGS", "resolve_launcher_process_identity(",
-        "stable_samples = 2", "launcher_readiness_sample_progress(",
-    ):
-        if required not in launcher_probe_member:
-            raise AssertionError("launcher readiness probe is missing " + required)
-    for required in (
-        "launcher_attempt_timeout(", "recover_launcher_observation_after_timeout(",
-        "final_launcher_state_recheck(", "classify_launcher_hierarchy_payload(",
-        "attempts != LAUNCHER_OBSERVATION_ATTEMPTS",
-        "total_timeout != LAUNCHER_OBSERVATION_TIMEOUT_SECONDS",
-    ):
-        if required not in launcher_snapshot_member:
-            raise AssertionError("launcher snapshot policy is missing " + required)
-    if "launcher_retry_recovery_decision(" not in launcher_recovery_member:
-        raise AssertionError("launcher recovery must revalidate same PID, window focus and InputDispatcher")
-    if "terminate_launcher_uiautomator_workers(" not in launcher_wait_member:
-        raise AssertionError("pre-dump launcher readiness must clean up a specifically identified stale UIAutomator worker")
+    require_launcher_stability_contract(launcher_wait_member)
     require_call_count(
         receiver_readiness_poll_member, "_validate_acceptance_readiness", 1,
         "receiver readiness poll must call its live process/Activity validator once",
@@ -8192,6 +8184,25 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "WebView focus must be validated when WebView owns interaction",
     )
+    mutated_launcher_sample_count = mutate_exactly_once(
+        launcher_wait_member, "stable_samples = 2", "stable_samples = 1",
+        "Launcher stable sample count",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_sample_count, require_launcher_stability_contract,
+        "Launcher stable sample count",
+        "pre-dump Launcher readiness must require exactly two consecutive stable samples",
+    )
+    mutated_launcher_two_sample_gate = mutate_exactly_once(
+        launcher_wait_member, "if stable_count >= stable_samples:", "if True:",
+        "Launcher two-sample return gate",
+    )
+    require_mutation_rejected_by(
+        mutated_launcher_two_sample_gate, require_launcher_stability_contract,
+        "Launcher two-sample return gate",
+        "pre-dump Launcher readiness must not return before two consecutive stable samples",
+    )
+
     mutated_empty_hierarchy = mutate_exactly_once(
         fallback_member, "if len(root) == 0:", "if False:", "Empty hierarchy",
     )
@@ -8319,9 +8330,13 @@ def _test_ui_observation_budget_1071():
         "WebView focus",
         "Empty hierarchy",
     }
-    if len(harness_mutations_rejected) != 25 or set(harness_mutations_rejected) != expected_harness_mutations:
+    expected_harness_mutations.update({
+        "Launcher stable sample count",
+        "Launcher two-sample return gate",
+    })
+    if len(harness_mutations_rejected) != 27 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 25 unique live-source mutations: "
+            "Harness mutation matrix must reject all 27 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -8341,7 +8356,8 @@ def _test_ui_observation_budget_1071():
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
         "#1104-5.107s-no-progress=fail-closed/progress=3.643s; "
         f"progress-grace-grants<={MAX_PROGRESS_GRACE_GRANTS_PER_SECTION}; "
-        "fail-closed-owner/tab/modal/focus/hierarchy",
+        "fail-closed-owner/tab/modal/focus/hierarchy; "
+        "launcher-pre-dump-stability=two-identical-PID-owner-focus-input-samples",
         flush=True,
     )
 

@@ -2,8 +2,10 @@
 """Deterministic budget and classification helpers for emulator UI recovery."""
 from __future__ import annotations
 
+import ast
 import math
 import re
+from pathlib import Path
 
 
 MIN_UI_ATTEMPT_SECONDS = 1.25
@@ -732,6 +734,145 @@ def classify_postmortem(adb_state: str, pid_probe_succeeded: bool,
         return "app-process-not-running"
     return "app-process-alive-main-looper-unverified"
 
+
+
+def validate_launcher_readiness_contract() -> None:
+    """Shared CI/Emulator AST and mutation contract for the pre-dump Launcher gate."""
+    script = Path(__file__).with_name("verify-emulator-ui.sh").read_text(encoding="utf-8")
+    policy = Path(__file__).read_text(encoding="utf-8")
+
+    def member(text, start, end):
+        first = re.search(r"(?m)^" + re.escape(start), text)
+        if first is None:
+            raise AssertionError("missing live launcher contract member " + start)
+        tail = text[first.end():]
+        last = re.search(r"(?m)^" + re.escape(end), tail)
+        if last is None:
+            raise AssertionError("missing live launcher contract end " + end)
+        return text[first.start():first.start() + (first.end() - first.start()) + last.start()]
+
+    wait_src = member(script, "def wait_for_launcher_observation_readiness(label):",
+                      "def recover_launcher_observation_after_timeout(")
+    probe_src = member(script, "def probe_launcher_observation_readiness(label, deadline, command_timeout=1.6):",
+                       "def terminate_launcher_uiautomator_workers(")
+    sample_src = member(policy, "def launcher_readiness_sample_progress(",
+                        "def launcher_observation_readiness(")
+    signature_src = member(policy, "def launcher_observation_readiness(",
+                           "def launcher_retry_recovery_decision(")
+
+    def wait_contract(actual):
+        tree = ast.parse(actual)
+        counts = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "stable_samples" for t in n.targets)]
+        if len(counts) != 1 or not isinstance(counts[0], ast.Constant) or counts[0].value != 2:
+            raise AssertionError("pre-dump Launcher readiness must require exactly two stable samples")
+        cond = ast.parse('record["status"] == "ready"', mode="eval").body
+        ready = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                 and ast.dump(n.test, include_attributes=False) == ast.dump(cond, include_attributes=False)]
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Name) and n.func.id == "launcher_readiness_sample_progress"]
+        if len(ready) != 1 or len(calls) != 1 or not any(
+            child is calls[0] for stmt in ready[0].body for child in ast.walk(stmt)
+        ):
+            raise AssertionError("only validated ready samples may advance PID/owner/focus/input stability")
+        threshold = ast.parse("stable_count >= stable_samples", mode="eval").body
+        gates = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                 and ast.dump(n.test, include_attributes=False) == ast.dump(threshold, include_attributes=False)
+                 and any(isinstance(x, ast.Return) and isinstance(x.value, ast.Name) and x.value.id == "record"
+                         for stmt in n.body for x in ast.walk(stmt))]
+        if len(gates) != 1:
+            raise AssertionError("Launcher UIAutomator dump must wait for two consecutive stable samples")
+        reset_values = {t.id: n.value for stmt in ready[0].orelse for n in ast.walk(stmt)
+                        if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+        for name, value in (("stable_count", "0"), ("previous_pid", '""'), ("previous_signature", '""')):
+            expected = ast.parse(value, mode="eval").body
+            if name not in reset_values or ast.dump(reset_values[name], include_attributes=False) != ast.dump(expected, include_attributes=False):
+                raise AssertionError("non-ready Launcher sample must reset consecutive PID/owner/focus/input stability")
+        deadlines = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                     and any(isinstance(t, ast.Name) and t.id == "deadline" for t in n.targets)]
+        expected_deadline = ast.parse("time.monotonic() + 4.5", mode="eval").body
+        if len(deadlines) != 1 or ast.dump(deadlines[0], include_attributes=False) != ast.dump(expected_deadline, include_attributes=False):
+            raise AssertionError("Launcher stable sampling must retain the existing 4.5s reserve")
+        if not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and isinstance(n.func.value, ast.Name) and n.func.value.id == "time"
+                   and n.func.attr == "sleep"
+                   and any(isinstance(x, ast.Name) and x.id == "LAUNCHER_READINESS_SAMPLE_INTERVAL_SECONDS"
+                           for x in ast.walk(n)) for n in ast.walk(tree)):
+            raise AssertionError("Launcher stable sampling must retain the bounded shared sample interval")
+
+    def sample_contract(actual):
+        tree = ast.parse(actual)
+        checks = (
+            ('status != "ready" or not current_pid or not current_signature', "(0, False)"),
+            ("not previous_pid", "(1, False)"),
+            ("current_pid != previous_pid", "(1, True)"),
+            ("current_signature != previous_signature", "(1, False)"),
+        )
+        for condition, result in checks:
+            test = ast.parse(condition, mode="eval").body
+            expected = ast.parse(result, mode="eval").body
+            hits = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                    and ast.dump(n.test, include_attributes=False) == ast.dump(test, include_attributes=False)
+                    and any(isinstance(x, ast.Return)
+                            and ast.dump(x.value, include_attributes=False) == ast.dump(expected, include_attributes=False)
+                            for stmt in n.body for x in ast.walk(stmt))]
+            if len(hits) != 1:
+                raise AssertionError("sample count must reset on missing readiness, PID changes, or owner/focus/input signature changes")
+        increment = ast.parse("(stable_count + 1, False)", mode="eval").body
+        if sum(1 for n in ast.walk(tree) if isinstance(n, ast.Return)
+               and ast.dump(n.value, include_attributes=False) == ast.dump(increment, include_attributes=False)) != 1:
+            raise AssertionError("only an identical consecutive Launcher sample may advance stability")
+
+    def signature_contract(actual):
+        tree = ast.parse(actual)
+        values = [n.value for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "signature" for t in n.targets)]
+        if len(values) != 1 or not isinstance(values[0], ast.Call) or not isinstance(values[0].func, ast.Attribute) or values[0].func.attr != "join":
+            raise AssertionError("Launcher readiness must create one combined owner/focus/input signature")
+        constants = {n.value for n in ast.walk(values[0]) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+        for token in ("LauncherProcessPid=", "mCurrentFocus=", "mFocusedApp=", "InputFocus=",
+                      "DispatchEnabled=", "DispatchFrozen=", "PendingEvent=", "InboundQueue=", "TouchState="):
+            if token not in constants:
+                raise AssertionError("Launcher owner/focus/input signature missing " + token)
+        names = {n.id for n in ast.walk(values[0]) if isinstance(n, ast.Name)}
+        for name in ("launcher_pid", "activity_dump", "resumed_pattern", "current_focus", "focused_app",
+                     "input_focus", "dispatch_enabled", "dispatch_frozen", "pending", "inbound", "touch_payload"):
+            if name not in names:
+                raise AssertionError("Launcher signature does not bind " + name)
+
+    wait_contract(wait_src)
+    sample_contract(sample_src)
+    signature_contract(signature_src)
+
+    probe_tree = ast.parse(probe_src)
+    literals = {n.value for n in ast.walk(probe_tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    for token in ("get-state", "pidof -s com.google.android.apps.nexuslauncher",
+                  "dumpsys activity activities", "dumpsys activity processes", "dumpsys window displays",
+                  "dumpsys input", "command -v uiautomator", "ps -A -o PID,ARGS"):
+        if token not in literals:
+            raise AssertionError("Launcher probe missing process/owner/focus source " + token)
+    calls = {n.func.id for n in ast.walk(probe_tree)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    if not {"resolve_launcher_process_identity", "launcher_observation_readiness"}.issubset(calls):
+        raise AssertionError("Launcher probe must cross-check process identity and owner/focus/input state")
+
+    def mutation_must_fail(actual, before, after, checker, label):
+        if actual.count(before) != 1:
+            raise AssertionError(label + " mutation must match one live expression")
+        try:
+            checker(actual.replace(before, after, 1))
+        except AssertionError:
+            return
+        raise AssertionError(label + " mutation escaped the shared launcher readiness contract")
+
+    mutation_must_fail(wait_src, "stable_samples = 2", "stable_samples = 1",
+                       wait_contract, "lower stable sample count")
+    mutation_must_fail(wait_src, "if stable_count >= stable_samples:", "if True:",
+                       wait_contract, "remove two-sample gate")
+    mutation_must_fail(sample_src, "if current_pid != previous_pid:", "if False:",
+                       sample_contract, "remove PID-change reset")
+    mutation_must_fail(sample_src, "if current_signature != previous_signature:", "if False:",
+                       sample_contract, "remove owner/focus/input-signature reset")
 
 def run_fixtures() -> int:
     assert ui_attempt_timeout(90.0, 10, 14.0) == 9.0
@@ -1567,6 +1708,8 @@ def run_fixtures() -> int:
     assert classify_postmortem("device", True, "", False) == "app-process-not-running"
     assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
 
+    validate_launcher_readiness_contract()
+
     print(
         "PASS: UI observations allocate only attempts that fit; #1042 budgets 2.089s/0.223s/0.036s; #1071 reserves 3.25s UIA + 5s app-view + 0.5s cushion "
         "receive one bounded section grace or TIMEOUT_UI_OBSERVATION; fallback preserves a "
@@ -1574,6 +1717,7 @@ def run_fixtures() -> int:
         "valid-hierarchy assertion failures remain FAIL_ASSERT; "
         "launcher two-attempt/4s reserve + final-state recheck; "
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
+        "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
         "policy-mutations=14/14 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
