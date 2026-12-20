@@ -1890,25 +1890,97 @@ def validate_launcher_readiness_contract() -> None:
                 return None, calls, clock.value, str(error)
 
         active = "input-touch-state-active"
+        pending = "input-pending-event"
+        inbound = "input-inbound-queue-not-empty"
         ready_a = {"status": "ready", "pid": "1219", "signature": "signature-A"}
         ready_b = {"status": "ready", "pid": "1219", "signature": "signature-B"}
         ready_other_pid = {"status": "ready", "pid": "1220", "signature": "signature-A"}
 
-        record, calls, elapsed, error = execute_case([active, active, ready_a, ready_a])
+        def case_evidence(case_name, sequence, calls, elapsed, error):
+            def as_record(value):
+                if isinstance(value, str):
+                    return {
+                        "status": value, "pid": "1219",
+                        "signature": "fixture-owner-focus-input",
+                    }
+                return {
+                    "status": value["status"],
+                    "pid": value.get("pid", "1219"),
+                    "signature": value.get("signature", "fixture-owner-focus-input"),
+                }
+
+            stable_before_last = 0
+            previous_pid = ""
+            previous_signature = ""
+            for value in sequence[:max(0, calls - 1)]:
+                item = as_record(value)
+                if item["status"] == "ready":
+                    if previous_pid == item["pid"] and previous_signature == item["signature"]:
+                        stable_before_last += 1
+                    else:
+                        stable_before_last = 1
+                    previous_pid = item["pid"]
+                    previous_signature = item["signature"]
+                elif item["status"] in (active, pending, inbound):
+                    stable_before_last = 0
+                    previous_pid = ""
+                    previous_signature = ""
+            last = as_record(sequence[min(max(calls - 1, 0), len(sequence) - 1)])
+            stable_after = stable_before_last
+            if last["status"] == "ready":
+                if previous_pid == last["pid"] and previous_signature == last["signature"]:
+                    stable_after += 1
+                else:
+                    stable_after = 1
+            elif last["status"] in (active, pending, inbound):
+                stable_after = 0
+            touch_state = (
+                "active" if last["status"] == active else
+                "idle" if last["status"] in (pending, inbound) else
+                "not-reported"
+            )
+            return (
+                "case=" + case_name
+                + "; normalizedTouchState=" + touch_state
+                + "; status=" + repr(last["status"])
+                + "; signature=" + repr(last["signature"])
+                + "; stable_count_before_last=" + str(stable_before_last)
+                + "; stable_count_after_expected=" + str(stable_after)
+                + "; reserve_remaining_ms=" + str(max(0, round((4.5 - elapsed) * 1000)))
+                + "; calls=" + str(calls)
+                + "; error=" + repr(error)
+            )
+
+        touch_sequence = [active, active, ready_a, ready_a]
+        record, calls, elapsed, error = execute_case(touch_sequence)
         if error is not None or record is None or calls != 4:
             raise AssertionError(
                 "transient Launcher touch state must continue polling until two stable ready samples; "
-                + repr((calls, elapsed, error))
+                + case_evidence("active-active-ready-ready", touch_sequence, calls, elapsed, error)
             )
 
-        record, calls, elapsed, error = execute_case([ready_a, active, ready_a, ready_a])
+        after_ready_sequence = [ready_a, active, ready_a, ready_a]
+        record, calls, elapsed, error = execute_case(after_ready_sequence)
         if error is not None or record is None or calls != 4:
             raise AssertionError(
                 "transient input after one ready sample must reset stability and reacquire two consecutive samples; "
-                + repr((calls, elapsed, error))
+                + case_evidence("ready-active-ready-ready", after_ready_sequence, calls, elapsed, error)
             )
 
-        record, calls, elapsed, error = execute_case([active])
+        for transient_status, case_name in (
+            (pending, "ready-pending-ready-ready"),
+            (inbound, "ready-inbound-queue-ready-ready"),
+        ):
+            sequence = [ready_a, transient_status, ready_a, ready_a]
+            record, calls, elapsed, error = execute_case(sequence)
+            if error is not None or record is None or calls != 4:
+                raise AssertionError(
+                    "transient event queue after a ready sample must reset stability and reacquire two samples; "
+                    + case_evidence(case_name, sequence, calls, elapsed, error)
+                )
+
+        persistent_sequence = [active]
+        record, calls, elapsed, error = execute_case(persistent_sequence)
         if (
             record is not None or error is None
             or not any(
@@ -1921,15 +1993,23 @@ def validate_launcher_readiness_contract() -> None:
         ):
             raise AssertionError(
                 "persistent active touch must fail only when the existing reserve can no longer fit two complete probes; "
-                + repr((calls, elapsed, error))
+                + case_evidence("persistent-active-until-reserve-exhausted", persistent_sequence, calls, elapsed, error)
             )
 
-        record, calls, elapsed, error = execute_case([ready_a, ready_other_pid])
+        pid_sequence = [ready_a, ready_other_pid]
+        record, calls, elapsed, error = execute_case(pid_sequence)
         if error is None or "Launcher PID changed between consecutive stable samples" not in error:
-            raise AssertionError("Launcher PID changes between stable samples must remain immediately fail-closed")
-        record, calls, elapsed, error = execute_case([ready_a, ready_b])
+            raise AssertionError(
+                "Launcher PID changes between stable samples must remain immediately fail-closed; "
+                + case_evidence("pid-changed-between-stable-samples", pid_sequence, calls, elapsed, error)
+            )
+        owner_sequence = [ready_a, ready_b]
+        record, calls, elapsed, error = execute_case(owner_sequence)
         if error is None or "owner/focus/input signature changed between" not in error:
-            raise AssertionError("Launcher owner/focus/input changes between stable samples must remain immediately fail-closed")
+            raise AssertionError(
+                "Launcher owner/focus/input changes between stable samples must remain immediately fail-closed; "
+                + case_evidence("owner-focus-signature-changed-between-samples", owner_sequence, calls, elapsed, error)
+            )
 
     def readiness_behavior_contract(policy_source):
         namespace = {"__name__": "nqv_launcher_readiness_mutation_fixture"}
@@ -1958,9 +2038,34 @@ def validate_launcher_readiness_contract() -> None:
             "uiautomator_probe_returncode": 0,
             "uiautomator_probe_output": "/system/bin/uiautomator",
         }
-        valid_result = readiness(**common, window_dump=focus)
-        if valid_result[0] != "ready" or not valid_result[1]:
-            raise AssertionError("valid Launcher process/focus/input sample must remain ready and have a non-empty signature")
+
+        def assert_case(
+            case_name, expected_status, actual, input_text, *,
+            require_signature=False, reason=""
+        ):
+            touch_status, touch_payload = namespace["_launcher_touch_state_evidence"](
+                input_text
+            )
+            evidence = (
+                "case=" + case_name
+                + "; normalizedTouchState=" + touch_status + ":" + repr(touch_payload)
+                + "; status=" + repr(actual[0])
+                + "; signature=" + repr(actual[1])
+                + "; stable_count=n/a; reserve_remaining_ms=n/a"
+                + "; rawInput=" + repr(input_text[-1000:])
+            )
+            if actual[0] != expected_status or (require_signature and not actual[1]):
+                raise AssertionError(
+                    reason + "; expectedStatus=" + repr(expected_status)
+                    + "; " + evidence
+                )
+            return actual
+        valid_result = assert_case(
+            "valid-multiline-idle-touch-state", "ready",
+            readiness(**common, window_dump=focus), input_state,
+            require_signature=True,
+            reason="valid Launcher process/focus/input sample must remain ready and have a non-empty signature",
+        )
 
         modern_idle_input = input_state.replace(
             "TouchStatesByDisplay:\n  0: <no touched windows>",
@@ -1970,50 +2075,66 @@ def validate_launcher_readiness_contract() -> None:
             "TouchStatesByDisplay:\n  0: <no touched windows>",
             "TouchStates: <no displays touched>",
         )
-        for api_input in (modern_idle_input, legacy_idle_input):
-            api_result = readiness(
-                **{**common, "input_dump": api_input}, window_dump=focus
+        for case_name, api_input in (
+            ("modern-touchstates-by-display-idle", modern_idle_input),
+            ("legacy-touchstates-idle", legacy_idle_input),
+        ):
+            api_result = assert_case(
+                case_name, "ready",
+                readiness(**{**common, "input_dump": api_input}, window_dump=focus),
+                api_input, require_signature=True,
+                reason="explicit Android TouchStates no-displays marker must be recognized as idle",
             )
-            if (
-                api_result[0] != "ready"
-                or not api_result[1]
-                or "TouchStateStatus=idle" not in api_result[1]
-            ):
-                raise AssertionError("explicit Android TouchStates no-displays marker must be recognized as idle")
+            if "TouchStateStatus=idle" not in api_result[1]:
+                raise AssertionError(
+                    "case=" + case_name + "; explicit idle marker missing from signature; "
+                    + "normalizedTouchState=" + repr(namespace["_launcher_touch_state_evidence"](api_input))
+                    + "; status=" + repr(api_result[0]) + "; signature=" + repr(api_result[1])
+                    + "; stable_count=n/a; reserve_remaining_ms=n/a"
+                )
 
         unreported_input = input_state.replace(
             "TouchStatesByDisplay:\n  0: <no touched windows>", ""
         )
-        unreported_result = readiness(
-            **{**common, "input_dump": unreported_input}, window_dump=focus
+        unreported_result = assert_case(
+            "touch-state-unreported-with-focus-proof", "ready",
+            readiness(**{**common, "input_dump": unreported_input}, window_dump=focus),
+            unreported_input, require_signature=True,
+            reason="unreported Android touch-state format must use consistent independent focus/input evidence and retain a signature",
         )
-        if (
-            unreported_result[0] != "ready"
-            or not unreported_result[1]
-            or "TouchStateStatus=unreported" not in unreported_result[1]
-        ):
-            raise AssertionError("unreported Android touch-state format must use consistent independent focus/input evidence and retain a signature")
+        if "TouchStateStatus=unreported" not in unreported_result[1]:
+            raise AssertionError(
+                "case=touch-state-unreported-with-focus-proof; missing unreported signature marker; "
+                + "normalizedTouchState=" + repr(namespace["_launcher_touch_state_evidence"](unreported_input))
+                + "; status=" + repr(unreported_result[0]) + "; signature=" + repr(unreported_result[1])
+                + "; stable_count=n/a; reserve_remaining_ms=n/a"
+            )
 
         active_input = input_state.replace(
             "TouchStatesByDisplay:\n  0: <no touched windows>",
             "TouchStatesByDisplay:\n  0 : TouchState: down=true, split=false, deviceId=1, source=0x1002\n"
             "    Windows:\n      0: name='aa " + package + "/.NexusLauncherActivity', pointerIds=0x1",
         )
-        active_result = readiness(
-            **{**common, "input_dump": active_input}, window_dump=focus
+        assert_case(
+            "multiline-touchstates-by-display-active", "input-touch-state-active",
+            readiness(**{**common, "input_dump": active_input}, window_dump=focus),
+            active_input,
+            reason="a live per-display pointer/touch window must block Launcher readiness",
         )
-        if active_result != ("input-touch-state-active", ""):
-            raise AssertionError("a live per-display pointer/touch window must block Launcher readiness")
 
         contradictory_input = active_input + "\nTouchStates: <no displays touched>"
-        if readiness(
-            **{**common, "input_dump": contradictory_input}, window_dump=focus
-        ) != ("input-touch-state-conflict", ""):
-            raise AssertionError("conflicting active and empty touch reports must fail closed")
-        if readiness(
-            **common, window_dump=focus, stale_uiautomator_pids=[881]
-        )[0] != "uiautomator-worker-stale":
-            raise AssertionError("stale UIAutomator PID must block launcher observation")
+        assert_case(
+            "active-then-idle-conflict", "input-touch-state-conflict",
+            readiness(**{**common, "input_dump": contradictory_input}, window_dump=focus),
+            contradictory_input,
+            reason="conflicting active and empty touch reports must fail closed",
+        )
+        assert_case(
+            "stale-uiautomator-worker", "uiautomator-worker-stale",
+            readiness(**common, window_dump=focus, stale_uiautomator_pids=[881]),
+            input_state,
+            reason="stale UIAutomator PID must block launcher observation",
+        )
         retry_decision = namespace["launcher_retry_recovery_decision"]
         if retry_decision(
             baseline_pid="4730",
@@ -2030,18 +2151,51 @@ def validate_launcher_readiness_contract() -> None:
             "mCurrentFocus=Window{Application Not Responding: " + package + "}\n"
             + focus
         )
-        if readiness(
-            **common, window_dump=anr_focus
-        )[0] != "launcher-anr":
-            raise AssertionError("Launcher ANR must remain a distinct fail-closed readiness state")
+        assert_case(
+            "launcher-anr", "launcher-anr",
+            readiness(**common, window_dump=anr_focus), input_state,
+            reason="Launcher ANR must remain a distinct fail-closed readiness state",
+        )
         dialog_focus = (
             "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n"
             + "mFocusedApp=ActivityRecord{654 u0 " + package + "/.NexusLauncherActivity t7}"
         )
-        if readiness(
-            **common, window_dump=dialog_focus
-        )[0] != "launcher-window-not-focused-or-dialog-present":
-            raise AssertionError("foreign permission/dialog focus must block launcher observation")
+        assert_case(
+            "foreign-permission-dialog-focus",
+            "launcher-window-not-focused-or-dialog-present",
+            readiness(**common, window_dump=dialog_focus), input_state,
+            reason="foreign permission/dialog focus must block launcher observation",
+        )
+
+        pending_input = input_state.replace(
+            "TouchStatesByDisplay:",
+            "PendingEvent: MotionEvent{action=ACTION_MOVE}\\nTouchStatesByDisplay:", 1
+        )
+        assert_case(
+            "pending-event-nonempty", "input-pending-event",
+            readiness(**{**common, "input_dump": pending_input}, window_dump=focus),
+            pending_input,
+            reason="non-empty InputDispatcher pending event must remain transient",
+        )
+        inbound_input = input_state.replace(
+            "TouchStatesByDisplay:", "InboundQueue: 1\\nTouchStatesByDisplay:", 1
+        )
+        assert_case(
+            "inbound-queue-nonempty", "input-inbound-queue-not-empty",
+            readiness(**{**common, "input_dump": inbound_input}, window_dump=focus),
+            inbound_input,
+            reason="non-empty InputDispatcher inbound queue must remain transient",
+        )
+        foreign_input_focus = input_state.replace(
+            "name='aa " + package + "/.NexusLauncherActivity'",
+            "name='bb com.android.systemui/.SystemUI'",
+        )
+        assert_case(
+            "input-focus-owner-changed", "input-focus-not-owned-by-launcher",
+            readiness(**{**common, "input_dump": foreign_input_focus}, window_dump=focus),
+            foreign_input_focus,
+            reason="Launcher must fail closed when InputDispatcher focus is not owned by Launcher",
+        )
 
     wait_contract(wait_src)
     sample_contract(sample_src)
@@ -2536,13 +2690,37 @@ def run_fixtures() -> int:
         "  displayId=0, name='aa com.google.android.apps.nexuslauncher/.NexusLauncherActivity'\n"
         "TouchStatesByDisplay:\n  0: <no touched windows>"
     )
-    ready_status, ready_signature = launcher_observation_readiness(
+
+    def assert_launcher_readiness_case(
+        case_name, expected_status, *, require_signature=False,
+        stable_count="n/a", reserve_remaining_ms="n/a", **kwargs
+    ):
+        result = launcher_observation_readiness(**kwargs)
+        touch_status, touch_payload = _launcher_touch_state_evidence(
+            kwargs.get("input_dump", "")
+        )
+        evidence = (
+            "case=" + case_name
+            + "; normalizedTouchState=" + touch_status + ":" + repr(touch_payload)
+            + "; status=" + repr(result[0])
+            + "; signature=" + repr(result[1])
+            + "; stable_count=" + str(stable_count)
+            + "; reserve_remaining_ms=" + str(reserve_remaining_ms)
+            + "; rawInput=" + repr(kwargs.get("input_dump", "")[-1000:])
+        )
+        if result[0] != expected_status or (require_signature and not result[1]):
+            raise AssertionError(
+                "Launcher readiness fixture mismatch; expectedStatus="
+                + repr(expected_status) + "; " + evidence
+            )
+        return result
+    ready_status, ready_signature = assert_launcher_readiness_case(
+        "baseline-multiline-idle-touch-state", "ready", require_signature=True,
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
     )
-    assert ready_status == "ready" and ready_signature
     assert launcher_retry_recovery_decision(
         baseline_pid="4730", baseline_signature=ready_signature, status="ready",
         current_pid="4730", current_signature=ready_signature,
@@ -2651,76 +2829,110 @@ def run_fixtures() -> int:
         current_pid="4730", current_signature=ready_signature,
         stale_uiautomator_pids=[881],
     ) == "uiautomator-worker-still-running"
-    assert launcher_observation_readiness(
+    assert_launcher_readiness_case("adb-transport-unavailable", "adb-transport-unavailable", 
         launcher_package=launcher_pkg_fixture, adb_state="offline", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "adb-transport-unavailable"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("uiautomator-runner-unavailable", "uiautomator-runner-unavailable", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=127,
         uiautomator_probe_output="",
-    )[0] == "uiautomator-runner-unavailable"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("launcher-process-missing", "launcher-process-missing", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "launcher-process-missing"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("launcher-process-missing-2", "launcher-process-missing", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="",
         launcher_process_status="launcher-process-missing",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "launcher-process-missing"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("launcher-not-resumed", "launcher-not-resumed", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump="topResumedActivity=ActivityRecord{654 u0 com.android.launcher3/.Launcher}",
         window_dump=launcher_window_fixture, input_dump=launcher_input_fixture,
         uiautomator_probe_returncode=0, uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "launcher-not-resumed"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("input-dispatch-disabled-or-frozen", "input-dispatch-disabled-or-frozen", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture.replace("DispatchFrozen: 0", "DispatchFrozen: 1"),
         uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "input-dispatch-disabled-or-frozen"
-    assert launcher_observation_readiness(
+    )
+    assert_launcher_readiness_case("launcher-anr", "launcher-anr", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture,
         window_dump="mCurrentFocus=Window{Application Not Responding: " + launcher_pkg_fixture + "}\n" + launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "launcher-anr"
+    )
     dialog_window = (
         "mCurrentFocus=Window{bb u0 com.android.permissioncontroller/.GrantPermissionsActivity}\n"
         + "mFocusedApp=" + launcher_window_fixture.split("mFocusedApp=", 1)[1]
     )
-    assert launcher_observation_readiness(
+    assert_launcher_readiness_case("foreign-permission-dialog-focus", "launcher-window-not-focused-or-dialog-present", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=dialog_window,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "launcher-window-not-focused-or-dialog-present"
+    )
     busy_input = launcher_input_fixture.replace(
         "0: <no touched windows>", "0: touched windows: Window{bb}"
     )
-    assert launcher_observation_readiness(
+    assert_launcher_readiness_case("multiline-touched-window-is-active", "input-touch-state-active", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=busy_input, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator",
-    )[0] == "input-touch-state-not-idle-or-unreported"
-    assert launcher_observation_readiness(
+    )
+
+    pending_input = launcher_input_fixture.replace(
+        "TouchStatesByDisplay:",
+        "PendingEvent: MotionEvent{action=ACTION_MOVE}\\nTouchStatesByDisplay:", 1
+    )
+    assert_launcher_readiness_case(
+        "pending-event-nonempty", "input-pending-event",
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=pending_input, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    inbound_input = launcher_input_fixture.replace(
+        "TouchStatesByDisplay:",
+        "InboundQueue: 1\\nTouchStatesByDisplay:", 1
+    )
+    assert_launcher_readiness_case(
+        "inbound-queue-nonempty", "input-inbound-queue-not-empty",
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=inbound_input, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    lost_input_focus = launcher_input_fixture.replace(
+        "name='aa " + launcher_pkg_fixture + "/.NexusLauncherActivity'",
+        "name='bb com.android.systemui/.SystemUI'",
+    )
+    assert_launcher_readiness_case(
+        "input-focus-owner-changed", "input-focus-not-owned-by-launcher",
+        launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
+        activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
+        input_dump=lost_input_focus, uiautomator_probe_returncode=0,
+        uiautomator_probe_output="/system/bin/uiautomator",
+    )
+    assert_launcher_readiness_case("stale-uiautomator-worker", "uiautomator-worker-stale", 
         launcher_package=launcher_pkg_fixture, adb_state="device", launcher_pid="4730",
         activity_dump=launcher_activity_fixture, window_dump=launcher_window_fixture,
         input_dump=launcher_input_fixture, uiautomator_probe_returncode=0,
         uiautomator_probe_output="/system/bin/uiautomator", stale_uiautomator_pids=[881],
-    )[0] == "uiautomator-worker-stale"
+    )
     assert classify_launcher_hierarchy_payload(
         payload_bytes=0, root_tag="", child_count=0,
         launcher_package=launcher_pkg_fixture, node_packages=[],
