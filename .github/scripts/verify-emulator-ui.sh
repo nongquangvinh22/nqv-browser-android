@@ -810,8 +810,32 @@ def reserve_ui_observation_budget(operation):
         active_section_observation_grace_grants,
         MAX_PROGRESS_GRACE_GRANTS_PER_SECTION,
     )
+    chain_reserved_seconds = 0.0
+    chain_remaining_targets = 0
+    chain = active_section_observation_chain
+    if chain is not None and chain["section"] == active_section:
+        chain_remaining_targets = len(chain["labels"]) - chain["completed"]
+        if ":chain-target:" in operation:
+            chain_item = operation.split(":chain-target:", 1)[1]
+            expected_item = (
+                chain["labels"][chain["completed"]]
+                if chain["completed"] < len(chain["labels"]) else None
+            )
+            if chain_item != expected_item:
+                raise AssertionError(
+                    "UI observation attempted the wrong reserved chain target: "
+                    + repr(chain_item) + "; expected=" + repr(expected_item)
+                )
+            chain_remaining_targets -= 1
+        chain_reserved_seconds = (
+            max(0, chain_remaining_targets) * APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS
+        )
+    # Protect one complete 5.50s minimum observation for each remaining required
+    # assertion. The current target may spend its own slot; unrelated snapshots
+    # must not eat the future chain reserve.
+    route_budget_remaining = max(0.0, remaining - chain_reserved_seconds)
     route, extension = ui_observation_plan(
-        remaining,
+        route_budget_remaining,
         grace_available=progress_grace_available,
     )
     if route == "uiautomator":
@@ -822,6 +846,9 @@ def reserve_ui_observation_budget(operation):
             f"{stamp} UI_OBSERVATION_ROUTE phase={active_section!r} operation={operation!r} "
             f"route=app-view-direct remaining={remaining:.3f}s "
             f"required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
+            f"routeBudgetRemaining={route_budget_remaining:.3f}s "
+            f"chainRemainingTargets={chain_remaining_targets} "
+            f"chainReservedSeconds={chain_reserved_seconds:.3f}s "
             f"ownerAndMarkerMinimum={APP_VIEW_FALLBACK_MINIMUM_SECONDS:.2f}s "
             f"markerMinimum={APP_VIEW_MARKER_READ_MINIMUM_SECONDS:.2f}s "
             f"cushion={UI_OBSERVATION_GRACE_CUSHION_SECONDS:.2f}s "
@@ -835,7 +862,9 @@ def reserve_ui_observation_budget(operation):
     if route != "uiautomator-grace" or extension is None:
         raise UiObservationUnavailableError(
             f"{operation}: no complete UIAutomator or app-view observation budget; "
-            f"remaining={remaining:.3f}s required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
+            f"remaining={remaining:.3f}s routeBudgetRemaining={route_budget_remaining:.3f}s "
+            f"chainReservedSeconds={chain_reserved_seconds:.3f}s "
+            f"required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.3f}s "
             f"graceUsed={active_section_observation_grace_used}"
         )
     if active_section_deadline is None:
@@ -873,7 +902,8 @@ def reserve_ui_observation_budget(operation):
         f"progressGeneration={active_section_observation_progress_count} "
         f"progressBaseline={active_section_observation_grace_progress_count} "
         f"grant={active_section_observation_grace_grants}/{MAX_PROGRESS_GRACE_GRANTS_PER_SECTION} "
-        f"requiresNewObservedProgress=true"
+        f"requiresNewObservedProgress=true chainRemainingTargets={chain_remaining_targets} "
+        f"chainReservedSeconds={chain_reserved_seconds:.3f}s"
     )
     with last_section_path.open("a", encoding="utf-8") as marker:
         marker.write(detail + chr(10))
@@ -11166,7 +11196,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -11298,9 +11328,10 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
     # Use UIAutomator only when a complete 3.25s attempt + 5.00s fresh
     # owner/marker fallback + 0.50s cushion fit. Otherwise use the independently
     # validated app-owned snapshot directly when its 5.00s + 0.50s budget fits.
-    observation_route = reserve_ui_observation_budget(
-        "ui-tree:" + str(active_section or "unsectioned")
-    )
+    observation_operation = "ui-tree:" + str(active_section or "unsectioned")
+    if observation_chain_item is not None:
+        observation_operation += ":chain-target:" + str(observation_chain_item)
+    observation_route = reserve_ui_observation_budget(observation_operation)
     if observation_route == "uiautomator":
         try:
             return uiautomator_snapshot(
@@ -11330,7 +11361,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         # stale UIAutomator hierarchy. It validates the foreground Activity,
         # process/PID/instance, active tab, modal stack, and focus owner; existing
         # selectors, measured bounds, and all video assertions remain unchanged.
-        return application_ui_tree_snapshot(
+        root = application_ui_tree_snapshot(
             reason=(
                 "direct-app-view-budget-route:" + str(active_section or "unsectioned")
                 if observation_route == "app-view"
@@ -11339,6 +11370,12 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             timeout=min(12.0, fallback_remaining),
             require_web_dom=require_web_dom,
         )
+        app_view_node_count = sum(1 for _ in root.iter("node"))
+        if ui_observation_app_view_progress_eligible(app_view_node_count):
+            record_ui_observation_progress(
+                "verified-fresh-app-view-snapshot:nodes=" + str(app_view_node_count)
+            )
+        return root
     except Exception as fallback_error:
         combined = last_error + "; app-view fallback failed: " + repr(fallback_error)
         evidence_path = out / "ui-observation-timeout.txt"
