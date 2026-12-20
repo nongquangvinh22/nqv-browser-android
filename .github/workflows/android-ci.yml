@@ -48,6 +48,7 @@ jobs:
             .github/scripts/private_profile_restore.py \
             .github/scripts/home_input_contract.py \
             .github/scripts/ui_observation_recovery.py \
+            .github/scripts/menu_scroll_policy.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py \
@@ -515,6 +516,23 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
+              "all 34 unique live-source mutations",
+              "len(harness_mutations_rejected) != 34",
+              "def require_menu_action_route_contract(actual):",
+              "def mutate_unique_call_target(",
+              "def mutate_unique_assignment_call(",
+              "def mutate_unique_call_argument(",
+              "def tap_menu_action(label, attempts=8):",
+              "point, latest_root = scroll_menu_until_visible(",
+              "adb(\"shell\", \"input\", \"tap\", str(x), str(y))",
+              "wait_for_menu_state(False, timeout=10.0)",
+              "def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):",
+              "menu_scroll_vertical_gesture(",
+              "menu_scroll_reset_progress_for_direction(",
+              "menu_action_target_center(",
+              "Menu gesture outside safe viewport",
+              "Menu edge proof reset after reverse movement",
+              "Menu tap bypasses measured viewport",
               "foreground-owner-unavailable",
               "navigation-dispatch-rejected",
               "_validate_acceptance_readiness",

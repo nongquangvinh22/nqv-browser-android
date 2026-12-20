@@ -7828,6 +7828,79 @@ def _test_ui_observation_budget_1071():
                 "menu tap must consume the exact target and hierarchy from one fresh viewport observation"
             )
 
+        route_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and [item.id for item in node.targets[0].elts
+                 if isinstance(item, ast.Name)] == ["point", "latest_root"]
+            and node.value is calls[0]
+        ]
+        point_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and [item.id for item in node.targets[0].elts
+                 if isinstance(item, ast.Name)] == ["x", "y"]
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "point"
+        ]
+        tap_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "adb"
+            and len(node.args) == 5
+            and all(
+                isinstance(argument, ast.Constant) and argument.value == expected
+                for argument, expected in zip(node.args[:3], ("shell", "input", "tap"))
+            )
+            and all(
+                isinstance(node.args[index], ast.Call)
+                and isinstance(node.args[index].func, ast.Name)
+                and node.args[index].func.id == "str"
+                and len(node.args[index].args) == 1
+                and isinstance(node.args[index].args[0], ast.Name)
+                and node.args[index].args[0].id == expected
+                for index, expected in ((3, "x"), (4, "y"))
+            )
+        ]
+        menu_dismissals = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_menu_state"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and node.args[0].value is False
+            and any(
+                keyword.arg == "timeout"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value == 10.0
+                for keyword in node.keywords
+            )
+        ]
+        if (
+            len(route_assignments) != 1
+            or len(point_assignments) != 1
+            or len(tap_calls) != 1
+            or len(menu_dismissals) != 1
+        ):
+            raise AssertionError(
+                "menu action must tap once at the exact point from the measured viewport and verify menu dismissal"
+            )
+        if not (
+            route_assignments[0].lineno
+            < point_assignments[0].lineno
+            < tap_calls[0].lineno
+            < menu_dismissals[0].lineno
+        ):
+            raise AssertionError(
+                "menu action dispatch must follow fresh viewport resolution and precede verified menu dismissal"
+            )
+
     def require_progress_recorder_contract(actual):
         tree = parse_live_member(actual, "observation progress recorder")
         increments = [
@@ -8062,6 +8135,85 @@ def _test_ui_observation_budget_1071():
                 + str(len(matches))
             )
         return replace_ast_source_node(actual, matches[0].test, replacement)
+
+    def mutate_unique_call_argument(actual, function_name, expected_arguments,
+                                    argument_index, replacement, label):
+        tree = ast.parse(actual)
+        expected = tuple(expected_arguments)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == function_name
+            and not node.keywords
+            and len(node.args) == len(expected)
+            and all(
+                isinstance(argument, ast.Name) and argument.id == name
+                for argument, name in zip(node.args, expected)
+            )
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live " + function_name
+                + " call with arguments " + repr(expected)
+                + ", found " + str(len(matches))
+            )
+        if type(argument_index) is not int or not 0 <= argument_index < len(matches[0].args):
+            raise AssertionError(label + " AST mutation argument index is outside the live call")
+        return replace_ast_source_node(actual, matches[0].args[argument_index], replacement)
+
+    def mutate_unique_assignment_call(actual, target_name, function_name,
+                                       expected_arguments, replacement, label):
+        tree = ast.parse(actual)
+        expected = tuple(expected_arguments)
+        matches = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            value = node.value
+            if (
+                isinstance(target, ast.Name)
+                and target.id == target_name
+                and isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == function_name
+                and not value.keywords
+                and len(value.args) == len(expected)
+                and all(
+                    isinstance(argument, ast.Name) and argument.id == name
+                    for argument, name in zip(value.args, expected)
+                )
+            ):
+                matches.append(value)
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one assignment to " + target_name
+                + " from " + function_name + ", found " + str(len(matches))
+            )
+        return replace_ast_source_node(actual, matches[0], replacement)
+
+    def mutate_unique_call_target(actual, function_name, replacement_name,
+                                  expected_first_argument, label):
+        tree = ast.parse(actual)
+        matches = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == function_name
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == expected_first_argument
+            and {keyword.arg for keyword in node.keywords if keyword.arg}
+                == {"max_swipes", "exact_only", "return_observation"}
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one " + function_name
+                + " call with the exact menu-observation arguments, found "
+                + str(len(matches))
+            )
+        return replace_ast_source_node(actual, matches[0].func, replacement_name)
 
     def require_launcher_probe_budget_contract(actual):
         namespace = {
@@ -8630,10 +8782,11 @@ def _test_ui_observation_budget_1071():
         "menu scroll must use bounded two-direction no-progress recovery and stop when both directions stall",
     )
 
-    mutated_menu_unsafe_vertical = mutate_exactly_once(
+    mutated_menu_unsafe_vertical = mutate_unique_call_argument(
         menu_scroll_member,
-        "start_y, end_y = menu_scroll_vertical_gesture(bounds, direction, screen_size, safe_inset)",
-        "start_y, end_y = top + 10, bottom - 10",
+        "menu_scroll_vertical_gesture",
+        ("bounds", "direction", "screen_size", "safe_inset"),
+        3, "0",
         "Menu gesture outside safe viewport",
     )
     require_mutation_rejected_by(
@@ -8642,10 +8795,12 @@ def _test_ui_observation_budget_1071():
         "menu swipes must derive both Y coordinates from the measured, safe ScrollView viewport",
     )
 
-    mutated_menu_edge_state = mutate_exactly_once(
+    mutated_menu_edge_state = mutate_unique_assignment_call(
         menu_scroll_member,
-        "no_progress_by_direction = menu_scroll_reset_progress_for_direction(no_progress_by_direction, last_swipe_direction, signature_changed)",
-        "no_progress_by_direction = {-1: 0, 1: 0}",
+        "no_progress_by_direction",
+        "menu_scroll_reset_progress_for_direction",
+        ("no_progress_by_direction", "last_swipe_direction", "signature_changed"),
+        "{-1: 0, 1: 0}",
         "Menu edge proof reset after reverse movement",
     )
     require_mutation_rejected_by(
@@ -8654,8 +8809,11 @@ def _test_ui_observation_budget_1071():
         "menu scroll progress must clear only the direction that moved and retain the opposite-edge proof",
     )
 
-    mutated_menu_action_route = mutate_exactly_once(
-        tap_menu_member, "scroll_menu_until_visible(", "locate_menu_action(",
+    mutated_menu_action_route = mutate_unique_call_target(
+        tap_menu_member,
+        "scroll_menu_until_visible",
+        "locate_menu_action",
+        "label",
         "Menu tap bypasses measured viewport",
     )
     require_mutation_rejected_by(
@@ -8947,6 +9105,9 @@ def _test_ui_observation_budget_1071():
         "Measured menu scroll progress",
         "Menu scrollbar-edge gesture",
         "Menu unbounded no-progress retry",
+        "Menu gesture outside safe viewport",
+        "Menu edge proof reset after reverse movement",
+        "Menu tap bypasses measured viewport",
         "Stale process owner",
         "Activity instance",
         "Stale active tab",
@@ -8963,9 +9124,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 31 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 34 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 31 unique live-source mutations: "
+            "Harness mutation matrix must reject all 34 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -8979,7 +9140,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=31; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=34; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
@@ -13690,6 +13851,39 @@ def tap_menu_action(label, attempts=8):
             f"Refusing to tap {label!r}: measured menu viewport or exact target was not verified."
         )
     x, y = point
+    print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
+    adb("shell", "input", "tap", str(x), str(y))
+    wait_for_menu_state(False, timeout=10.0)
+    if label.casefold() == "trang chủ":
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            root = ui_tree(require_web_dom=True)
+            if start_page_is_active(root):
+                print("[acceptance][state] new-tab start page confirmed", flush=True)
+                return
+            time.sleep(0.25)
+        capture("home-destination-not-ready.png")
+        (out / "home-destination-not-ready.txt").write_text(
+            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
+    if label.casefold() == "cài đặt":
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            root = ui_tree()
+            if destination_is_active(label, root):
+                print("[acceptance][state] Settings dialog confirmed after menu dismissal", flush=True)
+                return
+            time.sleep(0.25)
+        capture("settings-destination-not-ready.png")
+        (out / "settings-destination-not-ready.txt").write_text(
+            "Settings action did not open the expected dialog after menu closure.\\n" +
+            ui_text(root) + "\\n\\n" + ET.tostring(root, encoding="unicode"),
+            encoding="utf-8"
+        )
+        raise RuntimeError("Cài đặt action closed the menu but the Settings dialog did not become ready.")
+    time.sleep(0.5)
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
     deadline = time.monotonic() + timeout
