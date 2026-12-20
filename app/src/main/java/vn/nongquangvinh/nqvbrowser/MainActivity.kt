@@ -1223,7 +1223,7 @@ open class MainActivity : android.app.Activity() {
                 .put(
                     "queueWaitMeasuredFrom",
                     previous.optString("queueWaitMeasuredFrom").ifBlank {
-                        if (receiverEnteredAt > 0L || (previousQueuedAt == 0L && queuedAt > 0L)) {
+                        if (receiverEnteredAt > 0L) {
                             "receiver-entry"
                         } else if (queuedAt > 0L) {
                             "queued-marker"

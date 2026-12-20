@@ -1196,6 +1196,8 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
         '"callbackFinishedAtElapsedRealtimeMs", callbackFinishedAt ?: JSONObject.NULL',
         '"receiverElapsedRealtimeMs"',
         '"queueWaitMeasuredFrom"',
+        '"(startedAt - queuedAt).coerceAtLeast(0L)"',
+        'if (receiverEnteredAt > 0L) {',
     )
     missing = [token for token in required_writer if token not in writer]
     if missing:
