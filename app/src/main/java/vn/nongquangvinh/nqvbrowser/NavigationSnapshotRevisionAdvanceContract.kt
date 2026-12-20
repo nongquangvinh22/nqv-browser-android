@@ -6,7 +6,8 @@ package vn.nongquangvinh.nqvbrowser
  * generations still describe the same live Activity/process/tab/page/focus owner.
  *
  * Cache revision is a publication counter; it is not an owner identity. UI-state,
- * lifecycle, process, navigation, page, modal, focus and profile changes remain strict.
+ * lifecycle, process, navigation, page, modal and profile changes remain strict.
+ * Only the owner's validated WebView/address/IME focus transition may be rebased.
  */
 internal object NavigationSnapshotRevisionAdvanceContract {
     data class CacheVersion(

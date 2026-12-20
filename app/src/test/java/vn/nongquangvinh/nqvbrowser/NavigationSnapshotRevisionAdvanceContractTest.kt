@@ -151,11 +151,65 @@ class NavigationSnapshotRevisionAdvanceContractTest {
     }
 
     @Test
-    fun focusModalImeAndProfileChangesRemainFailClosed() {
-        val focusedAddress = owner(
+    fun approvedAddressAndImeFocusTransitionsCoalesceForSameOwner() {
+        // Reproduce the observed same-owner cache transition: revision 265 -> 266
+        // while the same Activity/process/tab/page moves focus from WebView to address.
+        val webViewOwner = owner(ownerStateSequence = 70L, observedAt = 1_000L)
+        val focusedAddress = webViewOwner.copy(
             ownerStateSequence = 71L,
             focusOwnerKind = "address",
             focusOwnerInstanceId = 901L,
+            addressInputHasFocus = true,
+            observedAtElapsedRealtimeMs = 1_050L
+        )
+        val addressDecision = evaluate(
+            captured = cache(265L, cacheOwner = webViewOwner),
+            current = cache(266L, cacheOwner = focusedAddress, capturedAt = 1_050L),
+            liveOwner = focusedAddress
+        )
+        assertTrue(
+            "same Activity/process/tab/page WebView -> address focus transition must coalesce: $addressDecision",
+            addressDecision.allowed
+        )
+        assertTrue(addressDecision.revisionAdvanced)
+        assertEquals("same-owner-cache-revision-advanced", addressDecision.reason)
+
+        // The same EditText remains the focus owner when Android transfers input to IME.
+        val focusedIme = focusedAddress.copy(
+            ownerStateSequence = 72L,
+            focusOwnerKind = "ime",
+            imeVisible = true,
+            observedAtElapsedRealtimeMs = 1_060L
+        )
+        val imeDecision = evaluate(
+            captured = cache(265L, cacheOwner = focusedAddress),
+            current = cache(266L, cacheOwner = focusedIme, capturedAt = 1_060L),
+            liveOwner = focusedIme,
+            now = 1_100L
+        )
+        assertTrue(
+            "same EditText address -> IME transition must coalesce: $imeDecision",
+            imeDecision.allowed
+        )
+        assertTrue(imeDecision.revisionAdvanced)
+        assertEquals("same-owner-cache-revision-advanced", imeDecision.reason)
+    }
+
+    @Test
+    fun focusModalImeAndProfileChangesRemainFailClosed() {
+        val invalidAddressFocus = owner(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "address",
+            focusOwnerInstanceId = 901L,
+            focusOwnerHasWindowFocus = false,
+            addressInputHasFocus = true,
+            observedAt = 1_050L
+        )
+        val invalidImeOwner = owner(
+            ownerStateSequence = 71L,
+            focusOwnerKind = "ime",
+            focusOwnerInstanceId = 901L,
+            imeVisible = false,
             addressInputHasFocus = true,
             observedAt = 1_050L
         )
@@ -167,9 +221,13 @@ class NavigationSnapshotRevisionAdvanceContractTest {
             modalInstanceIds = listOf(902L),
             observedAt = 1_050L
         )
-        val focusDecision = evaluate(
-            current = cache(10L, cacheOwner = focusedAddress, capturedAt = 1_050L),
-            liveOwner = focusedAddress
+        val invalidAddressDecision = evaluate(
+            current = cache(10L, cacheOwner = invalidAddressFocus, capturedAt = 1_050L),
+            liveOwner = invalidAddressFocus
+        )
+        val invalidImeDecision = evaluate(
+            current = cache(10L, cacheOwner = invalidImeOwner, capturedAt = 1_050L),
+            liveOwner = invalidImeOwner
         )
         val modalDecision = evaluate(
             current = cache(10L, cacheOwner = withModal, capturedAt = 1_050L),
@@ -183,10 +241,12 @@ class NavigationSnapshotRevisionAdvanceContractTest {
                 capturedAt = 1_050L
             )
         )
-        assertFalse(focusDecision.allowed)
+        assertFalse(invalidAddressDecision.allowed)
+        assertFalse(invalidImeDecision.allowed)
         assertFalse(modalDecision.allowed)
         assertFalse(profileDecision.allowed)
-        assertEquals("focus-modal-ime-state-changed", focusDecision.reason)
+        assertEquals("focus-modal-ime-state-changed", invalidAddressDecision.reason)
+        assertEquals("focus-modal-ime-state-changed", invalidImeDecision.reason)
         assertEquals("focus-modal-ime-state-changed", modalDecision.reason)
         assertEquals("profile-mode-changed", profileDecision.reason)
     }

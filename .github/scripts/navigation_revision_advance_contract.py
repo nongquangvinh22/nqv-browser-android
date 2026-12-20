@@ -485,7 +485,11 @@ def main() -> int:
             "focus-modal-ime-state-changed",
             "ui-state-revision-regressed",
             "owner-state-sequence-regressed",
-            "val normalized = cachedOwner.copy(",
+            "val focusStateUnchanged =",
+            "AcceptanceActivityOwnerStateContract.rebaseSameResumedActivityLifecycle(",
+            "AcceptanceActivityOwnerStateContract.focusFailures(",
+            "if (focusFailures.isNotEmpty()) return reject(",
+            "val normalized = if (focusStateUnchanged) {",
         ),
     )
 
@@ -602,6 +606,7 @@ def main() -> int:
             "assertEquals(0, discards)",
             "assertEquals(publicationRequestId, result.snapshot?.value)",
             "fun activityProcessTabPageAndUiMutationsRemainFailClosed()",
+            "fun approvedAddressAndImeFocusTransitionsCoalesceForSameOwner()",
             "fun focusModalImeAndProfileChangesRemainFailClosed()",
             "fun staleUnreadyWrongNonceAndRevisionRegressionRemainFailClosed()",
         ),
