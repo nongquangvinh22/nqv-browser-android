@@ -12593,7 +12593,8 @@ def _test_scroll_progress_fixtures():
 
 
 def scroll_until_visible(
-    needle, max_swipes=10, exact_only=False, scroll_container_description=None
+    needle, max_swipes=10, exact_only=False, scroll_container_description=None,
+    return_observation=False,
 ):
     # Every target remains mandatory and is re-resolved from a fresh hierarchy.
     # A measured viewport that does not change after two swipes is treated as an
@@ -12706,8 +12707,13 @@ def scroll_until_visible(
         direction_stagnant_records = []
         for attempt in range(max_swipes + 1):
             check_scroll_deadline("before-observation", direction)
+            observation_root = (
+                pending_root
+                if pending_root is not None
+                else ui_tree(observation_chain_item=needle)
+            )
             point, visible_text, xml_text = locate_visible(
-                needle, exact_only=exact_only, root=pending_root
+                needle, exact_only=exact_only, root=observation_root
             )
             pending_root = None
             last_visible_text, last_xml_text = visible_text, xml_text
@@ -12731,7 +12737,7 @@ def scroll_until_visible(
                     f"target={needle!r} point={point} swipes={total_swipes} direction={direction}",
                     flush=True,
                 )
-                return point
+                return (point, observation_root) if return_observation else point
             if attempt == max_swipes:
                 break
 
@@ -12815,7 +12821,7 @@ def scroll_until_visible(
             time.sleep(0.7)
             check_scroll_deadline("after-swipe", direction, before_state, direction_last_after)
 
-            after_root = ui_tree()
+            after_root = ui_tree(observation_chain_item=needle)
             after_state = _scroll_scope_state(after_root, scroll_container_description)
             if not after_state["containerFound"]:
                 last_visible_text = ui_text(after_root)
@@ -12951,7 +12957,7 @@ def scroll_until_visible(
     )
 
 
-def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
+def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_observation=False):
     """Scroll the actual menu ScrollView with measured bounds until its requested row is visible."""
     trace = []
     previous_signature = None
@@ -12961,12 +12967,12 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
     # directions: first toward later rows, then reverse at the first detected edge.
     direction = 1
     for attempt in range(max_swipes + 1):
-        root = ui_tree()
+        root = ui_tree(observation_chain_item=needle)
         if not menu_is_open(root):
             raise RuntimeError(
                 "Menu closed while searching for " + needle + "; current UI=" + ui_text(root)[-1800:]
             )
-        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
+        point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only, root=root)
         if point is not None:
             record_ui_observation_progress("menu-target-visible:" + needle)
             (out / "settings-menu-scroll-trace.txt").write_text(
@@ -12974,7 +12980,7 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
                 encoding="utf-8"
             )
             (out / "settings-menu-target-visible.xml").write_text(xml_text, encoding="utf-8")
-            return point
+            return (point, root) if return_observation else point
 
         scroll_view = next((
             node for node in root.iter("node")
@@ -13097,8 +13103,8 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True):
         last_swipe_direction = direction
         time.sleep(0.65)
 
-    root = ui_tree()
-    point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only)
+    root = ui_tree(observation_chain_item=needle)
+    point, visible_text, xml_text = locate_visible(needle, exact_only=exact_only, root=root)
     (out / "settings-menu-scroll-trace.txt").write_text(
         "\n".join(trace) + f"\nFAIL target={needle!r} finalPoint={point}\n",
         encoding="utf-8"
