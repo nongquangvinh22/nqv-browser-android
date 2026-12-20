@@ -138,6 +138,46 @@ def main() -> int:
     )
 
     require(
+        "Navigation revision counters are consistently Long",
+        advance,
+        (
+            "val revision: Long,",
+            "val payloadRevision: Long,",
+        ),
+    )
+    require(
+        "Navigation publisher revision counters are consistently Long",
+        publisher,
+        (
+            "val revision: Long,",
+            "data class Confirmation(val state: ConfirmationState, val observedRevision: Long)",
+            "val revisionBefore: Long?",
+            "val revisionAfter: Long?",
+            "revisionBefore: Long, revisionAfter: Long",
+        ),
+    )
+    require(
+        "Activity cache revision storage and JSON parsing stay Long",
+        activity,
+        (
+            "@Volatile private var navigationAcceptanceSnapshotCacheRevision = 0L",
+            'optLong("snapshotCacheRevision",',
+            '.put("snapshotCacheRevision", candidate.revision)',
+        ),
+    )
+    require(
+        "WebView instance identity stays Int and distinct from Long revisions",
+        owner_rebase + advance_test,
+        (
+            "val webViewInstanceId: Int,",
+            "webViewInstanceId: Int = 44821,",
+            "owner(webViewInstanceId = 991, ownerStateSequence = 71L)",
+        ),
+    )
+    if "owner(webViewInstanceId = 991L" in advance_test:
+        raise SystemExit("WebView identity fixture must use Int; do not suffix it as a Long revision")
+
+    require(
         "Immutable snapshot publisher",
         publisher,
         (

@@ -137,7 +137,7 @@ class NavigationSnapshotRevisionAdvanceContractTest {
             owner(pageKind = "home", pageUrl = "nqv://home", ownerStateSequence = 71L),
             owner(pageUrl = "https://example.test/changed", ownerStateSequence = 71L),
             owner(pageTitle = "Changed title", ownerStateSequence = 71L),
-            owner(webViewInstanceId = 991L, ownerStateSequence = 71L),
+            owner(webViewInstanceId = 991, ownerStateSequence = 71L),
             owner(uiStateRevision = 19L, ownerStateSequence = 71L)
         )
         candidates.forEach { changed ->
