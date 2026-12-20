@@ -3511,11 +3511,13 @@ def self_test() -> int:
         simulated_home_streak = _next_stable_streak(
             simulated_home_streak, check, True
         )
+    simulated_home_deadline_remaining = simulated_deadline - simulated_elapsed
     checks.append(("confirmed ANR recovery obtains three consecutive HOME focus samples within 12s", (
         simulated_home_samples == 5
         and simulated_home_streak == STABLE_SAMPLES
         and simulated_elapsed < simulated_deadline
-        and simulated_home_deadline_remaining if False else True
+        and simulated_home_deadline_remaining
+            >= _home_sample_reserve_seconds(simulated_home_state)
     )))
     checks.append(("HOME sample reserve prevents a partial last observation", (
         abs(_home_sample_reserve_seconds({}) - 11.9) < 1e-6
