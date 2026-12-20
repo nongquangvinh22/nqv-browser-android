@@ -1911,7 +1911,12 @@ def validate_launcher_readiness_contract() -> None:
         record, calls, elapsed, error = execute_case([active])
         if (
             record is not None or error is None
-            or "insufficient remaining budget for the next complete" not in error
+            or not any(
+                marker in error for marker in (
+                    "launcher readiness could not reserve a complete",
+                    "insufficient remaining budget for the next complete",
+                )
+            )
             or calls < 3 or elapsed >= 4.5
         ):
             raise AssertionError(
@@ -1958,11 +1963,11 @@ def validate_launcher_readiness_contract() -> None:
             raise AssertionError("valid Launcher process/focus/input sample must remain ready and have a non-empty signature")
 
         modern_idle_input = input_state.replace(
-            "TouchStatesByDisplay:\\n  0: <no touched windows>",
+            "TouchStatesByDisplay:\n  0: <no touched windows>",
             "TouchStatesByDisplay: <no displays touched>",
         )
         legacy_idle_input = input_state.replace(
-            "TouchStatesByDisplay:\\n  0: <no touched windows>",
+            "TouchStatesByDisplay:\n  0: <no touched windows>",
             "TouchStates: <no displays touched>",
         )
         for api_input in (modern_idle_input, legacy_idle_input):
@@ -1977,7 +1982,7 @@ def validate_launcher_readiness_contract() -> None:
                 raise AssertionError("explicit Android TouchStates no-displays marker must be recognized as idle")
 
         unreported_input = input_state.replace(
-            "TouchStatesByDisplay:\\n  0: <no touched windows>", ""
+            "TouchStatesByDisplay:\n  0: <no touched windows>", ""
         )
         unreported_result = readiness(
             **{**common, "input_dump": unreported_input}, window_dump=focus
@@ -1990,9 +1995,9 @@ def validate_launcher_readiness_contract() -> None:
             raise AssertionError("unreported Android touch-state format must use consistent independent focus/input evidence and retain a signature")
 
         active_input = input_state.replace(
-            "TouchStatesByDisplay:\\n  0: <no touched windows>",
-            "TouchStatesByDisplay:\\n  0 : TouchState: down=true, split=false, deviceId=1, source=0x1002\\n"
-            "    Windows:\\n      0: name='aa " + package + "/.NexusLauncherActivity', pointerIds=0x1",
+            "TouchStatesByDisplay:\n  0: <no touched windows>",
+            "TouchStatesByDisplay:\n  0 : TouchState: down=true, split=false, deviceId=1, source=0x1002\n"
+            "    Windows:\n      0: name='aa " + package + "/.NexusLauncherActivity', pointerIds=0x1",
         )
         active_result = readiness(
             **{**common, "input_dump": active_input}, window_dump=focus
@@ -2000,7 +2005,7 @@ def validate_launcher_readiness_contract() -> None:
         if active_result != ("input-touch-state-active", ""):
             raise AssertionError("a live per-display pointer/touch window must block Launcher readiness")
 
-        contradictory_input = active_input + "\\nTouchStates: <no displays touched>"
+        contradictory_input = active_input + "\nTouchStates: <no displays touched>"
         if readiness(
             **{**common, "input_dump": contradictory_input}, window_dump=focus
         ) != ("input-touch-state-conflict", ""):
