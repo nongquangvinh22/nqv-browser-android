@@ -1206,6 +1206,16 @@ def validate_owner_lifecycle_rebase_source() -> None:
             "owner rebase payload must restore the exact acceptance requestId and immutable-cache revision",
         ),
         (
+            "owner rebase payload substitutes latest cache revision",
+            lambda: _replace_in_confirm(
+                main,
+                '.put("snapshotCacheRevision", candidate.revision)',
+                '.put("snapshotCacheRevision", revisionAfter)',
+                after="fun ownerRebasedPayload(",
+            ),
+            "owner rebase payload must restore the exact acceptance requestId and immutable-cache revision",
+        ),
+        (
             "missing AtomicFile owner race guard",
             lambda: _replace_in_confirm(
                 main,

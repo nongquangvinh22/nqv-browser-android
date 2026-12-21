@@ -33,6 +33,7 @@ internal object NavigationSnapshotTerminalPublicationContract {
     data class Proof(
         val valid: Boolean, val reason: String, val snapshotBytes: Int = 0, val snapshotSha256: String = "",
         val snapshotFileName: String = "", val snapshotRevision: Long = 0L, val revisionBefore: Long = 0L,
+        val revisionAfter: Long = 0L,
         val tabId: String = "", val pageKind: String = "", val privateMode: Boolean = false,
         val activity: String = "", val activityInstanceId: Int = 0, val processId: Int = 0,
         val processName: String = "", val processInstanceId: String = "", val lifecycleGeneration: Long = 0L,
@@ -49,6 +50,8 @@ internal object NavigationSnapshotTerminalPublicationContract {
             "publishedRevision" to snapshotRevision,
             "snapshotCacheRevision" to snapshotRevision,
             "revisionBefore" to revisionBefore,
+            "revisionAfter" to revisionAfter,
+            "latestCacheRevision" to revisionAfter,
             "tabId" to tabId,
             "pageKind" to pageKind,
             "privateMode" to privateMode,
@@ -132,7 +135,7 @@ internal object NavigationSnapshotTerminalPublicationContract {
         val revisionBefore = detail["revisionBefore"]?.toLongOrNull() ?: return reject("progress-revision-before-missing")
         val revisionAfter = detail["revisionAfter"]?.toLongOrNull() ?: return reject("progress-revision-after-missing")
         if (revisionBefore <= 0L || revisionAfter < revisionBefore) return reject("progress-revision-transition-invalid")
-        if (s.cacheRevision != revisionAfter) return reject("snapshot-published-revision-mismatch")
+        if (s.cacheRevision != revisionBefore) return reject("snapshot-candidate-revision-mismatch")
         if (detail["activityLifecycleGeneration"]?.toLongOrNull() != s.lifecycleGeneration ||
             detail["ownerStateSequence"]?.toLongOrNull() != s.ownerStateSequence ||
             detail["activeTabNavigationGeneration"]?.toLongOrNull() != s.activeTabNavigationGeneration) {
@@ -142,7 +145,7 @@ internal object NavigationSnapshotTerminalPublicationContract {
             detail["pid"]?.toIntOrNull() != request.processId) return reject("progress-terminal-receiver-detail-mismatch")
         val sha = MessageDigest.getInstance("SHA-256").digest(snapshotBytes)
             .joinToString("") { "%02x".format(it) }
-        return Proof(true, "", actualBytes, sha, expectedFile, revisionAfter, revisionBefore,
+        return Proof(true, "", actualBytes, sha, expectedFile, revisionBefore, revisionBefore, revisionAfter,
             s.tabId, s.pageKind, s.privateMode, expectedActivity, s.activityInstanceId,
             request.processId, request.processName, request.processInstanceId,
             s.lifecycleGeneration, s.ownerStateSequence, s.uiStateRevision, s.activeTabNavigationGeneration)

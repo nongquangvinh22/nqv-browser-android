@@ -1908,7 +1908,7 @@ open class MainActivity : android.app.Activity() {
                                         publishedSnapshot.optBoolean("activityWindowHasFocus", false) != normalizedOwner.activityWindowHasFocus ||
                                         publishedSnapshot.optBoolean("imeVisible", false) != normalizedOwner.imeVisible ||
                                         publishedSnapshot.optBoolean("addressInputHasFocus", false) != normalizedOwner.addressInputHasFocus ||
-                                        publishedSnapshot.optLong("snapshotCacheRevision", -1L) != revisionAfter
+                                        publishedSnapshot.optLong("snapshotCacheRevision", -1L) != candidate.revision
 
                                 fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {
                                     val effectiveFocus = when (owner.focusOwnerKind) {
@@ -1918,7 +1918,7 @@ open class MainActivity : android.app.Activity() {
                                     return JSONObject(publishedSnapshot.toString())
                                         .put("requestId", requestId)
                                         .put("snapshotSource", "immutable-main-thread-cache")
-                                        .put("snapshotCacheRevision", revisionAfter)
+                                        .put("snapshotCacheRevision", candidate.revision)
                                         .put("snapshotCacheAgeMs", cacheAgeForPublication)
                                         .put("activity", owner.activityName)
                                         .put("activityInstanceId", owner.activityInstanceId)
@@ -2010,7 +2010,7 @@ open class MainActivity : android.app.Activity() {
                                         else -> owner.activityWindowHasFocus && owner.focusOwnerHasWindowFocus
                                     }
                                     return persisted.optString("requestId") == requestId &&
-                                        persisted.optLong("snapshotCacheRevision", -1L) == revisionAfter &&
+                                        persisted.optLong("snapshotCacheRevision", -1L) == candidate.revision &&
                                         persisted.optString("activity") == owner.activityName &&
                                         persisted.optInt("activityInstanceId", 0) == owner.activityInstanceId &&
                                         persisted.optInt("processId", 0) == owner.processId &&
@@ -2259,7 +2259,7 @@ open class MainActivity : android.app.Activity() {
 
                                 if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner) ||
                                     persistedOwnerSnapshot?.optString("requestId") != requestId ||
-                                    persistedOwnerSnapshot?.optLong("snapshotCacheRevision", -1L) != revisionAfter
+                                    persistedOwnerSnapshot?.optLong("snapshotCacheRevision", -1L) != candidate.revision
                                 ) {
                                     return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
                                         NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,

@@ -11,7 +11,7 @@ class NavigationSnapshotTerminalPublicationContractTest {
     private val processInstanceId = "private-process-instance-10"
     private val receiverThread = "NQV-Acceptance-private"
     private val snapshotName = "nqv-navigation-$requestId.json"
-    private fun snapshot(revision: Long = 10L, request: String = requestId, activityInstance: Int = 74221,
+    private fun snapshot(revision: Long = 9L, request: String = requestId, activityInstance: Int = 74221,
         processInstance: String = processInstanceId, privateMode: Boolean = true, tab: String = "private-tab-10",
         lifecycle: Long = 5L, sequence: Long = 31L, uiRevision: Long = 10L, age: Long = 320L) =
         NavigationSnapshotTerminalPublicationContract.Snapshot(
@@ -49,8 +49,10 @@ class NavigationSnapshotTerminalPublicationContractTest {
         val proof = verify()
         assertTrue(proof.reason, proof.valid)
         assertEquals(512, proof.snapshotBytes)
-        assertEquals(10L, proof.snapshotRevision)
+        assertEquals(9L, proof.snapshotRevision)
         assertEquals(9L, proof.revisionBefore)
+        assertEquals(10L, proof.revisionAfter)
+        assertEquals(10L, proof.receiptFields()["latestCacheRevision"])
         assertTrue(proof.snapshotSha256.matches(Regex("[0-9a-f]{64}")))
         assertFalse(proof.receiptFields()["callbackStarted"] as Boolean)
     }
@@ -66,7 +68,7 @@ class NavigationSnapshotTerminalPublicationContractTest {
         assertEquals("progress-request-id-mismatch", verify(progress = progress(request = "other-request")).reason)
         assertEquals("progress-not-terminal-published", verify(progress = progress(state = "started")).reason)
         assertEquals("progress-activity-owner-mismatch", verify(progress = progress(activityInstance = 74222)).reason)
-        assertEquals("snapshot-published-revision-mismatch", verify(snapshot = snapshot(revision = 9L)).reason)
+        assertEquals("snapshot-candidate-revision-mismatch", verify(snapshot = snapshot(revision = 10L)).reason)
         assertEquals("progress-process-owner-mismatch", verify(progress = progress(processInstance = "old-process")).reason)
     }
 
