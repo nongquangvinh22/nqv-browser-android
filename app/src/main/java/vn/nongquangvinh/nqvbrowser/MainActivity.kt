@@ -1907,7 +1907,8 @@ open class MainActivity : android.app.Activity() {
                                         publishedSnapshot.optBoolean("focusOwnerHasWindowFocus", false) != normalizedOwner.focusOwnerHasWindowFocus ||
                                         publishedSnapshot.optBoolean("activityWindowHasFocus", false) != normalizedOwner.activityWindowHasFocus ||
                                         publishedSnapshot.optBoolean("imeVisible", false) != normalizedOwner.imeVisible ||
-                                        publishedSnapshot.optBoolean("addressInputHasFocus", false) != normalizedOwner.addressInputHasFocus
+                                        publishedSnapshot.optBoolean("addressInputHasFocus", false) != normalizedOwner.addressInputHasFocus ||
+                                        publishedSnapshot.optLong("snapshotCacheRevision", -1L) != revisionAfter
 
                                 fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {
                                     val effectiveFocus = when (owner.focusOwnerKind) {
@@ -1917,7 +1918,7 @@ open class MainActivity : android.app.Activity() {
                                     return JSONObject(publishedSnapshot.toString())
                                         .put("requestId", requestId)
                                         .put("snapshotSource", "immutable-main-thread-cache")
-                                        .put("snapshotCacheRevision", candidate.revision)
+                                        .put("snapshotCacheRevision", revisionAfter)
                                         .put("snapshotCacheAgeMs", cacheAgeForPublication)
                                         .put("activity", owner.activityName)
                                         .put("activityInstanceId", owner.activityInstanceId)
@@ -2008,7 +2009,9 @@ open class MainActivity : android.app.Activity() {
                                         "modal", "suggestion" -> owner.focusOwnerHasWindowFocus
                                         else -> owner.activityWindowHasFocus && owner.focusOwnerHasWindowFocus
                                     }
-                                    return persisted.optString("activity") == owner.activityName &&
+                                    return persisted.optString("requestId") == requestId &&
+                                        persisted.optLong("snapshotCacheRevision", -1L) == revisionAfter &&
+                                        persisted.optString("activity") == owner.activityName &&
                                         persisted.optInt("activityInstanceId", 0) == owner.activityInstanceId &&
                                         persisted.optInt("processId", 0) == owner.processId &&
                                         persisted.optString("processName") == owner.processName &&
@@ -2254,7 +2257,10 @@ open class MainActivity : android.app.Activity() {
                                     ownerConfirmed = true
                                 }
 
-                                if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner)) {
+                                if (!persistedOwnerMatches(persistedOwnerSnapshot, finalOwner) ||
+                                    persistedOwnerSnapshot?.optString("requestId") != requestId ||
+                                    persistedOwnerSnapshot?.optLong("snapshotCacheRevision", -1L) != revisionAfter
+                                ) {
                                     return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
                                         NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
                                         revisionAfter
@@ -2275,7 +2281,7 @@ open class MainActivity : android.app.Activity() {
                                         "|revision=" + revisionAfter
                                 )
 
-                                writeAcceptanceSnapshotProgress(
+                                val terminalProgressWritten = writeAcceptanceSnapshotProgress(
                                     activity, "navigation", requestId, "published",
                                     "source=immutable-main-thread-cache; path=cache/" +
                                         snapshotFile.name +
@@ -2292,6 +2298,18 @@ open class MainActivity : android.app.Activity() {
                                         "; owner=" + activity.javaClass.simpleName +
                                         "; instance=" + identity + "; pid=" + pid
                                 )
+                                if (!terminalProgressWritten) {
+                                    android.util.Log.e(
+                                        "NQV-NavigationState",
+                                        "SNAPSHOT_TERMINAL_PROGRESS_NOT_DURABLE|requestId=" + requestId +
+                                            "|revisionBefore=" + candidate.revision +
+                                            "|revisionAfter=" + revisionAfter
+                                    )
+                                    return@synchronized NavigationSnapshotRevisionPublisher.Confirmation(
+                                        NavigationSnapshotRevisionPublisher.ConfirmationState.SNAPSHOT_INVALID,
+                                        revisionAfter
+                                    )
+                                }
                                 NavigationSnapshotRevisionPublisher.Confirmation(
                                     NavigationSnapshotRevisionPublisher.ConfirmationState.STABLE,
                                     revisionAfter
@@ -2394,7 +2412,7 @@ open class MainActivity : android.app.Activity() {
                     "|path=" + snapshotFile.absolutePath +
                     "|bytes=" + snapshotFile.length() +
                     "|cacheAgeMs=" + cacheAgeForPublication +
-                    "|revision=" + (result.snapshot?.revision ?: -1L) +
+                    "|revision=" + (result.revisionAfter ?: result.snapshot?.revision ?: -1L) +
                     "|attempts=" + result.attempts +
                     "|ownerStateRebased=" + cacheOwnerRebased +
                     "|sourceUiRevision=" + cacheUiRevisionBefore +
@@ -2405,7 +2423,7 @@ open class MainActivity : android.app.Activity() {
             )
             return ownerDetail("published") + "|path=cache/" + snapshotFile.name +
                 "|cacheAgeMs=" + cacheAgeForPublication +
-                "|revision=" + (result.snapshot?.revision ?: -1L) +
+                "|revision=" + (result.revisionAfter ?: result.snapshot?.revision ?: -1L) +
                 "|attempts=" + result.attempts
         }
         /**

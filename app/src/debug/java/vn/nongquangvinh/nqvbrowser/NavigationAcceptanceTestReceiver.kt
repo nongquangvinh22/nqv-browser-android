@@ -161,25 +161,50 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         // Older test builds emitted ';' while current builds emit '|'.
         val outcomeStatus = outcome.substringBefore('|').substringBefore(';')
         val queued = outcomeStatus == "queued"
-        val published = outcomeStatus == "published"
-        val accepted = queued || published
         val processName = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
             android.app.Application.getProcessName()
         } else context.packageName
+        val receiverPid = android.os.Process.myPid()
+        val receiverProcessInstanceId = NQVBApplication.processInstanceId
+        val receiverThread = Thread.currentThread().name
+        val terminalProofRequired = kind == "navigation" && outcomeStatus == "published"
+        val terminalProof = if (terminalProofRequired) {
+            NavigationSnapshotTerminalPublicationContract.read(
+                context, requestId, outcome, processName, receiverPid,
+                receiverProcessInstanceId, receiverThread
+            )
+        } else null
+        val proofValid = terminalProof?.valid == true
+        val published = outcomeStatus == "published" && (!terminalProofRequired || proofValid)
+        val accepted = queued || published
+        val persistedOutcomeStatus = if (terminalProofRequired && !proofValid) "publish-invalid" else outcomeStatus
+        val persistedDetail = if (terminalProofRequired && !proofValid) {
+            "publish-invalid|requestId=$requestId|kind=$kind|terminalProofFailure=" +
+                (terminalProof?.reason ?: "proof-unavailable")
+        } else outcome
         val receipt = org.json.JSONObject()
             .put("requestId", requestId)
             .put("kind", kind)
-            .put("outcome", outcomeStatus)
-            .put("detail", outcome)
+            .put("outcome", persistedOutcomeStatus)
+            .put("detail", persistedDetail)
+            .put("terminalProofStatus", when {
+                !terminalProofRequired -> "not-required"
+                proofValid -> "valid"
+                else -> "invalid"
+            })
+            .put("terminalProofFailure", terminalProof?.reason.orEmpty())
             .put("accepted", accepted)
             .put("queued", queued)
             .put("published", published)
             .put("receiverProcess", processName)
-            .put("receiverPid", android.os.Process.myPid())
-            .put("processInstanceId", NQVBApplication.processInstanceId)
-            .put("receiverThread", Thread.currentThread().name)
+            .put("receiverPid", receiverPid)
+            .put("processInstanceId", receiverProcessInstanceId)
+            .put("receiverThread", receiverThread)
             .put("receiverInstanceId", System.identityHashCode(this))
             .put("elapsedRealtimeMs", android.os.SystemClock.elapsedRealtime())
+        terminalProof?.takeIf { it.valid }?.receiptFields()?.forEach { (key, value) ->
+            receipt.put(key, value)
+        }
         val file = java.io.File(context.cacheDir, "nqv-$kind-dispatch-$requestId.json")
         var receiptError = ""
         runCatching {
@@ -199,7 +224,7 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         setResultCode(if (accepted && receiptError.isBlank()) 100 else 400)
         // The ordered response is nonce-bound too, for the case where a later
         // run-as read cannot see the AtomicFile sidecar.
-        val resultDetail = outcome + "|requestId=" + requestId + "|kind=" + kind +
+        val resultDetail = persistedDetail + "|requestId=" + requestId + "|kind=" + kind +
             "|receiverProcess=" + processName +
             "|receiverPid=" + android.os.Process.myPid() +
             "|processInstanceId=" + NQVBApplication.processInstanceId +
@@ -212,8 +237,9 @@ class NavigationAcceptanceTestReceiver : BroadcastReceiver() {
         Log.i(
             TAG,
             "DISPATCH_RECEIPT|id=$requestId|kind=$kind|accepted=$accepted|queued=$queued|published=$published|" +
-                "process=$processName|pid=${android.os.Process.myPid()}|path=${file.name}|" +
-                "bytes=${file.length()}|outcome=$outcome|receiptError=$receiptError"
+                "terminalProofStatus=${receipt.optString("terminalProofStatus")}|terminalProofFailure=${receipt.optString("terminalProofFailure")}|" +
+                "process=$processName|pid=$receiverPid|path=${file.name}|" +
+                "bytes=${file.length()}|outcome=$persistedDetail|receiptError=$receiptError"
         )
     }
 
