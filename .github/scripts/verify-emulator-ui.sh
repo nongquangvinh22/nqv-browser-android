@@ -378,8 +378,13 @@ from browser_chrome_visibility_policy import (
     browser_chrome_snapshot_identity,
     classify_browser_chrome_snapshot,
     classify_chrome_hide_observations,
+    classify_page_tap_hidden_precondition,
     classify_reverse_scroll_observation,
     run_fixtures as run_browser_chrome_visibility_fixtures,
+)
+from menu_state_observation_policy import (
+    classify_menu_state_observation,
+    run_fixtures as run_menu_state_observation_fixtures,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -408,6 +413,7 @@ def _validate_menu_window_layout_acceptance_bindings() -> None:
 
 
 run_menu_scroll_policy_fixtures()
+run_menu_state_observation_fixtures()
 run_browser_chrome_visibility_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
@@ -7512,6 +7518,8 @@ def _test_ui_observation_budget_1071():
     def member(text, start_marker, end_marker):
         # Only top-level definition boundaries are valid. This prevents a test's
         # own string literal from being mistaken for a production function.
+        if start_marker.startswith("\\n") or end_marker.startswith("\\n"):
+            raise AssertionError("member() must reject literal backslash-n boundary")
         start_match = re.search(r"(?m)^" + re.escape(start_marker.lstrip("\n")), text)
         if start_match is None:
             raise AssertionError("Missing #1071 contract member: " + start_marker)
@@ -7520,6 +7528,30 @@ def _test_ui_observation_budget_1071():
         if end_match is None:
             raise AssertionError("Missing #1071 contract terminator: " + end_marker)
         return text[start_match.start():start_match.end() + end_match.start()]
+
+    literal_backslash_n = chr(92) + "n"
+
+    def assert_member_rejects_literal_boundary(label, start_marker, end_marker):
+        try:
+            member(source, start_marker, end_marker)
+        except AssertionError as error:
+            if str(error) != "member() must reject literal backslash-n boundary":
+                raise AssertionError(
+                    label + " mutation rejected for wrong reason: " + repr(str(error))
+                ) from error
+        else:
+            raise AssertionError(label + " mutation was accepted")
+
+    assert_member_rejects_literal_boundary(
+        "literal-start-marker",
+        literal_backslash_n + "def reserve_ui_observation_budget(",
+        "\ndef acceptance_excepthook(",
+    )
+    assert_member_rejects_literal_boundary(
+        "literal-end-marker",
+        "def reserve_ui_observation_budget(",
+        literal_backslash_n + "def acceptance_excepthook(",
+    )
 
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
@@ -7588,7 +7620,7 @@ def _test_ui_observation_budget_1071():
     )
     fixture_member = member(
         source, "def _test_ui_observation_budget_1071():",
-        "\\ndef _test_app_owned_ui_snapshot_recovery_contract():",
+        "\ndef _test_app_owned_ui_snapshot_recovery_contract():",
     )
 
     def future_global_regex_violations(candidate):
@@ -7678,7 +7710,7 @@ def _test_ui_observation_budget_1071():
     # Regression fixture: the former function-only slice omits constants above the
     # command builder; that boundary must be rejected rather than accepted as complete.
     legacy_function_only_reader = member(
-        source, "def _menu_scroll_diagnostic_logcat_args(", "\\ndef _menu_scroll_live_state("
+        source, "def _menu_scroll_diagnostic_logcat_args(", "\ndef _menu_scroll_live_state("
     )
     legacy_boundary_violations = menu_log_reader_violations(legacy_function_only_reader)
     if not {
@@ -14065,6 +14097,115 @@ def menu_is_open(root=None):
         or len(quick_actions) >= 5
     )
 
+
+def menu_button_is_visible(root):
+    """A closed menu is observable only when its live, clickable dock button is present."""
+    for node in root.iter("node"):
+        labels = (
+            node.attrib.get("content-desc", "").strip(),
+            node.attrib.get("text", "").strip(),
+        )
+        if not any(label.casefold() == "menu nqv browser" for label in labels):
+            continue
+        if node.attrib.get("visible-to-user", "").lower() != "true":
+            continue
+        if node.attrib.get("clickable", "").lower() != "true":
+            continue
+        bounds = [
+            int(value) for value in re.findall(r"-?\d+", node.attrib.get("bounds", ""))
+        ]
+        if len(bounds) != 4:
+            continue
+        left, top, right, bottom = bounds
+        if right > left and bottom > top:
+            return True
+    return False
+
+
+def menu_state_observation(root, app_owned_verified=False):
+    """Keep a sparse UIAutomator root unknown; trust only the validated app-owned root."""
+    verified_app_owned = (
+        app_owned_verified
+        and root.attrib.get("source") == "app-native-view-plus-webview-dom"
+    )
+    return classify_menu_state_observation(
+        menu_is_open(root),
+        menu_button_is_visible(root),
+        app_owned_verified=verified_app_owned,
+    )
+
+
+def _test_menu_state_observation_hierarchy_fixtures():
+    open_root = ET.fromstring(
+        '<hierarchy><node text="Danh sách thao tác trong menu" /></hierarchy>'
+    )
+    closed_root = ET.fromstring(
+        '<hierarchy><node content-desc="Menu NQV Browser" clickable="true" '
+        'visible-to-user="true" bounds="[900,2100][1010,2250]" /></hierarchy>'
+    )
+    unqualified_button_root = ET.fromstring(
+        '<hierarchy><node content-desc="Menu NQV Browser" clickable="true" '
+        'bounds="[900,2100][1010,2250]" /></hierarchy>'
+    )
+    sparse_root = ET.fromstring(
+        '<hierarchy><node class="android.widget.FrameLayout" '
+        'bounds="[0,0][1080,2400]" /></hierarchy>'
+    )
+    app_owned_root = ET.fromstring(
+        '<hierarchy source="app-native-view-plus-webview-dom">'
+        '<node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" />'
+        '</hierarchy>'
+    )
+    unverified_root = ET.fromstring(
+        '<hierarchy source="unverified-app-view">'
+        '<node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" />'
+        '</hierarchy>'
+    )
+    if menu_state_observation(open_root) != "open":
+        raise AssertionError("Menu-open marker was not recognized as an open state")
+    if menu_state_observation(closed_root) != "closed":
+        raise AssertionError("A visible actionable dock Menu button did not prove closed state")
+    if menu_state_observation(unqualified_button_root) != "unknown":
+        raise AssertionError("Missing visible-to-user was treated as positive closed-state evidence")
+    if menu_state_observation(sparse_root) != "unknown":
+        raise AssertionError("Sparse hierarchy without menu evidence was accepted as closed")
+    if menu_state_observation(app_owned_root, app_owned_verified=True) != "closed":
+        raise AssertionError("A nonce/owner-verified app-owned tree did not classify closed state")
+    if menu_state_observation(unverified_root, app_owned_verified=True) != "unknown":
+        raise AssertionError("An app-owned verification flag without its exact root source marker was trusted")
+
+    activity_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
+    ).read_text(encoding="utf-8")
+    required_dialog_roots = (
+        "acceptanceModalDialogs.keys",
+        ".filter { it.isShowing }",
+        ".mapNotNull { it.window?.decorView }",
+        ".forEach(::addNativeNode)",
+    )
+    def dialog_root_coverage_violations(candidate):
+        return tuple(item for item in required_dialog_roots if item not in candidate)
+
+    if dialog_root_coverage_violations(activity_source):
+        raise AssertionError(
+            "app-owned UI snapshot no longer includes the exact tracked menu/settings Dialog roots: "
+            + repr(dialog_root_coverage_violations(activity_source))
+        )
+    omitted_dialog_root_mutation = activity_source.replace(
+        "acceptanceModalDialogs.keys", "acceptanceModalDialogsRemoved.keys", 1
+    )
+    if "acceptanceModalDialogs.keys" not in dialog_root_coverage_violations(
+        omitted_dialog_root_mutation
+    ):
+        raise AssertionError(
+            "Removing tracked Dialog roots from the app-owned snapshot escaped its mutation"
+        )
+
+
+_test_menu_state_observation_hierarchy_fixtures()
+
+
+
 HOME_SEARCH_ACCESSIBILITY_LABEL = "NQV Browser home search field"
 
 def home_search_accessibility_nodes(root):
@@ -14137,21 +14278,93 @@ def destination_is_active(label, root=None):
     return False
 
 def wait_for_menu_state(expected_open, timeout=8.0):
+    """Wait for a menu transition using only positive state evidence or a verified app tree."""
     deadline = time.monotonic() + timeout
+    expected_state = "open" if expected_open else "closed"
     last_root = None
+    last_state = "unknown"
+    last_source = "none"
     while time.monotonic() < deadline:
         last_root = ui_tree()
-        if menu_is_open(last_root) == expected_open:
+        last_state = menu_state_observation(last_root)
+        last_source = "uiautomator"
+        if last_state == "unknown":
+            remaining = max(0.0, deadline - time.monotonic())
+            observation_reason = (
+                "menu-state-uiautomator-hierarchy-incomplete:"
+                + " expected=" + expected_state
+                + "; visibleMenuButton=" + str(menu_button_is_visible(last_root)).lower()
+                + "; menuOpenMarker=" + str(menu_is_open(last_root)).lower()
+                + "; remaining=" + f"{remaining:.3f}s"
+            )
+            if not app_view_fallback_budget_ready(remaining):
+                evidence_path = out / "menu-state-observation-unavailable.txt"
+                evidence_path.write_text(
+                    observation_reason + "\n"
+                    + "classification=TIMEOUT_UI_OBSERVATION\n"
+                    + "uiautomatorTree=" + ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8",
+                )
+                raise UiObservationUnavailableError(
+                    observation_reason
+                    + "; a complete 5.00s owner/marker app-view observation no longer fits "
+                    + "the original menu deadline; refusing to interpret unknown as closed; "
+                    + "evidence=screenshots/" + evidence_path.name
+                )
+            try:
+                last_root = application_ui_tree_snapshot(
+                    reason="menu-state-uiautomator-hierarchy-incomplete",
+                    timeout=remaining,
+                )
+            except Exception as error:
+                evidence_path = out / "menu-state-observation-unavailable.txt"
+                evidence_path.write_text(
+                    observation_reason + "\n"
+                    + "appOwnedFallbackError=" + repr(error) + "\n"
+                    + "classification=TIMEOUT_UI_OBSERVATION\n"
+                    + "uiautomatorTree=" + ET.tostring(last_root, encoding="unicode"),
+                    encoding="utf-8",
+                )
+                raise UiObservationUnavailableError(
+                    observation_reason + "; nonce/owner-bound app-owned snapshot failed: "
+                    + repr(error) + "; evidence=screenshots/" + evidence_path.name
+                ) from error
+            last_state = menu_state_observation(last_root, app_owned_verified=True)
+            last_source = "app-owned-nonce-owner-receipt"
+            print(
+                "[acceptance][menu-state-observation] "
+                + f"expected={expected_state} observed={last_state} source={last_source}",
+                flush=True,
+            )
+        if time.monotonic() >= deadline:
+            evidence_path = out / "menu-state-observation-unavailable.txt"
+            evidence_path.write_text(
+                "menu-state-observation-returned-after-original-deadline\n"
+                + f"expected={expected_state} observed={last_state} source={last_source} "
+                + f"timeoutSeconds={timeout:.3f}\n"
+                + ET.tostring(last_root, encoding="unicode"),
+                encoding="utf-8",
+            )
+            raise UiObservationUnavailableError(
+                "menu-state observation completed after the original "
+                + f"{timeout:.1f}s transition deadline; observed={last_state}; source={last_source}; "
+                + "evidence=screenshots/" + evidence_path.name
+            )
+        if last_state == expected_state:
             return last_root
-        time.sleep(0.2)
+        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
     state = "open" if expected_open else "closed"
     capture("menu-state-transition-failed.png")
     (out / "menu-state-transition-failed.txt").write_text(
-        f"Expected menu {state}.\nObserved menu_open={menu_is_open(last_root)}\n" +
-        ui_text(last_root) + "\n\n" + ET.tostring(last_root, encoding="unicode"),
+        f"Expected menu {state}.\n"
+        + f"Observed menuState={last_state} source={last_source}.\n"
+        + f"Observed menu_open={menu_is_open(last_root)}.\n"
+        + ui_text(last_root) + "\n\n"
+        + ET.tostring(last_root, encoding="unicode"),
         encoding="utf-8"
     )
     raise RuntimeError(f"Menu did not become {state} within {timeout:.1f}s.")
+
 
 def ensure_menu_open():
     root = ui_tree()
@@ -18642,7 +18855,7 @@ def _wait_for_reverse_scroll_resolution(initial_snapshot, expected_identity, dea
 
 
 def _wait_for_live_chrome_hidden(expected_identity, label, initial_snapshot=None):
-    """Require two consecutive same-owner hidden snapshots after a real page-down gesture."""
+    """Find a live hidden candidate; the final page-tap fence owns two fresh samples."""
     deadline = time.monotonic() + CHROME_HIDE_CONFIRM_TIMEOUT_SECONDS
     latest = initial_snapshot
     observations = []
@@ -18650,7 +18863,19 @@ def _wait_for_live_chrome_hidden(expected_identity, label, initial_snapshot=None
     while True:
         if latest is None:
             remaining = max(0.0, deadline - time.monotonic())
-            latest = request_app_navigation_snapshot(timeout=min(2.5, max(0.6, remaining)))
+            if remaining <= 0:
+                raise RuntimeError(
+                    "Page-down gesture did not produce a live chrome-hidden candidate "
+                    "within its bounded re-hide window; label=" + repr(label)
+                )
+            if _navigation_broadcast_command_timeout_seconds(remaining) is None:
+                raise RuntimeError(
+                    "Page-down gesture cannot fund another complete navigation snapshot "
+                    "inside the unchanged re-hide deadline; "
+                    + f"label={label!r} remainingMs={int(remaining * 1000)} "
+                    "requiredReceiverEntryMs=1100 ownerReserveMs=550"
+                )
+            latest = request_app_navigation_snapshot(timeout=min(2.5, remaining))
         state = classify_browser_chrome_snapshot(latest, expected_identity)
         if state not in ("shown", "hidden", "transitioning"):
             raise RuntimeError(
@@ -18659,36 +18884,48 @@ def _wait_for_live_chrome_hidden(expected_identity, label, initial_snapshot=None
             )
         observations.append(state)
         expired = time.monotonic() >= deadline
+        if state == "hidden":
+            if expired:
+                raise RuntimeError(
+                    "Page-down gesture produced its hidden candidate after the bounded re-hide deadline; "
+                    + f"label={label!r} observations={observations!r} latest={latest!r}"
+                )
+            print(
+                "[acceptance][browser-chrome-state] "
+                + f"label={label} sample=hidden decision=hidden-candidate-final-two-snapshot-page-tap-gate "
+                + f"revision={latest.get('snapshotCacheRevision')} observations={observations!r}",
+                flush=True,
+            )
+            return latest, observations
+
         decision = classify_chrome_hide_observations(observations, deadline_expired=expired)
         print(
             "[acceptance][browser-chrome-state] "
             + f"label={label} sample={state} decision={decision} observations={observations!r}",
             flush=True,
         )
-        if decision == "hidden-confirmed":
-            return latest, observations
         if decision == "deadline-unstable":
             raise RuntimeError(
-                "Page-down gesture did not establish two consecutive live chrome-hidden snapshots: "
+                "Page-down gesture did not establish a live chrome-hidden candidate before its deadline: "
                 + f"label={label!r} observations={observations!r} latest={latest!r}"
             )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            latest = request_app_navigation_snapshot(timeout=1.0)
-            final_state = classify_browser_chrome_snapshot(latest, expected_identity)
-            observations.append(final_state)
-            final_decision = classify_chrome_hide_observations(observations, deadline_expired=True)
-            if final_decision == "hidden-confirmed":
-                return latest, observations
             raise RuntimeError(
-                "Page-down gesture did not establish two consecutive live chrome-hidden snapshots: "
+                "Page-down gesture did not establish a live chrome-hidden candidate before its deadline: "
                 + f"label={label!r} observations={observations!r} latest={latest!r}"
             )
         time.sleep(min(delay, remaining))
         delay = min(CHROME_POLL_MAX_SECONDS, delay * 1.6)
         remaining = max(0.0, deadline - time.monotonic())
-        latest = request_app_navigation_snapshot(timeout=min(2.5, max(0.6, remaining)))
-
+        if _navigation_broadcast_command_timeout_seconds(remaining) is None:
+            raise RuntimeError(
+                "Page-down gesture cannot fund another complete navigation snapshot "
+                "inside the unchanged re-hide deadline; "
+                + f"label={label!r} remainingMs={int(remaining * 1000)} "
+                "requiredReceiverEntryMs=1100 ownerReserveMs=550"
+            )
+        latest = request_app_navigation_snapshot(timeout=min(2.5, remaining))
 
 def _scroll_down_to_hide_chrome_for_page_tap(shown_snapshot, expected_identity, evidence_prefix):
     """Re-establish a real hidden state after reverse-scroll has already restored the toolbar."""
@@ -18716,8 +18953,8 @@ def _scroll_down_to_hide_chrome_for_page_tap(shown_snapshot, expected_identity, 
     hidden_snapshot, observations = _wait_for_live_chrome_hidden(
         expected_identity, evidence_prefix + "-rehide"
     )
-    (out / (evidence_prefix + "-rehide-confirmed.txt")).write_text(
-        f"PASS same Activity/tab hidden state confirmed by consecutive live snapshots: {observations!r}\n"
+    (out / (evidence_prefix + "-rehide-candidate.txt")).write_text(
+        f"CANDIDATE only; final page-tap fence requires two fresh same-owner hidden snapshots: {observations!r}\n"
         + json.dumps(hidden_snapshot, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -18984,16 +19221,22 @@ def tap_webview_gutter_to_reveal(
     boundary_state = "present" if baseline_boundary is not None else "empty-before-tap"
     pre_tap_snapshot = request_app_navigation_snapshot(timeout=2.5)
     pre_tap_state = classify_browser_chrome_snapshot(pre_tap_snapshot, identity)
+    two_sample_state = classify_page_tap_hidden_precondition((live_before, pre_tap_snapshot), identity)
     fresh_bounds = _snapshot_rect(pre_tap_snapshot.get("webViewBounds"))
     point_inside_fresh_webview = (
         fresh_bounds is not None
         and fresh_bounds[0] <= x < fresh_bounds[2]
         and fresh_bounds[1] <= y < fresh_bounds[3]
     )
-    if pre_tap_state != "hidden" or not point_inside_fresh_webview:
+    if (
+        pre_tap_state != "hidden"
+        or two_sample_state != "hidden-confirmed"
+        or not point_inside_fresh_webview
+    ):
         capture(evidence_prefix + "-precondition-lost.png")
         (out / (evidence_prefix + "-precondition-lost.txt")).write_text(
-            f"Page-tap dispatch refused; preTapState={pre_tap_state!r}; expectedIdentity={identity!r}\n"
+            f"Page-tap dispatch refused; preTapState={pre_tap_state!r}; "
+            + f"twoSampleState={two_sample_state!r}; expectedIdentity={identity!r}\n"
             + f"tapPoint={(x, y)!r}; geometryBounds={bounds!r}; freshBounds={fresh_bounds!r}\n"
             + json.dumps(pre_tap_snapshot, ensure_ascii=False, indent=2)
             + "\n\nLogcat boundary is diagnostic only:\n" + str(baseline_boundary),
@@ -19001,7 +19244,8 @@ def tap_webview_gutter_to_reveal(
         )
         raise AssertionError(
             "Page-tap reveal live hidden precondition changed before ADB dispatch; "
-            + f"state={pre_tap_state!r} point={(x, y)!r} freshBounds={fresh_bounds!r}"
+            + f"state={pre_tap_state!r} twoSampleState={two_sample_state!r} "
+            + f"point={(x, y)!r} freshBounds={fresh_bounds!r}"
         )
 
     (out / (evidence_prefix + "-attempt.txt")).write_text(
@@ -19014,8 +19258,15 @@ def tap_webview_gutter_to_reveal(
         + f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n"
         + f"logcatSource=bounded-main-tail maxLines=1000 boundaryState={boundary_state}\n"
         + f"baselineBoundary={baseline_boundary!r}\n"
-        + f"preTapState={pre_tap_state!r} preTapIdentity={identity!r}\n",
+        + f"preTapState={pre_tap_state!r} preTapIdentity={identity!r} "
+        + f"twoSampleState={two_sample_state!r}\n",
         encoding="utf-8"
+    )
+    print(
+        "[acceptance][browser-chrome-state] "
+        + f"label=page-tap-dispatch samples=2 decision={two_sample_state} "
+        + f"revisions={live_before.get('snapshotCacheRevision')},{pre_tap_snapshot.get('snapshotCacheRevision')}",
+        flush=True,
     )
     tap_started_at = time.monotonic()
     adb("shell", "input", "tap", str(x), str(y))

@@ -41,6 +41,11 @@ def missing_test_fixtures(test_source: str, names: tuple[str, ...]) -> list[str]
     return missing
 
 
+def absolute_position(base_index: int, relative_index: int) -> int:
+    """Translate a local substring offset to its enclosing source coordinate; preserve -1."""
+    return base_index + relative_index if base_index >= 0 and relative_index >= 0 else -1
+
+
 def is_passive(host: dict[str, bool]) -> bool:
     return (
         host["parent_is_root"]
@@ -179,7 +184,6 @@ def main() -> None:
         "val scrollBottomPx = scrollLocation[1] + scroll.height",
         "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
         "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
-        ".withEndAction {",
         "scroll.requestLayout()",
         "navigationInsetBottomPx",
         '"|scrollBottomPx=" + scrollBottomPx',
@@ -273,8 +277,12 @@ def main() -> None:
         menu_method[completion_helper_index:completion_helper_end]
         if completion_helper_index >= 0 and completion_helper_end > completion_helper_index else ""
     )
-    completion_layout_index = completion_helper.find("scroll.requestLayout()")
-    completion_schedule_index = completion_helper.find("scheduleMenuGeometryMeasurement(source)")
+    completion_layout_index = absolute_position(
+        completion_helper_index, completion_helper.find("scroll.requestLayout()")
+    )
+    completion_schedule_index = absolute_position(
+        completion_helper_index, completion_helper.find("scheduleMenuGeometryMeasurement(source)")
+    )
     animation_listener_index = menu_method.find(
         ".setListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger_index
     )
@@ -340,12 +348,67 @@ def main() -> None:
         "scheduleMenuGeometryMeasurement(source)",
     )
     missing_completion = [item for item in required_completion if item not in completion_helper]
+    completion_sequence_valid = (
+        scheduler_index < completion_helper_index < completion_layout_index
+        < completion_schedule_index < completion_helper_end
+    )
+    completion_order_anchor = "scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)"
+    mutated_completion_order = menu_method.replace(
+        completion_order_anchor,
+        "scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+        1,
+    )
+    mutated_completion_start = mutated_completion_order.find(
+        "val completeMenuGeometryAnimation: (String) -> Unit = { source ->"
+    )
+    mutated_completion_end = mutated_completion_order.find(
+        "\n        if (menuDialogDecor == null)", mutated_completion_start
+    )
+    mutated_completion_body = (
+        mutated_completion_order[mutated_completion_start:mutated_completion_end]
+        if mutated_completion_start >= 0 and mutated_completion_end > mutated_completion_start else ""
+    )
+    mutated_completion_layout_index = absolute_position(
+        mutated_completion_start, mutated_completion_body.find("scroll.requestLayout()")
+    )
+    mutated_completion_schedule_index = absolute_position(
+        mutated_completion_start, mutated_completion_body.find("scheduleMenuGeometryMeasurement(source)")
+    )
+    completion_order_mutation_rejected = (
+        menu_method.count(completion_order_anchor) == 1
+        and mutated_completion_order != menu_method
+        and mutated_completion_start >= 0
+        and mutated_completion_end > mutated_completion_start
+        and mutated_completion_layout_index >= 0
+        and mutated_completion_schedule_index >= 0
+        and not (
+            scheduler_index < mutated_completion_start < mutated_completion_layout_index
+            < mutated_completion_schedule_index < mutated_completion_end
+        )
+    )
     required_listener = (
         "override fun onAnimationCancel(animation: android.animation.Animator)",
         "override fun onAnimationEnd(animation: android.animation.Animator)",
         'completeMenuGeometryAnimation("animation-end")',
     )
     missing_listener = [item for item in required_listener if item not in animation_callback]
+    legacy_listener_marker = ".setListener(object : android.animation.AnimatorListenerAdapter() {"
+    legacy_end_action_mutant = menu_method.replace(legacy_listener_marker, ".withEndAction {", 1)
+    legacy_mutant_listener_start = legacy_end_action_mutant.find(legacy_listener_marker, dialog_open_trigger_index)
+    legacy_mutant_listener_finish = legacy_end_action_mutant.find("\n                .start()", legacy_mutant_listener_start)
+    legacy_mutant_listener_body = (
+        legacy_end_action_mutant[legacy_mutant_listener_start:legacy_mutant_listener_finish]
+        if legacy_mutant_listener_start >= 0 and legacy_mutant_listener_finish > legacy_mutant_listener_start else ""
+    )
+    legacy_mutant_missing_callbacks = [
+        item for item in required_listener if item not in legacy_mutant_listener_body
+    ]
+    legacy_mutation_rejected = (
+        legacy_end_action_mutant != menu_method
+        and legacy_listener_marker in menu_method
+        and ".withEndAction {" in legacy_end_action_mutant
+        and bool(legacy_mutant_missing_callbacks)
+    )
     required_failure_fields = (
         "menuGeometryObservationState(source: String)",
         "layoutReady=$layoutReady",
@@ -364,6 +427,8 @@ def main() -> None:
     animation_finished_write = menu_method.find("menuGeometryAnimationFinished = true")
     if (
         missing_settle_tokens or missing_completion or missing_listener or missing_failure_fields
+        or not completion_sequence_valid or not completion_order_mutation_rejected
+        or not legacy_mutation_rejected
         or initial_animation_state < 0 or animation_finished_write < 0
         or menu_method.count("var menuGeometryAnimationFinished = false") != 1
         or menu_method.count("menuGeometryAnimationFinished = true") != 1
@@ -395,8 +460,14 @@ def main() -> None:
         fail(
             "menu animation-end must request layout and route initial geometry through the "
             "single bounded stable-settle gate; missing=" + repr({
-                "settle": missing_settle_tokens, "animationEnd": missing_listener,
-                "failureFields": missing_failure_fields,
+                "settle": missing_settle_tokens, "completion": missing_completion,
+                "animationEnd": missing_listener, "failureFields": missing_failure_fields,
+                "completionSequenceValid": completion_sequence_valid,
+                "completionOrderMutationRejected": completion_order_mutation_rejected,
+                "completionIndices": (
+                    scheduler_index, completion_helper_index, completion_layout_index,
+                    completion_schedule_index, completion_helper_end,
+                ),
             })
         )
     if menu_method.count("dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)") != 1:
@@ -542,15 +613,25 @@ def main() -> None:
         or (mutation_case[0] and mutation_case[1]) is not True
     ):
         fail("dropping animationFinished was not rejected by the negative menu fixture")
+    # Kotlin intentionally wraps this predicate across lines; normalize whitespace before exact matching.
+    normalized_menu_scroll_policy = " ".join(menu_scroll_policy.split())
     stable_signature_predicate = "previousSignature != null && currentSignature != null && previousSignature == currentSignature && stableSamples >= 1"
-    mutated_stable_policy = menu_scroll_policy.replace(
+    mutated_stable_policy = normalized_menu_scroll_policy.replace(
         stable_signature_predicate, "previousSignature != null && currentSignature != null", 1
     )
-    if mutated_stable_policy == menu_scroll_policy or stable_signature_predicate not in menu_scroll_policy:
+    if (
+        normalized_menu_scroll_policy.count(stable_signature_predicate) != 1
+        or mutated_stable_policy == normalized_menu_scroll_policy
+        or stable_signature_predicate in mutated_stable_policy
+    ):
         fail("two-identical-sample mutation escaped menu geometry policy")
     settle_deadline_predicate = "!measurementReady && nowUptimeMs < deadlineUptimeMs"
-    mutated_deadline_policy = menu_scroll_policy.replace(settle_deadline_predicate, "!measurementReady", 1)
-    if mutated_deadline_policy == menu_scroll_policy or settle_deadline_predicate not in menu_scroll_policy:
+    mutated_deadline_policy = normalized_menu_scroll_policy.replace(settle_deadline_predicate, "!measurementReady", 1)
+    if (
+        normalized_menu_scroll_policy.count(settle_deadline_predicate) != 1
+        or mutated_deadline_policy == normalized_menu_scroll_policy
+        or settle_deadline_predicate in mutated_deadline_policy
+    ):
         fail("settle-deadline-exceeded mutation escaped bounded menu geometry policy")
     terminal_route = 'completeMenuGeometryAnimation("animation-end")'
     mutated_terminal_listener = menu_method.replace(terminal_route, "Unit", 1)
@@ -562,7 +643,7 @@ def main() -> None:
     mutated_missing_cancel = menu_method.replace(cancel_callback, "Unit", 1)
     if mutated_missing_cancel == menu_method or cancel_callback not in menu_method:
         fail("removing Animator.onAnimationCancel escaped the master-OFF cancellation fixture")
-    print("[preflight][menu-animation-settle] PASS Animator terminal/cancel callbacks, two identical post-animation samples, completed layout, original 1,500ms deadline, animator cleanup and Dialog instance; stability/deadline mutations rejected", flush=True)
+    print("[preflight][menu-animation-settle] PASS Animator terminal/cancel callbacks, requestLayout-before-settle, two identical post-animation samples, completed layout, original 1,500ms deadline, animator cleanup and Dialog instance; stability/deadline/order/legacy-withEndAction mutations rejected", flush=True)
 
     required_policy = (
         "const val HOST_CLICKABLE = false",

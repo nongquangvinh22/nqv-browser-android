@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS = 3.0
@@ -75,6 +76,99 @@ def classify_chrome_hide_observations(observations: Sequence[str], deadline_expi
     return "deadline-unstable" if deadline_expired else "wait-for-hidden"
 
 
+
+def classify_page_tap_hidden_precondition(
+    snapshots: Sequence[Mapping[str, Any]],
+    expected_identity: Mapping[str, Any],
+) -> str:
+    """Confirm the final page-tap fence from exactly two fresh same-owner snapshots."""
+    if not isinstance(snapshots, Sequence) or isinstance(snapshots, (str, bytes)):
+        raise TypeError("page-tap observations must be a sequence of live snapshots")
+    if len(snapshots) != CHROME_STABLE_OBSERVATIONS:
+        return "incomplete-live-observations"
+    states = [
+        classify_browser_chrome_snapshot(snapshot, expected_identity)
+        for snapshot in snapshots
+    ]
+    if any(state not in ("shown", "hidden", "transitioning") for state in states):
+        return "invalid-live-snapshot"
+    return classify_chrome_hide_observations(states, deadline_expired=True)
+
+
+def _page_tap_harness_contract_violations(source: str) -> tuple[str, ...]:
+    """Require the bounded re-hide candidate and two-snapshot final dispatch fence."""
+    violations = []
+    hide_start = source.find("def _wait_for_live_chrome_hidden(")
+    hide_end = source.find("\ndef _scroll_down_to_hide_chrome_for_page_tap(", hide_start)
+    if hide_start < 0 or hide_end <= hide_start:
+        return ("rehide-candidate-function-boundary",)
+    hide = source[hide_start:hide_end]
+    hidden_branch = hide.find('if state == "hidden":')
+    candidate_return = hide.find("return latest, observations", hidden_branch)
+    next_poll = hide.find("decision = classify_chrome_hide_observations", hidden_branch)
+    if hidden_branch < 0 or candidate_return < 0 or (next_poll >= 0 and candidate_return > next_poll):
+        violations.append("rehide-hidden-candidate-return")
+    if 'request_app_navigation_snapshot(timeout=1.0)' in hide:
+        violations.append("no-unfunded-final-snapshot-request")
+
+    tap_start = source.find("def tap_webview_gutter_to_reveal(")
+    tap_end = source.find("\ndef set_focused_browser_input_exact(", tap_start)
+    if tap_start < 0 or tap_end <= tap_start:
+        violations.append("page-tap-function-boundary")
+        return tuple(violations)
+    tap = source[tap_start:tap_end]
+    pair = "classify_page_tap_hidden_precondition((live_before, pre_tap_snapshot), identity)"
+    if (
+        tap.count("request_app_navigation_snapshot(") != 2
+        or pair not in tap
+        or tap.find(pair) > tap.find('adb("shell", "input", "tap"')
+    ):
+        violations.append("two-live-snapshot-final-gate")
+    if 'pre_tap_state != "hidden"' not in tap:
+        violations.append("fresh-pre-tap-hidden-state")
+    return tuple(violations)
+
+
+def _validate_page_tap_harness_contract() -> None:
+    harness_path = Path(__file__).with_name("verify-emulator-ui.sh")
+    try:
+        source = harness_path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise SystemExit("BROWSER CHROME PREFLIGHT FAIL: cannot read acceptance harness: " + repr(error))
+    violations = _page_tap_harness_contract_violations(source)
+    if violations:
+        raise SystemExit("BROWSER CHROME PREFLIGHT FAIL: " + repr(violations))
+
+    # Mutation: replace the two distinct live snapshots with only the first one.
+    tap_start = source.find("def tap_webview_gutter_to_reveal(")
+    tap_end = source.find("\ndef set_focused_browser_input_exact(", tap_start)
+    tap = source[tap_start:tap_end]
+    pair = "classify_page_tap_hidden_precondition((live_before, pre_tap_snapshot), identity)"
+    mutated_tap = tap.replace(
+        pair,
+        "classify_page_tap_hidden_precondition((live_before,), identity)",
+        1,
+    )
+    mutated_source = source[:tap_start] + mutated_tap + source[tap_end:]
+    if "two-live-snapshot-final-gate" not in _page_tap_harness_contract_violations(mutated_source):
+        raise SystemExit("BROWSER CHROME PREFLIGHT FAIL: one-snapshot page-tap mutation was not rejected")
+
+    # Mutation: remove the early hidden-candidate return and reintroduce the
+    # second broadcast inside the 3s re-hide window.
+    hide_start = source.find("def _wait_for_live_chrome_hidden(")
+    hide_end = source.find("\ndef _scroll_down_to_hide_chrome_for_page_tap(", hide_start)
+    hide = source[hide_start:hide_end]
+    mutated_hide = hide.replace(
+        'if state == "hidden":',
+        'if False and state == "hidden":',
+        1,
+    )
+    mutated_source = source[:hide_start] + mutated_hide + source[hide_end:]
+    if "rehide-hidden-candidate-return" not in _page_tap_harness_contract_violations(mutated_source):
+        raise SystemExit("BROWSER CHROME PREFLIGHT FAIL: re-hide second-snapshot mutation was not rejected")
+
+
+
 def run_fixtures() -> None:
     identity = {
         "activity": "MainActivity", "activityInstanceId": 187468813,
@@ -117,6 +211,22 @@ def run_fixtures() -> None:
         raise AssertionError("two consecutive live hidden samples did not confirm page-tap precondition")
     if classify_chrome_hide_observations(["hidden"], True) != "deadline-unstable":
         raise AssertionError("one isolated hidden sample passed the re-hide deadline")
+    if classify_page_tap_hidden_precondition((hidden, hidden), identity) != "hidden-confirmed":
+        raise AssertionError("two fresh same-owner hidden snapshots did not confirm the final page-tap fence")
+    if classify_page_tap_hidden_precondition((hidden,), identity) != "incomplete-live-observations":
+        raise AssertionError("one-snapshot page-tap mutation incorrectly passed the final fence")
+    if classify_page_tap_hidden_precondition((hidden, shown), identity) != "deadline-unstable":
+        raise AssertionError("shown second snapshot incorrectly passed the final hidden-state fence")
+    if classify_page_tap_hidden_precondition(
+        (hidden, {**hidden, "tabId": "other-tab"}), identity
+    ) != "invalid-live-snapshot":
+        raise AssertionError("second snapshot from another tab passed the final page-tap fence")
+    if classify_page_tap_hidden_precondition(
+        (hidden, {**hidden, "modalKinds": ["tabs"]}), identity
+    ) != "invalid-live-snapshot":
+        raise AssertionError("second snapshot behind a native modal passed the final page-tap fence")
+
+    _validate_page_tap_harness_contract()
 
     # Negative mutation: old one-shot branch accepts the first hidden sample.
     mutation_result = "page-tap-from-hidden"
@@ -126,8 +236,8 @@ def run_fixtures() -> None:
             "single-snapshot reverse-scroll mutation was not rejected; expected wait-for-chrome-restore"
         )
     print(
-        "[browser-chrome-state] PASS #1215 delayed reverse-scroll restore; Activity/tab owner; "
-        "hidden re-establishment; single-snapshot mutation rejected",
+        "[browser-chrome-state] PASS #1215 delayed reverse-scroll restore; #1243 re-hide budget; "
+        "two fresh same-owner page-tap snapshots; one-snapshot and redundant-rehide mutations rejected",
         flush=True,
     )
 

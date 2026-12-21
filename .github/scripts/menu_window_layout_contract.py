@@ -95,6 +95,10 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     )
     if completion_end < 0 or any(token not in completion_block for token in completion_tokens):
         return "window_layout_initial_observation"
+    completion_layout_index = completion_block.find("scroll.requestLayout()")
+    completion_schedule_index = completion_block.find("scheduleMenuGeometryMeasurement(source)")
+    if completion_layout_index < 0 or completion_schedule_index <= completion_layout_index:
+        return "window_layout_initial_observation"
     listener_block = method[animator_listener:listener_finish] if listener_finish > animator_listener else ""
     listener_tokens = (
         "override fun onAnimationCancel(animation: android.animation.Animator)",
@@ -129,6 +133,9 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0",
         "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
         "val animationLayoutReady =",
+        "layoutReady = layoutReady",
+        "animationStarted = menuGeometryAnimationStarted",
+        "animationFinished = menuGeometryAnimationFinished",
         "val currentLayoutSignature = if (animationLayoutReady) {",
         "MenuScrollLayoutPolicy.hasStableInitialGeometry(",
         "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
@@ -149,6 +156,9 @@ def _classify_initial_menu_observation(method: str) -> str | None:
             "if (menuGeometrySettleRunnable != null) return",
             "val layoutReady =",
             "val animationLayoutReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+            "layoutReady = layoutReady",
+            "animationStarted = menuGeometryAnimationStarted",
+            "animationFinished = menuGeometryAnimationFinished",
             "val currentLayoutSignature = if (animationLayoutReady) {",
             "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
             "val measurementReady = animationLayoutReady && layoutStable",
@@ -214,6 +224,8 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     ):
         assert token in completion
     assert "MenuScrollLayoutPolicy.canMeasureInitialGeometry(" in method
+    assert "layoutReady = layoutReady" in method
+    assert "animationStarted = menuGeometryAnimationStarted" in method
     assert "animationFinished = menuGeometryAnimationFinished" in method
     assert "MenuScrollLayoutPolicy.hasStableInitialGeometry(" in method
     assert "val measurementReady = animationLayoutReady && layoutStable" in method
@@ -228,6 +240,29 @@ def _test_video_master_off_then_open_menu(main_source: str) -> None:
     if measured < 0 or marker <= measured:
         raise AssertionError("master-OFF menu trigger must publish layout markers only after measured geometry")
 
+def _classify_deadline_diagnostic(method: str) -> str | None:
+    """Require a complete, syntactically closed deadline diagnostic details argument."""
+    deadline_start = method.find("val deadline = Runnable {")
+    deadline_end = method.find("\n            menuGeometryDeadlineRunnable = deadline", deadline_start)
+    if deadline_start < 0 or deadline_end <= deadline_start:
+        return "window_layout_initial_observation"
+    deadline_block = method[deadline_start:deadline_end]
+    details = 'menuGeometryObservationState("window-layout-deadline")'
+    details_index = deadline_block.find(details)
+    details_tail = (
+        deadline_block[details_index + len(details):].lstrip()
+        if details_index >= 0 else ""
+    )
+    if (
+        deadline_block.count("failMenuGeometryObservation(") != 1
+        or deadline_block.count('"window-layout-deadline-exceeded"') != 1
+        or deadline_block.count(details) != 1
+        or not details_tail.startswith(")")
+    ):
+        return "window_layout_initial_observation"
+    return None
+
+
 def classify(
     main_source: str,
     policy_source: str,
@@ -238,6 +273,9 @@ def classify(
     initial_observation_reason = _classify_initial_menu_observation(method)
     if initial_observation_reason is not None:
         return initial_observation_reason
+    deadline_diagnostic_reason = _classify_deadline_diagnostic(method)
+    if deadline_diagnostic_reason is not None:
+        return deadline_diagnostic_reason
     if (
         "fun canMeasureInitialGeometry(" not in policy_source
         or "layoutReady && animationStarted && animationFinished" not in policy_source
@@ -430,6 +468,10 @@ def run_fixtures() -> None:
         raise AssertionError(REASONS[result])
 
     mutations = (
+        ("append-dangling-plus-to-deadline-diagnostic", main_source,
+         'menuGeometryObservationState("window-layout-deadline")',
+         'menuGeometryObservationState("window-layout-deadline") +',
+         "window_layout_initial_observation"),
         ("remove-dialog-open-trigger", main_source,
          'scheduleMenuGeometryMeasurement("dialog-open")',
          "Unit", "window_layout_initial_observation"),
@@ -449,6 +491,19 @@ def run_fixtures() -> None:
         ("remove-animation-end-callback", main_source,
          "override fun onAnimationEnd(animation: android.animation.Animator)",
          "Unit", "window_layout_initial_observation"),
+        ("reverse-terminal-completion-request-layout-order", main_source,
+         "scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)",
+         "scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+         "window_layout_initial_observation"),
+        ("replace-terminal-listener-with-legacy-end-action", main_source,
+         ".setListener(object : android.animation.AnimatorListenerAdapter() {",
+         ".withEndAction {", "window_layout_initial_observation"),
+        ("drop-layout-ready-gate", main_source,
+         "layoutReady = layoutReady",
+         "layoutReady = true", "window_layout_initial_observation"),
+        ("drop-animation-started-gate", main_source,
+         "animationStarted = menuGeometryAnimationStarted",
+         "animationStarted = true", "window_layout_initial_observation"),
         ("drop-animation-finished-gate", main_source,
          "animationFinished = menuGeometryAnimationFinished",
          "animationFinished = true", "window_layout_initial_observation"),
@@ -520,7 +575,7 @@ def run_fixtures() -> None:
             )
     print(
         "PASS: one dynamic per-correction listener callsite/order; stale-frame proof; "
-        "4 attempts/1,500ms; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
+        "4 attempts/1,500ms; closed deadline diagnostic; exact layout/animation-start/animation-end gate bindings; requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
         + str(len(mutations)) + " exact-reason mutations",
         flush=True,
     )

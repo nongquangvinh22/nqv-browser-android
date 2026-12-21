@@ -11526,7 +11526,7 @@ open class MainActivity : android.app.Activity() {
             val deadline = Runnable {
                 if (!menuGeometryComplete) failMenuGeometryObservation(
                     "window-layout-deadline-exceeded",
-                    menuGeometryObservationState("window-layout-deadline") +
+                    menuGeometryObservationState("window-layout-deadline")
                 )
             }
             menuGeometryDeadlineRunnable = deadline
