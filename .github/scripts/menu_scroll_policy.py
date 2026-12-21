@@ -27,6 +27,7 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "dock_clearance": "menu ScrollView bounds must retain measured clearance above the fixed bottom dock before any gesture",
     "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
     "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against the exact Dialog instance and fail closed on missing, duplicate or unknown events",
+    "diagnostic_marker_publication": "menu layout markers must use a tag-filtered bounded matcher; pending publication is never accepted and explicit app layout failure is terminal",
     "window_layout_sync": "menu Dialog dock correction must be followed by a fresh decor-tree global-layout observation; post-only remeasurement or stale screen bounds must be rejected",
     "window_layout_bounded_retry": "menu Dialog dock correction must stop at its fixed attempt/deadline bounds and remove its layout listener and deadline callback on dismissal",
 }
@@ -63,7 +64,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "tap_single_point_and_dismiss", "tap_dispatch_order",
         "gesture_gutter", "offset_source", "offset_progress", "dock_clearance",
         "content_left_boundary", "diagnostic_marker_classification",
-        "window_layout_sync", "window_layout_bounded_retry",
+        "diagnostic_marker_publication", "window_layout_sync", "window_layout_bounded_retry",
     }
     actual = set(MENU_SCROLL_CONTRACT_REASONS)
     if actual != required:
@@ -86,6 +87,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "dock_clearance": ("measured clearance", "fixed bottom dock"),
         "content_left_boundary": ("first fresh clickable action row", "measured ScrollView"),
         "diagnostic_marker_classification": ("each known state/offset/geometry marker exactly once", "exact Dialog instance", "missing, duplicate or unknown events"),
+        "diagnostic_marker_publication": ("tag-filtered bounded matcher", "pending publication is never accepted", "explicit app layout failure is terminal"),
         "window_layout_sync": ("fresh decor-tree global-layout observation", "post-only remeasurement", "stale screen bounds"),
         "window_layout_bounded_retry": ("fixed attempt/deadline bounds", "remove its layout listener", "dismissal"),
     }
@@ -457,6 +459,63 @@ def validate_marker_classification(
     }
 
 
+
+def observe_menu_scroll_marker_publication(
+    log_text: str,
+    expected_instance_id: int | str | None = None,
+) -> dict:
+    """Distinguish pending layout publication, an app failure, and a valid active Dialog."""
+    if not isinstance(log_text, str):
+        raise TypeError("menu diagnostic log must be text")
+
+    app_failures = []
+    for line in log_text.splitlines():
+        if "MENU_LAYOUT_OBSERVATION_FAILED|" not in line:
+            continue
+        instance_match = re.search(
+            r"MENU_LAYOUT_OBSERVATION_FAILED\|reason=.*\|instance=(-?\d+)(?:\||$)", line
+        )
+        # Unscoped errors cannot safely be attributed to a different Dialog.
+        if instance_match is None:
+            return {"state": "app-failed", "failure": line.strip()}
+        failure_instance = int(instance_match.group(1))
+        if expected_instance_id is None or failure_instance == int(expected_instance_id):
+            app_failures.append(line.strip())
+    if app_failures:
+        return {"state": "app-failed", "failure": app_failures[-1]}
+
+    try:
+        diagnostics = validate_marker_classification(log_text)
+    except (TypeError, ValueError) as error:
+        reason = str(error)
+        if reason == "menu diagnostic layout marker is missing":
+            return {"state": "pending", "reason": reason}
+        missing_geometry = re.fullmatch(
+            r"menu diagnostic geometry marker is missing for Dialog instance (-?\d+)",
+            reason,
+        )
+        if missing_geometry is not None:
+            partial_instance = int(missing_geometry.group(1))
+            expected_instance = (
+                int(expected_instance_id) if expected_instance_id is not None else None
+            )
+            if expected_instance is None or expected_instance == partial_instance:
+                return {"state": "pending", "reason": reason}
+        raise
+
+    active = diagnostics["active"]
+    if active is None:
+        return {"state": "pending", "reason": "no active Dialog layout publication"}
+    if expected_instance_id is not None:
+        expected_instance = int(expected_instance_id)
+        if active["instance"] != expected_instance:
+            raise ValueError(
+                "active Dialog instance mismatch "
+                + f"expected={expected_instance} actual={active['instance']}"
+            )
+    return {"state": "ready", "diagnostics": diagnostics}
+
+
 def _run_menu_scroll_diagnostic_fixtures() -> None:
     """Positive and negative fixtures for all app-emitted menu marker events/instances."""
     layout = (
@@ -632,6 +691,48 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "unexpected, duplicate, or contradictory geometry-invalid marker",
         "duplicate geometry-invalid marker",
     )
+    # Pending publication never passes; app failure applies only to its own Dialog.
+    pending_publication = observe_menu_scroll_marker_publication("", expected_instance_id=41)
+    assert pending_publication["state"] == "pending"
+
+    app_layout_failure = (
+        "E/NQV-Menu: MENU_LAYOUT_OBSERVATION_FAILED|reason=window-layout-deadline-exceeded"
+        "|details=phase=initial-layout-or-correction;corrections=4;deadlineMs=1500|instance=41"
+    )
+    failed_publication = observe_menu_scroll_marker_publication(
+        app_layout_failure, expected_instance_id=41
+    )
+    assert failed_publication == {"state": "app-failed", "failure": app_layout_failure}
+
+    partial_publication = observe_menu_scroll_marker_publication(layout, expected_instance_id=41)
+    assert partial_publication["state"] == "pending"
+    noisy_history = "\n".join(
+        f"I/OtherTag: unrelated WebView log row {index}" for index in range(1800)
+    )
+    noisy_ready = observe_menu_scroll_marker_publication(
+        noisy_history + "\n" + "\n".join((layout, geometry, offset)),
+        expected_instance_id=41,
+    )
+    assert noisy_ready["state"] == "ready"
+    assert noisy_ready["diagnostics"]["active"]["instance"] == 41
+
+    stale_failure = (
+        "E/NQV-Menu: MENU_LAYOUT_OBSERVATION_FAILED|reason=old-dialog-failure|instance=42"
+    )
+    current_after_stale_failure = observe_menu_scroll_marker_publication(
+        "\n".join((stale_failure, layout, geometry, offset)), expected_instance_id=41
+    )
+    assert current_after_stale_failure["state"] == "ready"
+
+    try:
+        observe_menu_scroll_marker_publication(
+            "\n".join((layout, geometry, offset)), expected_instance_id=42
+        )
+    except ValueError as error:
+        assert "expected=42 actual=41" in str(error)
+    else:
+        raise AssertionError("publication reader accepted a different active Dialog instance")
+
     if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
         raise AssertionError("menu diagnostics must register exactly five app-emitted prefixes")
 

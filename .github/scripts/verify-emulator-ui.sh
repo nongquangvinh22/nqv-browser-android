@@ -366,6 +366,7 @@ from menu_scroll_policy import (
     menu_scroll_vertical_gesture,
     menu_scroll_viewport_clears_dock,
     validate_marker_classification,
+    observe_menu_scroll_marker_publication,
     run_fixtures as run_menu_scroll_policy_fixtures,
     validate_menu_scroll_contract_reasons,
 )
@@ -7542,15 +7543,114 @@ def _test_ui_observation_budget_1071():
     live_marker_calls = [
         node for node in ast.walk(live_marker_tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        and node.func.id == "validate_marker_classification"
+        and node.func.id == "wait_for_menu_scroll_diagnostics"
     ]
     if (
         len(live_marker_calls) != 1
-        or 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' not in live_marker_member
         or "expected_instance_id=expected_instance_id" not in live_marker_member
+        or "timeout=2.0" not in live_marker_member
+        or "bounded_logcat_snapshot" in live_marker_member
     ):
         raise AssertionError(menu_scroll_contract_reason("diagnostic_marker_classification"))
     marker_call_line = live_marker_calls[0].lineno
+
+    def live_marker_reader_violations(candidate):
+        violations = []
+        tree = ast.parse(candidate)
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_menu_scroll_diagnostics"
+        ]
+        if len(calls) != 1:
+            violations.append("exact-bounded-reader-call")
+        if "expected_instance_id=expected_instance_id" not in candidate:
+            violations.append("exact-dialog-instance-binding")
+        if "timeout=2.0" not in candidate:
+            violations.append("fixed-publication-deadline")
+        if "bounded_logcat_snapshot" in candidate:
+            violations.append("no-global-tail-reader")
+        return tuple(violations)
+
+    removed_reader_mutation = live_marker_member.replace(
+        "wait_for_menu_scroll_diagnostics(", "wait_for_menu_scroll_diagnostics_removed(", 1
+    )
+    if "exact-bounded-reader-call" not in live_marker_reader_violations(removed_reader_mutation):
+        raise AssertionError("Removing the menu diagnostic publication reader escaped its mutation")
+    wrong_instance_mutation = live_marker_member.replace(
+        "expected_instance_id=expected_instance_id", "expected_instance_id=None", 1
+    )
+    if "exact-dialog-instance-binding" not in live_marker_reader_violations(wrong_instance_mutation):
+        raise AssertionError("Removing the exact Dialog instance binding escaped its mutation")
+
+    reader_member = member(
+        source, "def _menu_scroll_diagnostic_logcat_args(", "\ndef _menu_scroll_live_state("
+    )
+    def menu_log_reader_violations(candidate):
+        violations = []
+        if '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)' not in candidate:
+            violations.append("bounded-matching-line-cap")
+        if '"-e", MENU_SCROLL_LOGCAT_REGEX' not in candidate:
+            violations.append("tag-marker-regex-filter")
+        if '"-s", "NQV-Menu:V"' not in candidate:
+            violations.append("NQV-Menu-tag-filter")
+        if '"-t"' in candidate:
+            violations.append("global-tail-must-not-precede-tag-filter")
+        if "LAYOUT_[A-Z_]+" not in candidate:
+            violations.append("app-layout-error-marker-filter")
+        if "bounded_adb_command(" not in candidate or "timeout=min(0.45, remaining)" not in candidate:
+            violations.append("bounded-same-deadline-read")
+        if "observe_menu_scroll_marker_publication(" not in candidate:
+            violations.append("publication-state-classifier")
+        if '"app-failed"' not in candidate or '"pending"' not in candidate or '"ready"' not in candidate:
+            violations.append("three-state-publication-contract")
+        return tuple(violations)
+
+    if menu_log_reader_violations(reader_member):
+        raise AssertionError(
+            menu_scroll_contract_reason("diagnostic_marker_publication")
+            + ": " + repr(menu_log_reader_violations(reader_member))
+        )
+    no_regex_mutation = reader_member.replace(
+        '"-e", MENU_SCROLL_LOGCAT_REGEX,', '"-v", "brief",', 1
+    )
+    if "tag-marker-regex-filter" not in menu_log_reader_violations(no_regex_mutation):
+        raise AssertionError("Removing menu marker filtering escaped its mutation")
+    no_cap_mutation = reader_member.replace(
+        '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES),', '', 1
+    )
+    if "bounded-matching-line-cap" not in menu_log_reader_violations(no_cap_mutation):
+        raise AssertionError("Removing the filtered marker cap escaped its mutation")
+    no_failure_filter_mutation = reader_member.replace(
+        "LAYOUT_[A-Z_]+", "LAYOUT_FAILURE_OMITTED", 1
+    )
+    if "app-layout-error-marker-filter" not in menu_log_reader_violations(no_failure_filter_mutation):
+        raise AssertionError("Dropping layout failure diagnostics escaped its mutation")
+
+    menu_activity_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
+    ).read_text(encoding="utf-8")
+    def menu_failure_identity_violations(candidate):
+        violations = []
+        if "var menuGeometryInstanceId = 0" not in candidate:
+            violations.append("failure-marker-instance-storage")
+        if "menuGeometryInstanceId = System.identityHashCode(scroll)" not in candidate:
+            violations.append("failure-marker-exact-scroll-identity")
+        if '"MENU_LAYOUT_OBSERVATION_FAILED|reason=$reason|$details|instance=$menuGeometryInstanceId"' not in candidate:
+            violations.append("failure-marker-emits-dialog-identity")
+        return tuple(violations)
+    if menu_failure_identity_violations(menu_activity_source):
+        raise AssertionError(
+            "menu app failure diagnostics must identify their exact ScrollView: "
+            + repr(menu_failure_identity_violations(menu_activity_source))
+        )
+    wrong_failure_instance_mutation = menu_activity_source.replace(
+        "|instance=$menuGeometryInstanceId", "|instance=0", 1
+    )
+    if "failure-marker-emits-dialog-identity" not in menu_failure_identity_violations(
+        wrong_failure_instance_mutation
+    ):
+        raise AssertionError("Removing exact Dialog identity from app failure marker escaped its mutation")
     live_returns = [
         node.lineno for node in ast.walk(live_marker_tree) if isinstance(node, ast.Return)
     ]
@@ -14770,6 +14870,64 @@ def _menu_scroll_scoped_nodes(root, scroll_view):
     return descendants if len(descendants) > 1 else list(root.iter("node"))
 
 
+MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024
+MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"
+
+
+def _menu_scroll_diagnostic_logcat_args():
+    """Filter menu markers before applying the finite matching-record cap."""
+    return [
+        "logcat", "-d", "-b", "main",
+        "-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES),
+        "-e", MENU_SCROLL_LOGCAT_REGEX,
+        "-v", "time", "-s", "NQV-Menu:V",
+    ]
+
+
+def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):
+    """Observe this Dialog's complete marker set under one existing bounded deadline."""
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError("menu diagnostic publication timeout must be finite and positive")
+    deadline = time.monotonic() + timeout
+    last_log = ""
+    last_state = "pending"
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise RuntimeError(
+                "menu-scroll-diagnostic-layout-not-published-within-deadline: "
+                + f"timeoutSeconds={timeout:.3f}; lastState={last_state}; "
+                + "expectedInstance=" + str(expected_instance_id)
+                + "; lastLog=" + last_log[-5000:]
+            )
+        last_log = bounded_adb_command(
+            _menu_scroll_diagnostic_logcat_args(),
+            timeout=min(0.45, remaining),
+        )
+        try:
+            publication = observe_menu_scroll_marker_publication(
+                last_log, expected_instance_id=expected_instance_id
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                "menu-scroll-diagnostic-classification: " + str(error)
+                + "; lastLog=" + last_log[-5000:]
+            ) from error
+        last_state = publication["state"]
+        if last_state == "ready":
+            return publication["diagnostics"]
+        if last_state == "app-failed":
+            raise RuntimeError(
+                "menu-scroll-app-layout-observation-failed: " + publication["failure"]
+            )
+        if last_state != "pending":
+            raise RuntimeError("menu-scroll-diagnostic-publication-state-invalid: " + repr(publication))
+        remaining = deadline - time.monotonic()
+        if remaining > 0.0:
+            time.sleep(min(0.05, remaining))
+
+
 def _menu_scroll_live_state(root, scroll_view):
     """Classify all Dialog markers first, then reconcile the direct app-owned View snapshot."""
     attrs = scroll_view.attrib
@@ -14803,11 +14961,9 @@ def _menu_scroll_live_state(root, scroll_view):
             "menu-scroll-diagnostic-instance-missing: app-owned ScrollView metrics require exact View identity"
         )
 
-    log_text = bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)
-    try:
-        diagnostics = validate_marker_classification(log_text, expected_instance_id=expected_instance_id)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError("menu-scroll-diagnostic-classification: " + str(error)) from error
+    diagnostics = wait_for_menu_scroll_diagnostics(
+        expected_instance_id=expected_instance_id, timeout=2.0
+    )
     active = diagnostics["active"]
     if active is None:
         raise RuntimeError("menu-scroll-live-offset-stale: latest Dialog instance is dismissed or unavailable")

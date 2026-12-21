@@ -842,10 +842,23 @@ jobs:
               "menu_scroll_gutter_x(",
               "menu_scroll_offset_changed(previous_offset, offset)",
               "menu_scroll_viewport_clears_dock(bounds, dock_top_px, safe_inset // 2)",
-              "validate_marker_classification(log_text, expected_instance_id=expected_instance_id)",
+              "def wait_for_menu_scroll_diagnostics(expected_instance_id, timeout=2.0):",
+              "diagnostics = wait_for_menu_scroll_diagnostics(",
+              "expected_instance_id=expected_instance_id, timeout=2.0",
+              "observe_menu_scroll_marker_publication(",
+              "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024",
+              r'MENU_SCROLL_LOGCAT_REGEX = r"MENU_(SCROLL_[A-Z_]+|WINDOW_[A-Z_]+|LAYOUT_[A-Z_]+)\|"',
+              '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)',
+              '"-e", MENU_SCROLL_LOGCAT_REGEX',
+              '"-s", "NQV-Menu:V"',
+              'if last_state == "ready":',
+              'if last_state == "app-failed":',
+              "menu-scroll-diagnostic-layout-not-published-within-deadline",
+              "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
+              'menu_scroll_contract_reason("diagnostic_marker_publication")',
               "MENU_SCROLL_DIAGNOSTIC_PREFIXES",
               'menu_scroll_contract_reason("diagnostic_marker_classification")',
-              'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)',
+              "_test_ui_observation_budget_1071()",
               "_test_ui_observation_budget_1071()",
               "viewInstanceId",
               "windowRootInstanceId",
@@ -1108,6 +1121,8 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          if 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' in harness:
+              raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
           if harness.count("wait_for_acceptance_channel_ready(") < 5:
               raise SystemExit("Every navigation, input and app-owned UI-tree broadcast must wait for live receiver/Activity readiness")
           if "vn.nongquangvinh.nqvbrowser/.NavigationAcceptanceTestReceiver" in harness or "vn.nongquangvinh.nqvbrowser/.PrivateNavigationAcceptanceTestReceiver" in harness:

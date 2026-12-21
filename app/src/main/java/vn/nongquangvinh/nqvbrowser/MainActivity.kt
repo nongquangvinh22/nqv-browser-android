@@ -11213,6 +11213,7 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
         var menuGeometryAnimationStarted = false
+        var menuGeometryInstanceId = 0
 
         fun removeMenuGeometryLayoutListener() {
             val observer = menuGeometryLayoutObserver
@@ -11234,7 +11235,10 @@ open class MainActivity : android.app.Activity() {
             if (menuGeometryComplete) return
             menuGeometryComplete = true
             disposeMenuGeometryObservation()
-            android.util.Log.e("NQV-Menu", "MENU_LAYOUT_OBSERVATION_FAILED|reason=$reason|$details")
+            android.util.Log.e(
+                "NQV-Menu",
+                "MENU_LAYOUT_OBSERVATION_FAILED|reason=$reason|$details|instance=$menuGeometryInstanceId"
+            )
         }
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
@@ -11355,6 +11359,7 @@ open class MainActivity : android.app.Activity() {
                 }
             }
         }
+        menuGeometryInstanceId = System.identityHashCode(scroll)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             // Keep the last real action above the bottom edge when scrolled to the end.
