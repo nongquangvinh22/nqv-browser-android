@@ -41,8 +41,8 @@ def _slice_unique(source: str, start: str, end: str, label: str) -> str:
     if end_count != 1:
         _fail(label + " end anchor must occur exactly once; found=" + str(end_count))
     begin = source.index(start)
-    finish = source.index(end, begin + len(start))
-    if finish <= begin:
+    finish = source.index(end)
+    if finish < begin + len(start):
         _fail(label + " end anchor must follow its unique start anchor")
     return source[begin:finish]
 
@@ -243,8 +243,8 @@ def _owner_rebase_block(publisher: str) -> tuple[str, str | None]:
     if end_count != 1:
         return "", "owner-rebase-end-anchor"
     begin = publisher.index(start)
-    finish = publisher.index(end, begin + len(start))
-    if finish <= begin:
+    finish = publisher.index(end)
+    if finish < begin + len(start):
         return "", "owner-rebase-anchor-order"
     return publisher[begin:finish], ""
 
@@ -399,7 +399,7 @@ def _activity_issues(parts: dict[str, str]) -> list[str]:
 def _replace_in_span(
     source: str, start: str, end: str, anchor: str, replacement: str, label: str
 ) -> str:
-    block = _slice(source, start, end, label)
+    block = _slice_unique(source, start, end, label)
     count = block.count(anchor)
     if count != 1:
         _fail(label + " mutation anchor must occur exactly once; found=" + str(count))
@@ -465,7 +465,7 @@ def validate_contract(root: Path = ROOT) -> None:
         _assert_single_reason(label, actual, expected)
 
     fields_start = "        fun receiptFields(): Map<String, Any> = linkedMapOf("
-    fields_end = "\n    }\n    data class Progress"
+    fields_end = "\n    }\n\n    fun verify("
     terminal_mutations = (
         ("wrong cache revision", '"snapshotCacheRevision" to snapshotRevision,', '"snapshotCacheRevision" to revisionAfter,', "terminal-revision-binding"),
         ("wrong owner sequence", '"activityOwnerStateSequence" to ownerStateSequence,', '"activityOwnerStateSequence" to 0L,', "terminal-owner-binding"),
