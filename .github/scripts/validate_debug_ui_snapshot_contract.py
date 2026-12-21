@@ -33,6 +33,19 @@ def _slice(source: str, start: str, end: str, label: str) -> str:
         _fail(label + " end anchor is missing after its unique start anchor")
     return source[begin:finish]
 
+def _slice_unique(source: str, start: str, end: str, label: str) -> str:
+    start_count = source.count(start)
+    end_count = source.count(end)
+    if start_count != 1:
+        _fail(label + " start anchor must occur exactly once; found=" + str(start_count))
+    if end_count != 1:
+        _fail(label + " end anchor must occur exactly once; found=" + str(end_count))
+    begin = source.index(start)
+    finish = source.index(end, begin + len(start))
+    if finish <= begin:
+        _fail(label + " end anchor must follow its unique start anchor")
+    return source[begin:finish]
+
 
 def _missing(block: str, tokens: Iterable[str]) -> list[str]:
     return [token for token in tokens if token not in block]
@@ -155,11 +168,11 @@ def _receiver_issues(source: str, label: str) -> list[str]:
 
 def _terminal_parts(source: str) -> dict[str, str]:
     return {
-        "fields": _slice(
+        "fields": _slice_unique(
             source,
             "        fun receiptFields(): Map<String, Any> = linkedMapOf(",
             "\n    }\n\n    fun verify(",
-            "terminal proof receiptFields",
+            "terminal receipt fields",
         ),
         "verify": _slice(source, "    fun verify(", "    fun read(", "terminal proof verify"),
     }
@@ -220,32 +233,58 @@ def _terminal_issues(parts: dict[str, str]) -> list[str]:
     return issues
 
 
+def _owner_rebase_block(publisher: str) -> tuple[str, str | None]:
+    start = "                                fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {"
+    end = "                                fun writeAndReadOwnerRebase("
+    start_count = publisher.count(start)
+    end_count = publisher.count(end)
+    if start_count != 1:
+        return "", "owner-rebase-start-anchor"
+    if end_count != 1:
+        return "", "owner-rebase-end-anchor"
+    begin = publisher.index(start)
+    finish = publisher.index(end, begin + len(start))
+    if finish <= begin:
+        return "", "owner-rebase-anchor-order"
+    return publisher[begin:finish], ""
+
+
 def _activity_parts(source: str) -> dict[str, str]:
+    progress = _slice(
+        source,
+        "        private fun writeAcceptanceSnapshotProgress(",
+        "        private const val ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS",
+        "MainActivity progress writer",
+    )
+    dispatcher = _slice(
+        source,
+        "        private fun dispatchAcceptanceSnapshotToMain(",
+        "        private fun publishCachedNavigationSnapshot(",
+        "MainActivity Main-Looper dispatcher",
+    )
+    publisher = _slice(
+        source,
+        "        private fun publishCachedNavigationSnapshot(",
+        "        fun requestNavigationAcceptanceSnapshot(",
+        "MainActivity immutable-cache publisher",
+    )
+    owner_rebase, owner_rebase_anchor_issue = _owner_rebase_block(publisher)
     return {
-        "progress": _slice(
-            source,
-            "        private fun writeAcceptanceSnapshotProgress(",
-            "        private const val ACCEPTANCE_MAIN_LOOPER_START_TIMEOUT_MS",
-            "MainActivity progress writer",
-        ),
-        "dispatcher": _slice(
-            source,
-            "        private fun dispatchAcceptanceSnapshotToMain(",
-            "        private fun publishCachedNavigationSnapshot(",
-            "MainActivity Main-Looper dispatcher",
-        ),
-        "publisher": _slice(
-            source,
-            "        private fun publishCachedNavigationSnapshot(",
-            "        fun requestNavigationAcceptanceSnapshot(",
-            "MainActivity immutable-cache publisher",
-        ),
+        "progress": progress,
+        "dispatcher": dispatcher,
+        "publisher": publisher,
+        "owner_rebase": owner_rebase,
+        "owner_rebase_anchor_issue": owner_rebase_anchor_issue,
     }
 
 
 def _activity_issues(parts: dict[str, str]) -> list[str]:
-    progress, dispatcher, publisher = parts["progress"], parts["dispatcher"], parts["publisher"]
+    progress = parts["progress"]
+    dispatcher = parts["dispatcher"]
+    publisher = parts["publisher"]
+    owner_rebase = parts["owner_rebase"]
     issues: list[str] = []
+
     if _missing(
         progress,
         (
@@ -311,6 +350,49 @@ def _activity_issues(parts: dict[str, str]) -> list[str]:
         issues.append("publisher-write-cache-revision-binding")
     if publisher.count(rebase_revision_anchor) != 1:
         issues.append("publisher-rebase-cache-revision-binding")
+
+    anchor_issue = parts["owner_rebase_anchor_issue"]
+    if anchor_issue:
+        issues.append(anchor_issue)
+    else:
+        owner_rebase_contracts = (
+            ("owner-rebase-request-nonce-binding", ('.put("requestId", requestId)',)),
+            ("owner-rebase-source-binding", ('.put("snapshotSource", "immutable-main-thread-cache")',)),
+            ("owner-rebase-cache-revision-binding", ('.put("snapshotCacheRevision", candidate.revision)',)),
+            ("owner-rebase-activity-binding", ('.put("activity", owner.activityName)',)),
+            ("owner-rebase-activity-instance-binding", ('.put("activityInstanceId", owner.activityInstanceId)',)),
+            ("owner-rebase-process-binding", (
+                '.put("processId", owner.processId)',
+                '.put("processName", owner.processName)',
+                '.put("processInstanceId", owner.processInstanceId)',
+            )),
+            ("owner-rebase-lifecycle-generation-binding", ('.put("activityLifecycleGeneration", owner.lifecycleGeneration)',)),
+            ("owner-rebase-owner-sequence-binding", ('.put("activityOwnerStateSequence", owner.ownerStateSequence)',)),
+            ("owner-rebase-ui-revision-binding", ('.put("uiStateRevision", owner.uiStateRevision)',)),
+            ("owner-rebase-tab-page-binding", (
+                '.put("tabId", owner.activeTabId)',
+                '.put("pageKind", owner.pageKind)',
+            )),
+            ("owner-rebase-page-payload-binding", (
+                '.put("webViewUrl", owner.pageUrl)',
+                '.put("webViewTitle", owner.pageTitle)',
+            )),
+            ("owner-rebase-navigation-generation-binding", (
+                '.put("activeTabNavigationGeneration", owner.activeTabNavigationGeneration)',
+            )),
+            ("owner-rebase-focus-ime-binding", (
+                '.put("focusOwnerKind", owner.focusOwnerKind)',
+                '.put("focusOwnerInstanceId", owner.focusOwnerInstanceId)',
+                '.put("focusOwnerHasFocus", owner.focusOwnerHasFocus)',
+                '.put("focusOwnerHasWindowFocus", owner.focusOwnerHasWindowFocus)',
+                '.put("imeVisible", owner.imeVisible)',
+                '.put("modalKinds", JSONArray(owner.modalKinds))',
+                '.put("modalInstanceIds", JSONArray(owner.modalInstanceIds))',
+            )),
+        )
+        for diagnostic, required in owner_rebase_contracts:
+            if _missing(owner_rebase, required):
+                issues.append(diagnostic)
     return issues
 
 
@@ -441,10 +523,64 @@ def validate_contract(root: Path = ROOT) -> None:
         "publisher-rebase-cache-revision-binding",
     )
 
+    owner_rebase_start = "                                fun ownerRebasedPayload(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {"
+    owner_rebase_end = "                                fun writeAndReadOwnerRebase("
+    owner_rebase_mutations = (
+        ("missing owner-rebase start anchor", owner_rebase_start, "                                fun ownerRebasedPayloadMissing(owner: AcceptanceActivityOwnerStateContract.Snapshot): JSONObject {", "owner-rebase-start-anchor"),
+        ("duplicate owner-rebase start anchor", owner_rebase_start, owner_rebase_start + "\n" + owner_rebase_start, "owner-rebase-start-anchor"),
+        ("missing owner-rebase end anchor", owner_rebase_end, "                                fun writeAndReadOwnerRebaseMissing(", "owner-rebase-end-anchor"),
+        ("duplicate owner-rebase end anchor", owner_rebase_end, owner_rebase_end + "\n" + owner_rebase_end, "owner-rebase-end-anchor"),
+    )
+    for label, anchor, replacement, expected in owner_rebase_mutations:
+        changed_activity = _replace_in_span(
+            main_activity,
+            publisher_start,
+            publisher_end,
+            anchor,
+            replacement,
+            "immutable-cache publisher owner-rebase boundary",
+        )
+        _assert_single_reason(
+            label,
+            _activity_issues(_activity_parts(changed_activity)),
+            expected,
+        )
+
+    owner_payload_mutations = (
+        ("wrong owner-rebase nonce", '.put("requestId", requestId)', '.put("requestId", NAVIGATION_SNAPSHOT_CACHE_REQUEST_ID)', "owner-rebase-request-nonce-binding"),
+        ("wrong owner-rebase source", '.put("snapshotSource", "immutable-main-thread-cache")', '.put("snapshotSource", "mutable-live-view")', "owner-rebase-source-binding"),
+        ("wrong owner-rebase cache revision", '.put("snapshotCacheRevision", candidate.revision)', '.put("snapshotCacheRevision", revisionAfter)', "owner-rebase-cache-revision-binding"),
+        ("wrong owner-rebase Activity", '.put("activity", owner.activityName)', '.put("activity", "PrivateActivity")', "owner-rebase-activity-binding"),
+        ("wrong owner-rebase Activity instance", '.put("activityInstanceId", owner.activityInstanceId)', '.put("activityInstanceId", 0)', "owner-rebase-activity-instance-binding"),
+        ("wrong owner-rebase process instance", '.put("processInstanceId", owner.processInstanceId)', '.put("processInstanceId", "stale-process-instance")', "owner-rebase-process-binding"),
+        ("wrong owner-rebase lifecycle generation", '.put("activityLifecycleGeneration", owner.lifecycleGeneration)', '.put("activityLifecycleGeneration", 0L)', "owner-rebase-lifecycle-generation-binding"),
+        ("wrong owner-rebase owner sequence", '.put("activityOwnerStateSequence", owner.ownerStateSequence)', '.put("activityOwnerStateSequence", 0L)', "owner-rebase-owner-sequence-binding"),
+        ("wrong owner-rebase UI revision", '.put("uiStateRevision", owner.uiStateRevision)', '.put("uiStateRevision", -1L)', "owner-rebase-ui-revision-binding"),
+        ("wrong owner-rebase tab", '.put("tabId", owner.activeTabId)', '.put("tabId", "other-tab")', "owner-rebase-tab-page-binding"),
+        ("wrong owner-rebase page kind", '.put("pageKind", owner.pageKind)', '.put("pageKind", "home")', "owner-rebase-tab-page-binding"),
+        ("wrong owner-rebase URL", '.put("webViewUrl", owner.pageUrl)', '.put("webViewUrl", "")', "owner-rebase-page-payload-binding"),
+        ("wrong owner-rebase navigation generation", '.put("activeTabNavigationGeneration", owner.activeTabNavigationGeneration)', '.put("activeTabNavigationGeneration", -1L)', "owner-rebase-navigation-generation-binding"),
+        ("wrong owner-rebase focus/IME", '.put("imeVisible", owner.imeVisible)', '.put("imeVisible", false)', "owner-rebase-focus-ime-binding"),
+    )
+    for label, anchor, replacement, expected in owner_payload_mutations:
+        changed_activity = _replace_in_span(
+            main_activity,
+            owner_rebase_start,
+            owner_rebase_end,
+            anchor,
+            replacement,
+            "live owner-rebase payload",
+        )
+        _assert_single_reason(
+            label,
+            _activity_issues(_activity_parts(changed_activity)),
+            expected,
+        )
+
     print(
         "[debug-ui-snapshot-contract] PASS Main/Private receiver parity; nonce/kind/outcome/"
         "process-instance/receiver-instance receipt; terminal cache-revision/owner/Activity "
-        "instance; MainActivity progress/owner publication; 9 exact-reason negative mutations",
+        "instance; MainActivity progress/owner publication; 28 exact-reason negative mutations",
         flush=True,
     )
 

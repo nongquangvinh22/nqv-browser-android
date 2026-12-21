@@ -91,6 +91,7 @@ jobs:
 
       - name: Validate live Debug UI snapshot contract
         run: |
+          python3 .github/scripts/validate_debug_ui_snapshot_contract.py
           python3 - <<'PY'
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
