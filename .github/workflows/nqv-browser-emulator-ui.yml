@@ -42,6 +42,7 @@ jobs:
             .github/scripts/home_input_contract.py \
             .github/scripts/ui_observation_recovery.py \
             .github/scripts/menu_scroll_policy.py \
+            .github/scripts/browser_chrome_visibility_policy.py \
             .github/workflows/android-ci.yml \
             .github/workflows/nqv-browser-emulator-ui.yml \
             .github/scripts/preflight_python.py \
@@ -85,6 +86,9 @@ jobs:
 
       - name: Test bounded UI observation recovery fixtures
         run: python3 .github/scripts/ui_observation_recovery.py
+
+      - name: Test browser chrome delayed reverse-scroll and page-tap fixtures
+        run: python3 .github/scripts/browser_chrome_visibility_policy.py
 
       - name: Validate live Debug UI snapshot contract
         run: |
@@ -1094,6 +1098,17 @@ jobs:
               "_last_logcat_data_line",
               "_touch_reveal_transition",
               "_test_touch_reveal_transition_contract",
+              "browser_chrome_visibility_policy",
+              "run_browser_chrome_visibility_fixtures()",
+              "CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS",
+              "classify_reverse_scroll_observation(",
+              "classify_chrome_hide_observations(",
+              "_wait_for_reverse_scroll_resolution(",
+              "_scroll_down_to_hide_chrome_for_page_tap(",
+              "reverse-scroll restore confirmed by live Activity snapshots",
+              "Page-tap reveal live hidden precondition changed before ADB dispatch",
+              "single-snapshot reverse-scroll mutation",
+              "fullscreen-restored-page-tap-precondition",
               'baseline_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
               'final_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)',
               "boundary-evicted",

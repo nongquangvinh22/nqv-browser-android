@@ -369,6 +369,17 @@ from menu_scroll_policy import (
     run_fixtures as run_menu_scroll_policy_fixtures,
     validate_menu_scroll_contract_reasons,
 )
+from browser_chrome_visibility_policy import (
+    CHROME_HIDE_CONFIRM_TIMEOUT_SECONDS,
+    CHROME_POLL_INITIAL_SECONDS,
+    CHROME_POLL_MAX_SECONDS,
+    CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS,
+    browser_chrome_snapshot_identity,
+    classify_browser_chrome_snapshot,
+    classify_chrome_hide_observations,
+    classify_reverse_scroll_observation,
+    run_fixtures as run_browser_chrome_visibility_fixtures,
+)
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 def _validate_menu_window_layout_acceptance_bindings() -> None:
@@ -396,6 +407,7 @@ def _validate_menu_window_layout_acceptance_bindings() -> None:
 
 
 run_menu_scroll_policy_fixtures()
+run_browser_chrome_visibility_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
 if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
@@ -13751,7 +13763,11 @@ def ensure_native_toolbar_visible(needle, evidence_prefix=None, attempts=20):
     suffix = re.sub(r"[^a-z0-9_-]+", "-", needle.casefold()).strip("-")[:32] or "control"
     prefix = evidence_prefix or ("native-toolbar-restored-" + suffix)
     print(f"[acceptance] {needle!r} missing while CHROME_HIDDEN; restoring through a safe WebView touch", flush=True)
-    tap_webview_gutter_to_reveal(prefix, required_label=needle)
+    tap_webview_gutter_to_reveal(
+        prefix,
+        required_label=needle,
+        expected_identity=browser_chrome_snapshot_identity(runtime_state),
+    )
 
     # Fresh accessibility snapshot after animation; never reuse stale coordinates.
     for _ in range(attempts):
@@ -18233,6 +18249,134 @@ def _chrome_state_after_boundary(snapshot, boundary_line):
     }
 
 
+def _wait_for_reverse_scroll_resolution(initial_snapshot, expected_identity, deadline, label):
+    """Poll fresh Activity snapshots until chrome returns or the bounded deadline expires."""
+    latest = initial_snapshot
+    observations = []
+    delay = CHROME_POLL_INITIAL_SECONDS
+    while True:
+        state = classify_browser_chrome_snapshot(latest, expected_identity)
+        if state not in ("shown", "hidden", "transitioning"):
+            raise RuntimeError(
+                "Reverse-scroll chrome observation lost its live owner/precondition: "
+                + f"label={label!r} state={state!r} expected={expected_identity!r} snapshot={latest!r}"
+            )
+        observations.append(state)
+        if state == "shown":
+            return "reverse-restored", latest, observations
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            latest = request_app_navigation_snapshot(timeout=1.0)
+            final_state = classify_browser_chrome_snapshot(latest, expected_identity)
+            observations.append(final_state)
+            decision = classify_reverse_scroll_observation(final_state, deadline_expired=True)
+            print(
+                "[acceptance][browser-chrome-state] "
+                + f"label={label} finalSample={final_state} decision={decision} "
+                + f"revision={latest.get('snapshotCacheRevision')} samples={observations!r}",
+                flush=True,
+            )
+            if decision in ("reverse-restored", "page-tap-from-hidden"):
+                return decision, latest, observations
+            raise RuntimeError(
+                "Browser chrome remained unstable or changed owner at the reverse-scroll deadline; "
+                + f"label={label!r} samples={observations!r} snapshot={latest!r}"
+            )
+        print(
+            "[acceptance][browser-chrome-state] "
+            + f"label={label} sample={state} decision=wait-for-chrome-restore "
+            + f"revision={latest.get('snapshotCacheRevision')} samples={observations!r}",
+            flush=True,
+        )
+        time.sleep(min(delay, remaining))
+        delay = min(CHROME_POLL_MAX_SECONDS, delay * 1.6)
+        remaining = max(0.0, deadline - time.monotonic())
+        latest = request_app_navigation_snapshot(timeout=min(2.5, max(0.6, remaining)))
+
+
+def _wait_for_live_chrome_hidden(expected_identity, label, initial_snapshot=None):
+    """Require two consecutive same-owner hidden snapshots after a real page-down gesture."""
+    deadline = time.monotonic() + CHROME_HIDE_CONFIRM_TIMEOUT_SECONDS
+    latest = initial_snapshot
+    observations = []
+    delay = CHROME_POLL_INITIAL_SECONDS
+    while True:
+        if latest is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            latest = request_app_navigation_snapshot(timeout=min(2.5, max(0.6, remaining)))
+        state = classify_browser_chrome_snapshot(latest, expected_identity)
+        if state not in ("shown", "hidden", "transitioning"):
+            raise RuntimeError(
+                "Chrome hide confirmation lost its live Activity/tab owner: "
+                + f"label={label!r} state={state!r} expected={expected_identity!r} snapshot={latest!r}"
+            )
+        observations.append(state)
+        expired = time.monotonic() >= deadline
+        decision = classify_chrome_hide_observations(observations, deadline_expired=expired)
+        print(
+            "[acceptance][browser-chrome-state] "
+            + f"label={label} sample={state} decision={decision} observations={observations!r}",
+            flush=True,
+        )
+        if decision == "hidden-confirmed":
+            return latest, observations
+        if decision == "deadline-unstable":
+            raise RuntimeError(
+                "Page-down gesture did not establish two consecutive live chrome-hidden snapshots: "
+                + f"label={label!r} observations={observations!r} latest={latest!r}"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            latest = request_app_navigation_snapshot(timeout=1.0)
+            final_state = classify_browser_chrome_snapshot(latest, expected_identity)
+            observations.append(final_state)
+            final_decision = classify_chrome_hide_observations(observations, deadline_expired=True)
+            if final_decision == "hidden-confirmed":
+                return latest, observations
+            raise RuntimeError(
+                "Page-down gesture did not establish two consecutive live chrome-hidden snapshots: "
+                + f"label={label!r} observations={observations!r} latest={latest!r}"
+            )
+        time.sleep(min(delay, remaining))
+        delay = min(CHROME_POLL_MAX_SECONDS, delay * 1.6)
+        remaining = max(0.0, deadline - time.monotonic())
+        latest = request_app_navigation_snapshot(timeout=min(2.5, max(0.6, remaining)))
+
+
+def _scroll_down_to_hide_chrome_for_page_tap(shown_snapshot, expected_identity, evidence_prefix):
+    """Re-establish a real hidden state after reverse-scroll has already restored the toolbar."""
+    state = classify_browser_chrome_snapshot(shown_snapshot, expected_identity)
+    if state != "shown":
+        raise AssertionError(
+            "Reverse-scroll restore must be live-confirmed before re-hiding for page-tap: "
+            + f"state={state!r} snapshot={shown_snapshot!r}"
+        )
+    bounds = _snapshot_rect(shown_snapshot.get("webViewBounds"))
+    if bounds is None:
+        raise RuntimeError("Cannot re-hide chrome without live WebView screen bounds: " + repr(shown_snapshot))
+    left, top, right, bottom = bounds
+    if right <= left or bottom - top < 160:
+        raise RuntimeError("Cannot re-hide chrome with invalid WebView bounds: " + repr(bounds))
+    x = (left + right) // 2
+    start_y = int(top + (bottom - top) * 0.72)
+    end_y = int(top + (bottom - top) * 0.28)
+    (out / (evidence_prefix + "-rehide-attempt.txt")).write_text(
+        f"Reverse-scroll restored chrome; re-hide with real in-page swipe from {(x, start_y)} to {(x, end_y)} "
+        + f"inside WebView={bounds}; expectedIdentity={expected_identity!r}\n",
+        encoding="utf-8",
+    )
+    adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
+    hidden_snapshot, observations = _wait_for_live_chrome_hidden(
+        expected_identity, evidence_prefix + "-rehide"
+    )
+    (out / (evidence_prefix + "-rehide-confirmed.txt")).write_text(
+        f"PASS same Activity/tab hidden state confirmed by consecutive live snapshots: {observations!r}\n"
+        + json.dumps(hidden_snapshot, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return hidden_snapshot
+
+
 def _test_chrome_visibility_boundary_contract():
     """A historical CHROME_HIDDEN marker cannot prove the page is hidden now."""
     old_hidden = "12-19 13:13:04.884 D/NQV-BrowserChrome(1): CHROME_HIDDEN"
@@ -18464,41 +18608,66 @@ _test_chrome_visibility_boundary_contract()
 _test_touch_reveal_transition_contract()
 
 
-def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa chỉ và tìm kiếm"):
-    """Exercise a real non-clickable page tap only while chrome is verified hidden."""
+def tap_webview_gutter_to_reveal(
+    evidence_prefix,
+    required_label="Thanh địa chỉ và tìm kiếm",
+    expected_identity=None,
+):
+    """Exercise page-tap reveal only from a same-owner, live-confirmed hidden chrome state."""
+    # The single-snapshot reverse-scroll mutation is rejected by the state-policy fixture.
     live_before = request_app_navigation_snapshot(timeout=4.0)
     modal_kinds = live_before.get("modalKinds") or []
     if modal_kinds:
         raise AssertionError("Refusing page-tap reveal while native modal is open: " + repr(modal_kinds))
-    if live_before.get("chromeVisible") is not False:
+    identity = expected_identity or browser_chrome_snapshot_identity(live_before)
+    live_state = classify_browser_chrome_snapshot(live_before, identity)
+    if live_state != "hidden":
         raise AssertionError(
-            "Page-tap reveal precondition requires live chromeVisible=false; historical CHROME_HIDDEN "
-            "log records are not state evidence: " + repr({
-                "chromeVisible": live_before.get("chromeVisible"),
-                "modalKinds": modal_kinds,
-                "activity": live_before.get("activity"),
-                "tabId": live_before.get("tabId"),
-            })
+            "Page-tap reveal precondition requires same-owner live chromeVisible=false and addressVisible=false; "
+            "historical CHROME_HIDDEN log records are not state evidence: "
+            + repr({"state": live_state, "snapshot": live_before, "expectedIdentity": identity})
         )
     root_before = ui_tree()
     x, y, bounds, wm_output, tap_geometry = safe_page_tap_point(root_before, modal_kinds)
 
-    # Baseline and all polls deliberately use the same bounded command. The old
-    # unbounded-baseline-vs-1000-line-tail count comparison caused false failures
-    # when the old log held more markers than a later truncated snapshot.
+    # Logcat is only a transition boundary. Re-read live Activity state after geometry
+    # acquisition, immediately before ADB dispatch, to close the precondition race.
     baseline_log = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
     baseline_boundary = _last_logcat_data_line(baseline_log)
     boundary_state = "present" if baseline_boundary is not None else "empty-before-tap"
+    pre_tap_snapshot = request_app_navigation_snapshot(timeout=2.5)
+    pre_tap_state = classify_browser_chrome_snapshot(pre_tap_snapshot, identity)
+    fresh_bounds = _snapshot_rect(pre_tap_snapshot.get("webViewBounds"))
+    point_inside_fresh_webview = (
+        fresh_bounds is not None
+        and fresh_bounds[0] <= x < fresh_bounds[2]
+        and fresh_bounds[1] <= y < fresh_bounds[3]
+    )
+    if pre_tap_state != "hidden" or not point_inside_fresh_webview:
+        capture(evidence_prefix + "-precondition-lost.png")
+        (out / (evidence_prefix + "-precondition-lost.txt")).write_text(
+            f"Page-tap dispatch refused; preTapState={pre_tap_state!r}; expectedIdentity={identity!r}\n"
+            + f"tapPoint={(x, y)!r}; geometryBounds={bounds!r}; freshBounds={fresh_bounds!r}\n"
+            + json.dumps(pre_tap_snapshot, ensure_ascii=False, indent=2)
+            + "\n\nLogcat boundary is diagnostic only:\n" + str(baseline_boundary),
+            encoding="utf-8",
+        )
+        raise AssertionError(
+            "Page-tap reveal live hidden precondition changed before ADB dispatch; "
+            + f"state={pre_tap_state!r} point={(x, y)!r} freshBounds={fresh_bounds!r}"
+        )
+
     (out / (evidence_prefix + "-attempt.txt")).write_text(
-        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; " +
-        f"densityDpi={tap_geometry['density_dpi']:g} " +
-        f"statusBarClearanceDp={tap_geometry['status_bar_clearance_dp']:g} " +
-        f"statusBarClearancePx={tap_geometry['status_bar_clearance_px']} " +
-        f"revealLimitDp={tap_geometry['reveal_limit_dp']:g} " +
-        f"safeY={tap_geometry['safe_y']}; " +
-        f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n" +
-        f"logcatSource=bounded-main-tail maxLines=1000 boundaryState={boundary_state}\n" +
-        f"baselineBoundary={baseline_boundary!r}\n",
+        f"Tap non-clickable WebView point=({x},{y}) bounds={bounds}; "
+        + f"densityDpi={tap_geometry['density_dpi']:g} "
+        + f"statusBarClearanceDp={tap_geometry['status_bar_clearance_dp']:g} "
+        + f"statusBarClearancePx={tap_geometry['status_bar_clearance_px']} "
+        + f"revealLimitDp={tap_geometry['reveal_limit_dp']:g} "
+        + f"safeY={tap_geometry['safe_y']}; "
+        + f"topEdgeBottom={tap_geometry['top_edge_bottom']}; wm={wm_output!r}\n"
+        + f"logcatSource=bounded-main-tail maxLines=1000 boundaryState={boundary_state}\n"
+        + f"baselineBoundary={baseline_boundary!r}\n"
+        + f"preTapState={pre_tap_state!r} preTapIdentity={identity!r}\n",
         encoding="utf-8"
     )
     tap_started_at = time.monotonic()
@@ -18522,20 +18691,18 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
         (out / (evidence_prefix + "-failed.txt")).write_text(
             ui_text(failed_tree) + "\n\nTap=(%d,%d) WebView=%r\nwm size:\n%s" %
             (x, y, bounds, wm_output) +
-            f"\n\nTapStartedMonotonic={tap_started_at:.6f}\n" +
-            f"Transition={json.dumps(transition, ensure_ascii=False, indent=2)}\n" +
-            f"BaselineBoundary={baseline_boundary!r}\n\nChrome log:\n" + final_log,
+            f"\n\nTapStartedMonotonic={tap_started_at:.6f}\n"
+            + f"Transition={json.dumps(transition, ensure_ascii=False, indent=2)}\n"
+            + f"BaselineBoundary={baseline_boundary!r}\n\nChrome log:\n" + final_log,
             encoding="utf-8"
         )
         raise AssertionError(
-            "Page tap did not complete a fresh TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> " +
-            "FULL_BLEED_OVERLAY -> CHROME_SHOWN sequence after the tap boundary; " +
-            f"state={transition['state']}; tap=({x},{y}) webview={bounds}; " +
-            "log=" + final_log[-3000:]
+            "Page tap did not complete a fresh TOUCH_UP_OBSERVED -> TOUCH_REVEAL -> "
+            + "FULL_BLEED_OVERLAY -> CHROME_SHOWN sequence after the tap boundary; "
+            + f"state={transition['state']}; tap=({x},{y}) webview={bounds}; "
+            + "log=" + final_log[-3000:]
         )
 
-    # Transition logs are necessary but not sufficient: wait for the requested
-    # native control to return to accessibility after its visibility animation.
     required_point = None
     last_tree = None
     for _ in range(35):
@@ -18552,18 +18719,17 @@ def tap_webview_gutter_to_reveal(evidence_prefix, required_label="Thanh địa c
             encoding="utf-8"
         )
         raise AssertionError(
-            f"CHROME_SHOWN was logged but native control {required_label!r} never became accessible; UI=" +
-            ui_text(last_tree)[-1800:]
+            f"CHROME_SHOWN was logged but native control {required_label!r} never became accessible; UI="
+            + ui_text(last_tree)[-1800:]
         )
     capture(evidence_prefix + ".png")
     (out / (evidence_prefix + ".txt")).write_text(
-        f"PASS requiredControl={required_label!r} point=({x},{y}) webview={bounds} " +
-        f"restoredControl={required_point}\n" +
-        f"touchTransition={json.dumps(transition, ensure_ascii=False)}\n" + final_log,
+        f"PASS requiredControl={required_label!r} point=({x},{y}) webview={bounds} "
+        + f"restoredControl={required_point}\n"
+        + f"touchTransition={json.dumps(transition, ensure_ascii=False)}\n" + final_log,
         encoding="utf-8"
     )
     return x, y, bounds, final_log
-
 
 
 def set_focused_browser_input_exact(url, target, selected_state, private_mode=False, expected_tab_id=""):
@@ -18733,6 +18899,8 @@ def enter_url(url):
     deadline = time.monotonic() + 52.0
     reverse_swipe_sent = False
     touch_reveal_sent = False
+    reverse_restore_identity = None
+    reverse_restore_deadline = None
     selected_point = None
     selected_home = False
     selected_state = "pending"
@@ -18750,6 +18918,49 @@ def enter_url(url):
         # Normal 26ms ACKs return immediately; the larger ceiling is failure-only.
         snapshot = request_app_navigation_snapshot(timeout=12.0)
         last_snapshot = snapshot
+
+        # Poll reverse-scroll restoration before accessibility traversal can consume
+        # the animation window. Each sample is a fresh app-owned Activity snapshot.
+        if (
+            reverse_swipe_sent
+            and not touch_reveal_sent
+            and snapshot.get("activityForeground") is True
+            and not snapshot.get("modalKinds")
+        ):
+            if reverse_restore_identity is None or reverse_restore_deadline is None:
+                raise RuntimeError("Reverse-scroll state lost its captured Activity/tab identity")
+            resolution, resolved_snapshot, observations = _wait_for_reverse_scroll_resolution(
+                snapshot, reverse_restore_identity, reverse_restore_deadline, "enter-url-reverse-scroll"
+            )
+            if resolution == "reverse-restored":
+                print(
+                    "[acceptance][url-state] reverse-scroll restore confirmed by live Activity snapshots; "
+                    "re-establishing the hidden page-tap precondition",
+                    flush=True,
+                )
+                _scroll_down_to_hide_chrome_for_page_tap(
+                    resolved_snapshot, reverse_restore_identity, "enter-url-toolbar-page-tap"
+                )
+                print(
+                    "[acceptance][url-state] page-down re-hide confirmed; dispatching distinct page-tap reveal",
+                    flush=True,
+                )
+            elif resolution == "page-tap-from-hidden":
+                print(
+                    "[acceptance][url-state] reverse-scroll deadline expired with live chrome still hidden; "
+                    "page-tap proceeds from that same-owner hidden state",
+                    flush=True,
+                )
+            else:
+                raise RuntimeError(
+                    "Reverse-scroll state machine returned an unsupported result: "
+                    + repr((resolution, observations, resolved_snapshot))
+                )
+            tap_webview_gutter_to_reveal(
+                "enter-url-toolbar-restored-by-page-tap", expected_identity=reverse_restore_identity
+            )
+            touch_reveal_sent = True
+            continue
 
         # YouTube navigation and the video master-OFF cold-restart probe can
         # begin from the new-tab page. The live app snapshot already contains
@@ -18829,6 +19040,8 @@ def enter_url(url):
             time.sleep(0.18)
             reverse_swipe_sent = False
             touch_reveal_sent = False
+            reverse_restore_identity = None
+            reverse_restore_deadline = None
             continue
 
         page_kind = snapshot.get("pageKind")
@@ -18971,18 +19184,15 @@ def enter_url(url):
                     f"from={(x,start_y)} to={(x,end_y)}"
                 )
                 print("[acceptance][url-state] " + last_reason, flush=True)
+                reverse_restore_identity = browser_chrome_snapshot_identity(snapshot)
                 adb("shell", "input", "swipe", str(x), str(start_y), str(x), str(end_y), "450")
                 reverse_swipe_sent = True
-                time.sleep(0.45)
-                continue
-
-            if not snapshot.get("chromeVisible") and reverse_swipe_sent and not touch_reveal_sent:
+                reverse_restore_deadline = time.monotonic() + CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS
                 print(
-                    "[acceptance][url-state] reverse-scroll did not restore chrome; verifying page-touch reveal",
-                    flush=True
+                    "[acceptance][url-state] waiting for live reverse-scroll chrome restore "
+                    + f"within {CHROME_REVERSE_SCROLL_RESTORE_TIMEOUT_SECONDS:.1f}s",
+                    flush=True,
                 )
-                tap_webview_gutter_to_reveal("enter-url-toolbar-restored-by-page-tap")
-                touch_reveal_sent = True
                 continue
 
             if not snapshot.get("chromeVisible"):
@@ -22426,29 +22636,30 @@ capture("14-fullscreen-hidden.png")
 # never the historical presence of a CHROME_HIDDEN substring in logcat.
 time.sleep(0.8)
 settled_before_touch = request_app_navigation_snapshot(timeout=4.0)
-if settled_before_touch.get("chromeVisible") is not False:
+fullscreen_chrome_identity = browser_chrome_snapshot_identity(settled_before_touch)
+fullscreen_hide_gesture_sent = False
+if classify_browser_chrome_snapshot(settled_before_touch, fullscreen_chrome_identity) != "hidden":
     hide_baseline = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
     hide_boundary = _last_logcat_data_line(hide_baseline)
     if hide_boundary is None:
-        raise AssertionError("Cannot establish a fresh log boundary before the single corrective hide gesture")
+        raise AssertionError("Cannot establish a diagnostic log boundary before fullscreen corrective hide gesture")
     adb("shell", "input", "swipe", "540", "1450", "540", "700", "1100")
+    fullscreen_hide_gesture_sent = True
     hide_after = bounded_logcat_snapshot(["NQV-BrowserChrome:D"], timeout=3.0)
-    hide_transition = _chrome_state_after_boundary(hide_after, hide_boundary)
-    if hide_transition["state"] != "hidden":
-        raise AssertionError(
-            "Corrective page scroll did not produce a fresh FULL_BLEED_OVERLAY(false) -> CHROME_HIDDEN "
-            "transition; refusing to run the page-tap assertion from an already-shown state: " +
-            repr(hide_transition)
-        )
-    settled_before_touch = request_app_navigation_snapshot(timeout=4.0)
-    if settled_before_touch.get("chromeVisible") is not False:
-        raise AssertionError(
-            "Fresh CHROME_HIDDEN log does not match the live Activity snapshot: " +
-            repr(settled_before_touch)
-        )
+    (out / "15-fullscreen-hide-transition-diagnostic.txt").write_text(
+        "Logcat is diagnostic only; live snapshot polling owns the hidden-state decision.\n"
+        + "boundary=" + repr(hide_boundary) + "\n" + hide_after,
+        encoding="utf-8",
+    )
+settled_before_touch, fullscreen_hidden_observations = _wait_for_live_chrome_hidden(
+    fullscreen_chrome_identity,
+    "fullscreen-restored-page-tap-precondition",
+    initial_snapshot=None if fullscreen_hide_gesture_sent else settled_before_touch,
+)
 tap_webview_gutter_to_reveal(
     "15-fullscreen-restored-by-page-tap",
-    required_label="Menu NQV Browser"
+    required_label="Menu NQV Browser",
+    expected_identity=fullscreen_chrome_identity,
 )
 restored_log = adb("logcat", "-d", "-s", "NQV-BrowserChrome:D", check=False)
 (out / "15-fullscreen-touch-log.txt").write_text(restored_log, encoding="utf-8")
