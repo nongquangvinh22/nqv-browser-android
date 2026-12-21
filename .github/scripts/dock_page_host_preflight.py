@@ -246,13 +246,87 @@ def main() -> None:
         < invalid_log_index
     ):
         fail("menu listener object/callback/register/y/Window-write/fresh-measure ordering is invalid")
-    animation_end_action_index = menu_method.find(".withEndAction {", invalid_log_index)
+    # All three initial-observation entry points converge on one idempotent,
+    # deadline-bounded settle gate. The animation callback must request a fresh
+    # ScrollView layout and enter that gate; the gate alone may measure geometry,
+    # after decor/sheet/scroll bounds and the property animation are stable.
+    scheduler_index = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)")
+    scheduler_end = menu_method.find("if (menuDialogDecor == null)", scheduler_index)
+    scheduler_block = (
+        menu_method[scheduler_index:scheduler_end]
+        if scheduler_index >= 0 and scheduler_end > scheduler_index else ""
+    )
+    initial_listener_index = menu_method.find(
+        "val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+    )
+    global_layout_trigger_index = menu_method.find(
+        'scheduleMenuGeometryMeasurement("dialog-global-layout")', initial_listener_index
+    )
+    initial_listener_registration_index = menu_method.find(
+        "initialObserver.addOnGlobalLayoutListener(initialLayoutListener)", global_layout_trigger_index
+    )
+    dialog_open_trigger_index = menu_method.find(
+        'scheduleMenuGeometryMeasurement("dialog-open")', initial_listener_registration_index
+    )
+    animation_end_action_index = menu_method.find(".withEndAction {", dialog_open_trigger_index)
     animation_layout_index = menu_method.find("scroll.requestLayout()", animation_end_action_index)
-    initial_geometry_call_index = menu_method.find("measureMenuGeometry()", animation_layout_index)
-    if not (
-        invalid_log_index < animation_end_action_index < animation_layout_index < initial_geometry_call_index
+    animation_trigger_index = menu_method.find(
+        'scheduleMenuGeometryMeasurement("animation-end")', animation_layout_index
+    )
+    required_settle_tokens = (
+        "beginMenuGeometryObservation()",
+        "if (menuGeometrySettleRunnable != null) return",
+        "val settle = object : Runnable",
+        "if (now >= menuGeometryDeadlineUptimeMs)",
+        "initial-layout-settle-deadline-exceeded",
+        "menuDialogDecor?.isLaidOut == true",
+        "sheet.isLaidOut && scroll.isLaidOut",
+        "scroll.width > 0 && scroll.height > 0 && content.height > 0",
+        "menuGeometryAnimationStarted &&",
+        "sheet.alpha >= 0.999f",
+        "kotlin.math.abs(sheet.translationY) <= dp(1).toFloat()",
+        "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
+        "scroll.requestLayout()",
+        "measureMenuGeometry()",
+    )
+    missing_settle_tokens = [item for item in required_settle_tokens if item not in scheduler_block]
+    settle_positions = tuple(
+        scheduler_block.find(item) for item in (
+            "if (menuGeometrySettleRunnable != null) return",
+            "val layoutReady =",
+            "val animationSettled =",
+            "scroll.requestLayout()",
+            "measureMenuGeometry()",
+        )
+    )
+    animation_callback_end = menu_method.find(".start()", animation_trigger_index)
+    animation_callback = (
+        menu_method[animation_end_action_index:animation_callback_end]
+        if animation_end_action_index >= 0 and animation_callback_end > animation_end_action_index else ""
+    )
+    if (
+        missing_settle_tokens
+        or min(
+            scheduler_index, scheduler_end, initial_listener_index, global_layout_trigger_index,
+            initial_listener_registration_index, dialog_open_trigger_index, animation_end_action_index,
+            animation_layout_index, animation_trigger_index
+        ) < 0
+        or not (
+            scheduler_index < initial_listener_index < global_layout_trigger_index
+            < initial_listener_registration_index < dialog_open_trigger_index
+            < animation_end_action_index < animation_layout_index < animation_trigger_index
+        )
+        or min(settle_positions) < 0
+        or not all(left < right for left, right in zip(settle_positions, settle_positions[1:]))
+        or "measureMenuGeometry()" in animation_callback
+        or menu_method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1
+        or menu_method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1
+        or menu_method.count('scheduleMenuGeometryMeasurement("animation-end")') != 1
     ):
-        fail("menu animation-end must request layout and invoke initial geometry measurement")
+        fail(
+            "menu animation-end must request layout and route initial geometry through the "
+            "single bounded stable-settle gate; missing=" + repr(missing_settle_tokens)
+        )
     if menu_method.count("dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)") != 1:
         fail("menu must use one dynamic per-correction global-layout registration callsite")
     if menu_method.count("MenuScrollLayoutPolicy.requiredWindowLiftPx(") != 1:

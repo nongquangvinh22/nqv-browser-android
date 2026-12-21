@@ -25,8 +25,8 @@ REASONS = {
         "its listener/deadline callback on completion, failure and dismissal"
     ),
     "window_layout_initial_observation": (
-        "every newly shown menu Dialog must start one deadline-bounded live layout observation "
-        "independent of the property-animation end callback, and measure only after the laid-out sheet settles"
+        "Dialog-open, decor-layout and animation-end must converge on one idempotent deadline-bounded settle gate; "
+        "animation-end requests a fresh ScrollView layout, and geometry is measured only after the laid-out sheet settles"
     ),
 }
 
@@ -58,13 +58,15 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     animation_post = method.find("menuDialogDecor.post {")
     animation_start = method.find("menuGeometryAnimationStarted = true", animation_post)
     end_action = method.find('.withEndAction {', animation_post)
-    animation_trigger = method.find('scheduleMenuGeometryMeasurement("animation-end")', end_action)
-    positions = (show, decor, begin, measure, scheduler, initial_listener, register, open_trigger, animation_post)
-    if min(positions) < 0 or min(animation_start, end_action, animation_trigger) < 0:
+    animation_layout = method.find("scroll.requestLayout()", end_action)
+    animation_trigger = method.find('scheduleMenuGeometryMeasurement("animation-end")', animation_layout)
+    positions = (
+        show, decor, begin, measure, scheduler, initial_listener, register, open_trigger,
+        animation_post, animation_start, end_action, animation_layout, animation_trigger,
+    )
+    if min(positions) < 0:
         return "window_layout_initial_observation"
     if not all(left < right for left, right in zip(positions, positions[1:])):
-        return "window_layout_initial_observation"
-    if not (animation_post < animation_start < end_action < animation_trigger):
         return "window_layout_initial_observation"
     listener_block = method[initial_listener:register]
     if (
@@ -90,9 +92,17 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "sheet.alpha >= 0.999f",
         "kotlin.math.abs(sheet.translationY) <= dp(1).toFloat()",
         "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
+        "scroll.requestLayout()",
         "measureMenuGeometry()",
     )
     if any(token not in scheduler_block for token in required_scheduler):
+        return "window_layout_initial_observation"
+    settle_request = scheduler_block.find("scroll.requestLayout()")
+    settle_measure = scheduler_block.find("measureMenuGeometry()", settle_request)
+    if not (
+        scheduler_block.count("scroll.requestLayout()") == 1
+        and settle_request >= 0 and settle_measure > settle_request
+    ):
         return "window_layout_initial_observation"
     if (
         "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }" not in method
@@ -314,6 +324,13 @@ def run_fixtures() -> None:
         ("remove-dialog-global-layout-trigger", main_source,
          'scheduleMenuGeometryMeasurement("dialog-global-layout")',
          "Unit", "window_layout_initial_observation"),
+        ("remove-animation-end-trigger", main_source,
+         'scheduleMenuGeometryMeasurement("animation-end")',
+         "Unit", "window_layout_initial_observation"),
+        ("remove-animation-end-layout-request", main_source,
+         '.withEndAction {\n                    scroll.requestLayout()\n                    scheduleMenuGeometryMeasurement("animation-end")',
+         '.withEndAction {\n                    Unit\n                    scheduleMenuGeometryMeasurement("animation-end")',
+         "window_layout_initial_observation"),
         ("measure-before-sheet-settles", main_source,
          "val animationSettled = menuGeometryAnimationStarted &&",
          "val animationSettled = true &&", "window_layout_initial_observation"),
@@ -374,7 +391,7 @@ def run_fixtures() -> None:
     print(
         "PASS: one dynamic per-correction listener callsite/order; stale-frame proof; "
         "4 attempts/1,500ms; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
-        "16 exact-reason mutations",
+        + str(len(mutations)) + " exact-reason mutations",
         flush=True,
     )
 
