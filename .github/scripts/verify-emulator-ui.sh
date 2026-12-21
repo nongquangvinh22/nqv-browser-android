@@ -14177,26 +14177,40 @@ def _test_menu_state_observation_hierarchy_fixtures():
     activity_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
     ).read_text(encoding="utf-8")
-    required_dialog_roots = (
-        "acceptanceModalDialogs.keys",
-        ".filter { it.isShowing }",
-        ".mapNotNull { it.window?.decorView }",
-        ".forEach(::addNativeNode)",
+    tracked_dialog_root_block = (
+        "        acceptanceModalDialogs.keys\n"
+        "            .filter { it.isShowing }\n"
+        "            .mapNotNull { it.window?.decorView }\n"
+        "            .forEach(::addNativeNode)"
     )
+
     def dialog_root_coverage_violations(candidate):
-        return tuple(item for item in required_dialog_roots if item not in candidate)
+        # Match the complete snapshot block, not an individual token that also
+        # appears in unrelated focus/visibility code elsewhere in MainActivity.
+        block_count = candidate.count(tracked_dialog_root_block)
+        return () if block_count == 1 else (
+            "exact tracked Dialog decor-root snapshot block (count="
+            + str(block_count) + ")",
+        )
 
     if dialog_root_coverage_violations(activity_source):
         raise AssertionError(
-            "app-owned UI snapshot no longer includes the exact tracked menu/settings Dialog roots: "
+            "app-owned UI snapshot no longer includes exactly one tracked menu/settings Dialog root block: "
             + repr(dialog_root_coverage_violations(activity_source))
         )
+
+    # Mutate the precise hierarchy block. Other uses of acceptanceModalDialogs.keys
+    # must not mask a regression in the snapshot's separately-windowed Dialog roots.
     omitted_dialog_root_mutation = activity_source.replace(
-        "acceptanceModalDialogs.keys", "acceptanceModalDialogsRemoved.keys", 1
+        tracked_dialog_root_block,
+        tracked_dialog_root_block.replace(
+            "acceptanceModalDialogs.keys",
+            "acceptanceModalDialogsRemoved.keys",
+            1,
+        ),
+        1,
     )
-    if "acceptanceModalDialogs.keys" not in dialog_root_coverage_violations(
-        omitted_dialog_root_mutation
-    ):
+    if not dialog_root_coverage_violations(omitted_dialog_root_mutation):
         raise AssertionError(
             "Removing tracked Dialog roots from the app-owned snapshot escaped its mutation"
         )
