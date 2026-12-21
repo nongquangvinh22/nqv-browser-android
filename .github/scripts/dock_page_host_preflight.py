@@ -151,11 +151,28 @@ def main() -> None:
         'val windowHeight = dialog.window?.decorView?.height ?: 0',
         'val sheetHeight = sheet.height',
         'val scrollHeight = scroll.height',
-        'val bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP',
+        'val bottomClearanceDp = (',
+        'content.paddingBottom / resources.displayMetrics.density',
         'windowHeightPx = windowHeight',
         'sheetHeightPx = sheetHeight',
         'scrollHeightPx = scrollHeight',
         'bottomClearanceDp = bottomClearanceDp',
+        "fun measureMenuGeometry(remainingDockCorrections: Int)",
+        "scroll.post menuMeasure@{",
+        "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
+        "val scrollBottomPx = scrollLocation[1] + scroll.height",
+        "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
+        "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
+        "params.y = adjustedY",
+        "measureMenuGeometry(remainingDockCorrections - 1)",
+        "measureMenuGeometry(remainingDockCorrections = 1)",
+        ".withEndAction {",
+        "scroll.requestLayout()",
+        "navigationInsetBottomPx",
+        '"|scrollBottomPx=" + scrollBottomPx',
+        '"|dockClearancePx=" + dockClearancePx',
+        '"|dockClearanceRequiredPx=" + dockClearanceRequiredPx',
+        '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
         "if (!geometryPassed) {",
         "android.util.Log.e(",
     )
@@ -164,8 +181,10 @@ def main() -> None:
         fail("menu ScrollView lacks real bounded content/last-item geometry wiring: " + repr(missing_menu_scroll))
 
     window_layout_index = menu_method.find("setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)")
-    measure_post_index = menu_method.find("scroll.post {", window_layout_index)
+    measure_post_index = menu_method.find("scroll.post menuMeasure@{", window_layout_index)
     geometry_measure_index = menu_method.find("MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_post_index)
+    correction_index = menu_method.find("params.y = adjustedY", measure_post_index)
+    correction_recheck_index = menu_method.find("measureMenuGeometry(remainingDockCorrections - 1)", correction_index)
     geometry_log_index = menu_method.find(
         'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
         geometry_measure_index,
@@ -178,9 +197,19 @@ def main() -> None:
     if min(window_layout_index, measure_post_index, geometry_measure_index, geometry_log_index,
            invalid_branch_index, invalid_log_index) < 0:
         fail("menu geometry must be measured after final Dialog sizing and emit a real invalid branch")
-    if not (window_layout_index < measure_post_index < geometry_measure_index < geometry_log_index <
-            invalid_branch_index < invalid_log_index):
-        fail("menu geometry measurement/log/fail-closed ordering is invalid")
+    animation_end_action_index = menu_method.find(".withEndAction {", invalid_log_index)
+    animation_layout_index = menu_method.find("scroll.requestLayout()", animation_end_action_index)
+    initial_geometry_call_index = menu_method.find(
+        "measureMenuGeometry(remainingDockCorrections = 1)", animation_layout_index
+    )
+    if not (
+        window_layout_index < measure_post_index < geometry_measure_index < correction_index
+        < correction_recheck_index < geometry_log_index < invalid_branch_index < invalid_log_index
+        < animation_end_action_index < animation_layout_index < initial_geometry_call_index
+    ):
+        fail("menu measured dock correction/recheck/animation-end/geometry/fail-closed ordering is invalid")
+    if menu_method.count("MenuScrollLayoutPolicy.requiredWindowLiftPx(") != 1:
+        fail("menu Dialog must calculate one exact measured dock-window correction")
 
     required_menu_policy = (
         "const val CONTENT_BOTTOM_CLEARANCE_DP = 32",
@@ -193,6 +222,12 @@ def main() -> None:
         "scrollHeightPx >= metrics.viewportHeightPx",
         "scrollHeightPx <= sheetHeightPx",
         "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
+        "const val DOCK_CLEARANCE_DP = 16",
+        "fun requiredWindowLiftPx(",
+        "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
+        "dockClearanceRequiredPx >= 1",
+        "navigationInsetBottomPx >= 0",
+        "acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx)",
         "metrics.hasScrollableRange",
         "shareBottomPx?.let(metrics::canRevealChildBottom) == true",
         "finalActionBottomPx?.let(metrics::canRevealChildBottom) == true",
@@ -205,12 +240,21 @@ def main() -> None:
         "menuAtEndCanRevealLastRowWithoutClippingItsBottom",
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
         "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
+        "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
     )
     missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
     if missing_menu_tests:
         fail("menu geometry/scroll-range @Test fixtures are missing: " + repr(missing_menu_tests))
     required_menu_test_contracts = (
         "MenuScrollLayoutPolicy.acceptsMeasuredGeometry(",
+        "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
+        "requiredWindowLiftPx(2115, 2114, requiredGap)",
+        "requiredWindowLiftPx(2129, 2114, requiredGap)",
+        "requiredWindowLiftPx(2129, 2144, requiredGap)",
+        "dockClearancePx = -1",
+        "dockClearancePx = 43",
+        "dockClearanceRequiredPx = 0",
+        "navigationInsetBottomPx = -1",
         "shareBottomPx = null",
         "finalActionBottomPx = null",
     )

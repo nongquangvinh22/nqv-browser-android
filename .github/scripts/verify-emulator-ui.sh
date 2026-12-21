@@ -5782,8 +5782,14 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             ("maxScrollY", "max-scroll-y"),
             ("scrollPaddingLeft", "scroll-padding-left"),
             ("dockTopPx", "dock-top-px"),
+            ("scrollBottomPx", "scroll-bottom-px"),
+            ("dockClearancePx", "dock-clearance-px"),
+            ("dockClearanceRequiredPx", "dock-clearance-required-px"),
+            ("navigationInsetBottomPx", "navigation-inset-bottom-px"),
         ):
-            if item.get(source_key) is not None and int(item.get(source_key, -1)) >= 0:
+            if item.get(source_key) is not None and (
+                int(item.get(source_key, -1)) >= 0 or source_key == "dockClearancePx"
+            ):
                 attrs[target_key] = str(int(item[source_key]))
         if item.get("role"):
             attrs["role"] = str(item["role"])
@@ -7449,6 +7455,37 @@ def _test_ui_observation_budget_1071():
         or "expected_instance_id=expected_instance_id" not in live_marker_member
     ):
         raise AssertionError(menu_scroll_contract_reason("diagnostic_marker_classification"))
+    marker_call_line = live_marker_calls[0].lineno
+    live_returns = [
+        node.lineno for node in ast.walk(live_marker_tree) if isinstance(node, ast.Return)
+    ]
+    if not live_returns or min(live_returns) <= marker_call_line:
+        raise AssertionError(
+            "menu ScrollView app-owned offset path must classify Dialog markers before every successful return"
+        )
+    required_live_dock_measurements = (
+        'attrs.get("scroll-bottom-px", "")',
+        'attrs.get("dock-clearance-px", "")',
+        'attrs.get("dock-clearance-required-px", "")',
+        'attrs.get("navigation-inset-bottom-px", "")',
+        "scroll_bottom_px != bounds[3]",
+        "view_bounds[3] != active[\"scrollBottomPx\"]",
+        "menu_scroll_viewport_clears_dock(",
+        "direct_keys = (raw_y, raw_max, raw_dock, raw_scroll_bottom, raw_dock_clearance,",
+        "if direct_state != marker_state:",
+        'active["dockClearancePx"] < active["dockClearanceRequiredPx"]',
+        "menu-scroll-live-dock-geometry-incomplete",
+        "menu-scroll-viewport-overlaps-dock: classified app geometry",
+        "menu-scroll-live-state-disagrees-with-dialog-marker",
+    )
+    missing_live_dock_measurements = [
+        item for item in required_live_dock_measurements if item not in live_marker_member
+    ]
+    if missing_live_dock_measurements:
+        raise AssertionError(
+            "menu debug snapshot must validate app-owned screen/inset dock geometry: "
+            + repr(missing_live_dock_measurements)
+        )
     tap_menu_member = member(source, "def tap_menu_action(label, attempts=8):", "\ndef wait_log(")
     route_member = member(source, "    observation_route = reserve_ui_observation_budget(", "\ndef assert_expanded_video_host(")
     readiness_member = member(source, "def _validate_acceptance_readiness(", "\ndef _validate_acceptance_snapshot_focus_owner(")
@@ -14635,25 +14672,26 @@ def _menu_scroll_scoped_nodes(root, scroll_view):
 
 
 def _menu_scroll_live_state(root, scroll_view):
-    """Read a fresh ScrollView offset and classify app diagnostics by exact Dialog identity."""
+    """Classify all Dialog markers first, then reconcile the direct app-owned View snapshot."""
     attrs = scroll_view.attrib
     raw_y = attrs.get("scroll-y", "")
     raw_max = attrs.get("max-scroll-y", "")
     raw_dock = attrs.get("dock-top-px", "")
-    if raw_y != "" and raw_max != "" and raw_dock != "":
-        try:
-            return (
-                menu_scroll_offset_state(int(raw_y), int(raw_max)),
-                int(raw_dock),
-                "fresh-app-owned-view",
-            )
-        except (TypeError, ValueError) as error:
-            raise RuntimeError("menu-scroll-live-offset-invalid: " + str(error)) from error
+    raw_scroll_bottom = attrs.get("scroll-bottom-px", "")
+    raw_dock_clearance = attrs.get("dock-clearance-px", "")
+    raw_clearance_required = attrs.get("dock-clearance-required-px", "")
+    raw_navigation_inset = attrs.get("navigation-inset-bottom-px", "")
 
-    # UIAutomator does not expose ScrollView.scrollY. Include verbose/error log levels
-    # so all app marker events are classified, including MENU_SCROLL_GEOMETRY_INVALID.
+    # UIAutomator does not expose ScrollView.scrollY. The app-owned tree may expose
+    # it directly, but that never bypasses classification of the app's marker stream.
     raw_instance = attrs.get("view-instance-id", "")
     expected_instance_id = None
+    direct_fields_present = any(
+        value != "" for value in (
+            raw_y, raw_max, raw_dock, raw_scroll_bottom, raw_dock_clearance,
+            raw_clearance_required, raw_navigation_inset,
+        )
+    )
     if raw_instance:
         try:
             expected_instance_id = int(raw_instance)
@@ -14661,6 +14699,11 @@ def _menu_scroll_live_state(root, scroll_view):
             raise RuntimeError("menu-scroll-diagnostic-instance-invalid: " + str(error)) from error
         if expected_instance_id == 0:
             raise RuntimeError("menu-scroll-diagnostic-instance-invalid: zero ScrollView instance")
+    elif direct_fields_present:
+        raise RuntimeError(
+            "menu-scroll-diagnostic-instance-missing: app-owned ScrollView metrics require exact View identity"
+        )
+
     log_text = bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)
     try:
         diagnostics = validate_marker_classification(log_text, expected_instance_id=expected_instance_id)
@@ -14669,14 +14712,100 @@ def _menu_scroll_live_state(root, scroll_view):
     active = diagnostics["active"]
     if active is None:
         raise RuntimeError("menu-scroll-live-offset-stale: latest Dialog instance is dismissed or unavailable")
+    if active["dockClearancePx"] < active["dockClearanceRequiredPx"]:
+        raise RuntimeError(
+            "menu-scroll-viewport-overlaps-dock: classified app geometry has insufficient measured clearance; "
+            + "scrollBottomPx=" + str(active["scrollBottomPx"])
+            + "; dockTopPx=" + str(active["dockTopPx"])
+            + "; clearancePx=" + str(active["dockClearancePx"])
+            + "; requiredPx=" + str(active["dockClearanceRequiredPx"])
+            + "; navigationInsetBottomPx=" + str(active["navigationInsetBottomPx"])
+        )
+    view_bounds = tuple(
+        int(value) for value in re.findall(r"-?\d+", attrs.get("bounds", ""))
+    )
+    if len(view_bounds) != 4 or view_bounds[3] != active["scrollBottomPx"]:
+        raise RuntimeError(
+            "menu-scroll-live-state-disagrees-with-dialog-marker: hierarchy ScrollView bottom "
+            + repr(view_bounds) + " != marker scrollBottomPx=" + str(active["scrollBottomPx"])
+        )
+    if not menu_scroll_viewport_clears_dock(
+        view_bounds, active["dockTopPx"], active["dockClearanceRequiredPx"]
+    ):
+        raise RuntimeError(
+            "menu-scroll-viewport-overlaps-dock: current hierarchy bounds lack the measured 16dp gap; "
+            + "bounds=" + repr(view_bounds)
+            + "; dockTopPx=" + str(active["dockTopPx"])
+            + "; requiredPx=" + str(active["dockClearanceRequiredPx"])
+        )
     if not active["geometryPassed"]:
-        raise RuntimeError("menu-scroll-live-geometry-invalid: current Dialog failed measured Share/final-action geometry")
+        raise RuntimeError(
+            "menu-scroll-live-geometry-invalid: current Dialog failed measured Share/final-action geometry"
+        )
     try:
-        offset = menu_scroll_offset_state(active["scrollY"], active["maxScrollY"])
+        marker_offset = menu_scroll_offset_state(active["scrollY"], active["maxScrollY"])
     except (TypeError, ValueError) as error:
         raise RuntimeError("menu-scroll-live-offset-invalid: " + str(error)) from error
-    return offset, active["dockTopPx"], "app-scroll-listener-instance=" + str(active["instance"])
 
+    direct_keys = (raw_y, raw_max, raw_dock, raw_scroll_bottom, raw_dock_clearance,
+                   raw_clearance_required, raw_navigation_inset)
+    if any(value != "" for value in direct_keys):
+        if not all(value != "" for value in direct_keys):
+            raise RuntimeError(
+                "menu-scroll-live-dock-geometry-incomplete: app-owned ScrollView snapshot has a partial "
+                "offset/dock/inset record"
+            )
+        try:
+            direct_offset = menu_scroll_offset_state(int(raw_y), int(raw_max))
+            dock_top_px = int(raw_dock)
+            scroll_bottom_px = int(raw_scroll_bottom)
+            dock_clearance_px = int(raw_dock_clearance)
+            clearance_required_px = int(raw_clearance_required)
+            navigation_inset_px = int(raw_navigation_inset)
+            bounds = tuple(int(value) for value in re.findall(r"-?\d+", attrs.get("bounds", "")))
+            if len(bounds) != 4 or scroll_bottom_px != bounds[3]:
+                raise ValueError(
+                    "app-owned ScrollView bottom does not match its current measured bounds: "
+                    + repr((scroll_bottom_px, bounds))
+                )
+            if (
+                dock_top_px <= 0
+                or scroll_bottom_px <= 0
+                or clearance_required_px <= 0
+                or navigation_inset_px < 0
+                or dock_clearance_px != dock_top_px - scroll_bottom_px
+                or not menu_scroll_viewport_clears_dock(bounds, dock_top_px, clearance_required_px)
+            ):
+                raise RuntimeError(
+                    "menu-scroll-live-dock-geometry-inconsistent: direct app-owned screen coordinates "
+                    "do not satisfy the measured 16dp dock gap"
+                )
+            direct_state = (
+                direct_offset,
+                dock_top_px,
+                scroll_bottom_px,
+                dock_clearance_px,
+                clearance_required_px,
+                navigation_inset_px,
+            )
+            marker_state = (
+                marker_offset,
+                active["dockTopPx"],
+                active["scrollBottomPx"],
+                active["dockClearancePx"],
+                active["dockClearanceRequiredPx"],
+                active["navigationInsetBottomPx"],
+            )
+            if direct_state != marker_state:
+                raise RuntimeError(
+                    "menu-scroll-live-state-disagrees-with-dialog-marker: "
+                    + "appTree=" + repr(direct_state) + "; dialogMarkers=" + repr(marker_state)
+                )
+            return marker_offset, active["dockTopPx"], "fresh-app-owned-view+classified-dialog-markers"
+        except (TypeError, ValueError) as error:
+            raise RuntimeError("menu-scroll-live-offset-invalid: " + str(error)) from error
+
+    return marker_offset, active["dockTopPx"], "app-scroll-listener-instance=" + str(active["instance"])
 
 def _menu_scroll_content_left(root, scroll_view, viewport_bounds):
     left, top, right, bottom = viewport_bounds

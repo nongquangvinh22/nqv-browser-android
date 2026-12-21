@@ -37,7 +37,12 @@ class MenuScrollLayoutPolicyTest {
                 windowHeightPx = 1100,
                 sheetHeightPx = 1000,
                 scrollHeightPx = 640,
-                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+                scrollBottomPx = 2050,
+                dockTopPx = 2200,
+                dockClearancePx = 150,
+                dockClearanceRequiredPx = 44,
+                navigationInsetBottomPx = 66
             )
         )
     }
@@ -53,6 +58,18 @@ class MenuScrollLayoutPolicyTest {
         assertTrue(bottomAtMaximumScroll <= metrics.viewportHeightPx)
         assertTrue(metrics.canRevealChildBottom(lastRowBottom))
         assertEquals(32, MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP)
+    }
+
+    @Test
+    fun menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates() {
+        val requiredGap = 44 // 16dp at 440dpi.
+        assertEquals(45, MenuScrollLayoutPolicy.requiredWindowLiftPx(2115, 2114, requiredGap))
+        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(2129, 2114, requiredGap))
+        assertEquals(29, MenuScrollLayoutPolicy.requiredWindowLiftPx(2129, 2144, requiredGap))
+        assertEquals(0, MenuScrollLayoutPolicy.requiredWindowLiftPx(2050, 2114, requiredGap))
+        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2070, 2114, requiredGap))
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2115, 2114, requiredGap))
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2114, requiredGap))
     }
 
     @Test
@@ -96,7 +113,12 @@ class MenuScrollLayoutPolicyTest {
                 windowHeightPx = 1100,
                 sheetHeightPx = 1000,
                 scrollHeightPx = 640,
-                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+                scrollBottomPx = 2050,
+                dockTopPx = 2200,
+                dockClearancePx = 150,
+                dockClearanceRequiredPx = 44,
+                navigationInsetBottomPx = 66
             )
         )
         assertFalse(
@@ -107,7 +129,12 @@ class MenuScrollLayoutPolicyTest {
                 windowHeightPx = 1100,
                 sheetHeightPx = 1000,
                 scrollHeightPx = 640,
-                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+                scrollBottomPx = 2050,
+                dockTopPx = 2200,
+                dockClearancePx = 150,
+                dockClearanceRequiredPx = 44,
+                navigationInsetBottomPx = 66
             )
         )
         assertFalse(
@@ -118,7 +145,12 @@ class MenuScrollLayoutPolicyTest {
                 windowHeightPx = 1100,
                 sheetHeightPx = 1000,
                 scrollHeightPx = 640,
-                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+                scrollBottomPx = 2050,
+                dockTopPx = 2200,
+                dockClearancePx = 150,
+                dockClearanceRequiredPx = 44,
+                navigationInsetBottomPx = 66
             )
         )
         assertFalse(
@@ -129,7 +161,12 @@ class MenuScrollLayoutPolicyTest {
                 windowHeightPx = 1100,
                 sheetHeightPx = 1000,
                 scrollHeightPx = 640,
-                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+                bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+                scrollBottomPx = 2050,
+                dockTopPx = 2200,
+                dockClearancePx = 150,
+                dockClearanceRequiredPx = 44,
+                navigationInsetBottomPx = 66
             )
         )
     }
@@ -147,7 +184,12 @@ class MenuScrollLayoutPolicyTest {
             windowHeightPx: Int = 1100,
             sheetHeightPx: Int = 1000,
             scrollHeightPx: Int = 640,
-            bottomClearanceDp: Int = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP
+            bottomClearanceDp: Int = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP,
+            scrollBottomPx: Int = 2050,
+            dockTopPx: Int = 2200,
+            dockClearancePx: Int = dockTopPx - scrollBottomPx,
+            dockClearanceRequiredPx: Int = 44,
+            navigationInsetBottomPx: Int = 66
         ) = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
             metrics,
             shareBottomPx = shareBottomPx,
@@ -155,7 +197,12 @@ class MenuScrollLayoutPolicyTest {
             windowHeightPx = windowHeightPx,
             sheetHeightPx = sheetHeightPx,
             scrollHeightPx = scrollHeightPx,
-            bottomClearanceDp = bottomClearanceDp
+            bottomClearanceDp = bottomClearanceDp,
+            scrollBottomPx = scrollBottomPx,
+            dockTopPx = dockTopPx,
+            dockClearancePx = dockClearancePx,
+            dockClearanceRequiredPx = dockClearanceRequiredPx,
+            navigationInsetBottomPx = navigationInsetBottomPx
         )
 
         assertTrue(accepts(1030, 1810))
@@ -168,5 +215,10 @@ class MenuScrollLayoutPolicyTest {
         assertFalse(accepts(1841, 1810))
         assertFalse(accepts(1030, 1841))
         assertFalse(accepts(null, 1810))
+        assertFalse(accepts(1030, 1810, dockClearancePx = -1))
+        assertFalse(accepts(1030, 1810, dockClearancePx = 43))
+        assertFalse(accepts(1030, 1810, dockClearanceRequiredPx = 0))
+        assertFalse(accepts(1030, 1810, navigationInsetBottomPx = -1))
+        assertFalse(accepts(1030, 1810, dockTopPx = 2144, dockClearancePx = 150))
     }
 }

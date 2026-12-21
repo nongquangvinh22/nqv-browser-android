@@ -38,6 +38,7 @@ MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
 )
 MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
 MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP = 32
+MENU_SCROLL_REQUIRED_DOCK_CLEARANCE_DP = 16
 
 
 def menu_scroll_contract_reason(key: str) -> str:
@@ -210,7 +211,11 @@ def validate_marker_classification(
             else:
                 fields = parse_fields(
                     parts[1:],
-                    {"event", "instance", "scrollY", "maxScrollY", "viewportHeight", "contentHeight", "paddingLeft", "dockTopPx"},
+                    {
+                        "event", "instance", "scrollY", "maxScrollY", "viewportHeight",
+                        "contentHeight", "paddingLeft", "dockTopPx", "scrollBottomPx",
+                        "dockClearancePx", "dockClearanceRequiredPx", "navigationInsetBottomPx",
+                    },
                     line_number, marker,
                 )
             event = fields["event"]
@@ -228,11 +233,17 @@ def validate_marker_classification(
                 content_height = as_int(fields, "contentHeight", line_number, marker)
                 padding_left = as_int(fields, "paddingLeft", line_number, marker)
                 dock_top = as_int(fields, "dockTopPx", line_number, marker)
+                scroll_bottom = as_int(fields, "scrollBottomPx", line_number, marker)
+                dock_clearance = as_int(fields, "dockClearancePx", line_number, marker)
+                dock_clearance_required = as_int(fields, "dockClearanceRequiredPx", line_number, marker)
+                navigation_inset = as_int(fields, "navigationInsetBottomPx", line_number, marker)
                 if (
                     viewport_height <= 0 or content_height < 0 or padding_left < 0
                     or max_scroll_y != max(0, content_height - viewport_height)
                     or scroll_y < 0 or scroll_y > max_scroll_y
-                    or dock_top == 0 or dock_top < -1
+                    or dock_top <= 0 or scroll_bottom <= 0
+                    or dock_clearance != dock_top - scroll_bottom
+                    or dock_clearance_required <= 0 or navigation_inset < 0
                 ):
                     raise ValueError(f"menu diagnostic line {line_number} has invalid layout geometry for Dialog instance {instance}")
                 sessions[instance] = {
@@ -241,6 +252,9 @@ def validate_marker_classification(
                         "scrollY": scroll_y, "maxScrollY": max_scroll_y,
                         "viewportHeight": viewport_height, "contentHeight": content_height,
                         "paddingLeft": padding_left, "dockTopPx": dock_top,
+                        "scrollBottomPx": scroll_bottom, "dockClearancePx": dock_clearance,
+                        "dockClearanceRequiredPx": dock_clearance_required,
+                        "navigationInsetBottomPx": navigation_inset,
                     },
                     "scrollY": scroll_y, "geometry": None, "geometryInvalid": None,
                     "dismissed": False, "dispatchBeforeAction": False,
@@ -274,9 +288,13 @@ def validate_marker_classification(
         if marker == "MENU_SCROLL_GEOMETRY":
             fields = parse_fields(
                 parts[1:],
-                {"instance", "windowHeight", "sheetHeight", "scrollHeight", "viewportHeight",
-                 "contentHeight", "scrollRange", "bottomClearanceDp", "shareExists", "shareBottom",
-                 "shareReachable", "finalActionBottom", "finalActionReachable", "passed"},
+                {
+                    "instance", "windowHeight", "sheetHeight", "scrollHeight", "viewportHeight",
+                    "contentHeight", "scrollRange", "bottomClearanceDp", "shareExists", "shareBottom",
+                    "shareReachable", "finalActionBottom", "finalActionReachable", "scrollBottomPx",
+                    "dockTopPx", "dockClearancePx", "dockClearanceRequiredPx",
+                    "navigationInsetBottomPx", "passed",
+                },
                 line_number, marker,
             )
             instance = as_int(fields, "instance", line_number, marker)
@@ -296,6 +314,11 @@ def validate_marker_classification(
                 "shareReachable": as_bool(fields, "shareReachable", line_number, marker),
                 "finalActionBottom": as_int(fields, "finalActionBottom", line_number, marker),
                 "finalActionReachable": as_bool(fields, "finalActionReachable", line_number, marker),
+                "scrollBottomPx": as_int(fields, "scrollBottomPx", line_number, marker),
+                "dockTopPx": as_int(fields, "dockTopPx", line_number, marker),
+                "dockClearancePx": as_int(fields, "dockClearancePx", line_number, marker),
+                "dockClearanceRequiredPx": as_int(fields, "dockClearanceRequiredPx", line_number, marker),
+                "navigationInsetBottomPx": as_int(fields, "navigationInsetBottomPx", line_number, marker),
                 "passed": as_bool(fields, "passed", line_number, marker),
             }
             layout = session["layout"]
@@ -305,8 +328,20 @@ def validate_marker_classification(
             final_action_bottom_in_content = 0 < geometry["finalActionBottom"] <= content_bottom
             expected_share_reachable = geometry["shareExists"] and share_bottom_in_content
             expected_final_action_reachable = final_action_bottom_in_content
+            dock_coordinates_match = (
+                geometry["scrollBottomPx"] == layout["scrollBottomPx"]
+                and geometry["dockTopPx"] == layout["dockTopPx"]
+                and geometry["dockClearancePx"] == layout["dockClearancePx"]
+                and geometry["dockClearanceRequiredPx"] == layout["dockClearanceRequiredPx"]
+                and geometry["navigationInsetBottomPx"] == layout["navigationInsetBottomPx"]
+                and geometry["dockClearancePx"] == geometry["dockTopPx"] - geometry["scrollBottomPx"]
+            )
             geometry_valid = (
                 layout["maxScrollY"] > 0
+                and dock_coordinates_match
+                and geometry["dockClearanceRequiredPx"] > 0
+                and geometry["navigationInsetBottomPx"] >= 0
+                and geometry["dockClearancePx"] >= geometry["dockClearanceRequiredPx"]
                 and geometry["windowHeight"] > 0
                 and geometry["sheetHeight"] > 0
                 and geometry["windowHeight"] >= geometry["sheetHeight"]
@@ -333,6 +368,8 @@ def validate_marker_classification(
                     "instance", "windowHeight", "sheetHeight", "scrollHeight", "viewportHeight",
                     "contentHeight", "scrollRange", "bottomClearanceDp", "shareExists",
                     "shareBottom", "shareReachable", "finalActionBottom", "finalActionReachable",
+                    "scrollBottomPx", "dockTopPx", "dockClearancePx",
+                    "dockClearanceRequiredPx", "navigationInsetBottomPx",
                 },
                 line_number, marker,
             )
@@ -354,6 +391,11 @@ def validate_marker_classification(
                 "shareReachable": as_bool(fields, "shareReachable", line_number, marker),
                 "finalActionBottom": as_int(fields, "finalActionBottom", line_number, marker),
                 "finalActionReachable": as_bool(fields, "finalActionReachable", line_number, marker),
+                "scrollBottomPx": as_int(fields, "scrollBottomPx", line_number, marker),
+                "dockTopPx": as_int(fields, "dockTopPx", line_number, marker),
+                "dockClearancePx": as_int(fields, "dockClearancePx", line_number, marker),
+                "dockClearanceRequiredPx": as_int(fields, "dockClearanceRequiredPx", line_number, marker),
+                "navigationInsetBottomPx": as_int(fields, "navigationInsetBottomPx", line_number, marker),
             }
             if any(invalid[key] != geometry[key] for key in invalid):
                 raise ValueError(f"menu diagnostic line {line_number} geometry-invalid marker disagrees with Dialog instance {instance}")
@@ -396,6 +438,10 @@ def validate_marker_classification(
         "scrollY": active["scrollY"],
         "maxScrollY": active["layout"]["maxScrollY"],
         "dockTopPx": active["layout"]["dockTopPx"],
+        "scrollBottomPx": active["layout"]["scrollBottomPx"],
+        "dockClearancePx": active["layout"]["dockClearancePx"],
+        "dockClearanceRequiredPx": active["layout"]["dockClearanceRequiredPx"],
+        "navigationInsetBottomPx": active["layout"]["navigationInsetBottomPx"],
         "geometryPassed": active["geometry"]["passed"],
     }
     return {
@@ -409,19 +455,25 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
     layout = (
         "I/NQV-Menu: MENU_SCROLL_STATE|event=layout|instance=41|scrollY=0|maxScrollY=500"
         "|viewportHeight=400|contentHeight=900|paddingLeft=40|dockTopPx=2200"
+        "|scrollBottomPx=2050|dockClearancePx=150|dockClearanceRequiredPx=44|navigationInsetBottomPx=66"
     )
     geometry = (
         "I/NQV-Menu: MENU_SCROLL_GEOMETRY|windowHeight=1100|instance=41|sheetHeight=1000"
         "|scrollHeight=400|viewportHeight=400|contentHeight=900|scrollRange=500"
         "|bottomClearanceDp=32|shareExists=true|shareBottom=700|shareReachable=true"
-        "|finalActionBottom=880|finalActionReachable=true|passed=true"
+        "|finalActionBottom=880|finalActionReachable=true|scrollBottomPx=2050"
+        "|dockTopPx=2200|dockClearancePx=150|dockClearanceRequiredPx=44"
+        "|navigationInsetBottomPx=66|passed=true"
     )
     offset = "I/NQV-Menu: MENU_SCROLL_OFFSET|instance=41|from=0|to=120|maxScrollY=500"
     active = validate_marker_classification("\n".join((layout, geometry, offset)), expected_instance_id=41)
     assert active["classifiedCount"] == 3
     assert active["classifiedMarkers"] == ("MENU_SCROLL_STATE", "MENU_SCROLL_GEOMETRY", "MENU_SCROLL_OFFSET")
     assert active["active"] == {
-        "instance": 41, "scrollY": 120, "maxScrollY": 500, "dockTopPx": 2200, "geometryPassed": True,
+        "instance": 41, "scrollY": 120, "maxScrollY": 500, "dockTopPx": 2200,
+        "scrollBottomPx": 2050, "dockClearancePx": 150,
+        "dockClearanceRequiredPx": 44, "navigationInsetBottomPx": 66,
+        "geometryPassed": True,
     }
 
     dismissed = "I/NQV-Menu: MENU_SCROLL_STATE|event=dismissed|instance=41"
@@ -439,6 +491,7 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
         "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
         "|shareBottom=700|shareReachable=true|finalActionBottom=901|finalActionReachable=false"
+        "|scrollBottomPx=2050|dockTopPx=2200|dockClearancePx=150|dockClearanceRequiredPx=44|navigationInsetBottomPx=66"
     )
     failed = validate_marker_classification("\n".join((layout, failed_geometry, invalid_geometry)), 41)
     assert failed["active"]["geometryPassed"] is False
@@ -454,6 +507,7 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
         "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
         "|shareBottom=-1|shareReachable=false|finalActionBottom=880|finalActionReachable=true"
+        "|scrollBottomPx=2050|dockTopPx=2200|dockClearancePx=150|dockClearanceRequiredPx=44|navigationInsetBottomPx=66"
     )
     missing_share = validate_marker_classification(
         "\n".join((layout, missing_share_geometry, missing_share_marker)), 41
@@ -469,11 +523,44 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         "|windowHeight=0|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
         "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
         "|shareBottom=700|shareReachable=true|finalActionBottom=880|finalActionReachable=true"
+        "|scrollBottomPx=2050|dockTopPx=2200|dockClearancePx=150|dockClearanceRequiredPx=44|navigationInsetBottomPx=66"
     )
     invalid_window = validate_marker_classification(
         "\n".join((layout, invalid_window_geometry, invalid_window_marker)), 41
     )
     assert invalid_window["active"]["geometryPassed"] is False
+
+    # Overlap is an invalid geometry state, not permission to dispatch a swipe.
+    for overlap_px in (1, 15):
+        scroll_bottom = 2200 + overlap_px
+        overlap_layout = (
+            layout.replace("scrollBottomPx=2050", "scrollBottomPx=" + str(scroll_bottom))
+            .replace("dockClearancePx=150", "dockClearancePx=" + str(-overlap_px))
+        )
+        overlap_geometry = (
+            geometry.replace("scrollBottomPx=2050", "scrollBottomPx=" + str(scroll_bottom))
+            .replace("dockClearancePx=150", "dockClearancePx=" + str(-overlap_px))
+            .replace("|passed=true", "|passed=false")
+        )
+        overlap_invalid = (
+            "E/NQV-Menu: MENU_SCROLL_GEOMETRY_INVALID|shareExists=true|instance=41"
+            "|windowHeight=1100|sheetHeight=1000|scrollHeight=400|viewportHeight=400"
+            "|contentHeight=900|scrollRange=500|bottomClearanceDp=32"
+            "|shareBottom=700|shareReachable=true|finalActionBottom=880|finalActionReachable=true"
+            "|scrollBottomPx=" + str(scroll_bottom) + "|dockTopPx=2200"
+            "|dockClearancePx=" + str(-overlap_px) + "|dockClearanceRequiredPx=44"
+            "|navigationInsetBottomPx=66"
+        )
+        overlap_result = validate_marker_classification(
+            "\n".join((overlap_layout, overlap_geometry, overlap_invalid)), 41
+        )
+        assert overlap_result["active"]["geometryPassed"] is False
+
+    reject(
+        "\n".join((layout, geometry.replace("navigationInsetBottomPx=66", "navigationInsetBottomPx=96"))),
+        "geometry does not match Dialog instance 41 layout",
+        "navigation inset changed without matching dock screen coordinates",
+    )
 
     def reject(log, expected_reason, label, expected_instance_id=None):
         try:
@@ -580,6 +667,22 @@ def menu_scroll_viewport_clears_dock(
     if type(minimum_clearance_px) is not int or minimum_clearance_px < 1:
         raise ValueError("menu/dock clearance must be a positive integer")
     return bottom <= dock_top_px - minimum_clearance_px
+
+
+def menu_scroll_window_lift_px(
+    scroll_bottom_px: int,
+    dock_top_px: int,
+    minimum_clearance_px: int,
+) -> int:
+    """Compute one exact upward Dialog correction from live screen coordinates."""
+    for value, label in (
+        (scroll_bottom_px, "ScrollView bottom"),
+        (dock_top_px, "fixed dock top"),
+        (minimum_clearance_px, "required dock clearance"),
+    ):
+        if type(value) is not int or value <= 0:
+            raise ValueError("menu window-lift " + label + " must be a positive integer")
+    return max(0, scroll_bottom_px - dock_top_px + minimum_clearance_px)
 
 
 def menu_scroll_center_x(bounds: tuple[int, int, int, int]) -> int:
@@ -883,9 +986,14 @@ def run_fixtures() -> None:
     else:
         raise AssertionError("gutter overlapping action rows must be rejected")
 
-    # The live viewport must retain space above the fixed dock.
+    # The viewport must clear the dock; even a 1px or 15px overlap is invalid.
     assert menu_scroll_viewport_clears_dock(bounds, dock_top_px=2200, minimum_clearance_px=36)
-    assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2140, minimum_clearance_px=36)
+    assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2128, minimum_clearance_px=36)
+    assert not menu_scroll_viewport_clears_dock(bounds, dock_top_px=2114, minimum_clearance_px=36)
+    assert menu_scroll_window_lift_px(2115, 2114, 44) == 45
+    assert menu_scroll_window_lift_px(2129, 2114, 44) == 59
+    assert menu_scroll_window_lift_px(2129, 2144, 44) == 29
+    assert menu_scroll_window_lift_px(2050, 2114, 44) == 0
     # A content-shorter-than-viewport menu is not allowed to claim scroll progress.
     short_range = menu_scroll_offset_state(0, 0)
     assert menu_scroll_offset_changed(short_range, short_range) is False

@@ -6,6 +6,7 @@ package vn.nongquangvinh.nqvbrowser
  */
 internal object MenuScrollLayoutPolicy {
     const val CONTENT_BOTTOM_CLEARANCE_DP = 32
+    const val DOCK_CLEARANCE_DP = 16
     const val GESTURE_GUTTER_DP = 40
 
     const val DIAGNOSTIC_STATE_MARKER = "MENU_SCROLL_STATE"
@@ -50,6 +51,23 @@ internal object MenuScrollLayoutPolicy {
         menuBottomPx > 0 && dockTopPx > 0 && minimumClearancePx > 0 &&
             menuBottomPx <= dockTopPx - minimumClearancePx
 
+    /**
+     * Return the exact positive WindowManager.LayoutParams.y correction needed to
+     * put the measured menu bottom above the measured fixed-dock top. Both coordinates
+     * are getLocationOnScreen() values, so navigation-bar inset changes are naturally
+     * reflected in dockTopPx instead of being subtracted a second time.
+     */
+    fun requiredWindowLiftPx(
+        scrollBottomPx: Int,
+        dockTopPx: Int,
+        minimumClearancePx: Int
+    ): Int {
+        require(scrollBottomPx > 0) { "menu ScrollView bottom must be a positive screen coordinate" }
+        require(dockTopPx > 0) { "fixed dock top must be a positive screen coordinate" }
+        require(minimumClearancePx > 0) { "menu/dock clearance must be positive" }
+        return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)
+    }
+
     fun measure(viewportHeightPx: Int, contentHeightPx: Int): Metrics {
         val viewport = viewportHeightPx.coerceAtLeast(0)
         val content = contentHeightPx.coerceAtLeast(0)
@@ -71,7 +89,12 @@ internal object MenuScrollLayoutPolicy {
         windowHeightPx: Int,
         sheetHeightPx: Int,
         scrollHeightPx: Int,
-        bottomClearanceDp: Int
+        bottomClearanceDp: Int,
+        scrollBottomPx: Int,
+        dockTopPx: Int,
+        dockClearancePx: Int,
+        dockClearanceRequiredPx: Int,
+        navigationInsetBottomPx: Int
     ): Boolean =
         windowHeightPx > 0 &&
             sheetHeightPx > 0 &&
@@ -80,6 +103,12 @@ internal object MenuScrollLayoutPolicy {
             scrollHeightPx >= metrics.viewportHeightPx &&
             scrollHeightPx <= sheetHeightPx &&
             bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP &&
+            scrollBottomPx > 0 &&
+            dockTopPx > 0 &&
+            dockClearancePx == dockTopPx - scrollBottomPx &&
+            dockClearanceRequiredPx >= 1 &&
+            navigationInsetBottomPx >= 0 &&
+            acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx) &&
             metrics.hasScrollableRange &&
             shareBottomPx?.let(metrics::canRevealChildBottom) == true &&
             finalActionBottomPx?.let(metrics::canRevealChildBottom) == true

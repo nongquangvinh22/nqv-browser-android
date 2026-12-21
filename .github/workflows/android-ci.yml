@@ -581,9 +581,25 @@ jobs:
           menu_method = source[menu_start:menu_end]
           required_menu_geometry_wiring = (
               "val windowHeight = dialog.window?.decorView?.height ?: 0",
+              "fun measureMenuGeometry(remainingDockCorrections: Int)",
+              "scroll.post menuMeasure@{",
+              "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
+              "val scrollBottomPx = scrollLocation[1] + scroll.height",
+              "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
+              "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
+              "params.y = adjustedY",
+              "measureMenuGeometry(remainingDockCorrections = 1)",
+              ".withEndAction {",
+              "scroll.requestLayout()",
+              "navigationInsetBottomPx",
+              '"|scrollBottomPx=" + scrollBottomPx',
+              '"|dockClearancePx=" + dockClearancePx',
+              '"|dockClearanceRequiredPx=" + dockClearanceRequiredPx',
+              '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
               "val sheetHeight = sheet.height",
               "val scrollHeight = scroll.height",
-              "val bottomClearanceDp = MenuScrollLayoutPolicy.CONTENT_BOTTOM_CLEARANCE_DP",
+              "val bottomClearanceDp = (",
+              "content.paddingBottom / resources.displayMetrics.density",
               "windowHeightPx = windowHeight",
               "sheetHeightPx = sheetHeight",
               "scrollHeightPx = scrollHeight",
@@ -603,6 +619,12 @@ jobs:
               "scrollHeightPx >= metrics.viewportHeightPx",
               "scrollHeightPx <= sheetHeightPx",
               "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
+              "const val DOCK_CLEARANCE_DP = 16",
+              "fun requiredWindowLiftPx(",
+              "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
+              "dockClearanceRequiredPx >= 1",
+              "navigationInsetBottomPx >= 0",
+              "acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx)",
           )
           missing_geometry_policy = [
               item for item in required_geometry_policy if item not in menu_layout_policy_source
@@ -614,6 +636,16 @@ jobs:
               "scrollY=501",
               "wrong geometry Dialog instance",
               "shareExists invalid marker mismatch",
+              "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
+              "menu_scroll_window_lift_px(2129, 2114, 44) == 59",
+              "menu_scroll_window_lift_px(2115, 2114, 44) == 45",
+              "menu_scroll_window_lift_px(2129, 2144, 44) == 29",
+              "for overlap_px in (1, 15)",
+              "dockClearanceRequiredPx=44",
+              "navigationInsetBottomPx=66",
+              "navigation inset changed without matching dock screen coordinates",
+              "dockClearancePx=150",
+              "scrollBottomPx=2050",
           )
           missing_geometry_fixtures = [
               item for item in required_geometry_fixtures
@@ -627,6 +659,21 @@ jobs:
                       "policy": missing_geometry_policy,
                       "fixtures": missing_geometry_fixtures,
                   })
+              )
+
+          required_menu_snapshot_geometry_fields = (
+              '.put("scrollBottomPx", scrollBottomPx)',
+              '.put("dockClearancePx", dockClearancePx)',
+              '.put("dockClearanceRequiredPx", if (scrollView != null) dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP) else -1)',
+              '.put("navigationInsetBottomPx", navigationInsetBottomPx)',
+          )
+          missing_menu_snapshot_geometry_fields = [
+              item for item in required_menu_snapshot_geometry_fields if item not in source
+          ]
+          if missing_menu_snapshot_geometry_fields:
+              raise SystemExit(
+                  "Debug UI snapshot omitted measured menu/dock/inset geometry: "
+                  + repr(missing_menu_snapshot_geometry_fields)
               )
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
@@ -643,7 +690,32 @@ jobs:
               "_test_ui_observation_budget_1071()",
               "viewInstanceId",
               "windowRootInstanceId",
+              "expected_instance_id = None",
+              "direct_fields_present = any(",
+              "elif direct_fields_present:",
+
               "maxScrollY",
+              '("scrollBottomPx", "scroll-bottom-px")',
+              '("dockClearancePx", "dock-clearance-px")',
+              '("dockClearanceRequiredPx", "dock-clearance-required-px")',
+              '("navigationInsetBottomPx", "navigation-inset-bottom-px")',
+              'attrs.get("dock-clearance-required-px", "")',
+              'attrs.get("navigation-inset-bottom-px", "")',
+              'source_key == "dockClearancePx"',
+              'active["dockClearancePx"] < active["dockClearanceRequiredPx"]',
+              "menu-scroll-viewport-overlaps-dock: classified app geometry",
+              "menu-scroll-viewport-overlaps-dock",
+              "direct_keys = (raw_y, raw_max, raw_dock, raw_scroll_bottom, raw_dock_clearance,",
+              "if direct_state != marker_state:",
+              "marker_call_line = live_marker_calls[0].lineno",
+              "min(live_returns) <= marker_call_line",
+              'active["dockClearancePx"] < active["dockClearanceRequiredPx"]',
+              "menu-scroll-viewport-overlaps-dock: classified app geometry",
+              "menu-scroll-live-state-disagrees-with-dialog-marker",
+              "view_bounds[3] != active[\"scrollBottomPx\"]",
+              "menu_scroll_viewport_clears_dock(",
+              "live_returns",
+              "min(live_returns) <= marker_call_line",
               "def require_menu_action_route_contract(actual):",
               "def mutate_unique_call_target(",
               "def mutate_unique_assignment_call(",
