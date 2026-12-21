@@ -340,15 +340,10 @@ def _activity_issues(parts: dict[str, str]) -> list[str]:
         '                        .put("snapshotSource", "immutable-main-thread-cache")\n'
         '                        .put("snapshotCacheRevision", candidate.revision)'
     )
-    rebase_revision_anchor = (
-        'return JSONObject(publishedSnapshot.toString())\n'
-        '                                        .put("requestId", requestId)\n'
-        '                                        .put("snapshotSource", "immutable-main-thread-cache")\n'
-        '                                        .put("snapshotCacheRevision", candidate.revision)'
-    )
+    rebase_revision_check = 'publishedSnapshot.optLong("snapshotCacheRevision", -1L) != candidate.revision'
     if publisher.count(write_revision_anchor) != 1:
         issues.append("publisher-write-cache-revision-binding")
-    if publisher.count(rebase_revision_anchor) != 1:
+    if publisher.count(rebase_revision_check) != 1:
         issues.append("publisher-rebase-cache-revision-binding")
 
     anchor_issue = parts["owner_rebase_anchor_issue"]
@@ -500,22 +495,14 @@ def validate_contract(root: Path = ROOT) -> None:
         "publisher-write-cache-revision-binding",
     )
 
-    rebase_revision_anchor = (
-        'return JSONObject(publishedSnapshot.toString())\n'
-        '                                        .put("requestId", requestId)\n'
-        '                                        .put("snapshotSource", "immutable-main-thread-cache")\n'
-        '                                        .put("snapshotCacheRevision", candidate.revision)'
-    )
+    rebase_revision_check = 'publishedSnapshot.optLong("snapshotCacheRevision", -1L) != candidate.revision'
     changed_activity = _replace_in_span(
         main_activity,
         publisher_start,
         publisher_end,
-        rebase_revision_anchor,
-        rebase_revision_anchor.replace(
-            '.put("snapshotCacheRevision", candidate.revision)',
-            '.put("snapshotCacheRevision", revisionAfter)',
-        ),
-        "immutable-cache publisher owner-rebased payload",
+        rebase_revision_check,
+        rebase_revision_check.replace("!= candidate.revision", "!= revisionAfter"),
+        "immutable-cache publisher pre-rebase revision guard",
     )
     _assert_single_reason(
         "wrong publisher rebased candidate revision",
