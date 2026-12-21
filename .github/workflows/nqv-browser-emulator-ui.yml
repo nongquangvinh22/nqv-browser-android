@@ -89,6 +89,7 @@ jobs:
       - name: Validate live Debug UI snapshot contract
         run: |
           python3 .github/scripts/validate_debug_ui_snapshot_contract.py
+          python3 .github/scripts/menu_window_layout_contract.py
           python3 - <<'PY'
           from pathlib import Path
           source = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt").read_text(encoding="utf-8")
@@ -737,24 +738,74 @@ jobs:
           if menu_start < 0 or menu_end <= menu_start:
               raise SystemExit("Menu live geometry method could not be isolated in embedded workflow contract")
           menu_method = source[menu_start:menu_end]
-          initial_correction_anchor = "measureMenuGeometry(remainingDockCorrections = 1)"
-          if menu_method.count(initial_correction_anchor) != 1:
+          layout_listener_anchor = "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)"
+          listener_object_anchor = "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+          window_y_anchor = "params.y = adjustedY.toInt()"
+          window_write_anchor = "window.attributes = params"
+          correction_branch_anchor = "if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift("
+          correction_anchors = (
+              correction_branch_anchor, listener_object_anchor, layout_listener_anchor,
+              window_y_anchor, window_write_anchor,
+          )
+          correction_counts = tuple(menu_method.count(anchor) for anchor in correction_anchors)
+          correction_positions = tuple(menu_method.find(anchor) for anchor in correction_anchors)
+          if correction_counts != (1, 1, 1, 1, 1) or not all(
+              left >= 0 and right > left
+              for left, right in zip(correction_positions, correction_positions[1:])
+          ):
               raise SystemExit(
-                  "Menu dock geometry must contain exactly one initial correction anchor; found "
-                  + str(menu_method.count(initial_correction_anchor))
+                  "Menu dock geometry requires one dynamic per-correction site "
+                  "ordered branch/listener-object/register/params.y/Window-write; counts="
+                  + repr(correction_counts) + "; positions=" + repr(correction_positions)
+              )
+          callback_start = menu_method.find("override fun onGlobalLayout()")
+          callback_remove = menu_method.find("removeMenuGeometryLayoutListener()", callback_start)
+          callback_stale = menu_method.find("MenuScrollLayoutPolicy.acceptsAppliedWindowLift(", callback_start)
+          callback_remeasure = menu_method.find("measureMenuGeometry()", callback_stale)
+          if not (
+              callback_start >= 0 and callback_remove > callback_start
+              and callback_stale > callback_remove and callback_remeasure > callback_stale
+          ):
+              raise SystemExit(
+                  "Menu dock geometry must remove its prior listener, prove fresh screen bounds, "
+                  "then re-enter measurement before another correction"
               )
           required_menu_geometry_wiring = (
               "val windowHeight = dialog.window?.decorView?.height ?: 0",
-              "fun measureMenuGeometry(remainingDockCorrections: Int)",
-              "scroll.post menuMeasure@{",
+              "fun measureMenuGeometry()",
+              "android.view.ViewTreeObserver.OnGlobalLayoutListener",
+              "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)",
+              "observer.removeOnGlobalLayoutListener(listener)",
+              "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
+              "override fun onGlobalLayout()",
+              "removeMenuGeometryLayoutListener()",
+              "menuGeometryCorrectionCount += 1",
+              "fun failMenuGeometryObservation(",
+              "MENU_LAYOUT_CORRECTION_REQUESTED|attempt=",
+              "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_OFFSET_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER",
+              "MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER",
+              "MenuScrollLayoutPolicy.canAttemptWindowLift(",
+              "menuGeometryCorrectionCount",
+              "menuGeometryDeadlineUptimeMs",
+              "uiHandler.postAtTime(",
+              "uiHandler.removeCallbacks(",
+              "disposeMenuGeometryObservation()",
               "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
               "val scrollBottomPx = scrollLocation[1] + scroll.height",
               "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
               "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
               "params.y = adjustedY",
-              "measureMenuGeometry(remainingDockCorrections = 1)",
+              "measureMenuGeometry()",
               ".withEndAction {",
               "scroll.requestLayout()",
+              "removeMenuGeometryLayoutListener()",
+              "afterScrollBottomPx",
+              "beforeScrollBottomPx",
+              "window-layout-stale-or-dock-moved",
               "navigationInsetBottomPx",
               '"|scrollBottomPx=" + scrollBottomPx',
               '"|dockClearancePx=" + dockClearancePx',
@@ -785,6 +836,10 @@ jobs:
               "bottomClearanceDp == CONTENT_BOTTOM_CLEARANCE_DP",
               "const val DOCK_CLEARANCE_DP = 16",
               "fun requiredWindowLiftPx(",
+              "const val MAX_WINDOW_LIFT_ATTEMPTS = 4",
+              "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
+              "fun canAttemptWindowLift(",
+              "fun acceptsAppliedWindowLift(",
               "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
               "dockClearanceRequiredPx >= 1",
               "navigationInsetBottomPx >= 0",
@@ -801,7 +856,16 @@ jobs:
               "wrong geometry Dialog instance",
               "shareExists invalid marker mismatch",
               "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
+              "menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted",
+              "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
+              "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
+              "MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4",
+              "MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500",
+              "menu_window_layout_retry_allowed(4, 0)",
+              "menu_window_layout_was_applied(2129, 2129, 2114, 2114)",
               "menu_scroll_window_lift_px(2129, 2114, 44) == 59",
+              "window_layout_sync",
+              "window_layout_bounded_retry",
               "menu_scroll_window_lift_px(2115, 2114, 44) == 45",
               "menu_scroll_window_lift_px(2129, 2144, 44) == 29",
               "for overlap_px in (1, 15)",
@@ -905,6 +969,8 @@ jobs:
               'menu_scroll_contract_reason("directional_edge_proof")',
               'menu_scroll_contract_reason("tap_measured_viewport_route")',
               "validate_menu_scroll_contract_reasons()",
+              'menu_scroll_contract_reason("window_layout_sync")',
+              'menu_scroll_contract_reason("window_layout_bounded_retry")',
               "foreground-owner-unavailable",
               "navigation-dispatch-rejected",
               "_queued_main_looper_start_deadline_seconds",

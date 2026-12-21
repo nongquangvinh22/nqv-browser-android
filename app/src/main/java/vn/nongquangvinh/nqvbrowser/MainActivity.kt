@@ -11204,6 +11204,34 @@ open class MainActivity : android.app.Activity() {
     @Suppress("UNUSED_PARAMETER")
     private fun showMoreMenu(anchor: View) {
         val dialog = android.app.Dialog(this)
+        var menuGeometryComplete = false
+        var menuGeometryStartedAtUptimeMs = 0L
+        var menuGeometryDeadlineUptimeMs = 0L
+        var menuGeometryCorrectionCount = 0
+        var menuGeometryDeadlineRunnable: Runnable? = null
+        var menuGeometryLayoutObserver: android.view.ViewTreeObserver? = null
+        var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
+
+        fun removeMenuGeometryLayoutListener() {
+            val observer = menuGeometryLayoutObserver
+            val listener = menuGeometryLayoutListener
+            if (observer?.isAlive == true && listener != null) observer.removeOnGlobalLayoutListener(listener)
+            menuGeometryLayoutObserver = null
+            menuGeometryLayoutListener = null
+        }
+
+        fun disposeMenuGeometryObservation() {
+            removeMenuGeometryLayoutListener()
+            menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }
+            menuGeometryDeadlineRunnable = null
+        }
+
+        fun failMenuGeometryObservation(reason: String, details: String) {
+            if (menuGeometryComplete) return
+            menuGeometryComplete = true
+            disposeMenuGeometryObservation()
+            android.util.Log.e("NQV-Menu", "MENU_LAYOUT_OBSERVATION_FAILED|reason=$reason|$details")
+        }
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -11416,6 +11444,8 @@ open class MainActivity : android.app.Activity() {
         val menuGlassSurface = createDockPageGlassHost(sheet)
         dialog.setContentView(menuGlassSurface); dialog.setCanceledOnTouchOutside(true)
         trackAcceptanceDialog(dialog, "menu") {
+            menuGeometryComplete = true
+            disposeMenuGeometryObservation()
             // Compose with the single listener owned by trackAcceptanceDialog.
             // A second setOnDismissListener is overwritten and silently drops actions.
             val pending = actionAfterMenuDismiss
@@ -11451,165 +11481,196 @@ open class MainActivity : android.app.Activity() {
                 y = dp(66)
             }
         }
-        // The ScrollView and fixed dock are measured in the same absolute screen
-        // coordinate space. The dock top already reflects the single navigation inset;
-        // do not subtract that inset twice.
-        // If the first measured layout intersects the dock or misses the 16dp safety
-        // gap, lift this Dialog by the exact measured deficit once and remeasure.
-        // Geometry is not published until after this correction; residual overlap fails closed.
-        fun measureMenuGeometry(remainingDockCorrections: Int) {
-            scroll.post menuMeasure@{
-                val viewportHeight = (
-                    scroll.height - scroll.paddingTop - scroll.paddingBottom
-                ).coerceAtLeast(0)
-                val contentHeight = content.height
-                val metrics = MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)
-                val dockLocation = IntArray(2)
-                val dockTopPx = if (::toolbarRoot.isInitialized && toolbarRoot.isShown) {
-                    toolbarRoot.getLocationOnScreen(dockLocation)
-                    dockLocation[1]
-                } else -1
-                val scrollLocation = IntArray(2)
-                scroll.getLocationOnScreen(scrollLocation)
-                val scrollBottomPx = scrollLocation[1] + scroll.height
-                val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0) {
-                    dockTopPx - scrollBottomPx
-                } else -1
-                val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)
-                val dialogDecor = dialog.window?.decorView
-                val windowInsets = dialogDecor?.rootWindowInsets
-                val navigationInsetBottomPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    windowInsets?.getInsets(WindowInsets.Type.navigationBars())?.bottom ?: 0
-                } else {
-                    @Suppress("DEPRECATION")
-                    windowInsets?.systemWindowInsetBottom ?: 0
-                }
-                val windowLiftPx = if (dockTopPx > 0 && scrollBottomPx > 0) {
-                    MenuScrollLayoutPolicy.requiredWindowLiftPx(
-                        scrollBottomPx,
-                        dockTopPx,
-                        dockClearanceRequiredPx
+        // WindowManager applies Dialog LayoutParams after the Activity post queue.
+        // Wait for the Dialog decor's next completed global-layout pass and verify a
+        // real screen-coordinate change before accepting another measurement.
+        fun measureMenuGeometry() {
+            if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (menuGeometryStartedAtUptimeMs == 0L) {
+                menuGeometryStartedAtUptimeMs = now
+                menuGeometryDeadlineUptimeMs = now + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
+                val deadline = Runnable {
+                    if (!menuGeometryComplete) failMenuGeometryObservation(
+                        "window-layout-deadline-exceeded",
+                        "corrections=$menuGeometryCorrectionCount;deadlineMs=" + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
                     )
-                } else 0
+                }
+                menuGeometryDeadlineRunnable = deadline
+                uiHandler.postAtTime(deadline, menuGeometryDeadlineUptimeMs)
+            }
+            val elapsedMs = (now - menuGeometryStartedAtUptimeMs).coerceAtLeast(0L)
+            if (now >= menuGeometryDeadlineUptimeMs) {
+                failMenuGeometryObservation("window-layout-deadline-exceeded",
+                    "corrections=$menuGeometryCorrectionCount;elapsedMs=$elapsedMs")
+                return
+            }
 
-                if (windowLiftPx > 0 && remainingDockCorrections > 0 && dialog.window != null) {
-                    val window = dialog.window!!
-                    val params = window.attributes
-                    val adjustedY = params.y.toLong() + windowLiftPx.toLong()
-                    if (adjustedY in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
-                        params.y = adjustedY.toInt()
-                        window.attributes = params
-                        window.decorView.requestLayout()
-                        window.decorView.post {
-                            measureMenuGeometry(remainingDockCorrections - 1)
+            val viewportHeight = (scroll.height - scroll.paddingTop - scroll.paddingBottom).coerceAtLeast(0)
+            val contentHeight = content.height
+            val metrics = MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)
+            val dockLocation = IntArray(2)
+            val dockTopPx = if (::toolbarRoot.isInitialized && toolbarRoot.isShown) {
+                toolbarRoot.getLocationOnScreen(dockLocation)
+                dockLocation[1]
+            } else -1
+            val scrollLocation = IntArray(2)
+            scroll.getLocationOnScreen(scrollLocation)
+            val scrollBottomPx = scrollLocation[1] + scroll.height
+            val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0) dockTopPx - scrollBottomPx else -1
+            val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)
+            val dialogDecor = dialog.window?.decorView
+            if (dialogDecor == null || dockTopPx <= 0 || scrollBottomPx <= 0) {
+                failMenuGeometryObservation("window-layout-owner-or-bounds-unavailable",
+                    "dialogDecor=${dialogDecor != null};dockTopPx=$dockTopPx;scrollBottomPx=$scrollBottomPx")
+                return
+            }
+            val windowInsets = dialogDecor.rootWindowInsets
+            val navigationInsetBottomPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowInsets?.getInsets(WindowInsets.Type.navigationBars())?.bottom ?: 0
+            } else {
+                @Suppress("DEPRECATION")
+                windowInsets?.systemWindowInsetBottom ?: 0
+            }
+            val windowLiftPx = MenuScrollLayoutPolicy.requiredWindowLiftPx(
+                scrollBottomPx, dockTopPx, dockClearanceRequiredPx
+            )
+
+            if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift(menuGeometryCorrectionCount, elapsedMs)) {
+                val window = dialog.window ?: run {
+                    failMenuGeometryObservation("dialog-window-disappeared", "corrections=$menuGeometryCorrectionCount")
+                    return
+                }
+                val params = window.attributes
+                val adjustedY = params.y.toLong() + windowLiftPx.toLong()
+                if (adjustedY !in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) {
+                    failMenuGeometryObservation("window-layout-offset-overflow",
+                        "currentY=${params.y};liftPx=$windowLiftPx")
+                    return
+                }
+                // Register before changing LayoutParams; only the resulting completed
+                // decor-tree layout may produce the next geometry sample.
+                val observer = dialogDecor.viewTreeObserver
+                if (!observer.isAlive) {
+                    failMenuGeometryObservation("window-layout-observer-unavailable",
+                        "corrections=$menuGeometryCorrectionCount")
+                    return
+                }
+                val beforeScrollBottomPx = scrollBottomPx
+                val beforeDockTopPx = dockTopPx
+                val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                    override fun onGlobalLayout() {
+                        removeMenuGeometryLayoutListener()
+                        if (menuGeometryComplete || !dialog.isShowing) return
+                        val afterDockLocation = IntArray(2)
+                        toolbarRoot.getLocationOnScreen(afterDockLocation)
+                        val afterDockTopPx = afterDockLocation[1]
+                        val afterScrollLocation = IntArray(2)
+                        scroll.getLocationOnScreen(afterScrollLocation)
+                        val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
+                        if (!MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
+                                beforeScrollBottomPx, afterScrollBottomPx,
+                                beforeDockTopPx, afterDockTopPx
+                            )
+                        ) {
+                            failMenuGeometryObservation("window-layout-stale-or-dock-moved",
+                                "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
+                                    "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
+                                    "requestedLiftPx=$windowLiftPx")
+                            return
                         }
-                        return@menuMeasure
+                        measureMenuGeometry()
                     }
                 }
+                menuGeometryLayoutObserver = observer
+                menuGeometryLayoutListener = layoutListener
+                // One source callsite is executed again on each bounded measurement pass.
+                // The completed callback removes its listener, proves fresh screen coordinates,
+                // then re-enters measureMenuGeometry() if another correction is needed. This
+                // gives every Window y write one active listener without duplicating callsites.
+                dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+                menuGeometryCorrectionCount += 1
+                params.y = adjustedY.toInt()
+                window.attributes = params
+                dialogDecor.requestLayout()
+                android.util.Log.i("NQV-Menu",
+                    "MENU_LAYOUT_CORRECTION_REQUESTED|attempt=$menuGeometryCorrectionCount" +
+                        "|beforeScrollBottomPx=$beforeScrollBottomPx|dockTopPx=$beforeDockTopPx" +
+                        "|liftPx=$windowLiftPx|navigationInsetBottomPx=$navigationInsetBottomPx")
+                return
+            }
 
-                fun findMenuText(view: View): TextView? {
-                    if (view is TextView && view.text?.toString() == "Chia sẻ liên kết") return view
-                    if (view is ViewGroup) {
-                        for (index in 0 until view.childCount) {
-                            findMenuText(view.getChildAt(index))?.let { return it }
-                        }
-                    }
-                    return null
+            fun findMenuText(view: View): TextView? {
+                if (view is TextView && view.text?.toString() == "Chia sẻ liên kết") return view
+                if (view is ViewGroup) {
+                    for (index in 0 until view.childCount) findMenuText(view.getChildAt(index))?.let { return it }
                 }
-
-                fun descendantBottom(view: View?): Int? {
-                    if (view == null || view === content) return null
-                    val bounds = android.graphics.Rect()
-                    content.offsetDescendantRectToMyCoords(view, bounds)
-                    return bounds.bottom
-                }
-
-                val shareView = findMenuText(content)
-                val shareBottom = descendantBottom(shareView)
-                val finalAction = content.getChildAt(content.childCount - 1)
-                val finalActionBottom = descendantBottom(finalAction)
-                val shareReachable = shareBottom?.let(metrics::canRevealChildBottom) == true
-                val finalActionReachable = finalActionBottom?.let(metrics::canRevealChildBottom) == true
-                val windowHeight = dialog.window?.decorView?.height ?: 0
-                val sheetHeight = sheet.height
-                val scrollHeight = scroll.height
-                val bottomClearanceDp = (
-                    content.paddingBottom / resources.displayMetrics.density + 0.5f
-                ).toInt()
-                val geometryPassed = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
-                    metrics,
-                    shareBottomPx = shareBottom,
-                    finalActionBottomPx = finalActionBottom,
-                    windowHeightPx = windowHeight,
-                    sheetHeightPx = sheetHeight,
-                    scrollHeightPx = scrollHeight,
-                    bottomClearanceDp = bottomClearanceDp,
-                    scrollBottomPx = scrollBottomPx,
-                    dockTopPx = dockTopPx,
-                    dockClearancePx = dockClearancePx,
-                    dockClearanceRequiredPx = dockClearanceRequiredPx,
-                    navigationInsetBottomPx = navigationInsetBottomPx
-                )
-                android.util.Log.i(
-                    "NQV-Menu",
-                    MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
-                        MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT + "|instance=" + System.identityHashCode(scroll) +
-                        "|scrollY=" + scroll.scrollY + "|maxScrollY=" + metrics.maxScrollY +
-                        "|viewportHeight=" + metrics.viewportHeightPx +
-                        "|contentHeight=" + metrics.contentHeightPx +
-                        "|paddingLeft=" + scroll.paddingLeft + "|dockTopPx=" + dockTopPx +
-                        "|scrollBottomPx=" + scrollBottomPx +
-                        "|dockClearancePx=" + dockClearancePx +
-                        "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
+                return null
+            }
+            fun descendantBottom(view: View?): Int? {
+                if (view == null || view === content) return null
+                val bounds = android.graphics.Rect()
+                content.offsetDescendantRectToMyCoords(view, bounds)
+                return bounds.bottom
+            }
+            val shareView = findMenuText(content)
+            val shareBottom = descendantBottom(shareView)
+            val finalAction = content.getChildAt(content.childCount - 1)
+            val finalActionBottom = descendantBottom(finalAction)
+            val shareReachable = shareBottom?.let(metrics::canRevealChildBottom) == true
+            val finalActionReachable = finalActionBottom?.let(metrics::canRevealChildBottom) == true
+            val windowHeight = dialog.window?.decorView?.height ?: 0
+            val sheetHeight = sheet.height
+            val scrollHeight = scroll.height
+            val bottomClearanceDp = (content.paddingBottom / resources.displayMetrics.density + 0.5f).toInt()
+            val geometryPassed = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(
+                metrics, shareBottomPx = shareBottom, finalActionBottomPx = finalActionBottom,
+                windowHeightPx = windowHeight, sheetHeightPx = sheetHeight, scrollHeightPx = scrollHeight,
+                bottomClearanceDp = bottomClearanceDp, scrollBottomPx = scrollBottomPx,
+                dockTopPx = dockTopPx, dockClearancePx = dockClearancePx,
+                dockClearanceRequiredPx = dockClearanceRequiredPx,
+                navigationInsetBottomPx = navigationInsetBottomPx
+            )
+            menuGeometryComplete = true
+            disposeMenuGeometryObservation()
+            android.util.Log.i("NQV-Menu",
+                MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_LAYOUT + "|instance=" + System.identityHashCode(scroll) +
+                    "|scrollY=" + scroll.scrollY + "|maxScrollY=" + metrics.maxScrollY +
+                    "|viewportHeight=" + metrics.viewportHeightPx + "|contentHeight=" + metrics.contentHeightPx +
+                    "|paddingLeft=" + scroll.paddingLeft + "|dockTopPx=" + dockTopPx +
+                    "|scrollBottomPx=" + scrollBottomPx + "|dockClearancePx=" + dockClearancePx +
+                    "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
+                    "|navigationInsetBottomPx=" + navigationInsetBottomPx
+            )
+            android.util.Log.i("NQV-Menu",
+                MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight=" + windowHeight +
+                    "|instance=" + System.identityHashCode(scroll) + "|sheetHeight=" + sheetHeight +
+                    "|scrollHeight=" + scrollHeight + "|viewportHeight=" + metrics.viewportHeightPx +
+                    "|contentHeight=" + metrics.contentHeightPx + "|scrollRange=" + metrics.maxScrollY +
+                    "|bottomClearanceDp=" + bottomClearanceDp + "|shareExists=" + (shareView != null) +
+                    "|shareBottom=" + (shareBottom ?: -1) + "|shareReachable=" + shareReachable +
+                    "|finalActionBottom=" + (finalActionBottom ?: -1) + "|finalActionReachable=" + finalActionReachable +
+                    "|scrollBottomPx=" + scrollBottomPx + "|dockTopPx=" + dockTopPx +
+                    "|dockClearancePx=" + dockClearancePx + "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
+                    "|navigationInsetBottomPx=" + navigationInsetBottomPx + "|passed=" + geometryPassed
+            )
+            if (!geometryPassed) {
+                android.util.Log.e("NQV-Menu",
+                    MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists=" + (shareView != null) +
+                        "|instance=" + System.identityHashCode(scroll) + "|windowHeight=" + windowHeight +
+                        "|sheetHeight=" + sheetHeight + "|scrollHeight=" + scrollHeight +
+                        "|viewportHeight=" + metrics.viewportHeightPx + "|contentHeight=" + metrics.contentHeightPx +
+                        "|scrollRange=" + metrics.maxScrollY + "|bottomClearanceDp=" + bottomClearanceDp +
+                        "|shareBottom=" + (shareBottom ?: -1) + "|shareReachable=" + shareReachable +
+                        "|finalActionBottom=" + (finalActionBottom ?: -1) + "|finalActionReachable=" + finalActionReachable +
+                        "|scrollBottomPx=" + scrollBottomPx + "|dockTopPx=" + dockTopPx +
+                        "|dockClearancePx=" + dockClearancePx + "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
                         "|navigationInsetBottomPx=" + navigationInsetBottomPx
                 )
-                android.util.Log.i(
-                    "NQV-Menu",
-                    MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight=" + windowHeight +
-                        "|instance=" + System.identityHashCode(scroll) +
-                        "|sheetHeight=" + sheetHeight +
-                        "|scrollHeight=" + scrollHeight +
-                        "|viewportHeight=" + metrics.viewportHeightPx +
-                        "|contentHeight=" + metrics.contentHeightPx +
-                        "|scrollRange=" + metrics.maxScrollY +
-                        "|bottomClearanceDp=" + bottomClearanceDp +
-                        "|shareExists=" + (shareView != null) +
-                        "|shareBottom=" + (shareBottom ?: -1) +
-                        "|shareReachable=" + shareReachable +
-                        "|finalActionBottom=" + (finalActionBottom ?: -1) +
-                        "|finalActionReachable=" + finalActionReachable +
-                        "|scrollBottomPx=" + scrollBottomPx +
-                        "|dockTopPx=" + dockTopPx +
-                        "|dockClearancePx=" + dockClearancePx +
-                        "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
-                        "|navigationInsetBottomPx=" + navigationInsetBottomPx +
-                        "|passed=" + geometryPassed
-                )
-                if (!geometryPassed) {
-                    android.util.Log.e(
-                        "NQV-Menu",
-                        MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists=" + (shareView != null) +
-                            "|instance=" + System.identityHashCode(scroll) +
-                            "|windowHeight=" + windowHeight +
-                            "|sheetHeight=" + sheetHeight +
-                            "|scrollHeight=" + scrollHeight +
-                            "|viewportHeight=" + metrics.viewportHeightPx +
-                            "|contentHeight=" + metrics.contentHeightPx +
-                            "|scrollRange=" + metrics.maxScrollY +
-                            "|bottomClearanceDp=" + bottomClearanceDp +
-                            "|shareBottom=" + (shareBottom ?: -1) +
-                            "|shareReachable=" + shareReachable +
-                            "|finalActionBottom=" + (finalActionBottom ?: -1) +
-                            "|finalActionReachable=" + finalActionReachable +
-                            "|scrollBottomPx=" + scrollBottomPx +
-                            "|dockTopPx=" + dockTopPx +
-                            "|dockClearancePx=" + dockClearancePx +
-                            "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
-                            "|navigationInsetBottomPx=" + navigationInsetBottomPx
-                    )
-                }
             }
         }
+
         dialog.window?.decorView?.post {
             sheet.alpha = 0f
             sheet.translationY = dp(12).toFloat()
@@ -11620,7 +11681,7 @@ open class MainActivity : android.app.Activity() {
                 .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
                 .withEndAction {
                     scroll.requestLayout()
-                    measureMenuGeometry(remainingDockCorrections = 1)
+                    measureMenuGeometry()
                 }
                 .start()
         }

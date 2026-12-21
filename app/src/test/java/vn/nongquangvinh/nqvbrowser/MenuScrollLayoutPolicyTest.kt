@@ -73,6 +73,40 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted() {
+        val beforeScrollBottomPx = 2129
+        val dockTopPx = 2114
+        val requiredClearancePx = 44
+        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(beforeScrollBottomPx, dockTopPx, requiredClearancePx))
+        assertTrue(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx))
+        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx))
+        assertFalse(MenuScrollLayoutPolicy.acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx - 1))
+        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2070, dockTopPx, requiredClearancePx))
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, dockTopPx, requiredClearancePx))
+    }
+
+    @Test
+    fun menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds() {
+        assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 0))
+        assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(3, 1_499))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(4, 0))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 1_500))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(-1, 0))
+        assertFalse(MenuScrollLayoutPolicy.canAttemptWindowLift(1, -1))
+    }
+
+    @Test
+    fun menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets() {
+        val scrollBottomPx = 2129
+        val zeroInsetDockTopPx = 2114
+        val gestureInsetDockTopPx = 2180
+        assertEquals(59, MenuScrollLayoutPolicy.requiredWindowLiftPx(scrollBottomPx, zeroInsetDockTopPx, 44))
+        assertEquals(0, MenuScrollLayoutPolicy.requiredWindowLiftPx(scrollBottomPx, gestureInsetDockTopPx, 44))
+        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2180, 44))
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(2129, 2114, 44))
+    }
+
+    @Test
     fun menuGestureUsesNonClickableLeftGutterAndStaysAboveFixedDock() {
         assertEquals(40, MenuScrollLayoutPolicy.GESTURE_GUTTER_DP)
         assertTrue(

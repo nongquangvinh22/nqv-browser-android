@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[2]
 MAIN_RECEIVER = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/NavigationAcceptanceTestReceiver.kt")
 PRIVATE_RECEIVER = Path("app/src/debug/java/vn/nongquangvinh/nqvbrowser/PrivateNavigationAcceptanceTestReceiver.kt")
 MAIN_ACTIVITY = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
+MISPLACED_MENU_KOTLIN_SOURCES = (
+    Path("app/src/main/java/vn/nongquangvinh22/nqvbrowser/MainActivity.kt"),
+    Path("app/src/main/java/vn/nongquangvinh22/nqvbrowser/MenuScrollLayoutPolicy.kt"),
+    Path("app/src/test/java/vn/nongquangvinh22/nqvbrowser/MenuScrollLayoutPolicyTest.kt"),
+)
 TERMINAL_CONTRACT = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NavigationSnapshotTerminalPublicationContract.kt")
 
 
@@ -413,6 +418,14 @@ def _assert_single_reason(label: str, actual: list[str], expected: str) -> None:
 
 
 def validate_contract(root: Path = ROOT) -> None:
+    misplaced_menu_sources = [
+        path.as_posix() for path in MISPLACED_MENU_KOTLIN_SOURCES if (root / path).exists()
+    ]
+    if misplaced_menu_sources:
+        _fail(
+            "menu geometry Kotlin sources exist outside the Gradle namespace source path: "
+            + repr(misplaced_menu_sources)
+        )
     main_receiver = _read(root, MAIN_RECEIVER)
     private_receiver = _read(root, PRIVATE_RECEIVER)
     main_activity = _read(root, MAIN_ACTIVITY)

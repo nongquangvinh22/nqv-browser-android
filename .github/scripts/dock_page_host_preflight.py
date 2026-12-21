@@ -133,7 +133,7 @@ def main() -> None:
         fail("showMoreMenu() could not be isolated for geometry validation")
     menu_method = source[menu_start:menu_end]
 
-    # Validate the real post-window-layout measurement, not a standalone log string.
+    # Validate the live Dialog correction loop and the real measured Share/final-action content.
     required_menu_scroll = (
         "isFillViewport = true",
         "isNestedScrollingEnabled = false",
@@ -157,15 +157,28 @@ def main() -> None:
         'sheetHeightPx = sheetHeight',
         'scrollHeightPx = scrollHeight',
         'bottomClearanceDp = bottomClearanceDp',
-        "fun measureMenuGeometry(remainingDockCorrections: Int)",
-        "scroll.post menuMeasure@{",
+        "fun measureMenuGeometry()",
+        "MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS",
+        "uiHandler.postAtTime(",
+        "uiHandler.removeCallbacks(",
+        "fun disposeMenuGeometryObservation()",
+        "fun removeMenuGeometryLayoutListener()",
+        "fun failMenuGeometryObservation(reason: String, details: String)",
+        "MenuScrollLayoutPolicy.canAttemptWindowLift(",
+        "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
+        "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
+        "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)",
+        "params.y = adjustedY.toInt()",
+        "window.attributes = params",
+        "dialogDecor.requestLayout()",
+        "override fun onGlobalLayout()",
+        "removeMenuGeometryLayoutListener()",
+        "measureMenuGeometry()",
+        "menuGeometryCorrectionCount += 1",
         "val dockClearanceRequiredPx = dp(MenuScrollLayoutPolicy.DOCK_CLEARANCE_DP)",
         "val scrollBottomPx = scrollLocation[1] + scroll.height",
         "val dockClearancePx = if (dockTopPx > 0 && scrollBottomPx > 0)",
         "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
-        "params.y = adjustedY",
-        "measureMenuGeometry(remainingDockCorrections - 1)",
-        "measureMenuGeometry(remainingDockCorrections = 1)",
         ".withEndAction {",
         "scroll.requestLayout()",
         "navigationInsetBottomPx",
@@ -173,18 +186,42 @@ def main() -> None:
         '"|dockClearancePx=" + dockClearancePx',
         '"|dockClearanceRequiredPx=" + dockClearanceRequiredPx',
         '"|navigationInsetBottomPx=" + navigationInsetBottomPx',
+        "MENU_LAYOUT_CORRECTION_REQUESTED|attempt=",
+        "MENU_LAYOUT_OBSERVATION_FAILED|reason=",
         "if (!geometryPassed) {",
         "android.util.Log.e(",
     )
     missing_menu_scroll = [item for item in required_menu_scroll if item not in menu_method]
     if missing_menu_scroll:
-        fail("menu ScrollView lacks real bounded content/last-item geometry wiring: " + repr(missing_menu_scroll))
+        fail("menu ScrollView lacks measured content/last-item geometry or layout lifecycle wiring: " + repr(missing_menu_scroll))
 
+    # One static registration code site is re-executed by the callback-driven measurement loop.
+    # The callback body is declared before the registration statement but runs only after the
+    # Window write has caused the next decor global-layout pass.
     window_layout_index = menu_method.find("setGravity(Gravity.BOTTOM); setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxHeight)")
-    measure_post_index = menu_method.find("scroll.post menuMeasure@{", window_layout_index)
-    geometry_measure_index = menu_method.find("MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_post_index)
-    correction_index = menu_method.find("params.y = adjustedY", measure_post_index)
-    correction_recheck_index = menu_method.find("measureMenuGeometry(remainingDockCorrections - 1)", correction_index)
+    measure_function_index = menu_method.find("fun measureMenuGeometry()", window_layout_index)
+    geometry_measure_index = menu_method.find(
+        "MenuScrollLayoutPolicy.measure(viewportHeight, contentHeight)", measure_function_index
+    )
+    correction_branch_index = menu_method.find(
+        "if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift(", geometry_measure_index
+    )
+    listener_object_index = menu_method.find(
+        "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener",
+        correction_branch_index,
+    )
+    callback_index = menu_method.find("override fun onGlobalLayout()", listener_object_index)
+    callback_remove_index = menu_method.find("removeMenuGeometryLayoutListener()", callback_index)
+    callback_proof_index = menu_method.find(
+        "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(", callback_index
+    )
+    callback_remeasure_index = menu_method.find("measureMenuGeometry()", callback_proof_index)
+    listener_registration_index = menu_method.find(
+        "dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)", listener_object_index
+    )
+    correction_y_index = menu_method.find("params.y = adjustedY.toInt()", listener_registration_index)
+    window_write_index = menu_method.find("window.attributes = params", correction_y_index)
+    request_layout_index = menu_method.find("dialogDecor.requestLayout()", window_write_index)
     geometry_log_index = menu_method.find(
         'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_MARKER + "|windowHeight="',
         geometry_measure_index,
@@ -194,22 +231,67 @@ def main() -> None:
         'MenuScrollLayoutPolicy.DIAGNOSTIC_GEOMETRY_INVALID_MARKER + "|shareExists="',
         invalid_branch_index,
     )
-    if min(window_layout_index, measure_post_index, geometry_measure_index, geometry_log_index,
-           invalid_branch_index, invalid_log_index) < 0:
-        fail("menu geometry must be measured after final Dialog sizing and emit a real invalid branch")
+    if min(
+        window_layout_index, measure_function_index, geometry_measure_index, correction_branch_index,
+        listener_object_index, callback_index, callback_remove_index, callback_proof_index,
+        callback_remeasure_index, listener_registration_index, correction_y_index, window_write_index,
+        request_layout_index, geometry_log_index, invalid_branch_index, invalid_log_index
+    ) < 0:
+        fail("menu geometry must have a live measured Window correction and a fresh decor-layout proof")
+    if not (
+        window_layout_index < measure_function_index < geometry_measure_index < correction_branch_index
+        < listener_object_index < callback_index < callback_remove_index < callback_proof_index
+        < callback_remeasure_index < listener_registration_index < correction_y_index
+        < window_write_index < request_layout_index < geometry_log_index < invalid_branch_index
+        < invalid_log_index
+    ):
+        fail("menu listener object/callback/register/y/Window-write/fresh-measure ordering is invalid")
     animation_end_action_index = menu_method.find(".withEndAction {", invalid_log_index)
     animation_layout_index = menu_method.find("scroll.requestLayout()", animation_end_action_index)
-    initial_geometry_call_index = menu_method.find(
-        "measureMenuGeometry(remainingDockCorrections = 1)", animation_layout_index
-    )
+    initial_geometry_call_index = menu_method.find("measureMenuGeometry()", animation_layout_index)
     if not (
-        window_layout_index < measure_post_index < geometry_measure_index < correction_index
-        < correction_recheck_index < geometry_log_index < invalid_branch_index < invalid_log_index
-        < animation_end_action_index < animation_layout_index < initial_geometry_call_index
+        invalid_log_index < animation_end_action_index < animation_layout_index < initial_geometry_call_index
     ):
-        fail("menu measured dock correction/recheck/animation-end/geometry/fail-closed ordering is invalid")
+        fail("menu animation-end must request layout and invoke initial geometry measurement")
+    if menu_method.count("dialogDecor.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)") != 1:
+        fail("menu must use one dynamic per-correction global-layout registration callsite")
     if menu_method.count("MenuScrollLayoutPolicy.requiredWindowLiftPx(") != 1:
         fail("menu Dialog must calculate one exact measured dock-window correction")
+    if "scroll.post menuMeasure@{" in menu_method:
+        fail("menu geometry must use completed decor layout, not post-only remeasurement")
+
+    failure_start = menu_method.find("fun failMenuGeometryObservation(")
+    failure_end = menu_method.find("dialog.requestWindowFeature", failure_start)
+    failure_block = menu_method[failure_start:failure_end]
+    dismiss_start = menu_method.find('trackAcceptanceDialog(dialog, "menu") {')
+    dismiss_end = menu_method.find("dialog.show()", dismiss_start)
+    dismissal_block = menu_method[dismiss_start:dismiss_end]
+    success_complete_index = menu_method.find("menuGeometryComplete = true", geometry_measure_index)
+    success_cleanup_index = menu_method.find("disposeMenuGeometryObservation()", success_complete_index)
+    if not (
+        "menuGeometryComplete = true" in failure_block
+        and "disposeMenuGeometryObservation()" in failure_block
+        and "menuGeometryComplete = true" in dismissal_block
+        and "disposeMenuGeometryObservation()" in dismissal_block
+        and success_complete_index >= 0 and success_cleanup_index > success_complete_index
+        and "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }" in menu_method
+    ):
+        fail("menu geometry listener/deadline cleanup must cover complete, error and dismiss")
+
+    required_menu_layout_policy = (
+        "const val MAX_WINDOW_LIFT_ATTEMPTS = 4",
+        "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
+        "correctionCount in 0 until MAX_WINDOW_LIFT_ATTEMPTS",
+        "elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS",
+        "fun acceptsAppliedWindowLift(",
+        "afterScrollBottomPx < beforeScrollBottomPx",
+        "afterDockTopPx == beforeDockTopPx",
+        "minimumClearancePx > 0",
+        "acceptsMenuDockClearance(scrollBottomPx, dockTopPx, dockClearanceRequiredPx)",
+    )
+    missing_menu_layout_policy = [item for item in required_menu_layout_policy if item not in menu_scroll_policy]
+    if missing_menu_layout_policy:
+        fail("menu Window correction policy is incomplete or unbounded: " + repr(missing_menu_layout_policy))
 
     required_menu_policy = (
         "const val CONTENT_BOTTOM_CLEARANCE_DP = 32",
@@ -241,6 +323,9 @@ def main() -> None:
         "unscrollableOrUnmeasuredMenuGeometryFailsClosed",
         "menuMeasuredGeometryRejectsInvalidWindowShareAndLastItemBounds",
         "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
+        "menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted",
+        "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
+        "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
     )
     missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
     if missing_menu_tests:
@@ -251,6 +336,12 @@ def main() -> None:
         "requiredWindowLiftPx(2115, 2114, requiredGap)",
         "requiredWindowLiftPx(2129, 2114, requiredGap)",
         "requiredWindowLiftPx(2129, 2144, requiredGap)",
+        "acceptsAppliedWindowLift(beforeScrollBottomPx, 2070, dockTopPx, dockTopPx)",
+        "acceptsAppliedWindowLift(beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx)",
+        "canAttemptWindowLift(3, 1_499)",
+        "canAttemptWindowLift(4, 0)",
+        "requiredWindowLiftPx(scrollBottomPx, gestureInsetDockTopPx, 44)",
+        "acceptsMenuDockClearance(2129, 2180, 44)",
         "dockClearancePx = -1",
         "dockClearancePx = 43",
         "dockClearanceRequiredPx = 0",

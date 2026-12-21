@@ -27,6 +27,8 @@ MENU_SCROLL_CONTRACT_REASONS = {
     "dock_clearance": "menu ScrollView bounds must retain measured clearance above the fixed bottom dock before any gesture",
     "content_left_boundary": "menu gesture gutter must end before the first fresh clickable action row inside the measured ScrollView",
     "diagnostic_marker_classification": "menu diagnostics must classify each known state/offset/geometry marker exactly once against the exact Dialog instance and fail closed on missing, duplicate or unknown events",
+    "window_layout_sync": "menu Dialog dock correction must be followed by a fresh decor-tree global-layout observation; post-only remeasurement or stale screen bounds must be rejected",
+    "window_layout_bounded_retry": "menu Dialog dock correction must stop at its fixed attempt/deadline bounds and remove its layout listener and deadline callback on dismissal",
 }
 
 MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
@@ -39,6 +41,8 @@ MENU_SCROLL_DIAGNOSTIC_PREFIXES = (
 MENU_SCROLL_STATE_EVENTS = frozenset({"layout", "dismissed"})
 MENU_SCROLL_REQUIRED_BOTTOM_CLEARANCE_DP = 32
 MENU_SCROLL_REQUIRED_DOCK_CLEARANCE_DP = 16
+MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4
+MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500
 
 
 def menu_scroll_contract_reason(key: str) -> str:
@@ -59,6 +63,7 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "tap_single_point_and_dismiss", "tap_dispatch_order",
         "gesture_gutter", "offset_source", "offset_progress", "dock_clearance",
         "content_left_boundary", "diagnostic_marker_classification",
+        "window_layout_sync", "window_layout_bounded_retry",
     }
     actual = set(MENU_SCROLL_CONTRACT_REASONS)
     if actual != required:
@@ -81,6 +86,8 @@ def validate_menu_scroll_contract_reasons() -> frozenset[str]:
         "dock_clearance": ("measured clearance", "fixed bottom dock"),
         "content_left_boundary": ("first fresh clickable action row", "measured ScrollView"),
         "diagnostic_marker_classification": ("each known state/offset/geometry marker exactly once", "exact Dialog instance", "missing, duplicate or unknown events"),
+        "window_layout_sync": ("fresh decor-tree global-layout observation", "post-only remeasurement", "stale screen bounds"),
+        "window_layout_bounded_retry": ("fixed attempt/deadline bounds", "remove its layout listener", "dismissal"),
     }
     for key, fragments in required_fragments.items():
         value = menu_scroll_contract_reason(key)
@@ -685,6 +692,26 @@ def menu_scroll_window_lift_px(
     return max(0, scroll_bottom_px - dock_top_px + minimum_clearance_px)
 
 
+def menu_window_layout_retry_allowed(correction_count: int, elapsed_ms: int) -> bool:
+    """Bound layout corrections by the same fixed attempt/deadline limits as the app."""
+    if type(correction_count) is not int or type(elapsed_ms) is not int:
+        raise TypeError("menu layout correction count and elapsed time must be integers")
+    return 0 <= correction_count < MENU_WINDOW_MAX_LIFT_ATTEMPTS and 0 <= elapsed_ms < MENU_WINDOW_LAYOUT_DEADLINE_MS
+
+
+def menu_window_layout_was_applied(
+    before_scroll_bottom_px: int,
+    after_scroll_bottom_px: int,
+    before_dock_top_px: int,
+    after_dock_top_px: int,
+) -> bool:
+    """Reject a post-only stale frame; accept only a moved Dialog with a fixed dock."""
+    values = (before_scroll_bottom_px, after_scroll_bottom_px, before_dock_top_px, after_dock_top_px)
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise ValueError("menu layout screen coordinates must be positive integers")
+    return after_scroll_bottom_px < before_scroll_bottom_px and after_dock_top_px == before_dock_top_px
+
+
 def menu_scroll_center_x(bounds: tuple[int, int, int, int]) -> int:
     """Choose the center of the measured ScrollView, never its edge/scrollbar strip."""
     left, top, right, bottom = _bounds(bounds, "menu ScrollView")
@@ -985,6 +1012,22 @@ def run_fixtures() -> None:
         assert "too narrow" in str(error)
     else:
         raise AssertionError("gutter overlapping action rows must be rejected")
+
+    # Python retry limits intentionally mirror MenuScrollLayoutPolicy.kt.
+    assert MENU_WINDOW_MAX_LIFT_ATTEMPTS == 4
+    assert MENU_WINDOW_LAYOUT_DEADLINE_MS == 1_500
+    # Exact #1206 geometry: inset=0, 15px overlap, and 44px required gap.
+    assert menu_scroll_window_lift_px(2129, 2114, 44) == 59
+    assert not menu_scroll_viewport_clears_dock((38, 466, 1042, 2129), 2114, 44)
+    assert menu_window_layout_retry_allowed(0, 0)
+    assert menu_window_layout_retry_allowed(3, 1499)
+    assert not menu_window_layout_retry_allowed(4, 0)
+    assert not menu_window_layout_retry_allowed(1, 1500)
+    assert menu_window_layout_was_applied(2129, 2070, 2114, 2114)
+    assert not menu_window_layout_was_applied(2129, 2129, 2114, 2114)
+    assert not menu_window_layout_was_applied(2129, 2070, 2114, 2113)
+    assert menu_scroll_window_lift_px(2129, 2180, 44) == 0
+    assert menu_scroll_viewport_clears_dock((38, 466, 1042, 2129), 2180, 44)
 
     # The viewport must clear the dock; even a 1px or 15px overlap is invalid.
     assert menu_scroll_viewport_clears_dock(bounds, dock_top_px=2200, minimum_clearance_px=36)

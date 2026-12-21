@@ -8,6 +8,24 @@ internal object MenuScrollLayoutPolicy {
     const val CONTENT_BOTTOM_CLEARANCE_DP = 32
     const val DOCK_CLEARANCE_DP = 16
     const val GESTURE_GUTTER_DP = 40
+    const val MAX_WINDOW_LIFT_ATTEMPTS = 4
+    const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L
+
+    fun canAttemptWindowLift(correctionCount: Int, elapsedMs: Long): Boolean =
+        correctionCount in 0 until MAX_WINDOW_LIFT_ATTEMPTS &&
+            elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS
+
+    /** Accept only a completed decor layout that moves the Dialog while the dock stays fixed. */
+    fun acceptsAppliedWindowLift(
+        beforeScrollBottomPx: Int,
+        afterScrollBottomPx: Int,
+        beforeDockTopPx: Int,
+        afterDockTopPx: Int
+    ): Boolean =
+        beforeScrollBottomPx > 0 && afterScrollBottomPx > 0 &&
+            beforeDockTopPx > 0 && afterDockTopPx > 0 &&
+            afterScrollBottomPx < beforeScrollBottomPx &&
+            afterDockTopPx == beforeDockTopPx
 
     const val DIAGNOSTIC_STATE_MARKER = "MENU_SCROLL_STATE"
     const val DIAGNOSTIC_OFFSET_MARKER = "MENU_SCROLL_OFFSET"

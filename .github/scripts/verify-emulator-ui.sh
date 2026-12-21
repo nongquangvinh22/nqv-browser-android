@@ -350,6 +350,10 @@ from ui_observation_recovery import (
 from menu_scroll_policy import (
     MENU_SCROLL_CONTRACT_REASONS,
     MENU_SCROLL_DIAGNOSTIC_PREFIXES,
+    MENU_WINDOW_LAYOUT_DEADLINE_MS,
+    MENU_WINDOW_MAX_LIFT_ATTEMPTS,
+    menu_window_layout_retry_allowed,
+    menu_window_layout_was_applied,
     menu_action_target_center,
     menu_scroll_center_x,
     menu_scroll_contract_reason,
@@ -367,11 +371,36 @@ from menu_scroll_policy import (
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+def _validate_menu_window_layout_acceptance_bindings() -> None:
+    """Keep the emulator harness bound to the live Dialog correction reasons and limits."""
+    sync_reason = menu_scroll_contract_reason("window_layout_sync")
+    bounded_retry_reason = menu_scroll_contract_reason("window_layout_bounded_retry")
+
+    if (
+        MENU_WINDOW_MAX_LIFT_ATTEMPTS != 4
+        or MENU_WINDOW_LAYOUT_DEADLINE_MS != 1_500
+        or not menu_window_layout_retry_allowed(0, 0)
+        or not menu_window_layout_retry_allowed(3, 1_499)
+        or menu_window_layout_retry_allowed(4, 0)
+        or menu_window_layout_retry_allowed(1, 1_500)
+    ):
+        raise AssertionError(bounded_retry_reason)
+
+    if (
+        not menu_window_layout_was_applied(2129, 2070, 2114, 2114)
+        or menu_window_layout_was_applied(2129, 2129, 2114, 2114)
+        or menu_window_layout_was_applied(2129, 2070, 2114, 2113)
+        or not menu_scroll_viewport_clears_dock((38, 466, 1042, 2070), 2114, 44)
+    ):
+        raise AssertionError(sync_reason)
+
+
 run_menu_scroll_policy_fixtures()
 if validate_menu_scroll_contract_reasons() != frozenset(MENU_SCROLL_CONTRACT_REASONS):
     raise AssertionError("live harness and menu policy reason-map keys diverged")
 if len(MENU_SCROLL_DIAGNOSTIC_PREFIXES) != 5:
     raise AssertionError("live harness and app menu diagnostic prefix registry diverged")
+_validate_menu_window_layout_acceptance_bindings()
 print("[acceptance][menu-scroll-policy] PASS non-clickable-left-gutter; live-scrollY/maxScrollY; dock-clearance; exact instance/event marker classification=5-prefixes; stale-offset-rejected; retry=2-per-direction; specific-reasons=" + str(len(MENU_SCROLL_CONTRACT_REASONS)), flush=True)
 
 if hasattr(sys.stdout, "reconfigure"):
