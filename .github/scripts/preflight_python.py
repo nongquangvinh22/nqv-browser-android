@@ -26,6 +26,7 @@ REQUIRED_EMULATOR_APP_SOURCES = {
     "app/src/main/java/vn/nongquangvinh/nqvbrowser/VideoToolbarPreferencePolicy.kt",
     "app/src/debug/assets/nqv-browser-fixture.html",
 }
+MENU_SCROLL_POLICY_SOURCE_PATH = Path(".github/scripts/menu_scroll_policy.py")
 
 
 def emulator_app_source_path_errors(harness_path):
@@ -74,6 +75,71 @@ def emulator_app_source_path_errors(harness_path):
     return errors
 
 
+
+
+def menu_scroll_reject_helper_binding_mutation_self_test(policy_path):
+    """Prove the live Dialog-marker fixture owns one reject helper before its first call."""
+    try:
+        policy_source = policy_path.read_text(encoding="utf-8")
+    except OSError as error:
+        return [f"{policy_path}: unable to inspect menu-scroll policy source: {error}"]
+
+    try:
+        policy_tree = ast.parse(policy_source, filename=str(policy_path))
+    except SyntaxError as error:
+        return [f"{policy_path}: menu-scroll policy syntax error during reject binding check: {error}"]
+
+    fixture_functions = [
+        node for node in policy_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_run_menu_scroll_diagnostic_fixtures"
+    ]
+    if len(fixture_functions) != 1:
+        return [
+            f"{policy_path}: expected one module-level _run_menu_scroll_diagnostic_fixtures; "
+            f"found {len(fixture_functions)}"
+        ]
+
+    fixture = fixture_functions[0]
+    helper_definitions = [
+        node for node in fixture.body
+        if isinstance(node, ast.FunctionDef) and node.name == "reject"
+    ]
+    helper_calls = [
+        node for node in ast.walk(fixture)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "reject"
+    ]
+    if len(helper_definitions) != 1:
+        return [
+            f"{policy_path}: Dialog-marker fixtures must define exactly one in-scope reject helper; "
+            f"found {len(helper_definitions)}"
+        ]
+    if not helper_calls or helper_definitions[0].lineno >= min(call.lineno for call in helper_calls):
+        return [f"{policy_path}: reject helper must be defined before every Dialog-marker fixture call"]
+
+    reversed_order_mutation = (
+        "def _run_menu_scroll_diagnostic_fixtures():\n"
+        "    reject('fixture')\n"
+        "    def reject(value):\n"
+        "        return value\n"
+    )
+    mutation_errors = lint(Snippet(
+        str(policy_path), 1, "reject-helper-order-mutation", reversed_order_mutation
+    ))
+    if not any("undefined name 'reject'" in error for error in mutation_errors):
+        return [
+            f"{policy_path}: reject-helper-order mutation was not rejected for "
+            "the expected Pyflakes undefined name 'reject'"
+        ]
+
+    print(
+        "[preflight][menu-scroll-reject-helper] PASS one in-scope helper precedes its first use; "
+        "reversed-order mutation rejected as undefined name 'reject'.",
+        flush=True,
+    )
+    return []
 
 @dataclass(frozen=True)
 class Snippet:
@@ -509,6 +575,9 @@ def main():
         errors.append("No embedded Python heredoc or inline payloads were discovered")
     for snippet in snippets:
         errors.extend(lint(snippet))
+
+    if MENU_SCROLL_POLICY_SOURCE_PATH in {Path(raw_path) for raw_path in args.paths}:
+        errors.extend(menu_scroll_reject_helper_binding_mutation_self_test(MENU_SCROLL_POLICY_SOURCE_PATH))
 
     required_launcher_inputs = {
         Path(".github/scripts/verify-emulator-ui.sh"),

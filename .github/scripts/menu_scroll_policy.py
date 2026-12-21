@@ -556,12 +556,6 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
         )
         assert overlap_result["active"]["geometryPassed"] is False
 
-    reject(
-        "\n".join((layout, geometry.replace("navigationInsetBottomPx=66", "navigationInsetBottomPx=96"))),
-        "geometry does not match Dialog instance 41 layout",
-        "navigation inset changed without matching dock screen coordinates",
-    )
-
     def reject(log, expected_reason, label, expected_instance_id=None):
         try:
             validate_marker_classification(log, expected_instance_id=expected_instance_id)
@@ -572,6 +566,12 @@ def _run_menu_scroll_diagnostic_fixtures() -> None:
                 ) from error
         else:
             raise AssertionError(label + " was accepted")
+
+    reject(
+        "\n".join((layout, geometry.replace("navigationInsetBottomPx=66", "navigationInsetBottomPx=96"))),
+        "geometry does not match Dialog instance 41 layout",
+        "navigation inset changed without matching dock screen coordinates",
+    )
 
     reject("", "layout marker is missing", "missing layout marker")
     reject(layout, "geometry marker is missing", "missing geometry marker")
