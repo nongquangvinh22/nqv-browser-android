@@ -22,6 +22,25 @@ internal object MenuScrollLayoutPolicy {
         animationFinished: Boolean
     ): Boolean = layoutReady && animationStarted && animationFinished
 
+    /**
+     * Require a second frame with the same measured screen-space signature. stableSamples is
+     * the count of consecutive previous samples already observed for previousSignature.
+     */
+    fun hasStableInitialGeometry(
+        previousSignature: String?,
+        currentSignature: String?,
+        stableSamples: Int
+    ): Boolean =
+        previousSignature != null && currentSignature != null &&
+            previousSignature == currentSignature && stableSamples >= 1
+
+    /** Retry only while the original absolute deadline remains and geometry is not ready. */
+    fun shouldRetryInitialGeometrySettle(
+        nowUptimeMs: Long,
+        deadlineUptimeMs: Long,
+        measurementReady: Boolean
+    ): Boolean = !measurementReady && nowUptimeMs < deadlineUptimeMs
+
     /** Accept only a completed decor layout that moves the Dialog while the dock stays fixed. */
     fun acceptsAppliedWindowLift(
         beforeScrollBottomPx: Int,

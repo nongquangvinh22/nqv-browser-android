@@ -94,6 +94,33 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples() {
+        assertFalse(MenuScrollLayoutPolicy.hasStableInitialGeometry(null, "bounds-A", 1))
+        assertFalse(MenuScrollLayoutPolicy.hasStableInitialGeometry("bounds-A", "bounds-B", 1))
+        assertFalse(MenuScrollLayoutPolicy.hasStableInitialGeometry("bounds-A", "bounds-A", 0))
+        assertTrue(MenuScrollLayoutPolicy.hasStableInitialGeometry("bounds-A", "bounds-A", 1))
+    }
+
+    @Test
+    fun initialGeometrySettleStopsAtDeadline() {
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_499, 1_500, false))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_500, 1_500, false))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_501, 1_500, false))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_499, 1_500, true))
+    }
+
+    @Test
+    fun menuRejectsFifteenPixelDockOverlapAndComputesExactLift() {
+        val menuBottomPx = 2_129
+        val dockTopPx = 2_114
+        val requiredClearancePx = 44
+        val liftPx = MenuScrollLayoutPolicy.requiredWindowLiftPx(menuBottomPx, dockTopPx, requiredClearancePx)
+        assertFalse(MenuScrollLayoutPolicy.acceptsMenuDockClearance(menuBottomPx, dockTopPx, requiredClearancePx))
+        assertEquals(59, liftPx)
+        assertTrue(MenuScrollLayoutPolicy.acceptsMenuDockClearance(menuBottomPx - liftPx, dockTopPx, requiredClearancePx))
+    }
+
+    @Test
     fun menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds() {
         assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 0))
         assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(3, 1_499))

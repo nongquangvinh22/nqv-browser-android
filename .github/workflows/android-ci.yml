@@ -687,7 +687,7 @@ jobs:
               item for item in required_menu_geometry_wiring if item not in menu_method
           ]
           menu_scheduler_start = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)")
-          menu_scheduler_end = menu_method.find("if (menuDialogDecor == null)", menu_scheduler_start)
+          menu_scheduler_end = menu_method.find("\n        val completeMenuGeometryAnimation", menu_scheduler_start)
           menu_scheduler = (
               menu_method[menu_scheduler_start:menu_scheduler_end]
               if menu_scheduler_start >= 0 and menu_scheduler_end > menu_scheduler_start else ""
@@ -735,17 +735,24 @@ jobs:
               "if (menuGeometrySettleRunnable != null) return",
               "if (now >= menuGeometryDeadlineUptimeMs)",
               "initial-layout-settle-deadline-exceeded",
-              "menuDialogDecor?.isLaidOut == true",
+              "val layoutRequested =",
+              "menuDialogDecor?.isLayoutRequested == true",
+              "sheet.isLayoutRequested || scroll.isLayoutRequested || content.isLayoutRequested",
+              "menuDialogDecor?.isLaidOut == true && !layoutRequested",
+              "toolbarRoot.isLaidOut",
               "sheet.isLaidOut && scroll.isLaidOut",
-              "scroll.width > 0 && scroll.height > 0 && content.height > 0",
+              "scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0",
               "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
               "layoutReady = layoutReady",
               "animationStarted = menuGeometryAnimationStarted",
               "animationFinished = menuGeometryAnimationFinished",
-              "menuGeometryAnimationStarted = true",
+              "val currentLayoutSignature = if (animationLayoutReady) {",
+              "MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+              "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+              "val measurementReady = animationLayoutReady && layoutStable",
+              "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
               "if (!measurementReady)",
               "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
-              "scroll.requestLayout()",
               "measureMenuGeometry()",
           )
           missing_initial_observation = [
@@ -755,8 +762,11 @@ jobs:
               menu_scheduler.find(item) for item in (
                   "if (menuGeometrySettleRunnable != null) return",
                   "val layoutReady =",
-                  "val measurementReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
-                  "scroll.requestLayout()",
+                  "val animationLayoutReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+                  "val currentLayoutSignature = if (animationLayoutReady) {",
+                  "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+                  "val measurementReady = animationLayoutReady && layoutStable",
+                  "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
                   "measureMenuGeometry()",
               )
           )
@@ -779,7 +789,9 @@ jobs:
               or not all(left < right for left, right in zip(settle_positions, settle_positions[1:]))
               or menu_method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1
               or menu_method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1
+              or menu_method.count('completeMenuGeometryAnimation("animation-cancel")') != 1
               or menu_method.count('completeMenuGeometryAnimation("animation-end")') != 1
+              or "scroll.requestLayout()" in menu_scheduler
               or menu_method.count("scheduleMenuGeometryMeasurement(source)") != 1
           ):
               raise SystemExit(
@@ -798,6 +810,7 @@ jobs:
           missing_completion = [item for item in completion_required if item not in completion_helper_body]
           listener_required = (
               "override fun onAnimationCancel(animation: android.animation.Animator)",
+              'completeMenuGeometryAnimation("animation-cancel")',
               "override fun onAnimationEnd(animation: android.animation.Animator)",
               'completeMenuGeometryAnimation("animation-end")',
           )
@@ -807,6 +820,9 @@ jobs:
               "layoutReady=$layoutReady",
               "animationStarted=$menuGeometryAnimationStarted",
               "animationFinished=$menuGeometryAnimationFinished",
+              "layoutRequested=$layoutRequested",
+              "layoutStable=$layoutStable",
+              "stableSamples=$menuGeometryStableLayoutSamples",
               "decorLaidOut=$decorLaidOut",
               "sheetLaidOut=$sheetLaidOut",
               "scrollLaidOut=$scrollLaidOut",
@@ -815,6 +831,18 @@ jobs:
           missing_failure_state = [item for item in required_failure_state if item not in menu_method]
           animation_gate = "layoutReady && animationStarted && animationFinished"
           animation_gate_mutant = "layoutReady && animationStarted"
+          stable_layout_predicate = "previousSignature != null && currentSignature != null && previousSignature == currentSignature && stableSamples >= 1"
+          settle_deadline_predicate = "!measurementReady && nowUptimeMs < deadlineUptimeMs"
+          animator_cleanup_required = (
+              "menuGeometryAnimatorHandle?.setListener(null)",
+              "menuGeometryAnimatorHandle?.cancel()",
+              "menuGeometryAnimatorHandle = null",
+              "menuGeometryInstanceId = System.identityHashCode(scroll)",
+              "instance=$menuGeometryInstanceId",
+          )
+          missing_animator_cleanup = [
+              item for item in animator_cleanup_required if item not in menu_method
+          ]
           if (
               initial_state_declaration < 0
               or menu_method.count("var menuGeometryAnimationFinished = false") != 1
@@ -827,7 +855,9 @@ jobs:
               or completion_layout_index < 0 or completion_schedule_index <= completion_layout_index
               or initial_state_declaration > menu_method.find("menuGeometryAnimationFinished = true")
               or menu_method.count("menuGeometryAnimationFinished = true") != 1
-              or missing_completion or missing_listener or missing_failure_state
+              or missing_completion or missing_listener or missing_failure_state or missing_animator_cleanup
+              or stable_layout_predicate not in menu_layout_policy_source
+              or settle_deadline_predicate not in menu_layout_policy_source
               or ".withEndAction {" in menu_method
               or "sheet.alpha >= 0.999f" in menu_scheduler
               or "kotlin.math.abs(sheet.translationY)" in menu_scheduler
@@ -836,9 +866,11 @@ jobs:
           ):
               raise SystemExit(
                   "Menu geometry requires explicit animation completion and diagnostic state: "
-                  + repr({"end": missing_animation_end, "failureState": missing_failure_state})
+                  + repr({"end": missing_listener, "failureState": missing_failure_state})
               )
           mutated_animation_gate = menu_layout_policy_source.replace(animation_gate, animation_gate_mutant, 1)
+          mutated_stable_layout = menu_layout_policy_source.replace(stable_layout_predicate, "previousSignature != null && currentSignature != null", 1)
+          mutated_settle_deadline = menu_layout_policy_source.replace(settle_deadline_predicate, "!measurementReady", 1)
           mutation_case = (True, True, False)
           live_gate_result = all(mutation_case)
           mutated_gate_result = mutation_case[0] and mutation_case[1]
@@ -846,11 +878,15 @@ jobs:
           mutated_terminal_listener = menu_method.replace(terminal_route, "Unit", 1)
           if (
               mutated_animation_gate == menu_layout_policy_source
+              or mutated_stable_layout == menu_layout_policy_source
+              or mutated_settle_deadline == menu_layout_policy_source
+              or stable_layout_predicate not in menu_layout_policy_source
+              or settle_deadline_predicate not in menu_layout_policy_source
               or live_gate_result is not False or mutated_gate_result is not True
               or mutated_terminal_listener == menu_method or terminal_route not in menu_method
           ):
               raise SystemExit("Dropping animationFinished must be rejected by the negative fixture")
-          print("[preflight][menu-animation-settle] PASS Animator.onAnimationEnd normal+cancel; mutations=drop-finished-gate and terminal-route rejected", flush=True)
+          print("[preflight][menu-animation-settle] PASS Animator terminal/cancel routes, completed layout and two stable samples, original 1,500ms deadline, cleanup and Dialog identity; stability/deadline mutations rejected", flush=True)
           required_geometry_policy = (
               "windowHeightPx > 0",
               "sheetHeightPx > 0",
@@ -866,6 +902,10 @@ jobs:
               "fun acceptsAppliedWindowLift(",
               "fun canMeasureInitialGeometry(",
               "layoutReady && animationStarted && animationFinished",
+              "fun hasStableInitialGeometry(",
+              "previousSignature == currentSignature && stableSamples >= 1",
+              "fun shouldRetryInitialGeometrySettle(",
+              "!measurementReady && nowUptimeMs < deadlineUptimeMs",
               "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
               "dockClearanceRequiredPx >= 1",
               "navigationInsetBottomPx >= 0",
@@ -885,6 +925,9 @@ jobs:
               "menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted",
               "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
               "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation",
+              "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
+              "initialGeometrySettleStopsAtDeadline",
+              "menuRejectsFifteenPixelDockOverlapAndComputesExactLift",
               "animationFinished = false",
               "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
               "MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4",

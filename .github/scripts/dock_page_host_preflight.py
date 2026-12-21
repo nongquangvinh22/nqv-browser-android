@@ -250,7 +250,7 @@ def main() -> None:
     # deadline-bounded settle gate. The animation callback must request fresh
     # layout and publish an explicit completion state; only the gate may measure.
     scheduler_index = menu_method.find("fun scheduleMenuGeometryMeasurement(source: String)")
-    scheduler_end = menu_method.find("if (menuDialogDecor == null)", scheduler_index)
+    scheduler_end = menu_method.find("\n        val completeMenuGeometryAnimation", scheduler_index)
     scheduler_block = (
         menu_method[scheduler_index:scheduler_end]
         if scheduler_index >= 0 and scheduler_end > scheduler_index else ""
@@ -298,16 +298,24 @@ def main() -> None:
         "val settle = object : Runnable",
         "if (now >= menuGeometryDeadlineUptimeMs)",
         "initial-layout-settle-deadline-exceeded",
-        "menuDialogDecor?.isLaidOut == true",
+        "val layoutRequested =",
+        "menuDialogDecor?.isLayoutRequested == true",
+        "sheet.isLayoutRequested || scroll.isLayoutRequested || content.isLayoutRequested",
+        "menuDialogDecor?.isLaidOut == true && !layoutRequested",
+        "toolbarRoot.isLaidOut",
         "sheet.isLaidOut && scroll.isLaidOut",
-        "scroll.width > 0 && scroll.height > 0 && content.height > 0",
+        "scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0",
         "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
         "layoutReady = layoutReady",
         "animationStarted = menuGeometryAnimationStarted",
         "animationFinished = menuGeometryAnimationFinished",
+        "val currentLayoutSignature = if (animationLayoutReady) {",
+        "MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+        "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+        "val measurementReady = animationLayoutReady && layoutStable",
+        "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
         "if (!measurementReady)",
         "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
-        "scroll.requestLayout()",
         "measureMenuGeometry()",
     )
     missing_settle_tokens = [item for item in required_settle_tokens if item not in scheduler_block]
@@ -315,8 +323,11 @@ def main() -> None:
         scheduler_block.find(item) for item in (
             "if (menuGeometrySettleRunnable != null) return",
             "val layoutReady =",
-            "val measurementReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
-            "scroll.requestLayout()",
+            "val animationLayoutReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+            "val currentLayoutSignature = if (animationLayoutReady) {",
+            "val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+            "val measurementReady = animationLayoutReady && layoutStable",
+            "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
             "measureMenuGeometry()",
         )
     )
@@ -338,6 +349,9 @@ def main() -> None:
     required_failure_fields = (
         "menuGeometryObservationState(source: String)",
         "layoutReady=$layoutReady",
+        "layoutRequested=$layoutRequested",
+        "layoutStable=$layoutStable",
+        "stableSamples=$menuGeometryStableLayoutSamples",
         "animationStarted=$menuGeometryAnimationStarted",
         "animationFinished=$menuGeometryAnimationFinished",
         "decorLaidOut=$decorLaidOut",
@@ -381,7 +395,7 @@ def main() -> None:
         fail(
             "menu animation-end must request layout and route initial geometry through the "
             "single bounded stable-settle gate; missing=" + repr({
-                "settle": missing_settle_tokens, "animationEnd": missing_animation_end,
+                "settle": missing_settle_tokens, "animationEnd": missing_listener,
                 "failureFields": missing_failure_fields,
             })
         )
@@ -407,6 +421,12 @@ def main() -> None:
         and "disposeMenuGeometryObservation()" in dismissal_block
         and success_complete_index >= 0 and success_cleanup_index > success_complete_index
         and "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }" in menu_method
+        and "menuGeometryAnimatorHandle?.setListener(null)" in menu_method
+        and "menuGeometryAnimatorHandle?.cancel()" in menu_method
+        and "menuGeometryAnimatorHandle = null" in menu_method
+        and 'completeMenuGeometryAnimation("animation-cancel")' in menu_method
+        and "menuGeometryInstanceId = System.identityHashCode(scroll)" in menu_method
+        and "instance=$menuGeometryInstanceId" in menu_method
     ):
         fail("menu geometry listener/deadline cleanup must cover complete, error and dismiss")
 
@@ -418,6 +438,10 @@ def main() -> None:
         "fun acceptsAppliedWindowLift(",
         "fun canMeasureInitialGeometry(",
         "layoutReady && animationStarted && animationFinished",
+        "fun hasStableInitialGeometry(",
+        "previousSignature == currentSignature && stableSamples >= 1",
+        "fun shouldRetryInitialGeometrySettle(",
+        "!measurementReady && nowUptimeMs < deadlineUptimeMs",
         "afterScrollBottomPx < beforeScrollBottomPx",
         "afterDockTopPx == beforeDockTopPx",
         "minimumClearancePx > 0",
@@ -434,6 +458,10 @@ def main() -> None:
         "fun acceptsMeasuredGeometry(",
         "fun canMeasureInitialGeometry(",
         "layoutReady && animationStarted && animationFinished",
+        "fun hasStableInitialGeometry(",
+        "previousSignature == currentSignature && stableSamples >= 1",
+        "fun shouldRetryInitialGeometrySettle(",
+        "!measurementReady && nowUptimeMs < deadlineUptimeMs",
         "windowHeightPx > 0",
         "sheetHeightPx > 0",
         "sheetHeightPx <= windowHeightPx",
@@ -463,6 +491,9 @@ def main() -> None:
         "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
         "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
         "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation",
+        "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
+        "initialGeometrySettleStopsAtDeadline",
+        "menuRejectsFifteenPixelDockOverlapAndComputesExactLift",
     )
     missing_menu_tests = missing_test_fixtures(menu_scroll_tests, required_menu_test_fixtures)
     if missing_menu_tests:
@@ -471,6 +502,11 @@ def main() -> None:
         "MenuScrollLayoutPolicy.acceptsMeasuredGeometry(",
         "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
         "canMeasureInitialGeometry(layoutReady = true, animationStarted = true, animationFinished = false)",
+        "MenuScrollLayoutPolicy.hasStableInitialGeometry(",
+        "hasStableInitialGeometry(\"bounds-A\", \"bounds-A\", 1)",
+        "MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(",
+        "shouldRetryInitialGeometrySettle(1_500, 1_500, false)",
+        "requiredWindowLiftPx(menuBottomPx, dockTopPx, requiredClearancePx)",
         "MenuScrollLayoutPolicy.requiredWindowLiftPx(",
         "requiredWindowLiftPx(2115, 2114, requiredGap)",
         "requiredWindowLiftPx(2129, 2114, requiredGap)",
@@ -506,15 +542,27 @@ def main() -> None:
         or (mutation_case[0] and mutation_case[1]) is not True
     ):
         fail("dropping animationFinished was not rejected by the negative menu fixture")
+    stable_signature_predicate = "previousSignature != null && currentSignature != null && previousSignature == currentSignature && stableSamples >= 1"
+    mutated_stable_policy = menu_scroll_policy.replace(
+        stable_signature_predicate, "previousSignature != null && currentSignature != null", 1
+    )
+    if mutated_stable_policy == menu_scroll_policy or stable_signature_predicate not in menu_scroll_policy:
+        fail("two-identical-sample mutation escaped menu geometry policy")
+    settle_deadline_predicate = "!measurementReady && nowUptimeMs < deadlineUptimeMs"
+    mutated_deadline_policy = menu_scroll_policy.replace(settle_deadline_predicate, "!measurementReady", 1)
+    if mutated_deadline_policy == menu_scroll_policy or settle_deadline_predicate not in menu_scroll_policy:
+        fail("settle-deadline-exceeded mutation escaped bounded menu geometry policy")
     terminal_route = 'completeMenuGeometryAnimation("animation-end")'
     mutated_terminal_listener = menu_method.replace(terminal_route, "Unit", 1)
     if mutated_terminal_listener == menu_method or terminal_route not in menu_method:
         fail("removing Animator.onAnimationEnd completion route escaped its cancellation fixture")
+    if 'completeMenuGeometryAnimation("animation-cancel")' not in menu_method:
+        fail("Animator cancel callback must release the same one-shot settle gate")
     cancel_callback = "override fun onAnimationCancel(animation: android.animation.Animator)"
     mutated_missing_cancel = menu_method.replace(cancel_callback, "Unit", 1)
     if mutated_missing_cancel == menu_method or cancel_callback not in menu_method:
         fail("removing Animator.onAnimationCancel escaped the master-OFF cancellation fixture")
-    print("[preflight][menu-animation-settle] PASS Animator.onAnimationEnd normal+cancel; mutations=drop-finished-gate,terminal-route,cancel-callback rejected", flush=True)
+    print("[preflight][menu-animation-settle] PASS Animator terminal/cancel callbacks, two identical post-animation samples, completed layout, original 1,500ms deadline, animator cleanup and Dialog instance; stability/deadline mutations rejected", flush=True)
 
     required_policy = (
         "const val HOST_CLICKABLE = false",

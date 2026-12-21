@@ -11212,6 +11212,9 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryLayoutObserver: android.view.ViewTreeObserver? = null
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
+        var menuGeometryAnimatorHandle: android.view.ViewPropertyAnimator? = null
+        var menuGeometryPreviousStableLayoutSignature: String? = null
+        var menuGeometryStableLayoutSamples = 0
         var menuGeometryAnimationStarted = false
         var menuGeometryAnimationFinished = false
         var menuGeometryInstanceId = 0
@@ -11230,6 +11233,10 @@ open class MainActivity : android.app.Activity() {
             menuGeometryDeadlineRunnable = null
             menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometrySettleRunnable = null
+            // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
+            menuGeometryAnimatorHandle?.setListener(null)
+            menuGeometryAnimatorHandle?.cancel()
+            menuGeometryAnimatorHandle = null
         }
 
         fun failMenuGeometryObservation(reason: String, details: String) {
@@ -11496,17 +11503,21 @@ open class MainActivity : android.app.Activity() {
             val decorLaidOut = menuDialogDecor?.isLaidOut == true
             val sheetLaidOut = sheet.isLaidOut
             val scrollLaidOut = scroll.isLaidOut
-            val layoutReady = decorLaidOut && sheetLaidOut && scrollLaidOut &&
-                scroll.width > 0 && scroll.height > 0 && content.height > 0
-            return "source=$source;layoutReady=$layoutReady;decorLaidOut=$decorLaidOut;" +
+            val layoutRequested = menuDialogDecor?.isLayoutRequested == true ||
+                sheet.isLayoutRequested || scroll.isLayoutRequested || content.isLayoutRequested
+            val layoutReady = decorLaidOut && sheetLaidOut && scrollLaidOut && !layoutRequested &&
+                scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0
+            return "phase=initial-layout-or-correction;source=$source;layoutReady=$layoutReady;" +
+                "layoutRequested=$layoutRequested;decorLaidOut=$decorLaidOut;" +
                 "sheetLaidOut=$sheetLaidOut;scrollLaidOut=$scrollLaidOut;" +
                 "scrollWidth=${scroll.width};scrollHeight=${scroll.height};contentHeight=${content.height};" +
                 "animationStarted=$menuGeometryAnimationStarted;animationFinished=$menuGeometryAnimationFinished;" +
+                "stableSamples=$menuGeometryStableLayoutSamples;" +
                 "sheetAlpha=${sheet.alpha};sheetTranslationY=${sheet.translationY}"
         }
-        // WindowManager applies Dialog LayoutParams after the Activity post queue.
-        // Wait for the Dialog decor's next completed global-layout pass and verify a
-        // real screen-coordinate change before accepting another measurement.
+        // One absolute 1,500ms bound covers the 400ms entrance animation, its layout traversal,
+        // two identical post-animation frame samples, and bounded Window corrections.
+        // It is never reset per retry; timeout remains an explicit diagnostic failure.
         fun beginMenuGeometryObservation() {
             if (menuGeometryStartedAtUptimeMs != 0L) return
             val now = android.os.SystemClock.uptimeMillis()
@@ -11711,33 +11722,90 @@ open class MainActivity : android.app.Activity() {
                     }
                     val now = android.os.SystemClock.uptimeMillis()
                     val elapsedMs = (now - menuGeometryStartedAtUptimeMs).coerceAtLeast(0L)
-                    val layoutReady = menuDialogDecor?.isLaidOut == true &&
-                        sheet.isLaidOut && scroll.isLaidOut &&
-                        scroll.width > 0 && scroll.height > 0 && content.height > 0
-                    val measurementReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(
+                    val layoutRequested = menuDialogDecor?.isLayoutRequested == true ||
+                        sheet.isLayoutRequested || scroll.isLayoutRequested || content.isLayoutRequested ||
+                        (::toolbarRoot.isInitialized && toolbarRoot.isLayoutRequested)
+                    val layoutReady = menuDialogDecor?.isLaidOut == true && !layoutRequested &&
+                        sheet.isLaidOut && scroll.isLaidOut && toolbarRoot.isLaidOut &&
+                        scroll.width > 0 && scroll.height > 0 && content.width > 0 && content.height > 0
+                    val animationLayoutReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(
                         layoutReady = layoutReady,
                         animationStarted = menuGeometryAnimationStarted,
                         animationFinished = menuGeometryAnimationFinished
                     )
+                    // Compare real screen-space bounds only after Animator completion and completed layout traversal.
+                    val currentLayoutSignature = if (animationLayoutReady) {
+                        val decorLocation = IntArray(2)
+                        val sheetLocation = IntArray(2)
+                        val scrollLocation = IntArray(2)
+                        val dockLocation = IntArray(2)
+                        menuDialogDecor?.getLocationOnScreen(decorLocation)
+                        sheet.getLocationOnScreen(sheetLocation)
+                        scroll.getLocationOnScreen(scrollLocation)
+                        val dockTop = if (::toolbarRoot.isInitialized && toolbarRoot.isShown) {
+                            toolbarRoot.getLocationOnScreen(dockLocation)
+                            dockLocation[1]
+                        } else -1
+                        listOf(
+                            decorLocation[0], decorLocation[1], menuDialogDecor?.width ?: 0,
+                            menuDialogDecor?.height ?: 0, sheetLocation[0], sheetLocation[1],
+                            sheet.width, sheet.height, scrollLocation[0], scrollLocation[1],
+                            scroll.width, scroll.height, content.width, content.height, scroll.scrollY, dockTop
+                        ).joinToString("|")
+                    } else null
+                    val layoutStable = MenuScrollLayoutPolicy.hasStableInitialGeometry(
+                        previousSignature = menuGeometryPreviousStableLayoutSignature,
+                        currentSignature = currentLayoutSignature,
+                        stableSamples = menuGeometryStableLayoutSamples
+                    )
+                    if (currentLayoutSignature != null &&
+                        currentLayoutSignature == menuGeometryPreviousStableLayoutSignature
+                    ) {
+                        menuGeometryStableLayoutSamples += 1
+                    } else {
+                        menuGeometryPreviousStableLayoutSignature = currentLayoutSignature
+                        menuGeometryStableLayoutSamples = if (currentLayoutSignature == null) 0 else 1
+                    }
+                    val measurementReady = animationLayoutReady && layoutStable
                     if (now >= menuGeometryDeadlineUptimeMs) {
                         menuGeometrySettleRunnable = null
                         failMenuGeometryObservation(
                             "initial-layout-settle-deadline-exceeded",
-                            menuGeometryObservationState(source) + ";corrections=$menuGeometryCorrectionCount;" +
-                                "elapsedMs=$elapsedMs;deadlineMs=" + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
+                            menuGeometryObservationState(source) +
+                                ";layoutStable=$layoutStable;stableSamples=$menuGeometryStableLayoutSamples;" +
+                                "corrections=$menuGeometryCorrectionCount;elapsedMs=$elapsedMs;deadlineMs=" +
+                                MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
                         )
                         return
                     }
                     if (!measurementReady) {
+                        if (!MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(
+                                nowUptimeMs = now,
+                                deadlineUptimeMs = menuGeometryDeadlineUptimeMs,
+                                measurementReady = measurementReady
+                            )
+                        ) {
+                            menuGeometrySettleRunnable = null
+                            failMenuGeometryObservation(
+                                "initial-layout-settle-deadline-exceeded",
+                                menuGeometryObservationState(source) +
+                                    ";layoutStable=$layoutStable;stableSamples=$menuGeometryStableLayoutSamples;" +
+                                    "corrections=$menuGeometryCorrectionCount;elapsedMs=$elapsedMs;deadlineMs=" +
+                                    MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
+                            )
+                            return
+                        }
                         uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))
                         return
                     }
                     menuGeometrySettleRunnable = null
                     android.util.Log.d(
                         "NQV-Menu",
-                        "MENU_LAYOUT_MEASUREMENT_TRIGGER|source=$source|instance=" + System.identityHashCode(scroll)
+                        "MENU_LAYOUT_MEASUREMENT_TRIGGER|source=$source|instance=" +
+                            System.identityHashCode(scroll) + "|layoutStable=$layoutStable|stableSamples=" +
+                            menuGeometryStableLayoutSamples
                     )
-                    scroll.requestLayout()
+                    // The animation completion helper requested layout. Keep this verified tree intact for measurement.
                     measureMenuGeometry()
                 }
             }
@@ -11780,17 +11848,20 @@ open class MainActivity : android.app.Activity() {
         // Animator.onAnimationEnd releases the same bounded gate after normal end or cancellation.
         scheduleMenuGeometryMeasurement("dialog-open")
         menuDialogDecor.post {
+            if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return@post
             menuGeometryAnimationStarted = true
             sheet.alpha = 0f
             sheet.translationY = dp(12).toFloat()
-            sheet.animate()
+            val entranceAnimator = sheet.animate()
+            menuGeometryAnimatorHandle = entranceAnimator
+            entranceAnimator
                 .alpha(1f)
                 .translationY(0f)
                 .setDuration(400L)
                 .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
                 .setListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationCancel(animation: android.animation.Animator) {
-                        // Android dispatches onAnimationEnd after onAnimationCancel as well.
+                        completeMenuGeometryAnimation("animation-cancel")
                     }
                     override fun onAnimationEnd(animation: android.animation.Animator) {
                         completeMenuGeometryAnimation("animation-end")
