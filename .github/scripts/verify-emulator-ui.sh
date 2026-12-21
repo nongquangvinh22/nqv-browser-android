@@ -7584,10 +7584,14 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("Removing the exact Dialog instance binding escaped its mutation")
 
     reader_member = member(
-        source, "def _menu_scroll_diagnostic_logcat_args(", "\ndef _menu_scroll_live_state("
+        source, "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024", "\ndef _menu_scroll_live_state("
     )
     def menu_log_reader_violations(candidate):
         violations = []
+        if "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024" not in candidate:
+            violations.append("fixed-matching-record-cap")
+        if 'MENU_SCROLL_LOGCAT_REGEX = r"MENU_' not in candidate:
+            violations.append("marker-regex-declaration")
         if '"-m", str(MENU_SCROLL_LOGCAT_MAX_MATCHES)' not in candidate:
             violations.append("bounded-matching-line-cap")
         if '"-e", MENU_SCROLL_LOGCAT_REGEX' not in candidate:
@@ -7611,6 +7615,48 @@ def _test_ui_observation_budget_1071():
             menu_scroll_contract_reason("diagnostic_marker_publication")
             + ": " + repr(menu_log_reader_violations(reader_member))
         )
+
+    app_layout_failure_line = (
+        "MENU_LAYOUT_OBSERVATION_FAILED|reason=window-layout-deadline-exceeded"
+        "|details=phase=initial-layout-or-correction;instance=41"
+    )
+    if re.search(MENU_SCROLL_LOGCAT_REGEX, app_layout_failure_line) is None:
+        raise AssertionError("Logcat -e matcher excludes the app layout-failure marker")
+    if re.search(MENU_SCROLL_LOGCAT_REGEX, "I/WebView: unrelated renderer message") is not None:
+        raise AssertionError("Logcat -e matcher admitted an unrelated WebView message")
+    omitted_layout_alt_regex = MENU_SCROLL_LOGCAT_REGEX.replace(
+        "LAYOUT_[A-Z_]+", "LAYOUT_FAILURE_OMITTED", 1
+    )
+    if re.search(omitted_layout_alt_regex, app_layout_failure_line) is not None:
+        raise AssertionError("The layout-failure marker regex mutation was not detected")
+
+    # Regression fixture: the former function-only slice omits constants above the
+    # command builder; that boundary must be rejected rather than accepted as complete.
+    legacy_function_only_reader = member(
+        source, "def _menu_scroll_diagnostic_logcat_args(", "\\ndef _menu_scroll_live_state("
+    )
+    legacy_boundary_violations = menu_log_reader_violations(legacy_function_only_reader)
+    if not {
+        "fixed-matching-record-cap", "marker-regex-declaration",
+    }.issubset(legacy_boundary_violations):
+        raise AssertionError(
+            "The former function-only reader boundary escaped its regression fixture: "
+            + repr(legacy_boundary_violations)
+        )
+
+    widened_match_cap_mutation = reader_member.replace(
+        "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024",
+        "MENU_SCROLL_LOGCAT_MAX_MATCHES = 2048", 1
+    )
+    if "fixed-matching-record-cap" not in menu_log_reader_violations(widened_match_cap_mutation):
+        raise AssertionError("Changing the marker match cap escaped its exact-value mutation")
+
+    omitted_regex_declaration_mutation = reader_member.replace(
+        'MENU_SCROLL_LOGCAT_REGEX = r"MENU_',
+        'MENU_SCROLL_LOGCAT_REGEX = "MENU_', 1
+    )
+    if "marker-regex-declaration" not in menu_log_reader_violations(omitted_regex_declaration_mutation):
+        raise AssertionError("Removing the marker regex declaration escaped its mutation")
     no_regex_mutation = reader_member.replace(
         '"-e", MENU_SCROLL_LOGCAT_REGEX,', '"-v", "brief",', 1
     )
