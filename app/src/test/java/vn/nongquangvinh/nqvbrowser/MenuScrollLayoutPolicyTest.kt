@@ -86,6 +86,14 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation() {
+        assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = false, animationStarted = true, animationFinished = true))
+        assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = true, animationStarted = false, animationFinished = true))
+        assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = true, animationStarted = true, animationFinished = false))
+        assertTrue(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = true, animationStarted = true, animationFinished = true))
+    }
+
+    @Test
     fun menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds() {
         assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(0, 0))
         assertTrue(MenuScrollLayoutPolicy.canAttemptWindowLift(3, 1_499))

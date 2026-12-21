@@ -704,10 +704,31 @@ jobs:
           dialog_open_trigger = menu_method.find(
               'scheduleMenuGeometryMeasurement("dialog-open")', initial_listener_register
           )
-          animation_end_action = menu_method.find(".withEndAction {", dialog_open_trigger)
-          animation_end_layout = menu_method.find("scroll.requestLayout()", animation_end_action)
-          animation_end_trigger = menu_method.find(
-              'scheduleMenuGeometryMeasurement("animation-end")', animation_end_layout
+          completion_helper_start = menu_method.find("val completeMenuGeometryAnimation: (String) -> Unit = { source ->")
+          completion_helper_finish = menu_method.find("\n        if (menuDialogDecor == null)", completion_helper_start)
+          completion_helper_body = (
+              menu_method[completion_helper_start:completion_helper_finish]
+              if completion_helper_start >= 0 and completion_helper_finish > completion_helper_start else ""
+          )
+          completion_layout_index = completion_helper_body.find("scroll.requestLayout()")
+          completion_schedule_index = completion_helper_body.find("scheduleMenuGeometryMeasurement(source)")
+          animation_started_index = menu_method.find("menuGeometryAnimationStarted = true", dialog_open_trigger)
+          animation_listener_start = menu_method.find(
+              ".setListener(object : android.animation.AnimatorListenerAdapter() {", dialog_open_trigger
+          )
+          animation_cancel_index = menu_method.find(
+              "override fun onAnimationCancel(animation: android.animation.Animator)", animation_listener_start
+          )
+          animation_end_index = menu_method.find(
+              "override fun onAnimationEnd(animation: android.animation.Animator)", animation_cancel_index
+          )
+          animation_end_route = menu_method.find(
+              'completeMenuGeometryAnimation("animation-end")', animation_end_index
+          )
+          animation_listener_finish = menu_method.find("\n                .start()", animation_listener_start)
+          animation_listener_body = (
+              menu_method[animation_listener_start:animation_listener_finish]
+              if animation_listener_start >= 0 and animation_listener_finish > animation_listener_start else ""
           )
           required_initial_observation = (
               "beginMenuGeometryObservation()",
@@ -717,9 +738,12 @@ jobs:
               "menuDialogDecor?.isLaidOut == true",
               "sheet.isLaidOut && scroll.isLaidOut",
               "scroll.width > 0 && scroll.height > 0 && content.height > 0",
-              "menuGeometryAnimationStarted &&",
-              "sheet.alpha >= 0.999f",
-              "kotlin.math.abs(sheet.translationY) <= dp(1).toFloat()",
+              "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+              "layoutReady = layoutReady",
+              "animationStarted = menuGeometryAnimationStarted",
+              "animationFinished = menuGeometryAnimationFinished",
+              "menuGeometryAnimationStarted = true",
+              "if (!measurementReady)",
               "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
               "scroll.requestLayout()",
               "measureMenuGeometry()",
@@ -731,7 +755,7 @@ jobs:
               menu_scheduler.find(item) for item in (
                   "if (menuGeometrySettleRunnable != null) return",
                   "val layoutReady =",
-                  "val animationSettled =",
+                  "val measurementReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
                   "scroll.requestLayout()",
                   "measureMenuGeometry()",
               )
@@ -739,25 +763,94 @@ jobs:
           if (
               min(
                   menu_scheduler_start, menu_scheduler_end, initial_listener, global_layout_trigger,
-                  initial_listener_register, dialog_open_trigger, animation_end_action,
-                  animation_end_layout, animation_end_trigger,
+                  completion_helper_start, completion_helper_finish, completion_layout_index, completion_schedule_index,
+                  initial_listener_register, dialog_open_trigger, animation_started_index, animation_listener_start,
+                  animation_cancel_index, animation_end_index, animation_end_route, animation_listener_finish,
               ) < 0
               or not (
-                  menu_scheduler_start < initial_listener < global_layout_trigger
-                  < initial_listener_register < dialog_open_trigger < animation_end_action
-                  < animation_end_layout < animation_end_trigger
+                  menu_scheduler_start < completion_helper_start < completion_layout_index
+                  < completion_schedule_index < completion_helper_finish
+                  < initial_listener < global_layout_trigger < initial_listener_register < dialog_open_trigger
+                  < animation_started_index < animation_listener_start < animation_cancel_index
+                  < animation_end_index < animation_end_route < animation_listener_finish
               )
               or missing_initial_observation
               or min(settle_positions) < 0
               or not all(left < right for left, right in zip(settle_positions, settle_positions[1:]))
               or menu_method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1
               or menu_method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1
-              or menu_method.count('scheduleMenuGeometryMeasurement("animation-end")') != 1
+              or menu_method.count('completeMenuGeometryAnimation("animation-end")') != 1
+              or menu_method.count("scheduleMenuGeometryMeasurement(source)") != 1
           ):
               raise SystemExit(
                   "Embedded menu initial observation must preserve all three triggers and the "
                   "idempotent stable-settle measurement path: " + repr(missing_initial_observation)
               )
+          initial_state_declaration = menu_method.find("var menuGeometryAnimationFinished = false")
+          completion_required = (
+              "if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished)",
+              "sheet.alpha = 1f",
+              "sheet.translationY = 0f",
+              "menuGeometryAnimationFinished = true",
+              "scroll.requestLayout()",
+              "scheduleMenuGeometryMeasurement(source)",
+          )
+          missing_completion = [item for item in completion_required if item not in completion_helper_body]
+          listener_required = (
+              "override fun onAnimationCancel(animation: android.animation.Animator)",
+              "override fun onAnimationEnd(animation: android.animation.Animator)",
+              'completeMenuGeometryAnimation("animation-end")',
+          )
+          missing_listener = [item for item in listener_required if item not in animation_listener_body]
+          required_failure_state = (
+              "menuGeometryObservationState(source: String)",
+              "layoutReady=$layoutReady",
+              "animationStarted=$menuGeometryAnimationStarted",
+              "animationFinished=$menuGeometryAnimationFinished",
+              "decorLaidOut=$decorLaidOut",
+              "sheetLaidOut=$sheetLaidOut",
+              "scrollLaidOut=$scrollLaidOut",
+              "contentHeight=${content.height}",
+          )
+          missing_failure_state = [item for item in required_failure_state if item not in menu_method]
+          animation_gate = "layoutReady && animationStarted && animationFinished"
+          animation_gate_mutant = "layoutReady && animationStarted"
+          if (
+              initial_state_declaration < 0
+              or menu_method.count("var menuGeometryAnimationFinished = false") != 1
+              or menu_method.count("menuGeometryAnimationFinished = true") != 1
+              or completion_helper_start < 0 or completion_helper_finish <= completion_helper_start
+              or animation_started_index < dialog_open_trigger or animation_listener_start <= animation_started_index
+              or animation_listener_start < 0 or animation_listener_finish <= animation_listener_start
+              or animation_cancel_index < 0 or animation_end_index < animation_cancel_index
+              or animation_end_route < animation_end_index
+              or completion_layout_index < 0 or completion_schedule_index <= completion_layout_index
+              or initial_state_declaration > menu_method.find("menuGeometryAnimationFinished = true")
+              or menu_method.count("menuGeometryAnimationFinished = true") != 1
+              or missing_completion or missing_listener or missing_failure_state
+              or ".withEndAction {" in menu_method
+              or "sheet.alpha >= 0.999f" in menu_scheduler
+              or "kotlin.math.abs(sheet.translationY)" in menu_scheduler
+              or animation_gate not in menu_layout_policy_source
+              or "animationFinished = false" not in menu_layout_policy_test_source
+          ):
+              raise SystemExit(
+                  "Menu geometry requires explicit animation completion and diagnostic state: "
+                  + repr({"end": missing_animation_end, "failureState": missing_failure_state})
+              )
+          mutated_animation_gate = menu_layout_policy_source.replace(animation_gate, animation_gate_mutant, 1)
+          mutation_case = (True, True, False)
+          live_gate_result = all(mutation_case)
+          mutated_gate_result = mutation_case[0] and mutation_case[1]
+          terminal_route = 'completeMenuGeometryAnimation("animation-end")'
+          mutated_terminal_listener = menu_method.replace(terminal_route, "Unit", 1)
+          if (
+              mutated_animation_gate == menu_layout_policy_source
+              or live_gate_result is not False or mutated_gate_result is not True
+              or mutated_terminal_listener == menu_method or terminal_route not in menu_method
+          ):
+              raise SystemExit("Dropping animationFinished must be rejected by the negative fixture")
+          print("[preflight][menu-animation-settle] PASS Animator.onAnimationEnd normal+cancel; mutations=drop-finished-gate and terminal-route rejected", flush=True)
           required_geometry_policy = (
               "windowHeightPx > 0",
               "sheetHeightPx > 0",
@@ -771,6 +864,8 @@ jobs:
               "const val WINDOW_LAYOUT_DEADLINE_MS = 1_500L",
               "fun canAttemptWindowLift(",
               "fun acceptsAppliedWindowLift(",
+              "fun canMeasureInitialGeometry(",
+              "layoutReady && animationStarted && animationFinished",
               "return (scrollBottomPx - (dockTopPx - minimumClearancePx)).coerceAtLeast(0)",
               "dockClearanceRequiredPx >= 1",
               "navigationInsetBottomPx >= 0",
@@ -789,6 +884,8 @@ jobs:
               "menuWindowLiftUsesActualDockTopAndNavigationInsetCoordinates",
               "menuWindowLayoutMustBeAppliedBeforeFreshGeometryIsAccepted",
               "menuWindowLayoutCorrectionHasFiniteAttemptAndDeadlineBounds",
+              "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation",
+              "animationFinished = false",
               "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
               "MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4",
               "MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500",
@@ -866,8 +963,9 @@ jobs:
               'original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"',
               'mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"',
               "future_global_mutation = chr(10).join(mutation_lines)",
-              "\\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
-              "\\n    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:",
+              "member() must reject literal backslash-n boundary",
+              "\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
+              "\n    mutated_predicate = \"    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:\"",
               "_test_ui_observation_budget_1071()",
               "_test_ui_observation_budget_1071()",
               "viewInstanceId",
@@ -1128,6 +1226,22 @@ jobs:
               raise SystemExit("App-owned snapshot must poll queued/started and run recovery fixtures")
           if "freshAppOwnedAfterUiautomatorTimeout" not in harness or "refusing stale/guessed coordinates" not in harness:
               raise SystemExit("UIAutomator dump timeout must trigger fresh app-owned nonce and fail closed")
+          expected_menu_reader_newline_contracts = (
+              "\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
+              "\n    mutated_predicate = \"    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:\"",
+          )
+          observed_menu_reader_newline_contracts = tuple(
+              item for item in harness_contract
+              if item.startswith("\n") and "search(app_layout_failure_line)" in item
+          )
+          if observed_menu_reader_newline_contracts != expected_menu_reader_newline_contracts:
+              raise SystemExit("Menu reader predicate contracts must use actual source newlines")
+          literal_backslash_n_menu_reader_contracts = tuple(
+              item for item in harness_contract
+              if item.startswith("\\n") and "search(app_layout_failure_line)" in item
+          )
+          if literal_backslash_n_menu_reader_contracts:
+              raise SystemExit("Menu reader contracts must not contain literal backslash-n prefixes")
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))

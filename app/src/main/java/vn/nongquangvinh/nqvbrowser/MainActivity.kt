@@ -11213,6 +11213,7 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
         var menuGeometryAnimationStarted = false
+        var menuGeometryAnimationFinished = false
         var menuGeometryInstanceId = 0
 
         fun removeMenuGeometryLayoutListener() {
@@ -11491,6 +11492,18 @@ open class MainActivity : android.app.Activity() {
             }
         }
         val menuDialogDecor = dialog.window?.decorView
+        fun menuGeometryObservationState(source: String): String {
+            val decorLaidOut = menuDialogDecor?.isLaidOut == true
+            val sheetLaidOut = sheet.isLaidOut
+            val scrollLaidOut = scroll.isLaidOut
+            val layoutReady = decorLaidOut && sheetLaidOut && scrollLaidOut &&
+                scroll.width > 0 && scroll.height > 0 && content.height > 0
+            return "source=$source;layoutReady=$layoutReady;decorLaidOut=$decorLaidOut;" +
+                "sheetLaidOut=$sheetLaidOut;scrollLaidOut=$scrollLaidOut;" +
+                "scrollWidth=${scroll.width};scrollHeight=${scroll.height};contentHeight=${content.height};" +
+                "animationStarted=$menuGeometryAnimationStarted;animationFinished=$menuGeometryAnimationFinished;" +
+                "sheetAlpha=${sheet.alpha};sheetTranslationY=${sheet.translationY}"
+        }
         // WindowManager applies Dialog LayoutParams after the Activity post queue.
         // Wait for the Dialog decor's next completed global-layout pass and verify a
         // real screen-coordinate change before accepting another measurement.
@@ -11502,8 +11515,7 @@ open class MainActivity : android.app.Activity() {
             val deadline = Runnable {
                 if (!menuGeometryComplete) failMenuGeometryObservation(
                     "window-layout-deadline-exceeded",
-                    "phase=initial-layout-or-correction;corrections=$menuGeometryCorrectionCount;deadlineMs=" +
-                        MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
+                    menuGeometryObservationState("window-layout-deadline") +
                 )
             }
             menuGeometryDeadlineRunnable = deadline
@@ -11698,21 +11710,25 @@ open class MainActivity : android.app.Activity() {
                         return
                     }
                     val now = android.os.SystemClock.uptimeMillis()
+                    val elapsedMs = (now - menuGeometryStartedAtUptimeMs).coerceAtLeast(0L)
+                    val layoutReady = menuDialogDecor?.isLaidOut == true &&
+                        sheet.isLaidOut && scroll.isLaidOut &&
+                        scroll.width > 0 && scroll.height > 0 && content.height > 0
+                    val measurementReady = MenuScrollLayoutPolicy.canMeasureInitialGeometry(
+                        layoutReady = layoutReady,
+                        animationStarted = menuGeometryAnimationStarted,
+                        animationFinished = menuGeometryAnimationFinished
+                    )
                     if (now >= menuGeometryDeadlineUptimeMs) {
                         menuGeometrySettleRunnable = null
                         failMenuGeometryObservation(
                             "initial-layout-settle-deadline-exceeded",
-                            "source=$source;animationStarted=$menuGeometryAnimationStarted"
+                            menuGeometryObservationState(source) + ";corrections=$menuGeometryCorrectionCount;" +
+                                "elapsedMs=$elapsedMs;deadlineMs=" + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS
                         )
                         return
                     }
-                    val layoutReady = menuDialogDecor?.isLaidOut == true &&
-                        sheet.isLaidOut && scroll.isLaidOut &&
-                        scroll.width > 0 && scroll.height > 0 && content.height > 0
-                    val animationSettled = menuGeometryAnimationStarted &&
-                        sheet.alpha >= 0.999f &&
-                        kotlin.math.abs(sheet.translationY) <= dp(1).toFloat()
-                    if (!layoutReady || !animationSettled) {
+                    if (!measurementReady) {
                         uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))
                         return
                     }
@@ -11727,6 +11743,18 @@ open class MainActivity : android.app.Activity() {
             }
             menuGeometrySettleRunnable = settle
             uiHandler.post(settle)
+        }
+
+        // The terminal Animator listener handles both natural completion and cancellation.
+        // ViewPropertyAnimator.withEndAction is not guaranteed to run after cancellation.
+        val completeMenuGeometryAnimation: (String) -> Unit = { source ->
+            if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished) {
+                sheet.alpha = 1f
+                sheet.translationY = 0f
+                menuGeometryAnimationFinished = true
+                scroll.requestLayout()
+                scheduleMenuGeometryMeasurement(source)
+            }
         }
 
         if (menuDialogDecor == null) {
@@ -11748,8 +11776,8 @@ open class MainActivity : android.app.Activity() {
         menuGeometryLayoutListener = initialLayoutListener
         initialObserver.addOnGlobalLayoutListener(initialLayoutListener)
 
-        // Independent Dialog-open trigger survives a cancelled/missed property-animation end action.
-        // Both paths converge on one idempotent, deadline-bounded settle gate.
+        // Dialog-open may be observed before the entrance animation terminates.
+        // Animator.onAnimationEnd releases the same bounded gate after normal end or cancellation.
         scheduleMenuGeometryMeasurement("dialog-open")
         menuDialogDecor.post {
             menuGeometryAnimationStarted = true
@@ -11760,10 +11788,14 @@ open class MainActivity : android.app.Activity() {
                 .translationY(0f)
                 .setDuration(400L)
                 .setInterpolator(android.view.animation.PathInterpolator(0.34f, 1.56f, 0.64f, 1f))
-                .withEndAction {
-                    scroll.requestLayout()
-                    scheduleMenuGeometryMeasurement("animation-end")
-                }
+                .setListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationCancel(animation: android.animation.Animator) {
+                        // Android dispatches onAnimationEnd after onAnimationCancel as well.
+                    }
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        completeMenuGeometryAnimation("animation-end")
+                    }
+                })
                 .start()
         }
     }

@@ -15,6 +15,13 @@ internal object MenuScrollLayoutPolicy {
         correctionCount in 0 until MAX_WINDOW_LIFT_ATTEMPTS &&
             elapsedMs in 0L until WINDOW_LAYOUT_DEADLINE_MS
 
+    /** Initial geometry requires a laid-out tree and the animator's authoritative end signal. */
+    fun canMeasureInitialGeometry(
+        layoutReady: Boolean,
+        animationStarted: Boolean,
+        animationFinished: Boolean
+    ): Boolean = layoutReady && animationStarted && animationFinished
+
     /** Accept only a completed decor layout that moves the Dialog while the dock stays fixed. */
     fun acceptsAppliedWindowLift(
         beforeScrollBottomPx: Int,

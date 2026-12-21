@@ -44,12 +44,13 @@ def _extract_menu_method(source: str) -> str:
 
 
 def _classify_initial_menu_observation(method: str) -> str | None:
-    """Bind initial menu geometry publication to Dialog layout, not only animator completion."""
+    """Bind initial menu geometry to laid-out views and Animator's terminal state, including cancellation."""
     begin = method.find("fun beginMenuGeometryObservation()")
     measure = method.find("fun measureMenuGeometry()")
     scheduler = method.find("fun scheduleMenuGeometryMeasurement(source: String)")
     show = method.find("dialog.show()")
     decor = method.find("val menuDialogDecor = dialog.window?.decorView")
+    completion = method.find("val completeMenuGeometryAnimation: (String) -> Unit = { source ->")
     initial_listener = method.find(
         "val initialLayoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
     )
@@ -57,25 +58,59 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     open_trigger = method.find('scheduleMenuGeometryMeasurement("dialog-open")')
     animation_post = method.find("menuDialogDecor.post {")
     animation_start = method.find("menuGeometryAnimationStarted = true", animation_post)
-    end_action = method.find('.withEndAction {', animation_post)
-    animation_layout = method.find("scroll.requestLayout()", end_action)
-    animation_trigger = method.find('scheduleMenuGeometryMeasurement("animation-end")', animation_layout)
-    positions = (
-        show, decor, begin, measure, scheduler, initial_listener, register, open_trigger,
-        animation_post, animation_start, end_action, animation_layout, animation_trigger,
+    animator_listener = method.find(
+        ".setListener(object : android.animation.AnimatorListenerAdapter() {", animation_post
     )
-    if min(positions) < 0:
+    listener_cancel = method.find(
+        "override fun onAnimationCancel(animation: android.animation.Animator)", animator_listener
+    )
+    listener_end = method.find(
+        "override fun onAnimationEnd(animation: android.animation.Animator)", listener_cancel
+    )
+    end_route = method.find('completeMenuGeometryAnimation("animation-end")', listener_end)
+    listener_finish = method.find("\n                .start()", animator_listener)
+    positions = (
+        show, decor, begin, measure, scheduler, completion, initial_listener, register, open_trigger,
+        animation_post, animation_start, animator_listener, listener_cancel, listener_end, end_route, listener_finish,
+    )
+    if min(positions) < 0 or not all(left < right for left, right in zip(positions, positions[1:])):
         return "window_layout_initial_observation"
-    if not all(left < right for left, right in zip(positions, positions[1:])):
-        return "window_layout_initial_observation"
-    listener_block = method[initial_listener:register]
     if (
-        "removeMenuGeometryLayoutListener()" not in listener_block
-        or 'scheduleMenuGeometryMeasurement("dialog-global-layout")' not in listener_block
+        method.count("var menuGeometryAnimationFinished = false") != 1
+        or method.count("menuGeometryAnimationFinished = true") != 1
+        or ".withEndAction {" in method
+    ):
+        return "window_layout_initial_observation"
+    completion_end = method.find("\n        if (menuDialogDecor == null)", completion)
+    completion_block = method[completion:completion_end] if completion_end > completion else ""
+    completion_tokens = (
+        "if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished)",
+        "sheet.alpha = 1f",
+        "sheet.translationY = 0f",
+        "menuGeometryAnimationFinished = true",
+        "scroll.requestLayout()",
+        "scheduleMenuGeometryMeasurement(source)",
+    )
+    if completion_end < 0 or any(token not in completion_block for token in completion_tokens):
+        return "window_layout_initial_observation"
+    listener_end_block = method[animator_listener:listener_finish] if listener_finish > animator_listener else ""
+    listener_tokens = (
+        "override fun onAnimationCancel(animation: android.animation.Animator)",
+        "override fun onAnimationEnd(animation: android.animation.Animator)",
+        'completeMenuGeometryAnimation("animation-end")',
+    )
+    if listener_finish < 0 or any(token not in listener_end_block for token in listener_tokens):
+        return "window_layout_initial_observation"
+    if completion_block.find("scroll.requestLayout()") < 0 or completion_block.find("scheduleMenuGeometryMeasurement(source)") <= completion_block.find("scroll.requestLayout()"):
+        return "window_layout_initial_observation"
+    listener_registration = method[initial_listener:register]
+    if (
+        "removeMenuGeometryLayoutListener()" not in listener_registration
+        or 'scheduleMenuGeometryMeasurement("dialog-global-layout")' not in listener_registration
         or method.count("initialObserver.addOnGlobalLayoutListener(initialLayoutListener)") != 1
     ):
         return "window_layout_initial_observation"
-    scheduler_end = method.find("\n        if (menuDialogDecor == null)", scheduler)
+    scheduler_end = method.find("\n        val completeMenuGeometryAnimation", scheduler)
     if scheduler_end < 0:
         return "window_layout_initial_observation"
     scheduler_block = method[scheduler:scheduler_end]
@@ -88,37 +123,79 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         "menuDialogDecor?.isLaidOut == true",
         "sheet.isLaidOut && scroll.isLaidOut",
         "scroll.width > 0 && scroll.height > 0 && content.height > 0",
-        "menuGeometryAnimationStarted &&",
-        "sheet.alpha >= 0.999f",
-        "kotlin.math.abs(sheet.translationY) <= dp(1).toFloat()",
+        "MenuScrollLayoutPolicy.canMeasureInitialGeometry(",
+        "layoutReady = layoutReady",
+        "animationStarted = menuGeometryAnimationStarted",
+        "animationFinished = menuGeometryAnimationFinished",
+        "if (!measurementReady)",
         "uiHandler.postAtTime(this, minOf(now + 16L, menuGeometryDeadlineUptimeMs))",
         "scroll.requestLayout()",
         "measureMenuGeometry()",
     )
     if any(token not in scheduler_block for token in required_scheduler):
         return "window_layout_initial_observation"
+    if "sheet.alpha >= 0.999f" in scheduler_block or "kotlin.math.abs(sheet.translationY)" in scheduler_block:
+        return "window_layout_initial_observation"
     settle_request = scheduler_block.find("scroll.requestLayout()")
     settle_measure = scheduler_block.find("measureMenuGeometry()", settle_request)
-    if not (
-        scheduler_block.count("scroll.requestLayout()") == 1
-        and settle_request >= 0 and settle_measure > settle_request
-    ):
+    if not (scheduler_block.count("scroll.requestLayout()") == 1 and settle_request >= 0 and settle_measure > settle_request):
         return "window_layout_initial_observation"
     if (
         "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }" not in method
         or "menuGeometrySettleRunnable = null" not in method
         or "menuGeometryDeadlineUptimeMs = now + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS" not in method
         or "phase=initial-layout-or-correction" not in method
+        or "layoutReady=$layoutReady" not in method
+        or "animationFinished=$menuGeometryAnimationFinished" not in method
     ):
         return "window_layout_initial_observation"
     if method.count('scheduleMenuGeometryMeasurement("dialog-open")') != 1:
         return "window_layout_initial_observation"
     if method.count('scheduleMenuGeometryMeasurement("dialog-global-layout")') != 1:
         return "window_layout_initial_observation"
-    if method.count('scheduleMenuGeometryMeasurement("animation-end")') != 1:
+    if method.count('completeMenuGeometryAnimation("animation-end")') != 1:
+        return "window_layout_initial_observation"
+    if method.count("scheduleMenuGeometryMeasurement(source)") != 1:
         return "window_layout_initial_observation"
     return None
 
+def _test_video_master_off_then_open_menu(main_source: str) -> None:
+    """Reproduce master-OFF reload when the entrance animation is cancelled."""
+    method = _extract_menu_method(main_source)
+    events = (
+        "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout",
+        "animation-end-cancelled", "animator-terminal-end", "sheet-settled",
+    )
+    assert events[:4] == (
+        "master-off-persisted", "page-reloaded", "menu-dialog-shown", "decor-layout"
+    )
+    assert "animation-end-cancelled" in events and "animator-terminal-end" in events
+    assert 'scheduleMenuGeometryMeasurement("dialog-open")' in method
+    assert 'scheduleMenuGeometryMeasurement("dialog-global-layout")' in method
+    listener_start = method.find(".setListener(object : android.animation.AnimatorListenerAdapter() {")
+    listener_end = method.find("\n                .start()", listener_start)
+    listener = method[listener_start:listener_end] if listener_end > listener_start else ""
+    assert "override fun onAnimationCancel(animation: android.animation.Animator)" in listener
+    assert "override fun onAnimationEnd(animation: android.animation.Animator)" in listener
+    assert 'completeMenuGeometryAnimation("animation-end")' in listener
+    assert ".withEndAction {" not in method
+    completion_start = method.find("val completeMenuGeometryAnimation: (String) -> Unit = { source ->")
+    completion_end = method.find("\n        if (menuDialogDecor == null)", completion_start)
+    completion = method[completion_start:completion_end] if completion_end > completion_start else ""
+    for token in (
+        "sheet.alpha = 1f", "sheet.translationY = 0f",
+        "menuGeometryAnimationFinished = true", "scroll.requestLayout()",
+        "scheduleMenuGeometryMeasurement(source)",
+    ):
+        assert token in completion
+    assert "MenuScrollLayoutPolicy.canMeasureInitialGeometry(" in method
+    assert "animationFinished = menuGeometryAnimationFinished" in method
+    assert "sheet.alpha >= 0.999f" not in method
+    assert "kotlin.math.abs(sheet.translationY)" not in method
+    measured = method.find("val geometryPassed = MenuScrollLayoutPolicy.acceptsMeasuredGeometry(")
+    marker = method.find("MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER", measured)
+    if measured < 0 or marker <= measured:
+        raise AssertionError("master-OFF menu trigger must publish layout markers only after measured geometry")
 
 def _test_video_master_off_then_open_menu(main_source: str) -> None:
     """Reproduce the #1214/#1216 sequence when the video toolbar is OFF and the page is reloaded."""
@@ -152,6 +229,13 @@ def classify(
     initial_observation_reason = _classify_initial_menu_observation(method)
     if initial_observation_reason is not None:
         return initial_observation_reason
+    if (
+        "fun canMeasureInitialGeometry(" not in policy_source
+        or "layoutReady && animationStarted && animationFinished" not in policy_source
+        or "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation" not in test_source
+        or "animationFinished = false" not in test_source
+    ):
+        return "window_layout_initial_observation"
     branch_anchor = "if (windowLiftPx > 0 && MenuScrollLayoutPolicy.canAttemptWindowLift("
     object_anchor = "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
     y_anchor = "params.y = adjustedY.toInt()"
@@ -324,16 +408,22 @@ def run_fixtures() -> None:
         ("remove-dialog-global-layout-trigger", main_source,
          'scheduleMenuGeometryMeasurement("dialog-global-layout")',
          "Unit", "window_layout_initial_observation"),
-        ("remove-animation-end-trigger", main_source,
-         'scheduleMenuGeometryMeasurement("animation-end")',
+        ("remove-animation-terminal-route", main_source,
+         'completeMenuGeometryAnimation("animation-end")',
          "Unit", "window_layout_initial_observation"),
-        ("remove-animation-end-layout-request", main_source,
-         '.withEndAction {\n                    scroll.requestLayout()\n                    scheduleMenuGeometryMeasurement("animation-end")',
-         '.withEndAction {\n                    Unit\n                    scheduleMenuGeometryMeasurement("animation-end")',
+        ("remove-terminal-completion-layout-request", main_source,
+         "menuGeometryAnimationFinished = true\n                scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)",
+         "menuGeometryAnimationFinished = true\n                Unit\n                scheduleMenuGeometryMeasurement(source)",
          "window_layout_initial_observation"),
-        ("measure-before-sheet-settles", main_source,
-         "val animationSettled = menuGeometryAnimationStarted &&",
-         "val animationSettled = true &&", "window_layout_initial_observation"),
+        ("remove-animation-cancel-callback", main_source,
+         "override fun onAnimationCancel(animation: android.animation.Animator)",
+         "Unit", "window_layout_initial_observation"),
+        ("remove-animation-end-callback", main_source,
+         "override fun onAnimationEnd(animation: android.animation.Animator)",
+         "Unit", "window_layout_initial_observation"),
+        ("drop-animation-finished-gate", main_source,
+         "animationFinished = menuGeometryAnimationFinished",
+         "animationFinished = true", "window_layout_initial_observation"),
         ("remove-settle-runnable-cleanup", main_source,
          "menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }",
          "Unit", "window_layout_initial_observation"),
