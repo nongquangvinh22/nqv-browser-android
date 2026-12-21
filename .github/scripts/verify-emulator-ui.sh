@@ -1933,6 +1933,8 @@ _NAVIGATION_MAIN_LOOPER_START_WATCHDOG_SECONDS = 2.20
 _NAVIGATION_QUEUED_PROGRESS_TAIL_SECONDS = 0.25
 _NAVIGATION_LIFECYCLE_OBSERVATION_CAP_MS = 3700
 _NAVIGATION_LIFECYCLE_OWNER_RESERVE_MS = 550
+_NAVIGATION_CAT_MIN_BUDGET_MS = 350
+_NAVIGATION_CAT_SINGLE_ATTEMPT_CAP_MS = 1200
 
 
 def _navigation_broadcast_command_timeout_seconds(dispatch_remaining_seconds):
@@ -2304,18 +2306,38 @@ def _navigation_cat_next_budget_ms(
 ):
     """Size the next single cat from successful p95 and recent censored timeout data."""
     p95 = _navigation_cat_percentile(samples, 0.95)
-    measured_budget = int(math.ceil(p95 * 2.0 + 50)) if p95 is not None else 350
+    measured_budget = (
+        int(math.ceil(p95 * 2.0 + 50))
+        if p95 is not None else _NAVIGATION_CAT_MIN_BUDGET_MS
+    )
     recent_timeouts = list(timeout_samples or ())[-4:]
     timeout_budget = (
         int(math.ceil(max(int(value) for value in recent_timeouts) * 2.0 + 50))
-        if recent_timeouts else 350
+        if recent_timeouts else _NAVIGATION_CAT_MIN_BUDGET_MS
     )
-    target = max(350, measured_budget, timeout_budget)
+    target = max(_NAVIGATION_CAT_MIN_BUDGET_MS, measured_budget, timeout_budget)
     if previous_budget_ms is not None:
         target = max(target, int(previous_budget_ms) * 2)
     # Cap one observation at 1.2s; the monotonic request/phase deadline is tighter.
-    target = min(1200, int(target))
+    target = min(_NAVIGATION_CAT_SINGLE_ATTEMPT_CAP_MS, int(target))
     return max(1, min(target, max(1, int(remaining_ms))))
+
+
+def _navigation_dispatch_requires_independent_lifecycle_observation(
+    dispatch_remaining_ms,
+):
+    """Use the section-capped same-nonce reader when ACK leaves no measured cat window."""
+    remaining = float(dispatch_remaining_ms)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("navigation dispatch remaining budget must be finite and non-negative")
+    measured_cat_budget_ms = _navigation_cat_next_budget_ms(
+        _NAVIGATION_CAT_LATENCY_SAMPLES_MS,
+        None,
+        _NAVIGATION_CAT_SINGLE_ATTEMPT_CAP_MS,
+        timeout_samples=_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS,
+    )
+    owner_reserve_ms = int(round(_NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS * 1000))
+    return remaining - owner_reserve_ms < measured_cat_budget_ms
 
 def _test_navigation_dispatch_timeout_recovery_fixtures():
     # The largest observed successful adb am-broadcast round trip was 1,365ms.
@@ -2387,6 +2409,31 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
         raise AssertionError("accepted receipt must block a second broadcast nonce")
     if _navigation_dispatch_retry_allowed("snapshot-published-awaiting-receipt", 1, 2, 5.0):
         raise AssertionError("published snapshot without receipt must keep the same nonce")
+
+    # #1219: a successful 1.774s ACK leaves only 726ms of a 2.5s request.
+    # After preserving 550ms for owner verification, 176ms cannot fund the
+    # measured 350ms cat floor. Keep the same requestId on the independent reader.
+    saved_cat_samples = list(_NAVIGATION_CAT_LATENCY_SAMPLES_MS)
+    saved_cat_timeouts = list(_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS)
+    try:
+        _NAVIGATION_CAT_LATENCY_SAMPLES_MS[:] = [76]
+        _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS[:] = []
+        if _navigation_dispatch_requires_independent_lifecycle_observation(726) is not True:
+            raise AssertionError("#1219 late ACK did not select independent same-nonce observation")
+        if _navigation_dispatch_requires_independent_lifecycle_observation(900) is not False:
+            raise AssertionError("exact 350ms cat + 550ms owner reserve should remain on dispatch deadline")
+        if _navigation_dispatch_requires_independent_lifecycle_observation(899) is not True:
+            raise AssertionError("one millisecond below reader+owner budget was not isolated")
+        if _navigation_dispatch_requires_independent_lifecycle_observation(1000) is not False:
+            raise AssertionError("a sufficiently early ACK was unnecessarily moved to independent observation")
+        _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS[:] = [612]
+        if _navigation_dispatch_requires_independent_lifecycle_observation(1749) is not True:
+            raise AssertionError("censored 612ms cat latency was omitted from adaptive late-ACK threshold")
+        if _navigation_dispatch_requires_independent_lifecycle_observation(1750) is not False:
+            raise AssertionError("adaptive 1.2s cat + 550ms owner threshold is not exact")
+    finally:
+        _NAVIGATION_CAT_LATENCY_SAMPLES_MS[:] = saved_cat_samples
+        _NAVIGATION_CAT_TIMEOUT_SAMPLES_MS[:] = saved_cat_timeouts
 
     # An attempt may be retried only after all four lifecycle files were read
     # successfully and confirmed missing, with process and foreground owner alive.
@@ -2508,6 +2555,13 @@ def _test_navigation_dispatch_timeout_recovery_fixtures():
         "broadcast=1805ms legacy-reader=144ms snapshotCat=106ms remaining=37ms "
         "independent-reader=3700ms receipt-before-retry accepted/published=no-retry "
         "sub-spawn=TIMEOUT_INFRA",
+        flush=True,
+    )
+    print(
+        "[acceptance][navigation-dispatch-late-ack-reader-fixture] PASS "
+        "#1219 dispatch=2500ms broadcast=1774ms remaining=726ms normal-reader=176ms "
+        "measured-cat-floor=350ms owner-reserve=550ms independent-same-nonce=required "
+        "exact-boundary=900ms adaptive-timeout=612ms",
         flush=True,
     )
     print(
@@ -16514,6 +16568,8 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     dispatch_attempts = []
     orphaned_request_ids = []
     dispatch_deadline = request_deadline
+    lifecycle_observation_deadline = None
+    independent_lifecycle_observation = False
 
     def persist_navigation_dispatch_attempts(reason):
         try:
@@ -16846,8 +16902,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
         broadcast_elapsed_ms = int((time.monotonic() - broadcast_started) * 1000)
         result_code, _broadcast_detail = _parse_broadcast_result(request_output)
 
+        dispatch_remaining_after_broadcast_ms = int(
+            max(0.0, dispatch_deadline - time.monotonic()) * 1000
+        )
+        independent_lifecycle_observation = (
+            broadcast_timeout is not None
+            or _navigation_dispatch_requires_independent_lifecycle_observation(
+                dispatch_remaining_after_broadcast_ms
+            )
+        )
         lifecycle_observation_deadline = None
-        if broadcast_timeout is not None:
+        if independent_lifecycle_observation:
             section_remaining_ms = int(
                 check_acceptance_deadline(
                     "navigation-lifecycle-observation-budget:" + request_id
@@ -16857,23 +16922,38 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 section_remaining_ms
             )
             lifecycle_observation_deadline = time.monotonic() + lifecycle_budget_ms / 1000.0
+            observation_reason = (
+                "broadcast-timeout"
+                if broadcast_timeout is not None
+                else "late-ack-insufficient-reader-budget"
+            )
+            measured_cat_budget_ms = _navigation_cat_next_budget_ms(
+                _NAVIGATION_CAT_LATENCY_SAMPLES_MS,
+                None,
+                _NAVIGATION_CAT_SINGLE_ATTEMPT_CAP_MS,
+                timeout_samples=_NAVIGATION_CAT_TIMEOUT_SAMPLES_MS,
+            )
             print(
                 "[acceptance][navigation-dispatch-observation-budget] "
-                f"requestId={request_id} dispatchBudgetMs={int(timeout * 1000)} "
-                f"broadcastElapsedMs={broadcast_elapsed_ms} sectionRemainingMs={section_remaining_ms} "
+                f"requestId={request_id} reason={observation_reason} "
+                f"dispatchBudgetMs={int(timeout * 1000)} "
+                f"broadcastElapsedMs={broadcast_elapsed_ms} "
+                f"dispatchRemainingMs={dispatch_remaining_after_broadcast_ms} "
+                f"measuredCatBudgetMs={measured_cat_budget_ms} "
+                f"sectionRemainingMs={section_remaining_ms} "
                 f"independentLifecycleBudgetMs={lifecycle_budget_ms} "
                 "readerCapMs=2400 sameNoncePollCapMs=1300 ownerReserveMs=550",
                 flush=True,
             )
 
-        # ADB timeout is ambiguous delivery. Observe the same requestId under a
-        # separate section-capped deadline before any fresh-nonce retry is considered.
+        # ADB timeout OR an ACK too late to fund a measured cat and owner proof
+        # uses the same section-bounded reader, under the original request ID.
         observation_files = read_navigation_attempt_files(
             request_id,
             "read-navigation-dispatch-lifecycle-" + str(dispatch_attempt),
             cap=2.4,
             deadline=lifecycle_observation_deadline,
-            independent_observation=broadcast_timeout is not None,
+            independent_observation=independent_lifecycle_observation,
         )
         candidate_receipt = observation_files.get("receipt")
         receipt_read_error = ""
@@ -17019,7 +17099,7 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                     deadline=poll_deadline,
                     read_keys=poll_keys,
                     previous=observation_files,
-                    independent_observation=broadcast_timeout is not None,
+                    independent_observation=independent_lifecycle_observation,
                 )
                 candidate_receipt = observation_files.get("receipt")
             except NavigationDispatchObservationBudgetExhausted:
@@ -17029,14 +17109,21 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 break
 
         post_timeout_deadline = None
-        if broadcast_timeout is not None:
-            post_timeout_remaining = check_acceptance_deadline(
-                "navigation-post-timeout-owner-check:" + request_id
+        if independent_lifecycle_observation:
+            owner_check_label = (
+                "navigation-post-timeout-owner-check:"
+                if broadcast_timeout is not None
+                else "navigation-post-late-ack-owner-check:"
             )
-            post_timeout_deadline = time.monotonic() + min(0.55, post_timeout_remaining)
+            post_timeout_remaining = check_acceptance_deadline(
+                owner_check_label + request_id
+            )
+            post_timeout_deadline = time.monotonic() + min(
+                _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS, post_timeout_remaining
+            )
             if post_timeout_deadline - time.monotonic() <= 0.05:
                 raise NavigationDispatchObservationBudgetExhausted(
-                    "TIMEOUT_INFRA: no bounded PID/owner verification budget after broadcast timeout; "
+                    "TIMEOUT_INFRA: no bounded PID/owner verification budget after independent lifecycle observation; "
                     + request_id
                 )
 
@@ -17393,7 +17480,17 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
                 ("shell", "run-as", package, "cat", path),
                 cap, label,
             )
-        read_deadline = min(request_deadline - 0.30, time.monotonic() + cap)
+        if independent_lifecycle_observation:
+            if lifecycle_observation_deadline is None:
+                raise NavigationDispatchObservationBudgetExhausted(
+                    "TIMEOUT_INFRA: independent navigation payload read has no section deadline; "
+                    + request_id
+                )
+            read_deadline = min(
+                lifecycle_observation_deadline, time.monotonic() + cap
+            )
+        else:
+            read_deadline = min(request_deadline - 0.30, time.monotonic() + cap)
         missing_attempts = 0
         while True:
             record = read_navigation_file(
@@ -17458,7 +17555,10 @@ def request_app_navigation_snapshot(timeout=3.5, bounded=False):
     # main-thread Activity callback may publish progress asynchronously.
     # Always try the immutable snapshot payload before progress; a slow progress cat
     # must not consume the only remaining chance to read the terminal snapshot.
-    progress_deadline = max(time.monotonic(), request_deadline - 0.28)
+    if independent_lifecycle_observation and lifecycle_observation_deadline is not None:
+        progress_deadline = lifecycle_observation_deadline
+    else:
+        progress_deadline = max(time.monotonic(), request_deadline - 0.28)
     initial_snapshot = observation_files.get("snapshot")
     if isinstance(initial_snapshot, dict):
         snapshot_output = (observation_files.get("_raw") or {}).get("snapshot", "")

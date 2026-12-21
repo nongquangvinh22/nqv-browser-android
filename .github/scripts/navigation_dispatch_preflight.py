@@ -1374,10 +1374,14 @@ def validate_navigation_dispatch_budget_contract(source: str) -> None:
     required = (
         "lifecycle_observation_deadline =",
         "_navigation_lifecycle_observation_budget_ms(",
-        "independent_observation=broadcast_timeout is not None",
+        "_navigation_dispatch_requires_independent_lifecycle_observation(",
+        "dispatch_remaining_after_broadcast_ms",
+        "independent_observation=independent_lifecycle_observation",
         "deadline=lifecycle_observation_deadline",
         "deadline_override=read_deadline if independent_observation else None",
         "deadline_override=post_timeout_deadline",
+        "if independent_lifecycle_observation and lifecycle_observation_deadline is not None:",
+        "progress_deadline = lifecycle_observation_deadline",
         "except NavigationDispatchObservationBudgetExhausted:",
         "_navigation_dispatch_retry_allowed(",
         "dispatch_deadline - 0.55",
@@ -1386,10 +1390,55 @@ def validate_navigation_dispatch_budget_contract(source: str) -> None:
     if missing:
         fail("broadcast timeout reader/receipt contract is incomplete: " + repr(missing))
     reader_call = function_source.find("observation_files = read_navigation_attempt_files(")
-    independent_call = function_source.find("independent_observation=broadcast_timeout is not None")
+    independent_call = function_source.find("independent_observation=independent_lifecycle_observation")
     retry_gate = function_source.find("_navigation_dispatch_retry_allowed(")
     if not (0 <= reader_call < independent_call < retry_gate):
         fail("retry gate precedes independent lifecycle observation for the same requestId")
+    if function_source.count("independent_observation=independent_lifecycle_observation") != 2:
+        fail("initial and same-nonce poll reads must use the selected lifecycle observation mode")
+
+    def late_ack_reader_violations(candidate: str) -> tuple[str, ...]:
+        violations = []
+        selector_index = candidate.find("or _navigation_dispatch_requires_independent_lifecycle_observation(")
+        first_reader_index = candidate.find("observation_files = read_navigation_attempt_files(")
+        if selector_index < 0 or "dispatch_remaining_after_broadcast_ms" not in candidate or not (0 <= selector_index < first_reader_index):
+            violations.append("late-ack-handoff-selector")
+        if candidate.count("independent_observation=independent_lifecycle_observation") != 2:
+            violations.append("late-ack-initial-and-poll-reader-mode")
+        if "if independent_lifecycle_observation and lifecycle_observation_deadline is not None:" not in candidate:
+            violations.append("late-ack-payload-reader-deadline")
+        if "progress_deadline = lifecycle_observation_deadline" not in candidate:
+            violations.append("late-ack-same-nonce-poll-deadline")
+        if candidate.count("if independent_lifecycle_observation:") < 2:
+            violations.append("late-ack-owner-reserve")
+        return tuple(violations)
+
+    late_ack_violations = late_ack_reader_violations(function_source)
+    if late_ack_violations:
+        fail("late-ACK lifecycle handoff contract is incomplete: " + repr(late_ack_violations))
+
+    # Mutation fixtures: restore the timeout-only selector and disconnect each
+    # independent read path; each mutation must fail for its own contract reason.
+    selector_anchor = """or _navigation_dispatch_requires_independent_lifecycle_observation(
+                dispatch_remaining_after_broadcast_ms
+            )"""
+    mutated_selector = function_source.replace(selector_anchor, "or False", 1)
+    if "late-ack-handoff-selector" not in late_ack_reader_violations(mutated_selector):
+        fail("late-ACK selector mutation was not rejected for the dedicated handoff reason")
+
+    mode_anchor = "independent_observation=independent_lifecycle_observation"
+    mutated_initial_reader = function_source.replace(
+        mode_anchor, "independent_observation=False", 1
+    )
+    if "late-ack-initial-and-poll-reader-mode" not in late_ack_reader_violations(mutated_initial_reader):
+        fail("late-ACK initial-reader mutation was not rejected for the dedicated mode reason")
+
+    deadline_anchor = "progress_deadline = lifecycle_observation_deadline"
+    mutated_payload_poll = function_source.replace(
+        deadline_anchor, "progress_deadline = request_deadline - 0.28", 1
+    )
+    if "late-ack-same-nonce-poll-deadline" not in late_ack_reader_violations(mutated_payload_poll):
+        fail("late-ACK same-nonce deadline mutation was not rejected")
 
     budget_fn = next(
         node for node in parsed.body if isinstance(node, ast.FunctionDef)
@@ -1493,7 +1542,7 @@ def main() -> None:
     run_fixtures(module)
     print(
         "[preflight][navigation-dispatch] PASS startup + lifecycle fixtures; "
-        "ACK=1365ms; #1044 independent-reader=3700ms; receipt-before-retry; "
+        "ACK=1365ms; #1044 independent-reader=3700ms; #1219 late-ACK=section-reader; receipt-before-retry; "
         "retry=fresh-nonce-only; completed-without-ack=no-retry; "
         "skip-not-pass=terminal-TIMEOUT_NETWORK; same-Activity-resume=rebase-only; "
         "owner/tab/process/background-change=fail-closed; snapshot/logcat boundary preserved",
