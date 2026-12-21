@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from validate_debug_ui_snapshot_contract import validate_contract as validate_debug_ui_snapshot_contract
+
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / ".github" / "scripts" / "verify-emulator-ui.sh"
 PYTHON_LAUNCH = "PYTHONUNBUFFERED=1 python3 -u - <<'PY'"
@@ -1478,6 +1480,7 @@ def validate_immutable_cache_navigation_publication_contract() -> None:
 
 
 def main() -> None:
+    validate_debug_ui_snapshot_contract(ROOT)
     source = embedded_python_source()
     validate_snapshot_logcat_boundary(source)
     validate_navigation_dispatch_budget_contract(source)
