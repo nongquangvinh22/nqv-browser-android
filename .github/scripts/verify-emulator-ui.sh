@@ -7586,6 +7586,40 @@ def _test_ui_observation_budget_1071():
     reader_member = member(
         source, "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024", "\ndef _menu_scroll_live_state("
     )
+    fixture_member = member(
+        source, "def _test_ui_observation_budget_1071():",
+        "\\ndef _test_app_owned_ui_snapshot_recovery_contract():",
+    )
+
+    def future_global_regex_violations(candidate):
+        fixture_tree = ast.parse(candidate)
+        return tuple(
+            node.lineno for node in ast.walk(fixture_tree)
+            if isinstance(node, ast.Name)
+            and node.id == "MENU_SCROLL_LOGCAT_REGEX"
+            and isinstance(node.ctx, ast.Load)
+        )
+
+    if future_global_regex_violations(fixture_member):
+        raise AssertionError(
+            "Menu reader fixture must compile its regex from reader_member, not load a future global"
+        )
+    mutation_lines = fixture_member.splitlines()
+    original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"
+    mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"
+    predicate_matches = [
+        index for index, line in enumerate(mutation_lines) if line == original_predicate
+    ]
+    if len(predicate_matches) != 1:
+        raise AssertionError("Expected one live menu matcher line for future-global mutation")
+    mutation_lines[predicate_matches[0]] = mutated_predicate
+    future_global_mutation = chr(10).join(mutation_lines)
+    if future_global_mutation == fixture_member:
+        raise AssertionError("Future-global mutation did not change the executed fixture source")
+    if not future_global_regex_violations(future_global_mutation):
+        raise AssertionError(
+            "A future-global MENU_SCROLL_LOGCAT_REGEX read escaped its AST mutation"
+        )
     def menu_log_reader_violations(candidate):
         violations = []
         if "MENU_SCROLL_LOGCAT_MAX_MATCHES = 1024" not in candidate:
@@ -7616,18 +7650,29 @@ def _test_ui_observation_budget_1071():
             + ": " + repr(menu_log_reader_violations(reader_member))
         )
 
+    # This fixture runs before the module-level regex assignment later in the file.
+    # Compile the exact production pattern from the bounded reader member.
+    regex_pattern_prefix = 'MENU_SCROLL_LOGCAT_REGEX = r"'
+    regex_pattern_line = next(
+        (line for line in reader_member.splitlines() if line.startswith(regex_pattern_prefix)),
+        "",
+    )
+    if not regex_pattern_line.endswith(chr(34)):
+        raise AssertionError("Menu logcat regex declaration is missing from the reader source")
+    regex_pattern = regex_pattern_line[len(regex_pattern_prefix):-1]
+    menu_logcat_pattern = re.compile(regex_pattern)
     app_layout_failure_line = (
         "MENU_LAYOUT_OBSERVATION_FAILED|reason=window-layout-deadline-exceeded"
         "|details=phase=initial-layout-or-correction;instance=41"
     )
-    if re.search(MENU_SCROLL_LOGCAT_REGEX, app_layout_failure_line) is None:
+    if menu_logcat_pattern.search(app_layout_failure_line) is None:
         raise AssertionError("Logcat -e matcher excludes the app layout-failure marker")
-    if re.search(MENU_SCROLL_LOGCAT_REGEX, "I/WebView: unrelated renderer message") is not None:
+    if menu_logcat_pattern.search("I/WebView: unrelated renderer message") is not None:
         raise AssertionError("Logcat -e matcher admitted an unrelated WebView message")
-    omitted_layout_alt_regex = MENU_SCROLL_LOGCAT_REGEX.replace(
-        "LAYOUT_[A-Z_]+", "LAYOUT_FAILURE_OMITTED", 1
+    omitted_layout_alt_regex = re.compile(
+        regex_pattern.replace("LAYOUT_[A-Z_]+", "LAYOUT_FAILURE_OMITTED", 1)
     )
-    if re.search(omitted_layout_alt_regex, app_layout_failure_line) is not None:
+    if omitted_layout_alt_regex.search(app_layout_failure_line) is not None:
         raise AssertionError("The layout-failure marker regex mutation was not detected")
 
     # Regression fixture: the former function-only slice omits constants above the

@@ -858,6 +858,16 @@ jobs:
               'menu_scroll_contract_reason("diagnostic_marker_publication")',
               "MENU_SCROLL_DIAGNOSTIC_PREFIXES",
               'menu_scroll_contract_reason("diagnostic_marker_classification")',
+              "regex_pattern_prefix =",
+              "regex_pattern_line = next(",
+              "menu_logcat_pattern = re.compile(regex_pattern)",
+              "def future_global_regex_violations(candidate):",
+              "mutation_lines = fixture_member.splitlines()",
+              'original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"',
+              'mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"',
+              "future_global_mutation = chr(10).join(mutation_lines)",
+              "\\n    if menu_logcat_pattern.search(app_layout_failure_line) is None:",
+              "\\n    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:",
               "_test_ui_observation_budget_1071()",
               "_test_ui_observation_budget_1071()",
               "viewInstanceId",
@@ -1121,6 +1131,54 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          import ast
+          harness_lines = harness.splitlines()
+          fixture_starts = [
+              index for index, line in enumerate(harness_lines)
+              if line == "def _test_ui_observation_budget_1071():"
+          ]
+          if len(fixture_starts) != 1:
+              raise SystemExit("Expected exactly one executed menu reader fixture: " + repr(fixture_starts))
+          fixture_start = fixture_starts[0]
+          fixture_ends = [
+              index for index, line in enumerate(harness_lines)
+              if index > fixture_start and line == "def _test_app_owned_ui_snapshot_recovery_contract():"
+          ]
+          if not fixture_ends:
+              raise SystemExit("Menu reader fixture has no next top-level function boundary")
+          menu_reader_fixture = chr(10).join(harness_lines[fixture_start:fixture_ends[0]])
+          fixture_tree = ast.parse(menu_reader_fixture)
+          future_global_reads = [
+              node.lineno for node in ast.walk(fixture_tree)
+              if isinstance(node, ast.Name)
+              and node.id == "MENU_SCROLL_LOGCAT_REGEX"
+              and isinstance(node.ctx, ast.Load)
+          ]
+          if future_global_reads:
+              raise SystemExit(
+                  "Menu reader fixture reads MENU_SCROLL_LOGCAT_REGEX before assignment: "
+                  + repr(future_global_reads)
+              )
+          mutation_lines = menu_reader_fixture.splitlines()
+          original_predicate = "    if menu_logcat_pattern.search(app_layout_failure_line) is None:"
+          mutated_predicate = "    if MENU_SCROLL_LOGCAT_REGEX.search(app_layout_failure_line) is None:"
+          predicate_matches = [
+              index for index, line in enumerate(mutation_lines) if line == original_predicate
+          ]
+          if len(predicate_matches) != 1:
+              raise SystemExit("Expected one live menu matcher line for future-global mutation")
+          mutation_lines[predicate_matches[0]] = mutated_predicate
+          future_global_mutation = chr(10).join(mutation_lines)
+          if future_global_mutation == menu_reader_fixture:
+              raise SystemExit("Future-global mutation did not change the executed fixture source")
+          mutated_tree = ast.parse(future_global_mutation)
+          if not any(
+              isinstance(node, ast.Name)
+              and node.id == "MENU_SCROLL_LOGCAT_REGEX"
+              and isinstance(node.ctx, ast.Load)
+              for node in ast.walk(mutated_tree)
+          ):
+              raise SystemExit("Future-global regex mutation escaped the workflow guard")
           if 'bounded_logcat_snapshot(["NQV-Menu:V"], timeout=2.0)' in harness:
               raise SystemExit("Menu diagnostic reader regressed to a global log tail before marker filtering")
           if harness.count("wait_for_acceptance_channel_ready(") < 5:
