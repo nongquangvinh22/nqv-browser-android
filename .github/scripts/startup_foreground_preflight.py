@@ -58,7 +58,7 @@ def policy_contract_violations(source):
                  "startup_foreground_stable_signature"):
         if not _calls(classifier, name):
             return ("startup-foreground-classifier-call-missing:" + name,)
-    tracker = functions.get("StartupForegroundTracker")
+    tracker = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StartupForegroundTracker"), None)
     if tracker is None:
         return ("startup-foreground-tracker-missing",)
     observe = next((node for node in tracker.body if isinstance(node, ast.FunctionDef) and node.name == "observe"), None)
