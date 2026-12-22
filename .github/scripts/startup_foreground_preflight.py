@@ -82,15 +82,15 @@ def policy_contract_violations(source):
         return ("startup-foreground-ps-owner-guard-missing",)
     if "empty-success-correlated-by-activity-manager+ps" not in classifier_source:
         return ("startup-foreground-empty-pidof-corroboration-missing",)
-    process_parse_at = classifier_source.find("process_evidence = parse_startup_foreground_process_pids(")
-    pid_gate_at = classifier_source.find("if int(pid_returncode) != 0")
-    if process_parse_at < 0 or pid_gate_at < 0 or process_parse_at > pid_gate_at:
-        return ("startup-foreground-process-evidence-before-pidof-gate-missing",)
     for name in ("parse_startup_foreground_process_pids", "parse_startup_foreground_resumed_activity",
                  "parse_startup_foreground_window_focus", "startup_foreground_owner_evidence_matches",
                  "startup_foreground_stable_signature"):
         if not _calls(classifier, name):
             return ("startup-foreground-classifier-call-missing:" + name,)
+    process_parse_at = classifier_source.find("process_evidence = parse_startup_foreground_process_pids(")
+    pid_gate_at = classifier_source.find("if int(pid_returncode) != 0")
+    if process_parse_at < 0 or pid_gate_at < 0 or process_parse_at > pid_gate_at:
+        return ("startup-foreground-process-evidence-before-pidof-gate-missing",)
     tracker = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "StartupForegroundTracker"), None)
     if tracker is None:
         return ("startup-foreground-tracker-missing",)
