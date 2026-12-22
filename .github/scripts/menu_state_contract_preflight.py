@@ -6,6 +6,7 @@ import ast
 import json
 import re
 import time
+from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -632,19 +633,8 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
     class UiObservationUnavailableError(RuntimeError):
         pass
 
-    class FakeOutput:
-        def __init__(self):
-            self.payload = None
-            self.path = None
-        def __truediv__(self, value):
-            self.path = value
-            return self
-        def write_text(self, value, **kwargs):
-            self.payload = value
-
-    def make_runtime():
+    def make_runtime(output: Path):
         clock = FakeClock()
-        output = FakeOutput()
         routes = []
         def ui_tree_stub(observation_chain_item=None, observation_deadline=None):
             provider = "app-view" if observation_deadline is not None else "uiautomator"
@@ -665,43 +655,82 @@ def run_menu_snapshot_source_transition_fixture(source: str) -> None:
         exec(compile(module, "<menu-#1333-provider-fixture>", "exec"), namespace, namespace)
         return namespace, routes, output
 
-    # Negative control exactly mirrors #1333: initial app-view sample, then unbounded-provider UIA samples.
-    old_ns, old_routes, old_out = make_runtime()
-    try:
-        old_ns["wait_for_menu_observation_until_decisive"](
-            initial_root=app_closed, target="ensure-menu-open-initial",
-            absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
-        )
-    except RuntimeError as error:
-        if "identicalUnknownSamples=3" not in str(error):
-            raise AssertionError("old #1333 route failed for an unexpected reason: " + str(error))
-    else:
-        raise AssertionError("missing observation_deadline did not reproduce #1333 fail-fast")
-    if len(old_routes) != 3 or any(item["provider"] != "uiautomator" for item in old_routes):
-        raise AssertionError("#1333 negative control did not switch each poll to UIAutomator")
-    if old_out.path != "menu-state-transition-stalled.json" or not old_out.payload:
-        raise AssertionError("#1333 negative control did not preserve fail-fast evidence")
-    evidence = json.loads(old_out.payload)
-    if evidence.get("sampleCount") != 4 or evidence.get("unknownStagnantSamples") != 3:
-        raise AssertionError("#1333 negative control did not reproduce the 4/3 poll signature")
+    # Negative control mirrors #1333 using a genuine pathlib.Path, as in the live harness.
+    with TemporaryDirectory(prefix="nqv-menu-1333-negative-") as output_dir:
+        old_out = Path(output_dir)
+        old_ns, old_routes, _ = make_runtime(old_out)
+        try:
+            old_ns["wait_for_menu_observation_until_decisive"](
+                initial_root=app_closed, target="ensure-menu-open-initial",
+                absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+            )
+        except RuntimeError as error:
+            if "identicalUnknownSamples=3" not in str(error):
+                raise AssertionError("old #1333 route failed for an unexpected reason: " + str(error))
+        else:
+            raise AssertionError("missing observation_deadline did not reproduce #1333 fail-fast")
+        if len(old_routes) != 3 or any(item["provider"] != "uiautomator" for item in old_routes):
+            raise AssertionError("#1333 negative control did not switch each poll to UIAutomator")
+        evidence_path = old_out / "menu-state-transition-stalled.json"
+        if evidence_path.name != "menu-state-transition-stalled.json" or not evidence_path.is_file():
+            raise AssertionError("#1333 negative control did not write the expected Path evidence file")
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        if evidence.get("sampleCount") != 4 or evidence.get("unknownStagnantSamples") != 3:
+            raise AssertionError("#1333 negative control did not reproduce the 4/3 poll signature")
+
+    # Negative API mutations guard both attributes consumed by the live evidence writer.
+    class MissingNameOutput:
+        def __truediv__(self, value):
+            return self
+        def write_text(self, value, **kwargs):
+            self.payload = value
+
+    class MissingWriteTextOutput:
+        name = "menu-state-transition-stalled.json"
+        def __truediv__(self, value):
+            return self
+
+    def expect_output_contract_rejection(output, missing_attribute):
+        runtime, _, _ = make_runtime(output)
+        try:
+            runtime["wait_for_menu_observation_until_decisive"](
+                initial_root=app_closed, target="ensure-menu-open-initial",
+                absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+            )
+        except AttributeError as error:
+            if error.name != missing_attribute:
+                raise AssertionError(
+                    "menu evidence output mutation failed on the wrong attribute: "
+                    + repr(error) + "; expected=" + missing_attribute
+                ) from error
+        else:
+            raise AssertionError(
+                "menu evidence output mutation escaped live Path contract: missing "
+                + missing_attribute
+            )
+
+    expect_output_contract_rejection(MissingNameOutput(), "name")
+    expect_output_contract_rejection(MissingWriteTextOutput(), "write_text")
 
     # Fixed control: a forwarded deadline keeps every poll on the verified app-owned provider.
-    fixed_ns, fixed_routes, _ = make_runtime()
-    state, root, samples = fixed_ns["wait_for_menu_observation_until_decisive"](
-        initial_root=app_closed, target="ensure-menu-open-initial",
-        absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
-        observation_deadline=10.0,
-    )
-    if state != "closed" or root.attrib.get("source") != "app-native-view-plus-webview-dom":
-        raise AssertionError("forwarded app-view deadline did not produce stable positive closure")
-    if len(samples) != 2 or len(fixed_routes) != 1 or fixed_routes[0]["provider"] != "app-view":
-        raise AssertionError("forwarded deadline did not retain the same-provider two-sample proof")
+    with TemporaryDirectory(prefix="nqv-menu-1333-fixed-") as output_dir:
+        fixed_ns, fixed_routes, _ = make_runtime(Path(output_dir))
+        state, root, samples = fixed_ns["wait_for_menu_observation_until_decisive"](
+            initial_root=app_closed, target="ensure-menu-open-initial",
+            absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+            observation_deadline=10.0,
+        )
+        if state != "closed" or root.attrib.get("source") != "app-native-view-plus-webview-dom":
+            raise AssertionError("forwarded app-view deadline did not produce stable positive closure")
+        if len(samples) != 2 or len(fixed_routes) != 1 or fixed_routes[0]["provider"] != "app-view":
+            raise AssertionError("forwarded deadline did not retain the same-provider two-sample proof")
 
     # The live classifier still recognizes MainActivity's actual Dialog markers as open.
     dialog_open = make_snapshot("app-native-view-plus-webview-dom", 33, 19, dialog_open=True)
-    dialog_ns, _, _ = make_runtime()
-    if dialog_ns["menu_state_observation"](dialog_open, app_owned_verified=True) != "open":
-        raise AssertionError("MainActivity Dialog markers were not decisive open evidence")
+    with TemporaryDirectory(prefix="nqv-menu-1333-dialog-") as output_dir:
+        dialog_ns, _, _ = make_runtime(Path(output_dir))
+        if dialog_ns["menu_state_observation"](dialog_open, app_owned_verified=True) != "open":
+            raise AssertionError("MainActivity Dialog markers were not decisive open evidence")
 
     print(
         "[preflight][menu-snapshot-source-transition] PASS #1333 app-view 52/33/19 -> "
