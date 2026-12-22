@@ -51,6 +51,18 @@ def _matches_package_process(value, package_name):
     ))
 
 
+def startup_foreground_process_output_excerpt(value, expected_package=EXPECTED_PACKAGE):
+    """Keep bounded process/header rows for API-level parser diagnosis."""
+    lines = [line.strip() for line in str(value or "").splitlines() if line.strip()]
+    relevant = [
+        line for line in lines
+        if "ProcessRecord" in line
+        or expected_package.casefold() in line.casefold()
+        or any(token in line.casefold() for token in ("pid", "args", "cmdline", "command", "name"))
+    ]
+    return "\n".join(relevant[:16])[-1800:]
+
+
 def parse_startup_foreground_process_pids(activity_process_output, ps_output="", expected_package=EXPECTED_PACKAGE):
     """Parse ActivityManager ProcessRecord and Android ps header variants without guessing columns."""
     activity_pids = set()
@@ -297,25 +309,70 @@ def classify_startup_foreground_sample(
         return {"state": "app-owned-identity-incomplete", "signature": None, "details": details}
 
     pid = _positive_int(attributes.get("process-id"))
-    observed_pid = None
-    for token in str(pid_output or "").split():
-        observed_pid = _positive_int(token)
-        if observed_pid is not None:
-            break
-    details["observedPid"] = observed_pid
-    if int(pid_returncode) != 0 or observed_pid != pid:
-        return {"state": "process-not-live-or-changing", "signature": None, "details": details}
+    pidof_tokens = [token for token in str(pid_output or "").split() if token]
+    pidof_pids = set()
+    pidof_invalid_tokens = []
+    for token in pidof_tokens:
+        candidate = _positive_int(token)
+        if candidate is None or not token.isdigit():
+            pidof_invalid_tokens.append(token)
+        else:
+            pidof_pids.add(candidate)
 
-    if int(process_returncode) != 0 and int(ps_returncode) != 0:
+    # Parse both independent OS process sources before judging a blank pidof response.
+    # On the API-37 emulator pidof can exit 0 with empty stdout while the receiver
+    # and ActivityManager still prove the app process. Empty pidof is corroboration-
+    # missing, never positive proof by itself.
+    if int(process_returncode) != 0 or int(ps_returncode) != 0:
+        details["pidofState"] = (
+            "matched" if pidof_pids else
+            "empty-success-output" if int(pid_returncode) == 0 and not pidof_tokens else
+            "command-failed"
+        )
+        details["activityManagerPids"] = ()
+        details["psPids"] = ()
+        details["activityProcessOutputPreview"] = startup_foreground_process_output_excerpt(
+            str(process_output or "") + "\n" + str(activity_output or ""), expected_package
+        )
+        details["psOutputPreview"] = startup_foreground_process_output_excerpt(ps_output, expected_package)
         return {"state": "system-process-evidence-unavailable", "signature": None, "details": details}
-    process_evidence = parse_startup_foreground_process_pids(process_output, ps_output, expected_package)
-    details["activityManagerPids"] = process_evidence["activityManagerPids"]
-    details["psPids"] = process_evidence["psPids"]
-    available_pid_sets = [
-        set(values) for values in (process_evidence["activityManagerPids"], process_evidence["psPids"]) if values
-    ]
-    if not available_pid_sets or any(pid not in values for values in available_pid_sets):
+
+    # ActivityManager may expose its ProcessRecord in either processes or activities.
+    process_evidence = parse_startup_foreground_process_pids(
+        str(process_output or "") + "\n" + str(activity_output or ""),
+        ps_output,
+        expected_package,
+    )
+    activity_manager_pids = set(process_evidence["activityManagerPids"])
+    ps_pids = set(process_evidence["psPids"])
+    details["activityManagerPids"] = tuple(sorted(activity_manager_pids))
+    details["psPids"] = tuple(sorted(ps_pids))
+    details["activityProcessOutputPreview"] = startup_foreground_process_output_excerpt(
+        str(process_output or "") + "\n" + str(activity_output or ""), expected_package
+    )
+    details["psOutputPreview"] = startup_foreground_process_output_excerpt(ps_output, expected_package)
+
+    # Both independent system sources must identify the exact receiver/snapshot PID.
+    if pid not in activity_manager_pids:
+        details["processOwnerMismatch"] = "activity-manager-processrecord-does-not-match-snapshot-pid"
         return {"state": "system-process-owner-mismatch", "signature": None, "details": details}
+    if pid not in ps_pids:
+        details["processOwnerMismatch"] = "ps-process-row-does-not-match-snapshot-pid"
+        return {"state": "system-process-owner-mismatch", "signature": None, "details": details}
+
+    details["observedPid"] = next(iter(pidof_pids), None)
+    if int(pid_returncode) != 0 or pidof_invalid_tokens:
+        details["pidofState"] = "command-failed-or-invalid-output"
+        return {"state": "process-not-live-or-changing", "signature": None, "details": details}
+    if pidof_tokens and pid not in pidof_pids:
+        details["pidofState"] = "live-pid-mismatch"
+        return {"state": "process-not-live-or-changing", "signature": None, "details": details}
+    if pidof_tokens:
+        details["pidofState"] = "matched"
+    else:
+        # Empty stdout with rc=0 is tolerated only because both ActivityManager
+        # and ps have independently corroborated the exact PID.
+        details["pidofState"] = "empty-success-correlated-by-activity-manager+ps"
 
     if int(activity_returncode) != 0:
         return {"state": "activity-probe-failed", "signature": None, "details": details}
@@ -494,7 +551,8 @@ def run_startup_foreground_fixtures():
 
     def classify(nonce=123456, attrs=None, activity=activity_line, window=current_focus + "\n" + focused_app,
                  processes=process_dump, ps=ps_dump, page=None,
-                 live_pid="4370", live_pid_returncode=0):
+                 live_pid="4370", live_pid_returncode=0,
+                 process_rc=0, ps_rc=0):
         candidate = dict(base if attrs is None else attrs)
         candidate.setdefault("snapshot-request-id", "nqv-view-" + str(nonce))
         candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])
@@ -502,8 +560,8 @@ def run_startup_foreground_fixtures():
             candidate, live_pid, live_pid_returncode, activity, 0, window, 0,
             markers if page is None else page,
             ("logo-view-1", "search-view-2", "window-root-7"),
-            process_output=processes, process_returncode=0,
-            ps_output=ps, ps_returncode=0,
+            process_output=processes, process_returncode=process_rc,
+            ps_output=ps, ps_returncode=ps_rc,
         )
 
     parsed = parse_startup_foreground_process_pids(process_dump, ps_dump)
@@ -516,6 +574,27 @@ def run_startup_foreground_fixtures():
     assert not tracker.observe(first_ready)["ready"]
     second_ready = classify(nonce=123457)
     assert tracker.observe(second_ready)["ready"]
+
+    # API-37 image: pidof returns rc=0 with empty stdout, while ActivityManager
+    # ProcessRecord and ps independently corroborate the receiver/snapshot PID.
+    empty_pidof_first = classify(nonce=123463, live_pid="")
+    empty_pidof_second = classify(nonce=123464, live_pid="")
+    assert empty_pidof_first["state"] == "start-page-ready", empty_pidof_first
+    assert empty_pidof_first["details"]["pidofState"] == "empty-success-correlated-by-activity-manager+ps"
+    empty_pidof_tracker = StartupForegroundTracker()
+    assert not empty_pidof_tracker.observe(empty_pidof_first)["ready"]
+    assert empty_pidof_tracker.observe(empty_pidof_second)["ready"]
+
+    missing_am = classify(nonce=123465, live_pid="", processes="no ProcessRecord for target")
+    assert missing_am["state"] == "system-process-owner-mismatch", missing_am
+    assert missing_am["details"]["processOwnerMismatch"] == "activity-manager-processrecord-does-not-match-snapshot-pid"
+    missing_ps = classify(nonce=123466, live_pid="", ps="PID ARGS\\n1 init")
+    assert missing_ps["state"] == "system-process-owner-mismatch", missing_ps
+    assert missing_ps["details"]["processOwnerMismatch"] == "ps-process-row-does-not-match-snapshot-pid"
+    failed_ps_probe = classify(nonce=123467, live_pid="", ps_rc=1)
+    assert failed_ps_probe["state"] == "system-process-evidence-unavailable", failed_ps_probe
+    no_pidof_match = classify(nonce=123468, live_pid="", live_pid_returncode=1)
+    assert no_pidof_match["state"] == "process-not-live-or-changing", no_pidof_match
 
     tracker = StartupForegroundTracker()
     assert not tracker.observe(classify())["ready"]
@@ -591,6 +670,7 @@ def run_startup_foreground_fixtures():
     assert changed["reason"] == "startup-stable-owner-identity-changed"
     print(
         "[acceptance][startup-foreground-fixtures] PASS receiver/snapshot PID+generation+Activity+nonce; "
-        "ProcessRecord+ps+API37 mTopResumedActivity+window-focus; two fresh samples; mismatch/stale/foreign/missing fail-closed",
+        "empty-pidof rc=0 requires ProcessRecord+ps two-sample corroboration; missing ProcessRecord/ps and PID mismatch fail; "
+        "API37 mTopResumedActivity/window-focus; stale/foreign/missing fail-closed",
         flush=True,
     )

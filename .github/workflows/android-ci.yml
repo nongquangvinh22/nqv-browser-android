@@ -1559,6 +1559,9 @@ jobs:
               "snapshot-receipt-nonce-mismatch",
               "startup-snapshot-nonce-not-fresh",
               "ProcessRecord",
+              "if pid not in activity_manager_pids:",
+              "if pid not in ps_pids:",
+              "empty-success-correlated-by-activity-manager+ps",
           )
           startup_preflight_contract = (
               "def policy_contract_violations(source):",
@@ -1569,6 +1572,10 @@ jobs:
               "startup-foreground-nonce-priority-guard-missing",
               "startup-foreground-fixture-preserves-receipt-nonce-missing",
               "startup-live-system-process-evidence-missing",
+              "startup-foreground-activity-manager-owner-guard-missing",
+              "startup-foreground-ps-owner-guard-missing",
+              "startup-foreground-empty-pidof-corroboration-missing",
+              "startup-foreground-process-evidence-before-pidof-gate-missing",
               "startup-live-pidof-probe-not-consumed",
               "startup-stable-owner-identity-guard-missing",
               "startup-stable-owner-two-sample-call-missing",
@@ -1581,9 +1588,11 @@ jobs:
               "remove-two-sample-guard",
               "remove-nonce-priority-guard",
               "overwrite-stale-receipt-fixture",
+              "remove-ActivityManager-live-pid-check",
+              "remove-ps-live-pid-check",
               "replace-live-pidof-with-receiver-cache",
               "force-live-pidof-success",
-              "policy mutations=8/8 runtime mutations=7/7",
+              "policy mutations=10/10 runtime mutations=7/7",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )

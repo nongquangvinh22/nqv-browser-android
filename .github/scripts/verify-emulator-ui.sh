@@ -16770,7 +16770,8 @@ def read_startup_foreground_window_state(deadline):
         "process_dump=$(dumpsys activity processes 2>&1); process_rc=$?; "
         "printf '\\n__NQV_PROCESS_BEGIN__\\n%s\\n__NQV_PROCESS_RC__%s\\n' \"$process_dump\" \"$process_rc\"; "
         "ps_dump=$(ps -A -o PID,ARGS 2>&1); ps_rc=$?; "
-        "if [ \"$ps_rc\" -ne 0 ] || [ -z \"$ps_dump\" ]; then ps_dump=$(ps -A 2>&1); ps_rc=$?; fi; "
+        "if [ \"$ps_rc\" -ne 0 ] || [ -z \"$ps_dump\" ] || ! printf '%s\\n' \"$ps_dump\" | grep -Eiq '(^|[[:space:]])(ARGS|CMDLINE|COMMAND|CMD|NAME)([[:space:]]|$)'; then "
+        "ps_dump=$(ps -A 2>&1); ps_rc=$?; fi; "
         "printf '\\n__NQV_PS_BEGIN__\\n%s\\n__NQV_PS_RC__%s\\n' \"$ps_dump\" \"$ps_rc\"; "
         "window_dump=$(dumpsys window windows 2>&1); window_rc=$?; "
         "if [ \"$window_rc\" -ne 0 ] || [ -z \"$window_dump\" ]; then "
@@ -16845,6 +16846,18 @@ def wait_for_start_page_until_ready(deadline):
             sample_count += 1
             last_progress = tracker.observe(last_sample)
             details = last_sample["details"]
+            if sample_count == 1:
+                print(
+                    "[acceptance][startup-foreground-system-probes] "
+                    + "pidofRc=" + str(details.get("pidofRc"))
+                    + " pidof=" + repr(details.get("pidof", ""))
+                    + " pidofState=" + str(details.get("pidofState", "unknown"))
+                    + " processRc=" + str(details.get("processDumpRc"))
+                    + " processPreview=" + repr(details.get("activityProcessOutputPreview", ""))
+                    + " psRc=" + str(details.get("psDumpRc"))
+                    + " psPreview=" + repr(details.get("psOutputPreview", "")),
+                    flush=True,
+                )
             print(
                 "[acceptance][startup-foreground] "
                 + "sample=" + str(sample_count)

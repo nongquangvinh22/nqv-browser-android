@@ -75,6 +75,17 @@ def policy_contract_violations(source):
         if token not in source:
             return (reason,)
     classifier = functions["classify_startup_foreground_sample"]
+    classifier_source = ast.get_source_segment(source, classifier) or ""
+    if "if pid not in activity_manager_pids:" not in classifier_source:
+        return ("startup-foreground-activity-manager-owner-guard-missing",)
+    if "if pid not in ps_pids:" not in classifier_source:
+        return ("startup-foreground-ps-owner-guard-missing",)
+    if "empty-success-correlated-by-activity-manager+ps" not in classifier_source:
+        return ("startup-foreground-empty-pidof-corroboration-missing",)
+    process_parse_at = classifier_source.find("process_evidence = parse_startup_foreground_process_pids(")
+    pid_gate_at = classifier_source.find("if int(pid_returncode) != 0")
+    if process_parse_at < 0 or pid_gate_at < 0 or process_parse_at > pid_gate_at:
+        return ("startup-foreground-process-evidence-before-pidof-gate-missing",)
     for name in ("parse_startup_foreground_process_pids", "parse_startup_foreground_resumed_activity",
                  "parse_startup_foreground_window_focus", "startup_foreground_owner_evidence_matches",
                  "startup_foreground_stable_signature"):
@@ -263,6 +274,10 @@ def run_policy_mutation_fixtures(source):
         ("overwrite-stale-receipt-fixture", 'candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])',
          'candidate["snapshot-receipt-request-id"] = candidate["snapshot-request-id"]',
          "startup-foreground-fixture-preserves-receipt-nonce-missing"),
+        ("remove-ActivityManager-live-pid-check", "if pid not in activity_manager_pids:",
+         "if False:", "startup-foreground-activity-manager-owner-guard-missing"),
+        ("remove-ps-live-pid-check", "if pid not in ps_pids:",
+         "if False:", "startup-foreground-ps-owner-guard-missing"),
     )
     for label, old, new, expected in cases:
         if old not in source:
@@ -295,7 +310,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=8/8 runtime mutations=7/7",
+        "policy mutations=10/10 runtime mutations=7/7",
         flush=True,
     )
 
