@@ -526,6 +526,7 @@ def run_live_scroll_menu_target_fixture(source: str) -> None:
 
     namespace = {
         "re": re,
+        "ET": ET,
         "MenuStateObservationTracker": FakeTracker,
         "_menu_state_absolute_deadline": lambda: 123.0,
         "ui_tree": lambda observation_chain_item=None: root,
