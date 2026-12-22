@@ -1992,8 +1992,6 @@ jobs:
               "def mutate_tap_menu_action_ast(source: str, mutation: str) -> str",
               'if mutation == "destination-baseline-forwarding":',
               'elif mutation == "baseline-reader-assignment":',
-              'mutate_tap_menu_action_ast(source, "destination-baseline-forwarding")',
-              'mutate_tap_menu_action_ast(source, "baseline-reader-assignment")',
               "mutations=8/8",
               "mutations=12/12",
           )
@@ -2005,6 +2003,47 @@ jobs:
               raise SystemExit(
                   "Menu-route preflight function-scope/fixture anchors are incomplete: "
                   + repr(missing_menu_route_preflight)
+              )
+          menu_route_preflight_tree = ast.parse(
+              menu_route_preflight_source,
+              filename=".github/scripts/menu_state_contract_preflight.py",
+          )
+          destination_mutation_helpers = [
+              node for node in menu_route_preflight_tree.body
+              if isinstance(node, ast.FunctionDef)
+              and node.name == "run_destination_dispatch_contract_mutations"
+          ]
+          if len(destination_mutation_helpers) != 1:
+              raise SystemExit(
+                  "Menu-route destination mutation helper must be unique: "
+                  + str(len(destination_mutation_helpers))
+              )
+          expected_baseline_mutation_kinds = {
+              "destination-baseline-forwarding",
+              "baseline-reader-assignment",
+          }
+          destination_mutation_calls = [
+              node for statement in destination_mutation_helpers[0].body
+              for node in ast.walk(statement)
+              if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Name)
+              and node.func.id == "mutate_tap_menu_action_ast"
+              and len(node.args) == 2
+              and isinstance(node.args[0], ast.Name)
+              and node.args[0].id == "source"
+              and isinstance(node.args[1], ast.Constant)
+              and node.args[1].value in expected_baseline_mutation_kinds
+          ]
+          actual_baseline_mutation_kinds = [
+              node.args[1].value for node in destination_mutation_calls
+          ]
+          if (
+              len(destination_mutation_calls) != 2
+              or set(actual_baseline_mutation_kinds) != expected_baseline_mutation_kinds
+          ):
+              raise SystemExit(
+                  "Menu-route AST baseline mutation calls are incomplete or duplicated: "
+                  + repr(actual_baseline_mutation_kinds)
               )
           lines = source.splitlines()
           starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
