@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -302,6 +304,17 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(bounded_root_reads) != 3:
         return ("menu-ensure-open-initial-snapshot-deadline-not-forwarded",)
+    ensure_wait_calls = [
+        node for node in ast.walk(ensure)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+    ]
+    ensure_wait_deadline_calls = [
+        call for call in ensure_wait_calls
+        if any(keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+               for keyword in call.keywords)
+    ]
+    if len(ensure_wait_calls) != 3 or len(ensure_wait_deadline_calls) != 3:
+        return ("menu-ensure-open-poll-deadline-not-forwarded",)
     return ()
 
 
@@ -422,6 +435,20 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("progress-signature-target mutation expected the live progress signature")
         progress_function.args.args.insert(3, ast.arg(arg="target"))
 
+    elif kind == "ensure-deadline-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+            and any(keyword.arg == "target" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value == "ensure-menu-open-initial" for keyword in node.keywords)
+        ]
+        if len(calls) != 1:
+            raise AssertionError("ensure-deadline AST mutation expected one initial menu poll")
+        deadlines = [keyword for keyword in calls[0].keywords if keyword.arg == "observation_deadline"]
+        if len(deadlines) != 1 or not named(deadlines[0].value, "menu_deadline"):
+            raise AssertionError("ensure-deadline AST mutation expected one forwarded menu_deadline")
+        calls[0].keywords.remove(deadlines[0])
+
     elif kind == "stagnation":
         calls = [node for node in ast.walk(function)
                  if isinstance(node, ast.Call) and named(node.func, "menu_unknown_stagnation_outcome")]
@@ -501,6 +528,176 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
     return changed
 
 
+
+def run_menu_snapshot_source_transition_fixture(source: str) -> None:
+    """Reproduce #1333's logged app-view 52/33/19 -> marker-poor UIA transition."""
+    tree = ast.parse(source)
+    names = (
+        "menu_is_open", "menu_button_is_visible", "menu_title_only_transition",
+        "menu_state_observation", "menu_unknown_observation_signature",
+        "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
+    )
+    selected = [node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name in names]
+    if {node.name for node in selected} != set(names):
+        raise AssertionError("menu snapshot fixture could not bind every live observer function")
+
+    def make_snapshot(provider, native_count, web_count, menu_button=False, dialog_open=False):
+        root = ET.Element("hierarchy", {
+            "source": provider,
+            "snapshot-request-id": "nqv-view-3515623312335" if provider == "app-native-view-plus-webview-dom" else "uiautomator-#1333",
+            "activity": "MainActivity", "activity-instance-id": "174028790",
+            "process-id": "4326", "process-instance-id": "0ee1df36-2bca-47a8-b4af-0a77c62f2834",
+            "receiver-pid": "4326", "receiver-instance-id": "97379874",
+            "receiver-activity-instance-id": "174028790",
+        })
+        for index in range(native_count):
+            if menu_button and index == 0:
+                attrs = {
+                    "source": "native", "class": "android.widget.FrameLayout",
+                    "content-desc": "Menu NQV Browser", "text": "",
+                    "visible-to-user": "true", "clickable": "true",
+                    "bounds": "[900,2100][1020,2220]", "scrollable": "false",
+                }
+            else:
+                attrs = {
+                    "source": "native", "class": "android.widget.TextView",
+                    "text": "native fixture node " + str(index), "content-desc": "",
+                    "visible-to-user": "true", "clickable": "false",
+                    "bounds": f"[{20 + (index % 4) * 40},{80 + index * 3}][{48 + (index % 4) * 40},{104 + index * 3}]",
+                    "scrollable": "false",
+                }
+            ET.SubElement(root, "node", attrs)
+        for index in range(web_count):
+            ET.SubElement(root, "node", {
+                "source": "web-dom", "class": "android.webkit.WebView.div",
+                "text": "web-dom fixture node " + str(index), "content-desc": "",
+                "visible-to-user": "true", "clickable": "false",
+                "bounds": f"[{20 + (index % 4) * 44},{400 + index * 4}][{54 + (index % 4) * 44},{430 + index * 4}]",
+                "scrollable": "false",
+            })
+        if dialog_open:
+            ET.SubElement(root, "node", {
+                "source": "native", "class": "android.widget.ScrollView",
+                "text": "", "content-desc": "Danh sách thao tác trong menu",
+                "visible-to-user": "true", "clickable": "false",
+                "scrollable": "true", "bounds": "[20,800][1060,2050]",
+            })
+            for index, label in enumerate(("Dấu trang", "Tải xuống", "Làm mới", "Cài đặt", "Giới thiệu")):
+                ET.SubElement(root, "node", {
+                    "source": "native", "class": "android.widget.LinearLayout",
+                    "text": "", "content-desc": "Menu nhanh: " + label,
+                    "visible-to-user": "true", "clickable": "true",
+                    "bounds": f"[{40 + index * 180},850][{180 + index * 180},970]",
+                    "scrollable": "false",
+                })
+        return root
+
+    app_closed = make_snapshot("app-native-view-plus-webview-dom", 33, 19, menu_button=True)
+    uia_unknown = make_snapshot("nqv-window", 52, 0)
+    app_counts = (
+        len(app_closed),
+        sum(node.attrib.get("source") == "native" for node in app_closed),
+        sum(node.attrib.get("source") == "web-dom" for node in app_closed),
+    )
+    if app_counts != (52, 33, 19):
+        raise AssertionError("#1333 app-view fixture must preserve logged 52/33/19 node counts")
+
+    def ui_text(root):
+        return " ".join(part for node in root.iter("node")
+                        for part in (node.attrib.get("text", ""), node.attrib.get("content-desc", ""))
+                        if part)
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+        def monotonic(self):
+            return self.now
+        def sleep(self, seconds):
+            self.now += float(seconds)
+
+    class UiObservationUnavailableError(RuntimeError):
+        pass
+
+    class FakeOutput:
+        def __init__(self):
+            self.payload = None
+            self.path = None
+        def __truediv__(self, value):
+            self.path = value
+            return self
+        def write_text(self, value, **kwargs):
+            self.payload = value
+
+    def make_runtime():
+        clock = FakeClock()
+        output = FakeOutput()
+        routes = []
+        def ui_tree_stub(observation_chain_item=None, observation_deadline=None):
+            provider = "app-view" if observation_deadline is not None else "uiautomator"
+            routes.append({"provider": provider, "deadline": observation_deadline})
+            return app_closed if provider == "app-view" else uia_unknown
+        namespace = {
+            "re": re, "ET": ET, "json": json, "time": clock,
+            "MenuStateObservationTracker": MenuStateObservationTracker,
+            "classify_menu_state_observation": classify_menu_state_observation,
+            "menu_unknown_stagnation_outcome": menu_unknown_stagnation_outcome,
+            "menu_transition_deadline_outcome": menu_transition_deadline_outcome,
+            "UiObservationUnavailableError": UiObservationUnavailableError,
+            "_menu_state_absolute_deadline": lambda value: value,
+            "ui_tree": ui_tree_stub, "ui_text": ui_text, "out": output,
+        }
+        module = ast.Module(body=selected, type_ignores=[])
+        ast.fix_missing_locations(module)
+        exec(compile(module, "<menu-#1333-provider-fixture>", "exec"), namespace, namespace)
+        return namespace, routes, output
+
+    # Negative control exactly mirrors #1333: initial app-view sample, then unbounded-provider UIA samples.
+    old_ns, old_routes, old_out = make_runtime()
+    try:
+        old_ns["wait_for_menu_observation_until_decisive"](
+            initial_root=app_closed, target="ensure-menu-open-initial",
+            absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+        )
+    except RuntimeError as error:
+        if "identicalUnknownSamples=3" not in str(error):
+            raise AssertionError("old #1333 route failed for an unexpected reason: " + str(error))
+    else:
+        raise AssertionError("missing observation_deadline did not reproduce #1333 fail-fast")
+    if len(old_routes) != 3 or any(item["provider"] != "uiautomator" for item in old_routes):
+        raise AssertionError("#1333 negative control did not switch each poll to UIAutomator")
+    if old_out.path != "menu-state-transition-stalled.json" or not old_out.payload:
+        raise AssertionError("#1333 negative control did not preserve fail-fast evidence")
+    evidence = json.loads(old_out.payload)
+    if evidence.get("sampleCount") != 4 or evidence.get("unknownStagnantSamples") != 3:
+        raise AssertionError("#1333 negative control did not reproduce the 4/3 poll signature")
+
+    # Fixed control: a forwarded deadline keeps every poll on the verified app-owned provider.
+    fixed_ns, fixed_routes, _ = make_runtime()
+    state, root, samples = fixed_ns["wait_for_menu_observation_until_decisive"](
+        initial_root=app_closed, target="ensure-menu-open-initial",
+        absolute_deadline=10.0, tracker=MenuStateObservationTracker(),
+        observation_deadline=10.0,
+    )
+    if state != "closed" or root.attrib.get("source") != "app-native-view-plus-webview-dom":
+        raise AssertionError("forwarded app-view deadline did not produce stable positive closure")
+    if len(samples) != 2 or len(fixed_routes) != 1 or fixed_routes[0]["provider"] != "app-view":
+        raise AssertionError("forwarded deadline did not retain the same-provider two-sample proof")
+
+    # The live classifier still recognizes MainActivity's actual Dialog markers as open.
+    dialog_open = make_snapshot("app-native-view-plus-webview-dom", 33, 19, dialog_open=True)
+    dialog_ns, _, _ = make_runtime()
+    if dialog_ns["menu_state_observation"](dialog_open, app_owned_verified=True) != "open":
+        raise AssertionError("MainActivity Dialog markers were not decisive open evidence")
+
+    print(
+        "[preflight][menu-snapshot-source-transition] PASS #1333 app-view 52/33/19 -> "
+        "UIA unknown 4/3 reproduced; forwarded deadline = same-provider stable closed; Dialog markers = open.",
+        flush=True,
+    )
+
+
+
 def mutate_stagnation_import(source: str, mode: str) -> str:
     tree = ast.parse(source)
     matches = [
@@ -548,6 +745,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
         ("scroll_menu_until_visible", "duplicate-target",
          "menu-call-duplicate-parameter-binding:wait_for_menu_observation_until_decisive:target"),
+        ("ensure_menu_open", "ensure-deadline-forwarding",
+         "menu-ensure-open-poll-deadline-not-forwarded"),
         ("wait_for_menu_observation_until_decisive", "stagnation",
          "menu-unknown-stagnation-guard-missing"),
         ("wait_for_menu_observation_until_decisive", "signature-target-order",
@@ -702,6 +901,7 @@ def main() -> None:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
     run_embedded_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
+    run_menu_snapshot_source_transition_fixture(embedded)
 
     menu_scroll_tree = ast.parse(MENU_SCROLL_POLICY.read_text(encoding="utf-8"))
     menu_scroll_binding_violations = direct_call_binding_violations(menu_scroll_tree)
@@ -724,7 +924,7 @@ def main() -> None:
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
-        f"AST-mutations=13/13; helper-import-mutations=2/2; live-scroll-menu-target-call=PASS",
+        f"AST-mutations=14/14; helper-import-mutations=2/2; live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
 

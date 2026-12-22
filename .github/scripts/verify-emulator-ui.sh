@@ -17098,6 +17098,7 @@ def ensure_menu_open():
         target="ensure-menu-open-initial",
         absolute_deadline=menu_deadline,
         tracker=MenuStateObservationTracker(),
+        observation_deadline=menu_deadline,
     )
     if menu_state == "open":
         print("[acceptance][state] menu open after transition polling; reusing current sheet", flush=True)
@@ -17111,6 +17112,7 @@ def ensure_menu_open():
         target="ensure-menu-open-after-toolbar",
         absolute_deadline=menu_deadline,
         tracker=MenuStateObservationTracker(),
+        observation_deadline=menu_deadline,
     )
     if menu_state == "open":
         return root
@@ -17125,6 +17127,7 @@ def ensure_menu_open():
             target="ensure-menu-open-before-toggle",
             absolute_deadline=menu_deadline,
             tracker=MenuStateObservationTracker(),
+            observation_deadline=menu_deadline,
         )
         if menu_state == "open":
             return root

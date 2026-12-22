@@ -1270,6 +1270,7 @@ jobs:
               "menu-title-only-transition-poll",
               "menu-partial-snapshot-deadline-exhausted",
               "menu_transition_deadline_outcome(last_state, stable_state)",
+              "observation_deadline=menu_deadline",
               "from menu_state_contract_preflight import (",
               "run_embedded_mutation_fixtures(embedded_source)",
               "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
