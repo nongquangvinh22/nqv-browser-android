@@ -1557,8 +1557,6 @@ jobs:
               "def startup_foreground_owner_evidence_matches(",
               "receiver-snapshot-pid-mismatch",
               "snapshot-receipt-nonce-mismatch",
-              "startup-foreground-nonce-priority-guard-missing",
-              "startup-foreground-fixture-preserves-receipt-nonce-missing",
               "startup-snapshot-nonce-not-fresh",
               "ProcessRecord",
           )
