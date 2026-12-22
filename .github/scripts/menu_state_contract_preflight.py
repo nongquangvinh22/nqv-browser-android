@@ -1120,36 +1120,74 @@ def mutate_production_classifier() -> None:
 
 
 def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
-    start = source.find("    private fun trackAcceptanceDialog(")
-    end = source.find("\n    private fun rectSnapshot(", start)
-    if start < 0 or end <= start:
+    track_start = source.find("    private fun trackAcceptanceDialog(")
+    track_end = source.find("\n    private fun rectSnapshot(", track_start)
+    menu_start = source.find("    private fun showMoreMenu(anchor: View)")
+    menu_end = source.find("\n    private fun ", menu_start + 10)
+    if (
+        track_start < 0 or track_end <= track_start
+        or menu_start < 0 or menu_end <= menu_start
+    ):
         return ("dismiss-dispatch-owner-method-boundary",)
-    member = source[start:end]
-    required = (
-        "dialog.setOnDismissListener {",
+
+    track_member = source[track_start:track_end]
+    menu_member = source[menu_start:menu_end]
+    listener_start = track_member.find("dialog.setOnDismissListener {")
+    if listener_start < 0:
+        return ("dismiss-dispatch-dialog-listener-missing",)
+    listener_end = track_member.find("\n        }", listener_start)
+    listener = track_member[listener_start:listener_end] if listener_end > listener_start else ""
+    listener_required = (
+        "restoreUnderlyingWebViewAccessibility(dialog)",
+        "if (shouldTrack) acceptanceModalDialogs.remove(dialog)",
+        "runCatching { onDismiss?.invoke() }",
+        "val dismissedResumeGeneration = activityResumeGeneration",
+    )
+    listener_missing = [item for item in listener_required if item not in listener]
+    if listener_missing:
+        return ("dismiss-dispatch-listener-callback-order:" + repr(listener_missing),)
+    callback_index = listener.find("runCatching { onDismiss?.invoke() }")
+    generation_index = listener.find("val dismissedResumeGeneration =")
+    if not (listener_start < callback_index < generation_index):
+        return ("dismiss-dispatch-callback-must-run-inside-dismiss-listener",)
+    if track_member.count("dialog.setOnDismissListener {") != 1:
+        return ("dismiss-dispatch-single-listener-owner",)
+    if listener.count("onDismiss?.invoke()") != 1:
+        return ("dismiss-dispatch-single-on-dismiss-callback",)
+
+    menu_required = (
+        'trackAcceptanceDialog(dialog, "menu") {',
         "val pending = actionAfterMenuDismiss",
         "val dispatchPending = {",
+        "val stillTracked = shouldTrack && acceptanceModalDialogs.containsKey(dialog)",
+        "if (dialog.isShowing || stillTracked)",
+        "MENU_ACTION_DISPATCH_COMPLETE|label=",
         "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
         "} else {\n                    android.util.Log.w(",
         "uiHandler.post { dispatchPending() }",
-        "MENU_ACTION_DISPATCH_COMPLETE|label=",
-        "dialog.isShowing || stillTracked",
     )
-    missing = [item for item in required if item not in member]
-    if missing:
-        return ("dismiss-dispatch-main-thread-order:" + repr(missing),)
-    if member.count("dialog.setOnDismissListener {") != 1:
-        return ("dismiss-dispatch-single-listener-owner",)
-    if member.count("val pending = actionAfterMenuDismiss") != 1:
+    menu_missing = [item for item in menu_required if item not in menu_member]
+    if menu_missing:
+        return ("dismiss-dispatch-menu-callback-contract:" + repr(menu_missing),)
+    if menu_member.count('trackAcceptanceDialog(dialog, "menu") {') != 1:
+        return ("dismiss-dispatch-single-menu-callback-owner",)
+    if menu_member.count("val pending = actionAfterMenuDismiss") != 1:
         return ("dismiss-dispatch-single-pending-action-capture",)
-    main_branch = member.find("if (Looper.myLooper() === Looper.getMainLooper()) {")
-    inline_call = member.find("dispatchPending()", main_branch)
-    else_branch = member.find("} else {", main_branch)
-    queued_call = member.find("uiHandler.post { dispatchPending() }", else_branch)
+    main_branch = menu_member.find("if (Looper.myLooper() === Looper.getMainLooper()) {")
+    inline_call = menu_member.find("dispatchPending()", main_branch)
+    else_branch = menu_member.find("} else {", main_branch)
+    queued_call = menu_member.find("uiHandler.post { dispatchPending() }", else_branch)
     if not (0 <= main_branch < inline_call < else_branch < queued_call):
         return ("dismiss-dispatch-main-looper-must-run-inline-before-off-main-queue",)
-    if member.count("pending()") != 1:
+    if menu_member.count("pending()") != 1:
         return ("dismiss-dispatch-single-action-invocation",)
+    if not (
+        menu_member.find("val pending = actionAfterMenuDismiss")
+        < menu_member.find("val dispatchPending = {")
+        < menu_member.find("MENU_ACTION_DISPATCH_COMPLETE|label=")
+        < main_branch
+    ):
+        return ("dismiss-dispatch-pending-before-main-looper-route",)
     return ()
 
 
@@ -1157,23 +1195,34 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
     problems = main_activity_dismiss_dispatch_violations(source)
     if problems:
         raise AssertionError("MainActivity dismiss/action dispatch contract failed: " + repr(problems))
-    inline_removed = source.replace(
-        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
-        "if (false) {\n                    dispatchPending()",
-        1,
-    )
-    if inline_removed == source or not main_activity_dismiss_dispatch_violations(inline_removed):
-        raise AssertionError("Removing inline Main-looper dispatch escaped mutation")
-    inline_queued = source.replace(
+
+    queued_on_main = source.replace(
         "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
         "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    uiHandler.post { dispatchPending() }",
         1,
     )
-    if inline_queued == source or not main_activity_dismiss_dispatch_violations(inline_queued):
-        raise AssertionError("Posting the onDismiss callback on Main escaped mutation")
+    if queued_on_main == source or not main_activity_dismiss_dispatch_violations(queued_on_main):
+        raise AssertionError("Posting the onDismiss action on Main escaped the MainLooper mutation")
+
+    no_inline_dispatch = source.replace(
+        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
+        "if (false) {\n                    dispatchPending()",
+        1,
+    )
+    if no_inline_dispatch == source or not main_activity_dismiss_dispatch_violations(no_inline_dispatch):
+        raise AssertionError("Removing inline Main-looper dispatch escaped mutation")
+
+    skipped_dismiss_callback = source.replace(
+        "runCatching { onDismiss?.invoke() }",
+        "runCatching { Unit }",
+        1,
+    )
+    if skipped_dismiss_callback == source or not main_activity_dismiss_dispatch_violations(skipped_dismiss_callback):
+        raise AssertionError("Removing action dispatch from the Dialog dismiss listener escaped mutation")
+
     print(
-        "[preflight][menu-dismiss-dispatch] PASS post-dismiss Main-looper-inline dispatch; "
-        "single listener/pending action; non-Main fallback only; mutations=2/2",
+        "[preflight][menu-dismiss-dispatch] PASS Dialog onDismiss callback + "
+        "Main-looper-inline menu dispatch; non-Main Handler fallback only; mutations=3/3",
         flush=True,
     )
 
