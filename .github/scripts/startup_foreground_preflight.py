@@ -243,6 +243,45 @@ def _mutate_string_literal(source, function_name, old_value, new_value):
     return ast.unparse(tree)
 
 
+def _rename_call_targets(source, function_name, predicate, replacement, expected_count):
+    tree = ast.parse(source)
+    scopes = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == function_name
+    ]
+    if len(scopes) != 1:
+        raise AssertionError("startup AST rename expected one scope " + function_name)
+    matches = [
+        node for node in ast.walk(scopes[0])
+        if isinstance(node, ast.Call) and predicate(node)
+    ]
+    if len(matches) != expected_count:
+        raise AssertionError(
+            "startup AST rename expected " + str(expected_count)
+            + " call target(s) in " + function_name
+            + "; actualMatches=" + str(len(matches))
+            + "; expectedMatches=" + str(expected_count)
+        )
+    raw = source.encode("utf-8")
+    source_lines = source.splitlines(keepends=True)
+    line_offsets = []
+    offset = 0
+    for line in source_lines:
+        line_offsets.append(offset)
+        offset += len(line.encode("utf-8"))
+    replacements = []
+    for call in matches:
+        target = call.func
+        if not isinstance(target, ast.Name):
+            raise AssertionError("startup AST rename target is not a name")
+        start = line_offsets[target.lineno - 1] + target.col_offset
+        end = line_offsets[target.end_lineno - 1] + target.end_col_offset
+        replacements.append((start, end))
+    for start, end in sorted(replacements, reverse=True):
+        raw = raw[:start] + replacement.encode("utf-8") + raw[end:]
+    return raw.decode("utf-8")
+
+
 def _mutate_call(source, function_name, predicate, mutate):
     tree = ast.parse(source)
     scopes = [
@@ -362,12 +401,13 @@ def run_policy_mutation_fixtures(source):
          "startup-foreground-tracker-receiver-correlated-state-missing"),
     )
 
-    parser_mutant = _mutate_call(
+    parser_mutant = _rename_call_targets(
         source,
         "classify_startup_foreground_sample",
         lambda node: isinstance(node.func, ast.Name)
         and node.func.id == "parse_startup_foreground_process_pids",
-        lambda node: setattr(node.func, "id", "parse_startup_foreground_process_pids_removed"),
+        "parse_startup_foreground_process_pids_removed",
+        expected_count=1,
     )
     parser_actual = policy_contract_violations(parser_mutant)
     parser_expected = "startup-foreground-classifier-call-missing:parse_startup_foreground_process_pids"
@@ -382,27 +422,14 @@ def run_policy_mutation_fixtures(source):
             + "; expected=" + repr(parser_expected)
         )
 
-    executable_tree = ast.parse(source)
-    executable_scopes = [
-        node for node in executable_tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "parse_startup_foreground_process_pids"
-    ]
-    if len(executable_scopes) != 1:
-        raise AssertionError("ps executable mutation expected one parser scope")
-    executable_calls = [
-        node for node in ast.walk(executable_scopes[0])
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        and node.func.id == "_matches_package_executable"
-    ]
-    if len(executable_calls) != 2:
-        raise AssertionError(
-            "ps executable mutation expected both header variants; actualMatches="
-            + str(len(executable_calls)) + "; expectedMatches=2"
-        )
-    for node in executable_calls:
-        node.func.id = "_matches_package_executable_removed"
-    ast.fix_missing_locations(executable_tree)
-    executable_mutant = ast.unparse(executable_tree)
+    executable_mutant = _rename_call_targets(
+        source,
+        "parse_startup_foreground_process_pids",
+        lambda node: isinstance(node.func, ast.Name)
+        and node.func.id == "_matches_package_executable",
+        "_matches_package_executable_removed",
+        expected_count=2,
+    )
     executable_actual = policy_contract_violations(executable_mutant)
     executable_expected = "startup-ps-executable-token-binding-missing"
     print(
