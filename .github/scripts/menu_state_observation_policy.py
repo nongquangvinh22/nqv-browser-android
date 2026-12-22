@@ -173,6 +173,13 @@ MENU_DESTINATION_ACTIONS = {
 }
 
 
+MENU_EXTERNAL_HANDOFF_LOG_LABELS = {
+    "chia sẻ liên kết": "Chia sẻ liên kết trang hiện tại",
+    "chia sẻ liên kết trang hiện tại": "Chia sẻ liên kết trang hiện tại",
+    "thêm vào màn hình chính": "Thêm vào màn hình chính",
+}
+
+
 def menu_destination_action_policy(label: str):
     """Return the explicit post-dismiss outcome contract for one live menu action."""
     if not isinstance(label, str):
@@ -314,6 +321,51 @@ def menu_destination_focus_ready(
                 and snapshot.get("dockPageHostFocusable") is False
             )
     return False
+
+
+def menu_transition_deadline_outcome(last_state: str, stable_state: str) -> tuple[str, str]:
+    """Classify deadline exhaustion; partial or unstable samples never become assertions."""
+    if last_state not in ("open", "closed", "unknown"):
+        raise ValueError("last menu state must be open, closed, or unknown")
+    if stable_state not in ("open", "closed", "unknown"):
+        raise ValueError("stable menu state must be open, closed, or unknown")
+    if last_state == "unknown":
+        return ("TIMEOUT_UI_OBSERVATION", "menu-partial-snapshot-deadline-exhausted")
+    if stable_state == "unknown":
+        return ("TIMEOUT_UI_OBSERVATION", "menu-closed-evidence-not-stable-deadline-exhausted")
+    return ("FAIL_ASSERT", "menu-transition-opposite-state-at-deadline")
+
+
+def menu_unknown_stagnation_outcome(stagnant_samples: int):
+    """Return a timeout after repeated identical UNKNOWN menu snapshots."""
+    if type(stagnant_samples) is not int or stagnant_samples < 0:
+        raise ValueError("menu unknown stagnation sample count must be a non-negative integer")
+    if stagnant_samples >= MENU_UNKNOWN_STAGNANT_SAMPLES:
+        return ("TIMEOUT_UI_OBSERVATION", "menu-unknown-snapshot-stalled-without-structural-progress")
+    return None
+
+
+def _violations(
+    classifier: Callable[[bool, bool, bool, bool], str]
+) -> tuple[str, ...]:
+    cases = (
+        ("open-marker", True, False, False, False, "open"),
+        ("open-marker-precedence", True, True, False, True, "open"),
+        ("visible-menu-button", False, True, False, False, "closed"),
+        ("verified-app-owned-dialog-tree", False, False, True, False, "closed"),
+        ("unowned-sparse-hierarchy", False, False, False, False, "unknown"),
+        ("title-only-menu-is-unknown", False, True, False, True, "unknown"),
+    )
+    problems = []
+    for label, menu_open, button_visible, app_owned, title_only, expected in cases:
+        try:
+            actual = classifier(menu_open, button_visible, app_owned, title_only)
+        except Exception as error:
+            problems.append(label + ":raised:" + type(error).__name__)
+            continue
+        if actual != expected:
+            problems.append(label + ":expected=" + expected + ":actual=" + repr(actual))
+    return tuple(problems)
 
 
 def run_fixtures() -> None:
