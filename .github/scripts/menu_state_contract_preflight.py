@@ -64,14 +64,12 @@ def source_owner_check(node: ast.AST, root_name: str) -> bool:
 
 
 def contract(source: str) -> tuple[str, ...]:
+    """Validate the live embedded menu implementation; shared by CI and runtime fixtures."""
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
-        return ("embedded-syntax:" + str(error),)
-    defs = {
-        node.name: node for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+        return ("embedded-runtime-syntax:" + str(error),)
+    defs = definitions(source)
     required = (
         "ui_tree", "menu_title_only_transition", "menu_state_observation",
         "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
@@ -79,14 +77,12 @@ def contract(source: str) -> tuple[str, ...]:
     )
     missing = [name for name in required if name not in defs]
     if missing:
-        return ("definitions-missing:" + repr(missing),)
-
-    ui_tree = defs["ui_tree"]
-    wait = defs["wait_for_menu_state"]
-    observer = defs["wait_for_menu_observation_until_decisive"]
-    scroll = defs["scroll_menu_until_visible"]
-    classifier = defs["menu_state_observation"]
-
+        return ("menu-transition-functions-missing:" + repr(missing),)
+    ui_tree, wait, observer, scroll, classifier = (
+        defs["ui_tree"], defs["wait_for_menu_state"],
+        defs["wait_for_menu_observation_until_decisive"],
+        defs["scroll_menu_until_visible"], defs["menu_state_observation"],
+    )
     helper_imports = [
         alias.name for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "menu_state_observation_policy"
@@ -94,7 +90,9 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if "menu_transition_deadline_outcome" not in helper_imports:
         return ("menu-deadline-outcome-helper-not-imported",)
-
+    wait_source = ast.get_source_segment(source, wait) or ""
+    observer_source = ast.get_source_segment(source, observer) or ""
+    scroll_source = ast.get_source_segment(source, scroll) or ""
     ui_calls = [
         node for node in ast.walk(wait)
         if isinstance(node, ast.Call) and named(node.func, "ui_tree")
@@ -105,7 +103,6 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(ui_calls) != 1 or len(forwarded) != 1:
         return ("menu-deadline-not-forwarded-to-ui-tree",)
-
     owner_assignments = [
         node for node in wait.body
         if isinstance(node, ast.Assign)
@@ -134,41 +131,6 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if not owner_valid or len(forwarded_owner) != 1:
         return ("verified-app-owned-menu-state-source-not-preserved",)
-
-    classifier_calls = [
-        node for node in ast.walk(classifier)
-        if isinstance(node, ast.Call) and named(node.func, "classify_menu_state_observation")
-    ]
-    title_gate = [
-        keyword for call in classifier_calls for keyword in call.keywords
-        if keyword.arg == "title_only"
-        and isinstance(keyword.value, ast.Call)
-        and named(keyword.value.func, "menu_title_only_transition")
-        and len(keyword.value.args) == 1 and named(keyword.value.args[0], "root")
-    ]
-    if len(classifier_calls) != 1 or len(title_gate) != 1:
-        return ("menu-title-only-marker-not-forwarded",)
-
-    poll_calls = [
-        node for node in ast.walk(scroll)
-        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
-    ]
-    if len(poll_calls) != 2:
-        return ("menu-transition-partial-snapshot-not-polled",)
-
-    observer_calls = [
-        node for node in ast.walk(observer)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "observe" and named(node.func.value, "tracker")
-    ]
-    observer_source = ast.get_source_segment(source, observer) or ""
-    if (
-        len(observer_calls) != 1
-        or "menu_transition_deadline_outcome(last_state, stable_state)" not in observer_source
-        or "while time.monotonic() < deadline" not in observer_source
-    ):
-        return ("menu-partial-deadline-or-stable-close-contract-missing",)
-
     planner_calls = [
         node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Call) and named(node.func, "menu_transition_observation_plan")
@@ -181,7 +143,6 @@ def contract(source: str) -> tuple[str, ...]:
                for node in ast.walk(ui_tree))
     ):
         return ("menu-transition-ui-automator-not-allowed",)
-
     route_assignments = [
         node for node in ui_tree.body if isinstance(node, ast.Assign)
         and any(named(target, "observation_route") for target in node.targets)
@@ -198,7 +159,6 @@ def contract(source: str) -> tuple[str, ...]:
         or route_assignments[0].value.orelse.value != "app-view"
     ):
         return ("menu-transition-bypasses-section-grace-allocator",)
-
     expected_fallback = ast.parse(
         "min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))",
         mode="eval",
@@ -212,7 +172,6 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(fallback_clamps) != 1:
         return ("menu-transition-budget-reserve-missing:fallback-deadline-clamp",)
-
     snapshot_calls = [
         node for node in ast.walk(ui_tree)
         if isinstance(node, ast.Call) and named(node.func, "uiautomator_snapshot")
@@ -231,6 +190,45 @@ def contract(source: str) -> tuple[str, ...]:
             != ast.dump(expected_reserve, include_attributes=False)
     ):
         return ("menu-transition-budget-reserve-missing:owner-marker-reserve",)
+    classifier_calls = [
+        node for node in ast.walk(classifier)
+        if isinstance(node, ast.Call) and named(node.func, "classify_menu_state_observation")
+    ]
+    title_gate = [
+        keyword for call in classifier_calls for keyword in call.keywords
+        if keyword.arg == "title_only"
+        and isinstance(keyword.value, ast.Call)
+        and named(keyword.value.func, "menu_title_only_transition")
+        and len(keyword.value.args) == 1 and named(keyword.value.args[0], "root")
+    ]
+    if len(classifier_calls) != 1 or len(title_gate) != 1:
+        return ("menu-title-only-marker-not-forwarded",)
+    poll_calls = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+    ]
+    if (
+        len(poll_calls) != 2
+        or "if not menu_is_open(root)" in scroll_source
+        or 'menu_state != "open"' not in scroll_source
+    ):
+        return ("menu-transition-partial-snapshot-not-polled",)
+    observer_calls = [
+        node for node in ast.walk(observer)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "observe" and named(node.func.value, "tracker")
+    ]
+    if (
+        len(observer_calls) != 1
+        or "MenuStateObservationTracker()" not in wait_source
+        or "wait_for_menu_observation_until_decisive(" not in wait_source
+        or "expected_state=expected_state" not in wait_source
+        or "menu_closed_evidence_signature(" not in observer_source
+        or "tracker.observe(last_state, signature)" not in observer_source
+        or "menu_transition_deadline_outcome(last_state, stable_state)" not in observer_source
+        or "while time.monotonic() < deadline" not in observer_source
+    ):
+        return ("menu-closed-evidence-not-stabilized-or-partial-deadline-not-honored",)
     return ()
 
 
@@ -328,6 +326,23 @@ def expect_rejected(source: str, function_name: str, kind: str, expected: str) -
         )
 
 
+def run_embedded_mutation_fixtures(source: str) -> None:
+    """Run identical live-AST mutations in preflight and emulator acceptance."""
+    mutations = (
+        ("menu_state_observation", "title-only", "menu-title-only-marker-not-forwarded"),
+        ("wait_for_menu_state", "owner-source", "verified-app-owned-menu-state-source-not-preserved"),
+        ("scroll_menu_until_visible", "poller", "menu-transition-partial-snapshot-not-polled"),
+        ("wait_for_menu_state", "deadline-forwarding", "menu-deadline-not-forwarded-to-ui-tree"),
+        ("ui_tree", "planner-grace", "menu-transition-ui-automator-not-allowed"),
+        ("ui_tree", "planner-reserve", "menu-transition-ui-automator-not-allowed"),
+        ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
+        ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
+        ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
+    )
+    for function_name, kind, expected_reason in mutations:
+        expect_rejected(source, function_name, kind, expected_reason)
+
+
 def mutate_production_classifier() -> None:
     tree = ast.parse(POLICY.read_text(encoding="utf-8"))
     matches = [
@@ -374,19 +389,7 @@ def main() -> None:
     reasons = contract(embedded)
     if reasons:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
-    mutations = (
-        ("menu_state_observation", "title-only", "menu-title-only-marker-not-forwarded"),
-        ("wait_for_menu_state", "owner-source", "verified-app-owned-menu-state-source-not-preserved"),
-        ("scroll_menu_until_visible", "poller", "menu-transition-partial-snapshot-not-polled"),
-        ("wait_for_menu_state", "deadline-forwarding", "menu-deadline-not-forwarded-to-ui-tree"),
-        ("ui_tree", "planner-grace", "menu-transition-ui-automator-not-allowed"),
-        ("ui_tree", "planner-reserve", "menu-transition-ui-automator-not-allowed"),
-        ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
-        ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
-        ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
-    )
-    for function_name, kind, expected_reason in mutations:
-        expect_rejected(embedded, function_name, kind, expected_reason)
+    run_embedded_mutation_fixtures(embedded)
 
     tracker = MenuStateObservationTracker()
     assert tracker.observe("closed", ("visible-menu-button", "bounds-1")) == "unknown"
