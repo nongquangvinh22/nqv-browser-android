@@ -1295,6 +1295,8 @@ jobs:
               "APP_VIEW_OWNER_PROBE_MAX_SECONDS",
               "APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
               "require_app_view_owner_probe_contract",
+              "menu_transition_observation_plan",
+              "menu-transition-ui-automator-not-allowed",
               "mutate_unique_while_test",
               "shouldRetryAppliedWindowLiftObservation",
               "shouldPrioritizeInitialGeometrySettle",

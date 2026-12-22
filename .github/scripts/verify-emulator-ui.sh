@@ -341,6 +341,7 @@ from ui_observation_recovery import (
     app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
+    menu_transition_observation_plan,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
     classify_postmortem,
@@ -14680,9 +14681,10 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
                 f"screenshot={diagnostics['screenshot'] or 'unavailable'}"
             ) from error
 
-    # Use UIAutomator only when a complete 3.25s attempt + 5.00s fresh
-    # owner/marker fallback + 0.50s cushion fit. Otherwise use the independently
-    # validated app-owned snapshot directly when its 5.00s + 0.50s budget fits.
+    # General observations use the shared UIAutomator/app-view planner. Menu-local
+    # transitions are different: ui_tree(observation_deadline=...) selects a fresh
+    # app-owned snapshot immediately, because a slow UIAutomator dump would consume
+    # the same short deadline needed by owner/readiness and Main-Looper progress.
     observation_operation = "ui-tree:" + str(active_section or "unsectioned")
     if observation_chain_item is not None:
         observation_operation += ":chain-target:" + str(observation_chain_item)
@@ -14700,7 +14702,7 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
             phase_remaining,
             max(0.0, float(observation_deadline) - time.monotonic()),
         )
-        observation_route = ui_observation_plan(transition_remaining, grace_available=False)
+        observation_route = menu_transition_observation_plan(transition_remaining)
         if observation_route[0] == "unavailable":
             raise UiObservationUnavailableError(
                 "TIMEOUT_UI_OBSERVATION: menu transition deadline cannot fund a complete "
@@ -14711,26 +14713,11 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         observation_route = observation_route[0]
     if observation_route == "uiautomator":
         try:
-            operation_timeout = (
-                min(
-                    90.0,
-                    max(
-                        0.0,
-                        transition_remaining - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS,
-                    ),
-                )
-                if transition_remaining is not None else 90.0
-            )
-            operation_attempts = 1 if transition_remaining is not None else attempts
-            operation_command_timeout = (
-                min(command_timeout, operation_timeout)
-                if transition_remaining is not None else command_timeout
-            )
             return uiautomator_snapshot(
                 "nqv-window",
-                attempts=operation_attempts,
-                command_timeout=operation_command_timeout,
-                total_timeout=operation_timeout,
+                attempts=attempts,
+                command_timeout=command_timeout,
+                total_timeout=90.0,
                 minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
                 reserved_after_seconds=(
                     APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
@@ -15629,18 +15616,22 @@ def _test_menu_state_observation_hierarchy_fixtures():
             node for node in ast.walk(tree_node)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id == "ui_observation_plan"
+            and node.func.id == "menu_transition_observation_plan"
         ]
         if (
             len(plan_calls) != 1
-            or len([
-                keyword for keyword in plan_calls[0].keywords
-                if keyword.arg == "grace_available"
-                and isinstance(keyword.value, ast.Constant)
-                and keyword.value.value is False
-            ]) != 1
+            or len(plan_calls[0].args) != 1
+            or not isinstance(plan_calls[0].args[0], ast.Name)
+            or plan_calls[0].args[0].id != "transition_remaining"
+            or plan_calls[0].keywords
+            or any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "ui_observation_plan"
+                for node in ast.walk(tree_node)
+            )
         ):
-            return ("menu-transition-must-not-grant-a-deadline-extension",)
+            return ("menu-transition-ui-automator-not-allowed",)
 
         # Retain #1071's top-level source anchor while keeping the section
         # allocator lazy: it must never run for a menu-local transition.
@@ -15666,7 +15657,9 @@ def _test_menu_state_observation_hierarchy_fixtures():
         ):
             return ("menu-transition-bypasses-section-grace-allocator",)
         required_tree_tokens = (
-            "transition_remaining - " + "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+            "menu_transition_observation_plan(transition_remaining)",
+            "fallback_remaining = min(fallback_remaining,",
+            "float(observation_deadline) - time.monotonic()",
             "reserved_after_seconds=(\n"
             "                    APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
             "                )",
@@ -15690,17 +15683,14 @@ def _test_menu_state_observation_hierarchy_fixtures():
             "app-owned fallback reserve: " + repr(menu_transition_contract_violations(embedded_source))
         )
 
-    # The local transition planner has no grace path: UIA is allowed only when
-    # one full attempt plus app-owned fallback/cushion fit; otherwise use app-view
-    # directly, and fail closed below its complete owner/marker budget.
-    if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
-        raise AssertionError("8.75s menu transition must fund one UIAutomator attempt and fallback")
-    if ui_observation_plan(8.749, grace_available=False) != ("app-view", 0.0):
-        raise AssertionError("8.749s menu transition must select app-owned observation directly")
-    if ui_observation_plan(5.5, grace_available=False) != ("app-view", 0.0):
-        raise AssertionError("5.50s menu transition must retain the full owner/marker route")
+    # Menu-local transitions always use an app-owned nonce/owner snapshot. They
+    # never spend the transition deadline on a UIAutomator dump; below 5.50s the
+    # complete owner/marker floor is unavailable and the state remains fail-closed.
+    for remaining in (10.0, 8.75, 5.5):
+        if menu_transition_observation_plan(remaining) != ("app-view", 0.0):
+            raise AssertionError("Menu transition must select app-owned observation directly")
     for remaining in (5.499, 2.096, 0.0):
-        if ui_observation_plan(remaining, grace_available=False) != ("unavailable", 0.0):
+        if menu_transition_observation_plan(remaining) != ("unavailable", 0.0):
             raise AssertionError(
                 "Menu transition below the owner/marker floor must remain fail-closed: "
                 + str(remaining)
@@ -15715,15 +15705,21 @@ def _test_menu_state_observation_hierarchy_fixtures():
         ),
         (
             "grant-menu-transition-grace",
-            "ui_observation_plan(transition_remaining, " + "grace_available=False)",
-            "ui_observation_plan(transition_remaining, grace_available=True)",
-            "menu-transition-must-not-grant-a-deadline-extension",
+            "menu_transition_observation_plan(transition_remaining)",
+            "menu_transition_observation_plan(transition_remaining, True)",
+            "menu-transition-ui-automator-not-allowed",
         ),
         (
             "consume-menu-fallback-reserve",
-            "transition_remaining - " + "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
-            "transition_remaining",
-            "menu-transition-budget-reserve-missing:",
+            "menu_transition_observation_plan(transition_remaining)",
+            "menu_transition_observation_plan(max(0.0, transition_remaining - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS))",
+            "menu-transition-ui-automator-not-allowed",
+        ),
+        (
+            "allow-menu-uiAutomator-route",
+            "menu_transition_observation_plan(transition_remaining)",
+            "ui_observation_plan(transition_remaining, grace_available=False)[0]",
+            "menu-transition-ui-automator-not-allowed",
         ),
         (
             "ignore-menu-deadline-in-fallback",
@@ -15758,8 +15754,8 @@ def _test_menu_state_observation_hierarchy_fixtures():
             )
     print(
         "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
-        "8.75s UIA+fallback; 8.749s direct app-owned; 5.50s full owner/marker; "
-        "2.096s fail-closed; six deadline/source mutations rejected",
+        "10.0s/8.75s/5.50s app-owned-direct; no UIAutomator deadline consumption; "
+        "5.499s/2.096s fail-closed; seven deadline/source mutations rejected",
         flush=True,
     )
 

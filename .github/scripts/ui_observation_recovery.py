@@ -194,6 +194,18 @@ def ui_observation_plan(remaining_seconds: float, grace_available: bool = True) 
     return "uiautomator-grace", extension
 
 
+def menu_transition_observation_plan(remaining_seconds: float) -> tuple[str, float]:
+    """Use the nonce/owner-bound app tree for menu transitions; never spend their deadline on UIAutomator."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("menu transition observation budgets must be finite")
+    if remaining < 0:
+        raise ValueError("menu transition observation budget cannot be negative")
+    if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+        return ("app-view", 0.0)
+    return ("unavailable", 0.0)
+
+
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     """Cap one foreground-owner read while preserving a separate marker-read window."""
     remaining = float(remaining_seconds)
@@ -3413,6 +3425,19 @@ def run_fixtures() -> int:
     assert app_view_owner_probe_timeout(6.797) == APP_VIEW_OWNER_PROBE_MAX_SECONDS
     assert app_view_marker_budget_ready(6.797 - APP_VIEW_OWNER_PROBE_MAX_SECONDS)
     assert ui_observation_plan(5.499, grace_available=False) == ("unavailable", 0.0)
+    # Menu-local transitions must not spend their 10s deadline on a slow UIAutomator
+    # dump before starting the nonce/owner-bound app-owned snapshot.
+    for menu_remaining in (10.0, 8.75, 5.50):
+        assert menu_transition_observation_plan(menu_remaining) == ("app-view", 0.0)
+    assert menu_transition_observation_plan(5.499) == ("unavailable", 0.0)
+    # #1289 spent 4.5s on UIA, then 2.558s on owner/readiness, leaving 2.942s:
+    # below the exact 3.70s progress + result-read window. Starting app-owned
+    # immediately preserves 7.442s for that same progress phase.
+    legacy_menu_progress_remaining = 10.0 - 4.5 - 2.558
+    direct_menu_progress_remaining = 10.0 - 2.558
+    assert abs(legacy_menu_progress_remaining - 2.942) < 0.001
+    assert app_view_snapshot_progress_timeout(legacy_menu_progress_remaining) is None
+    assert app_view_snapshot_progress_timeout(direct_menu_progress_remaining) is not None
     assert ui_observation_plan(9.0, grace_available=False) == ("uiautomator", 0.0)
     assert ui_observation_plan(3.324, grace_available=True) == ("uiautomator-grace", 5.426)
     assert ui_observation_plan(3.324, grace_available=False) == ("unavailable", 0.0)
@@ -3591,6 +3616,22 @@ def run_fixtures() -> int:
         else:
             raise AssertionError(label + " mutation escaped its policy contract checker")
         policy_mutations_rejected.append(label)
+
+    mutated_menu_transition_uia = policy_mutation(
+        'return ("app-view", 0.0)',
+        'return ("uiautomator", 0.0)',
+        "menu-transition-ui-automator-route",
+    )
+    menu_transition_route_reason = "menu transitions must use the deadline-bound app-owned snapshot, not UIAutomator"
+    expect_policy_rejection(
+        "menu-transition-ui-automator-route",
+        mutated_menu_transition_uia,
+        lambda policy: require_policy(
+            policy["menu_transition_observation_plan"](10.0) == ("app-view", 0.0),
+            menu_transition_route_reason,
+        ),
+        menu_transition_route_reason,
+    )
 
     mutated_direct = policy_mutation(
         "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:",
@@ -4130,8 +4171,9 @@ def run_fixtures() -> int:
         "owner-probe-attempt-cap", "owner-probe-attempt-count", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
+        "menu-transition-ui-automator-route",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 25:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 26:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4352,7 +4394,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=22/22 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=26/26 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
