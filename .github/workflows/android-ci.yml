@@ -1260,8 +1260,16 @@ jobs:
               "tap_function_body = tap_functions[0].body",
               "tap_function_nodes = [",
               "for statement in tap_function_body",
+              "node for node in tap_function_nodes",
+              "node for node in tap_function_body",
+              "statement.value for statement in tap_function_body",
+              "baseline_assignments = [",
+              "destination_deadlines = [",
               "Menu destination dispatch must be unconditional",
               "Menu destination deadline must stay function-scoped",
+              "expected_harness_mutations = {",
+              "len(harness_mutations_rejected) != 63",
+              "set(harness_mutations_rejected) != expected_harness_mutations",
               "mutations=63",
               "def mutate_unique_call_target(",
               "def mutate_unique_assignment_call(",
@@ -1804,6 +1812,28 @@ jobs:
 
           path = Path(".github/scripts/verify-emulator-ui.sh")
           source = path.read_text(encoding="utf-8")
+          menu_route_preflight_source = Path(".github/scripts/menu_state_contract_preflight.py").read_text(encoding="utf-8")
+          menu_route_preflight_required = (
+              "def menu_action_route_acceptance_helper_violations(source: str)",
+              "tap_function_selection_condition = (",
+              "tap_function_body_bindings = [",
+              "tap_function_node_walks = [",
+              'exact_expression(node.value.generators[0].iter, "tap_function_body")',
+              "Wrong tap function binding",
+              "Wrong tap function body binding",
+              "Wrong tap function node traversal",
+              "Wrong baseline assignment scope",
+              "mutations=12/12",
+          )
+          missing_menu_route_preflight = [
+              item for item in menu_route_preflight_required
+              if item not in menu_route_preflight_source
+          ]
+          if missing_menu_route_preflight:
+              raise SystemExit(
+                  "Menu-route preflight function-scope/fixture anchors are incomplete: "
+                  + repr(missing_menu_route_preflight)
+              )
           lines = source.splitlines()
           starts = [i for i, line in enumerate(lines) if line.strip() in ("python3 - <<'PY'", "PYTHONUNBUFFERED=1 python3 -u - <<'PY'")]
           if len(starts) != 1:

@@ -1300,7 +1300,7 @@ def run_menu_scroll_reason_binding_mutations(
 
 
 def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ...]:
-    """Keep the executable menu-route acceptance helper aligned with fresh dispatch IDs."""
+    """Keep the executable menu-route acceptance helper aligned with fresh dispatch IDs and function scope."""
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
@@ -1318,6 +1318,61 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
     def exact_expression(node: ast.AST, expression: str) -> bool:
         expected = ast.parse(expression, mode="eval").body
         return ast.dump(node, include_attributes=False) == ast.dump(expected, include_attributes=False)
+
+    # The runtime checker receives the extracted tap_menu_action member. Its
+    # tree.body therefore owns the one production function; route assertions
+    # must bind to that function body, not the enclosing checker module.
+    tap_function_selection_condition = (
+        "isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) "
+        "and node.name == 'tap_menu_action'"
+    )
+    tap_function_bindings = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "tap_functions")
+        and isinstance(node.value, ast.ListComp)
+        and len(node.value.generators) == 1
+        and named(node.value.generators[0].target, "node")
+        and exact_expression(node.value.generators[0].iter, "tree.body")
+        and len(node.value.generators[0].ifs) == 1
+        and exact_expression(
+            node.value.generators[0].ifs[0], tap_function_selection_condition
+        )
+    ]
+    tap_function_count_guards = [
+        node for node in nodes
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Call)
+        and named(node.left.func, "len")
+        and len(node.left.args) == 1
+        and named(node.left.args[0], "tap_functions")
+        and len(node.ops) == 1 and isinstance(node.ops[0], ast.NotEq)
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value == 1
+    ]
+    tap_function_body_bindings = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "tap_function_body")
+        and exact_expression(node.value, "tap_functions[0].body")
+    ]
+    tap_function_node_walks = [
+        node for node in nodes
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and named(node.targets[0], "tap_function_nodes")
+        and isinstance(node.value, ast.ListComp)
+        and len(node.value.generators) == 2
+        and named(node.value.generators[0].target, "statement")
+        and exact_expression(node.value.generators[0].iter, "tap_function_body")
+        and not node.value.generators[0].ifs
+        and named(node.value.generators[1].target, "node")
+        and exact_expression(node.value.generators[1].iter, "ast.walk(statement)")
+        and not node.value.generators[1].ifs
+    ]
 
     destination_arity = [
         node for node in nodes
@@ -1364,7 +1419,7 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
         and isinstance(node.value, ast.ListComp)
         and len(node.value.generators) == 1
         and named(node.value.generators[0].target, "node")
-        and exact_expression(node.value.generators[0].iter, "ast.walk(tree)")
+        and exact_expression(node.value.generators[0].iter, "tap_function_body")
         and len(node.value.generators[0].ifs) == 1
         and isinstance(node.value.generators[0].ifs[0], ast.BoolOp)
         and isinstance(node.value.generators[0].ifs[0].op, ast.And)
@@ -1399,6 +1454,13 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
     ]
 
     issues = []
+    if (
+        len(tap_function_bindings) != 1
+        or len(tap_function_count_guards) != 1
+        or len(tap_function_body_bindings) != 1
+        or len(tap_function_node_walks) != 1
+    ):
+        issues.append("menu-action-route-must-bind-live-tap-function-scope")
     if len(destination_arity) != 1:
         issues.append("menu-action-route-destination-must-require-three-arguments")
     if len(destination_baseline) != 1:
@@ -1410,7 +1472,6 @@ def menu_action_route_acceptance_helper_violations(source: str) -> tuple[str, ..
     if len(reason_calls) != 1:
         issues.append("menu-action-route-must-use-the-registered-single-point-reason")
     return tuple(issues)
-
 
 def run_menu_action_route_acceptance_mutations(source: str) -> None:
     baseline = menu_action_route_acceptance_helper_violations(source)
@@ -1497,6 +1558,88 @@ def run_menu_action_route_acceptance_mutations(source: str) -> None:
             )
         matches[0].comparators[0].value = replacement
 
+    def mutate_tap_function_selector(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Attribute)
+            and named(node.left.value, "node")
+            and node.left.attr == "name"
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value == "tap_menu_action"
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Tap-function selector mutation expected one exact function-name comparison")
+        matches[0].comparators[0].value = "wrong_tap_function"
+
+    def mutate_tap_function_body_binding(helper):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and named(node.targets[0], "tap_function_body")
+            and ast.dump(node.value, include_attributes=False)
+                == ast.dump(ast.parse("tap_functions[0].body", mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError("Tap-function body mutation expected one exact body binding")
+        matches[0].value = ast.parse("tap_functions[0].decorator_list", mode="eval").body
+
+    def mutate_comprehension_iterator(helper, assignment_name, current, replacement):
+        matches = [
+            node for node in ast.walk(helper)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and named(node.targets[0], assignment_name)
+            and isinstance(node.value, ast.ListComp)
+            and node.value.generators
+            and ast.dump(node.value.generators[0].iter, include_attributes=False)
+                == ast.dump(ast.parse(current, mode="eval").body, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                assignment_name + " iterator mutation expected one exact list-comprehension source"
+            )
+        matches[0].value.generators[0].iter = ast.parse(replacement, mode="eval").body
+
+    structural_mutations = (
+        (
+            "Wrong tap function binding",
+            lambda helper: mutate_tap_function_selector(helper),
+            "menu-action-route-must-bind-live-tap-function-scope",
+        ),
+        (
+            "Wrong tap function body binding",
+            lambda helper: mutate_tap_function_body_binding(helper),
+            "menu-action-route-must-bind-live-tap-function-scope",
+        ),
+        (
+            "Wrong tap function node traversal",
+            lambda helper: mutate_comprehension_iterator(
+                helper, "tap_function_nodes", "tap_function_body",
+                "ast.walk(tree)",
+            ),
+            "menu-action-route-must-bind-live-tap-function-scope",
+        ),
+        (
+            "Wrong baseline assignment scope",
+            lambda helper: mutate_comprehension_iterator(
+                helper, "baseline_assignments", "tap_function_body",
+                "ast.walk(tree)",
+            ),
+            "menu-action-route-must-validate-the-live-baseline-reader",
+        ),
+    )
+    for label, mutation, expected in structural_mutations:
+        mutated = mutate_helper(mutation)
+        problems = menu_action_route_acceptance_helper_violations(mutated)
+        if expected not in problems:
+            raise AssertionError(
+                label + " escaped its function-scope AST mutation; got=" + repr(problems)
+            )
+
     baseline_reader_mutations = (
         (
             "wrong-baseline-reader-function",
@@ -1547,7 +1690,7 @@ def run_menu_action_route_acceptance_mutations(source: str) -> None:
     print(
         "[preflight][menu-action-route-acceptance] PASS destination arity=3; baseline assignment "
         "AST filter detects wrong reader/function/arity/label/deadline/target; forwarded baseline; "
-        "baseline-before-tap; mutations=8/8",
+        "baseline-before-tap; function-scope selection/body/node traversal; mutations=12/12",
         flush=True,
     )
 
