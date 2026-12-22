@@ -1477,56 +1477,77 @@ def run_menu_action_route_acceptance_mutations(source: str) -> None:
             raise AssertionError("Baseline order mutation expected one baseline-before-tap guard")
         matches[0].ops[0] = ast.Gt()
 
-    def replace_baseline_assignment_filter(helper, current, replacement):
+    def replace_baseline_assignment_filter(helper, left_expression, current, replacement):
+        expected_left = ast.parse(left_expression, mode="eval").body
+        expected_dump = ast.dump(expected_left, include_attributes=False)
         matches = [
             node for node in ast.walk(helper)
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and node.value == current
+            if isinstance(node, ast.Compare)
+            and ast.dump(node.left, include_attributes=False) == expected_dump
+            and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value == current
         ]
         if len(matches) != 1:
-            raise AssertionError("Baseline-reader mutation expected one exact filter expression: " + current)
-        matches[0].value = replacement
+            raise AssertionError(
+                "Baseline-reader AST mutation expected one exact comparison: "
+                + left_expression + " == " + repr(current)
+                + "; found=" + str(len(matches))
+            )
+        matches[0].comparators[0].value = replacement
 
-    for label, current, replacement in (
+    baseline_reader_mutations = (
         (
             "wrong-baseline-reader-function",
-            "node.value.func.id == 'latest_menu_action_dispatch_id'",
-            "node.value.func.id == 'wait_for_menu_action_dispatch'",
+            "node.value.func.id",
+            "latest_menu_action_dispatch_id",
+            "wait_for_menu_action_dispatch",
         ),
         (
             "wrong-baseline-reader-arity",
-            "len(node.value.args) == 2",
-            "len(node.value.args) == 3",
+            "len(node.value.args)",
+            2,
+            3,
         ),
         (
             "wrong-baseline-reader-label",
-            "node.value.args[0].id == 'label'",
-            "node.value.args[0].id == 'action_label'",
+            "node.value.args[0].id",
+            "label",
+            "action_label",
         ),
         (
             "wrong-baseline-reader-deadline",
-            "node.value.args[1].id == 'destination_deadline'",
-            "node.value.args[1].id == 'menu_close_deadline'",
+            "node.value.args[1].id",
+            "destination_deadline",
+            "menu_close_deadline",
         ),
         (
             "wrong-baseline-assignment-target",
-            "node.targets[0].id == 'baseline_dispatch_id'",
-            "node.targets[0].id == 'stale_dispatch_id'",
+            "node.targets[0].id",
+            "baseline_dispatch_id",
+            "stale_dispatch_id",
         ),
-    ):
+    )
+    for label, left_expression, current, replacement_value in baseline_reader_mutations:
         mutated = mutate_helper(
-            lambda helper, current=current, replacement=replacement:
-                replace_baseline_assignment_filter(helper, current, replacement)
+            lambda helper, left_expression=left_expression, current=current,
+                   replacement_value=replacement_value:
+                replace_baseline_assignment_filter(
+                    helper, left_expression, current, replacement_value
+                )
         )
         problems = menu_action_route_acceptance_helper_violations(mutated)
         expected = "menu-action-route-must-validate-the-live-baseline-reader"
         if expected not in problems:
-            raise AssertionError(label + " escaped its exact baseline-reader mutation; got=" + repr(problems))
+            raise AssertionError(
+                label + " escaped its AST-layer mutation; got=" + repr(problems)
+            )
 
     print(
-        "[preflight][menu-action-route-acceptance] PASS destination arity=3; exact fresh baseline "
-        "reader/function/label/deadline/target; forwarded baseline; baseline-before-tap; mutations=8/8",
+        "[preflight][menu-action-route-acceptance] PASS destination arity=3; baseline assignment "
+        "AST filter detects wrong reader/function/arity/label/deadline/target; forwarded baseline; "
+        "baseline-before-tap; mutations=8/8",
         flush=True,
     )
 
