@@ -312,6 +312,9 @@ from ui_observation_recovery import (
     APP_VIEW_FALLBACK_MINIMUM_SECONDS,
     APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
     APP_VIEW_OWNER_PROBE_MAX_SECONDS,
+    APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS,
+    APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS,
+    APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
     LAUNCHER_PACKAGE,
     LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
@@ -330,6 +333,8 @@ from ui_observation_recovery import (
     app_view_fallback_budget_ready,
     app_view_marker_budget_ready,
     app_view_owner_probe_timeout,
+    app_view_owner_probe_deadline,
+    app_view_snapshot_progress_timeout,
     classify_launcher_hierarchy,
     classify_launcher_hierarchy_payload,
     classify_postmortem,
@@ -354,6 +359,7 @@ from menu_scroll_policy import (
     MENU_WINDOW_MAX_LIFT_ATTEMPTS,
     menu_window_layout_retry_allowed,
     menu_window_layout_was_applied,
+    menu_window_layout_observation_pending,
     menu_action_target_center,
     menu_scroll_center_x,
     menu_scroll_contract_reason,
@@ -407,6 +413,12 @@ def _validate_menu_window_layout_acceptance_bindings() -> None:
         not menu_window_layout_was_applied(2129, 2070, 2114, 2114)
         or menu_window_layout_was_applied(2129, 2129, 2114, 2114)
         or menu_window_layout_was_applied(2129, 2070, 2114, 2113)
+        or not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_000, 1_500)
+        or not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_499, 1_500)
+        or menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1_500, 1_500)
+        or menu_window_layout_observation_pending(2129, 2070, 2114, 2114, 1_000, 1_500)
+        or menu_window_layout_observation_pending(2129, 2130, 2114, 2114, 1_000, 1_500)
+        or menu_window_layout_observation_pending(2129, 2129, 2114, 2113, 1_000, 1_500)
         or not menu_scroll_viewport_clears_dock((38, 466, 1042, 2070), 2114, 44)
     ):
         raise AssertionError(sync_reason)
@@ -5622,15 +5634,27 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     owner_line = ""
     owner_kind = None
     owner_observations = []
-    while time.monotonic() < deadline:
-        owner_remaining = deadline - time.monotonic()
-        owner_timeout = app_view_owner_probe_timeout(owner_remaining)
-        if owner_timeout is None:
-            break
-        owner_dump = adb(
-            "shell", "dumpsys", "activity", "activities",
-            timeout=owner_timeout, check=False
+    owner_probe_started = time.monotonic()
+    owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
+    while time.monotonic() < owner_probe_deadline:
+        owner_remaining = min(
+            owner_probe_deadline - time.monotonic(),
+            deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
         )
+        owner_timeout = min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_remaining)
+        if owner_timeout <= 0.05:
+            break
+        try:
+            owner_result = bounded_adb_command(
+                ["shell", "dumpsys", "activity", "activities"],
+                timeout=owner_timeout,
+                check=False,
+                return_result=True,
+            )
+            owner_dump = owner_result.stdout
+        except Exception as error:
+            owner_dump = ""
+            owner_observations.append("owner-probe-error:" + repr(error))
         activity_lines = owner_dump.splitlines()
         owner_line = next((line for line in activity_lines if "topResumedActivity" in line), "")
         if not owner_line:
@@ -5642,7 +5666,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             owner_kind = "normal"
             break
         owner_observations.append(owner_line or "no-resumed-Activity")
-        owner_sleep_budget = deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+        owner_sleep_budget = owner_probe_deadline - time.monotonic()
         if owner_sleep_budget > 0:
             time.sleep(min(0.12, owner_sleep_budget))
     if owner_kind is None:
@@ -5716,20 +5740,40 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
     # Off-main receiver work is posted to the Activity main Looper. "queued" is an
     # intermediate state; wait for the same nonce and same Activity/process to publish.
-    # Reserve a separate window to read the tree and its ownership metadata.
-    progress_deadline = min(
-        deadline,
-        time.monotonic() + min(16.0, max(0.15, deadline - time.monotonic() - 4.0)),
+    # Keep the app's 2.20s Main-Looper watchdog + 250ms poll tail, then reserve
+    # a bounded window for the nonce-bound tree and owner metadata reads.
+    progress_started = time.monotonic()
+    progress_result_read_reserve_seconds = (
+        3.5 if require_web_dom else APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS
     )
+    progress_timeout = app_view_snapshot_progress_timeout(
+        deadline - progress_started,
+        result_read_reserve_seconds=progress_result_read_reserve_seconds,
+    )
+    if progress_timeout is None:
+        raise UiObservationUnavailableError(
+            "uiautomator-app-snapshot-progress-budget-unavailable: "
+            f"remaining={max(0.0, deadline - progress_started):.3f}s "
+            f"requiredProgress={APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS:.3f}s "
+            f"resultReadReserve={progress_result_read_reserve_seconds:.3f}s"
+        )
+    progress_deadline = progress_started + progress_timeout
 
     def read_app_owned_progress(_remaining):
         remaining = progress_deadline - time.monotonic()
         if remaining <= 0.03:
             return None, ""
-        output = adb(
-            "shell", "run-as", package, "cat", progress_path,
-            timeout=min(1.0, remaining), check=False
+        result = bounded_adb_command(
+            ["shell", "run-as", package, "cat", progress_path],
+            timeout=min(0.80, remaining),
+            check=False,
+            return_result=True,
         )
+        output = result.stdout if isinstance(result.stdout, str) else ""
+        if result.returncode != 0:
+            raise RuntimeError(
+                "ui-tree-progress-read-returncode=" + str(result.returncode) + "; " + output[-500:]
+            )
         try:
             parsed = json.loads(output)
             candidate = parsed if isinstance(parsed, dict) else None
@@ -5763,11 +5807,22 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     last_read_error = ""
     while time.monotonic() < deadline:
         try:
-            raw_json = adb(
-                "shell", "run-as", package, "cat", cache_path,
-                timeout=2.0, check=False
+            cache_remaining = deadline - time.monotonic()
+            if cache_remaining <= 0.05:
+                last_read_error = "cache-read-not-started:result-read-reserve-exhausted"
+                break
+            cache_result = bounded_adb_command(
+                ["shell", "run-as", package, "cat", cache_path],
+                timeout=min(0.90, cache_remaining),
+                check=False,
+                return_result=True,
             )
-            candidate = json.loads(raw_json)
+            raw_json = cache_result.stdout if isinstance(cache_result.stdout, str) else ""
+            if cache_result.returncode != 0:
+                last_read_error = "cache-cat-returncode=" + str(cache_result.returncode) + ": " + raw_json[-500:]
+                candidate = None
+            else:
+                candidate = json.loads(raw_json)
         except Exception as error:
             last_read_error = repr(error)
             candidate = None
@@ -5788,15 +5843,35 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         time.sleep(min(0.12, max(0.0, deadline - time.monotonic())))
 
     if records is None:
-        file_state = adb(
-            "shell", "run-as", package, "ls", "-l", cache_path,
-            timeout=1.5, check=False
-        )
+        file_state = ""
+        write_error = ""
+        diagnostic_remaining = deadline - time.monotonic()
+        if diagnostic_remaining > 0.05:
+            try:
+                file_state_result = bounded_adb_command(
+                    ["shell", "run-as", package, "ls", "-l", cache_path],
+                    timeout=min(0.10, diagnostic_remaining),
+                    check=False,
+                    return_result=True,
+                )
+                file_state = file_state_result.stdout if isinstance(file_state_result.stdout, str) else ""
+            except Exception as diagnostic_error:
+                file_state = repr(diagnostic_error)
+        diagnostic_remaining = deadline - time.monotonic()
         error_path = "cache/nqv-ui-tree-error-" + request_id + ".json"
-        write_error = adb(
-            "shell", "run-as", package, "cat", error_path,
-            timeout=1.5, check=False
-        )
+        if diagnostic_remaining > 0.05:
+            try:
+                write_error_result = bounded_adb_command(
+                    ["shell", "run-as", package, "cat", error_path],
+                    timeout=min(0.10, diagnostic_remaining),
+                    check=False,
+                    return_result=True,
+                )
+                write_error = write_error_result.stdout if isinstance(write_error_result.stdout, str) else ""
+            except Exception as diagnostic_error:
+                write_error = repr(diagnostic_error)
+        else:
+            write_error = "write-error-read-not-started:result-read-reserve-exhausted"
         write_failure = None
         try:
             parsed_error = json.loads(write_error)
@@ -5827,18 +5902,41 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         )
 
     metadata_path = "cache/nqv-ui-tree-meta-" + request_id + ".json"
-    metadata_output = adb(
-        "shell", "run-as", package, "cat", metadata_path,
-        timeout=1.5, check=False
+    metadata_remaining = deadline - time.monotonic()
+    if metadata_remaining <= 0.05:
+        raise UiObservationUnavailableError(
+            "uiautomator-app-snapshot-metadata-read-budget-exhausted: "
+            f"remaining={max(0.0, metadata_remaining):.3f}s"
+        )
+    metadata_result = bounded_adb_command(
+        ["shell", "run-as", package, "cat", metadata_path],
+        timeout=min(0.25, metadata_remaining),
+        check=False,
+        return_result=True,
     )
+    metadata_output = metadata_result.stdout if isinstance(metadata_result.stdout, str) else ""
+    if metadata_result.returncode != 0:
+        metadata_output = "metadata-cat-returncode=" + str(metadata_result.returncode) + "; " + metadata_output
     try:
         metadata = json.loads(metadata_output)
     except Exception as error:
-        metadata_error_output = adb(
-            "shell", "run-as", package, "cat",
-            "cache/nqv-ui-tree-error-" + request_id + ".json",
-            timeout=1.0, check=False
-        )
+        metadata_error_output = "metadata-error-read-not-started:result-read-reserve-exhausted"
+        metadata_error_remaining = deadline - time.monotonic()
+        if metadata_error_remaining > 0.05:
+            try:
+                metadata_error_result = bounded_adb_command(
+                    ["shell", "run-as", package, "cat",
+                     "cache/nqv-ui-tree-error-" + request_id + ".json"],
+                    timeout=min(0.10, metadata_error_remaining),
+                    check=False,
+                    return_result=True,
+                )
+                metadata_error_output = (
+                    metadata_error_result.stdout
+                    if isinstance(metadata_error_result.stdout, str) else ""
+                )
+            except Exception as metadata_error:
+                metadata_error_output = repr(metadata_error)
         raise RuntimeError(
             "uiautomator-app-snapshot-metadata-invalid: "
             f"request={request_id}; metadataRead={metadata_output[-900:]}; "
@@ -5924,12 +6022,21 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         " request=" + request_id,
         flush=True
     )
-    adb(
-        "shell", "run-as", package, "rm", "-f",
-        cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
-        progress_path,
-        timeout=1.0, check=False
-    )
+    cleanup_remaining = deadline - time.monotonic()
+    if cleanup_remaining > 0.05:
+        try:
+            bounded_adb_command(
+                ["shell", "run-as", package, "rm", "-f",
+                 cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
+                 progress_path],
+                timeout=min(0.10, cleanup_remaining),
+                check=False,
+            )
+        except Exception as cleanup_error:
+            print(
+                "[acceptance][uiautomator-fallback] cache cleanup deferred: " + repr(cleanup_error),
+                flush=True,
+            )
     return root
 
 def _classify_debug_receiver_delivery(result_code, broadcast_output):
@@ -7556,6 +7663,16 @@ def _test_ui_observation_budget_1071():
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
     planner_policy = member(policy_source, "def ui_observation_plan(", "\ndef app_view_owner_probe_timeout(")
+    owner_probe_deadline_policy = member(
+        policy_source,
+        "def app_view_owner_probe_deadline(",
+        "\ndef app_view_snapshot_progress_timeout(",
+    )
+    snapshot_progress_policy = member(
+        policy_source,
+        "def app_view_snapshot_progress_timeout(",
+        "\ndef app_view_marker_budget_ready(",
+    )
     receiver_readiness_poll_member = member(source, "def wait_for_acceptance_channel_ready(", "\ndef _test_acceptance_channel_readiness_retry_fixtures(")
     snapshot_readiness_poll_member = member(source, "def wait_for_acceptance_snapshot_ready(", "\ndef _test_cold_start_snapshot_readiness_fixtures(")
     snapshot_behavior_fixture_member = member(source, "def _test_cold_start_snapshot_readiness_fixtures(", "\ndef _test_cold_start_receiver_readiness_fixtures(")
@@ -7565,6 +7682,20 @@ def _test_ui_observation_budget_1071():
     # Stop at the very next production definition. The previous end marker
     # spanned thousands of lines and included this fixture, duplicating tokens.
     fallback_member = member(source, "def application_ui_tree_snapshot(", "\ndef _classify_debug_receiver_delivery(")
+    app_snapshot_progress_reader_member = member(
+        fallback_member,
+        "    def read_app_owned_progress(_remaining):",
+        "\n\n    progress_wait = _wait_for_published_snapshot_progress(",
+    )
+    if fallback_member.count(app_snapshot_progress_reader_member) != 1:
+        raise AssertionError(
+            "app-view progress reader extraction must bind exactly one local reader function"
+        )
+    visual_fallback_member = member(
+        source,
+        "def visual_application_ui_tree_snapshot(",
+        "\ndef _capture_ui_tree_recovery_diagnostics(",
+    )
     section_member = member(source, "def section(name, timeout=360.0):", "\ndef section_done(")
     section_done_member = member(source, "def section_done(", "\ndef _write_watchdog_evidence(")
     progress_recorder_member = member(source, "def record_ui_observation_progress(", "\ndef reserve_ui_observation_budget(")
@@ -7753,6 +7884,82 @@ def _test_ui_observation_budget_1071():
     menu_activity_source = Path(
         "app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt"
     ).read_text(encoding="utf-8")
+    menu_window_lift_policy_source = Path(
+        "app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt"
+    ).read_text(encoding="utf-8")
+    menu_window_lift_test_source = Path(
+        "app/src/test/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicyTest.kt"
+    ).read_text(encoding="utf-8")
+    menu_python_policy_source = Path(".github/scripts/menu_scroll_policy.py").read_text(encoding="utf-8")
+    menu_window_lift_retry_policy_member = member(
+        menu_window_lift_policy_source,
+        "    fun shouldRetryAppliedWindowLiftObservation(",
+        "\n\n    const val DIAGNOSTIC_STATE_MARKER =",
+    )
+    if menu_window_lift_policy_source.count(menu_window_lift_retry_policy_member) != 1:
+        raise AssertionError("menu window-lift retry policy extraction must bind exactly one live function")
+    if "menuWindowLiftReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline" not in menu_window_lift_test_source:
+        raise AssertionError("menu window-lift retry policy must retain its same-dock/deadline unit fixture")
+    initial_settle_priority_tokens = (
+        "fun shouldPrioritizeInitialGeometrySettle(",
+        "animationFinished && settleRunnablePending",
+    )
+    if any(token not in menu_window_lift_policy_source for token in initial_settle_priority_tokens):
+        raise AssertionError("menu initial settle priority must be terminal-animation and pending-runnable gated")
+    if "animationCompletionPrioritizesPendingSettleOnlyWhenPending" not in menu_window_lift_test_source:
+        raise AssertionError("menu initial settle priority must retain its Kotlin regression fixture")
+    if "menu_initial_geometry_settle_should_restart(" not in menu_python_policy_source:
+        raise AssertionError("menu initial settle Python mirror is missing")
+    initial_settle_callsite_tokens = (
+        "if (menuGeometryStartedAtUptimeMs != 0L) return",
+        "val pendingSettle = menuGeometrySettleRunnable",
+        "MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(",
+        "uiHandler.removeCallbacks(pendingSettle!!)",
+        "menuGeometrySettleRunnable = null",
+        "scheduleMenuGeometryMeasurement(source)",
+    )
+    if any(token not in menu_activity_source for token in initial_settle_callsite_tokens):
+        raise AssertionError("menu terminal-animation settle must reprioritize pending sample without deadline reset")
+
+    def require_menu_window_lift_retry_policy(actual):
+        required = (
+            "beforeScrollBottomPx > 0",
+            "afterScrollBottomPx == beforeScrollBottomPx",
+            "beforeDockTopPx > 0",
+            "afterDockTopPx == beforeDockTopPx",
+            "nowUptimeMs >= 0L",
+            "deadlineUptimeMs > nowUptimeMs",
+        )
+        missing = [token for token in required if token not in actual]
+        if missing:
+            raise AssertionError(
+                "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+                "a fixed dock, and the original strict deadline"
+            )
+
+    def require_menu_window_lift_retry_callsite(actual):
+        required = (
+            "var menuGeometryWindowLiftRunnable: Runnable? = null",
+            "menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }",
+            "var menuGeometryWindowLiftRecheckScheduler: ((Int, Int, Int) -> Unit)? = null",
+            "menuGeometryWindowLiftRecheckScheduler = fun(",
+            "MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(",
+            "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
+            "if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return",
+            "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+            "nextCheckUptimeMs <= nowUptimeMs",
+            "menuGeometryWindowLiftRecheckScheduler?.invoke(",
+            "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
+        )
+        missing = [token for token in required if token not in actual]
+        if missing:
+            raise AssertionError(
+                "menu window-lift re-observation must stay single-owner, cancellable, frame-bounded, "
+                "and inside the original absolute deadline"
+            )
+
+    require_menu_window_lift_retry_policy(menu_window_lift_retry_policy_member)
+    require_menu_window_lift_retry_callsite(menu_activity_source)
     def menu_failure_identity_violations(candidate):
         violations = []
         if "var menuGeometryInstanceId = 0" not in candidate:
@@ -8325,6 +8532,321 @@ def _test_ui_observation_budget_1071():
             if len(resets) != 1:
                 raise AssertionError("section progress and grace grant state must reset independently at every section boundary")
 
+    def require_app_view_owner_probe_contract(actual):
+        parse_live_member(actual, "app-view foreground-owner probe")
+        start_marker = "owner_probe_started = time.monotonic()"
+        end_marker = "    if owner_kind is None:"
+        start = actual.find(start_marker)
+        if start >= 0:
+            start = actual.rfind(chr(10), 0, start) + 1
+        end = actual.find(end_marker, start + len(start_marker))
+        if start < 0 or end < 0:
+            raise AssertionError(
+                "app-view owner probe must expose its bounded phase before marker validation"
+            )
+        owner_block = actual[start:end]
+        owner_tree = ast.parse("def _owner_probe_fixture():\n" + owner_block)
+        owner_nodes = list(ast.walk(owner_tree))
+        deadline_assignments = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "owner_probe_deadline"
+        ]
+        expected_deadline = ast.parse(
+            "app_view_owner_probe_deadline(owner_probe_started, deadline)",
+            mode="eval",
+        ).body
+        if (
+            len(deadline_assignments) != 1
+            or ast.dump(deadline_assignments[0].value, include_attributes=False)
+                != ast.dump(expected_deadline, include_attributes=False)
+        ):
+            raise AssertionError("app-view owner probe must have one hard cumulative deadline")
+        expected_loop = ast.parse(
+            "time.monotonic() < owner_probe_deadline", mode="eval"
+        ).body
+        owner_loops = [
+            node for node in owner_nodes
+            if isinstance(node, ast.While)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_loop, include_attributes=False)
+        ]
+        if len(owner_loops) != 1:
+            raise AssertionError("owner retry loop must stop at its cumulative probe deadline")
+        one_shot_reads = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "bounded_adb_command"
+        ]
+        hidden_retry_reads = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "adb"
+        ]
+        if len(one_shot_reads) != 1 or hidden_retry_reads:
+            raise AssertionError(
+                "foreground-owner read must use one-shot bounded ADB, not hidden transport retries"
+            )
+        required_tokens = (
+            "deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+            "owner_probe_deadline - time.monotonic()",
+            "timeout=owner_timeout",
+            "owner_sleep_budget = owner_probe_deadline - time.monotonic()",
+            "owner_result.stdout",
+        )
+        missing = [token for token in required_tokens if token not in owner_block]
+        if missing:
+            raise AssertionError(
+                "owner probe must preserve the marker window through its full operation budget: "
+                + repr(missing)
+            )
+        return owner_block
+
+    def require_app_view_owner_probe_deadline_policy(actual):
+        tree = ast.parse(actual, filename="<app-view-owner-probe-deadline-policy>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "app_view_owner_probe_deadline"
+        ]
+        if len(functions) != 1:
+            raise AssertionError("owner-probe deadline policy must have one live definition")
+        function = functions[0]
+        arguments = [argument.arg for argument in function.args.args]
+        if arguments != ["started_at", "fallback_deadline"]:
+            raise AssertionError("owner-probe deadline policy must bind both monotonic endpoints")
+        returns = [
+            node.value for node in ast.walk(function)
+            if isinstance(node, ast.Return) and node.value is not None
+        ]
+        expected = ast.parse(
+            "max(started, min(started + APP_VIEW_OWNER_PROBE_MAX_SECONDS, "
+            "deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS))",
+            mode="eval",
+        ).body
+        if (
+            len(returns) != 1
+            or ast.dump(returns[0], include_attributes=False)
+                != ast.dump(expected, include_attributes=False)
+        ):
+            raise AssertionError(
+                "owner-probe deadline policy must cap cumulative probing at 2.00s and reserve 2.75s for marker reads"
+            )
+        required_validation = (
+            "started = float(started_at)",
+            "deadline = float(fallback_deadline)",
+            "if not math.isfinite(started) or not math.isfinite(deadline):",
+            "if started < 0 or deadline < 0:",
+        )
+        missing = [token for token in required_validation if token not in actual]
+        if missing:
+            raise AssertionError(
+                "owner-probe deadline policy must reject invalid monotonic endpoints: " + repr(missing)
+            )
+
+    def require_app_view_snapshot_progress_contract(actual, visual=False):
+        tree = parse_live_member(actual, "app-view snapshot progress budget")
+        assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "progress_timeout"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "app_view_snapshot_progress_timeout"
+        ]
+        if len(assignments) != 1:
+            raise AssertionError(
+                "app-view snapshot progress must use one shared deadline policy with the result-read reserve"
+            )
+        expected_remaining = (
+            "operation_deadline - progress_started" if visual
+            else "deadline - progress_started"
+        )
+        expected_arg = ast.parse(expected_remaining, mode="eval").body
+        budget_call = assignments[0].value
+        if (
+            not budget_call.args
+            or ast.dump(budget_call.args[0], include_attributes=False)
+                != ast.dump(expected_arg, include_attributes=False)
+        ):
+            raise AssertionError(
+                "app-view snapshot progress must derive its timeout from the original live operation deadline"
+            )
+        progress_deadlines = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "progress_deadline"
+                for target in node.targets
+            )
+        ]
+        expected_deadline_expression = (
+            "progress_started + min(14.0, progress_timeout)" if visual
+            else "progress_started + progress_timeout"
+        )
+        expected_deadline = ast.parse(
+            expected_deadline_expression, mode="eval"
+        ).body
+        if (
+            len(progress_deadlines) != 1
+            or ast.dump(progress_deadlines[0], include_attributes=False)
+                != ast.dump(expected_deadline, include_attributes=False)
+        ):
+            raise AssertionError(
+                "app-view snapshot progress deadline must derive from the original bounded timeout"
+            )
+        reserve = next(
+            (
+                keyword.value for keyword in budget_call.keywords
+                if keyword.arg == "result_read_reserve_seconds"
+            ),
+            None,
+        )
+        expected_reserve = ast.Name(id="progress_result_read_reserve_seconds", ctx=ast.Load())
+        if reserve is None or ast.dump(reserve, include_attributes=False) != ast.dump(
+            expected_reserve, include_attributes=False
+        ):
+            raise AssertionError(
+                "visual app-view progress must preserve the DOM/native result-read reserve"
+                if visual else
+                "app-view snapshot progress must pass its measured result-read reserve to the shared policy"
+            )
+        reserve_assignments = [
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name)
+                and target.id == "progress_result_read_reserve_seconds"
+                for target in node.targets
+            )
+        ]
+        if len(reserve_assignments) != 1:
+            raise AssertionError("app-view snapshot progress must assign one explicit result-read reserve")
+        reserve_value = reserve_assignments[0]
+        if visual:
+            if ast.dump(reserve_value, include_attributes=False) != ast.dump(
+                ast.Constant(value=3.5), include_attributes=False
+            ):
+                raise AssertionError(
+                    "visual app-view must keep its original 3.5s native/DOM/metadata result-read reserve"
+                )
+            readers = [
+                node for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == "read_visual_progress"
+            ]
+            if len(readers) != 1:
+                raise AssertionError("visual app-view progress reader must remain a unique local function")
+            bounded_calls = [
+                node for node in ast.walk(readers[0])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "run_bounded"
+            ]
+            if len(bounded_calls) != 1:
+                raise AssertionError("visual app-view progress read must remain one-shot bounded ADB")
+            return
+
+        if (
+            not isinstance(reserve_value, ast.IfExp)
+            or ast.dump(reserve_value.test, include_attributes=False)
+                != ast.dump(ast.Name(id="require_web_dom", ctx=ast.Load()), include_attributes=False)
+            or ast.dump(reserve_value.body, include_attributes=False)
+                != ast.dump(ast.Constant(value=3.5), include_attributes=False)
+            or ast.dump(reserve_value.orelse, include_attributes=False)
+                != ast.dump(ast.Name(id="APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS", ctx=ast.Load()), include_attributes=False)
+        ):
+            raise AssertionError(
+                "app-view snapshot must keep 3.5s for WebView DOM and 1.25s for native-only result reads"
+            )
+        readers = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "read_app_owned_progress"
+        ]
+        if len(readers) != 1:
+            raise AssertionError("app-view progress reader must be a unique local function")
+        calls = [
+            node for node in ast.walk(readers[0])
+            if isinstance(node, ast.Call)
+        ]
+        bounded_reads = [
+            node for node in calls
+            if isinstance(node.func, ast.Name) and node.func.id == "bounded_adb_command"
+        ]
+        hidden_retry_reads = [
+            node for node in calls
+            if isinstance(node.func, ast.Name) and node.func.id == "adb"
+        ]
+        if len(bounded_reads) != 1 or hidden_retry_reads:
+            raise AssertionError(
+                "app-view progress reads must use one-shot bounded ADB without hidden transport retries"
+            )
+
+    def require_app_view_snapshot_progress_policy(actual):
+        tree = ast.parse(actual, filename="<app-view-snapshot-progress-policy>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "app_view_snapshot_progress_timeout"
+        ]
+        if len(functions) != 1:
+            raise AssertionError("snapshot progress policy must have one live definition")
+        function = functions[0]
+        arguments = [argument.arg for argument in function.args.args]
+        if arguments != ["remaining_seconds", "result_read_reserve_seconds"]:
+            raise AssertionError("snapshot progress policy must bind remaining and result-read reserve")
+        capped_returns = [
+            node.value for node in ast.walk(function)
+            if isinstance(node, ast.Return)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "min"
+        ]
+        expected = ast.parse(
+            "min(APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS, progress_budget)",
+            mode="eval",
+        ).body
+        if (
+            len(capped_returns) != 1
+            or ast.dump(capped_returns[0], include_attributes=False)
+                != ast.dump(expected, include_attributes=False)
+        ):
+            raise AssertionError("snapshot progress policy must retain its 16.0s maximum cap")
+        required_if = ast.parse(
+            "progress_budget + 0.000001 < required_progress", mode="eval"
+        ).body
+        deadline_guards = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(required_if, include_attributes=False)
+            and any(
+                isinstance(statement, ast.Return)
+                and isinstance(statement.value, ast.Constant)
+                and statement.value.value is None
+                for statement in node.body
+            )
+        ]
+        if len(deadline_guards) != 1:
+            raise AssertionError(
+                "snapshot progress policy must fail closed unless the full Main-Looper/poll window fits"
+            )
+        for token in (
+            "math.isfinite(remaining)",
+            "math.isfinite(result_reserve)",
+            "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
+            "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
+        ):
+            if token not in actual:
+                raise AssertionError("snapshot progress policy is missing finite/deadline guard " + token)
+
     def require_call_count(actual, function_name, expected_count, reason):
         tree = parse_live_member(actual, function_name)
         count = sum(
@@ -8733,7 +9255,8 @@ def _test_ui_observation_budget_1071():
     for helper_name in (
         "ui_observation_plan", "ui_observation_grace_seconds",
         "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
-        "app_view_owner_probe_timeout",
+        "app_view_owner_probe_timeout", "app_view_owner_probe_deadline",
+        "app_view_snapshot_progress_timeout",
         "launcher_attempt_timeout", "launcher_observation_readiness",
         "launcher_retry_recovery_decision", "classify_launcher_hierarchy_payload",
         "parse_launcher_ps_processes", "resolve_launcher_process_identity",
@@ -8831,6 +9354,12 @@ def _test_ui_observation_budget_1071():
         fallback_member, "wait_for_acceptance_channel_ready", 1,
         "app-owned snapshot must wait for the current resumed receiver/Activity",
     )
+    owner_probe_member = require_app_view_owner_probe_contract(fallback_member)
+    require_app_view_owner_probe_deadline_policy(owner_probe_deadline_policy)
+    require_app_view_snapshot_progress_policy(snapshot_progress_policy)
+    require_app_view_snapshot_progress_contract(fallback_member, visual=False)
+    require_app_view_snapshot_progress_contract(visual_fallback_member, visual=True)
+
     require_call_count(
         fallback_member, "_validate_dispatch_against_readiness", 1,
         "app-owned snapshot must cross-check dispatch against live receiver readiness",
@@ -9512,6 +10041,192 @@ def _test_ui_observation_budget_1071():
     if classify_ui_observation_outcome(True, True) != "FAIL_ASSERT":
         raise AssertionError("A valid hierarchy with a failed video assertion must remain FAIL_ASSERT")
 
+    mutated_menu_lift_pending_guard = mutate_exactly_once(
+        menu_window_lift_retry_policy_member,
+        "afterScrollBottomPx == beforeScrollBottomPx",
+        "afterScrollBottomPx != beforeScrollBottomPx",
+        "Menu window-lift pending layout guard",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_lift_pending_guard,
+        require_menu_window_lift_retry_policy,
+        "Menu window-lift pending layout guard",
+        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        "a fixed dock, and the original strict deadline",
+    )
+
+    mutated_menu_lift_dock_guard = mutate_exactly_once(
+        menu_window_lift_retry_policy_member,
+        "afterDockTopPx == beforeDockTopPx",
+        "afterDockTopPx != beforeDockTopPx",
+        "Menu window-lift fixed dock guard",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_lift_dock_guard,
+        require_menu_window_lift_retry_policy,
+        "Menu window-lift fixed dock guard",
+        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        "a fixed dock, and the original strict deadline",
+    )
+
+    mutated_menu_lift_deadline_guard = mutate_exactly_once(
+        menu_window_lift_retry_policy_member,
+        "deadlineUptimeMs > nowUptimeMs",
+        "deadlineUptimeMs >= nowUptimeMs",
+        "Menu window-lift strict deadline guard",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_lift_deadline_guard,
+        require_menu_window_lift_retry_policy,
+        "Menu window-lift strict deadline guard",
+        "menu window-lift pending-layout policy must require unchanged positive ScrollView bounds, "
+        "a fixed dock, and the original strict deadline",
+    )
+
+    mutated_menu_lift_unbounded_scheduler = mutate_exactly_once(
+        menu_activity_source,
+        "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
+        "uiHandler.post(windowLiftRecheck)",
+        "Menu window-lift bounded recheck scheduling",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_lift_unbounded_scheduler,
+        require_menu_window_lift_retry_callsite,
+        "Menu window-lift bounded recheck scheduling",
+        "menu window-lift re-observation must stay single-owner, cancellable, frame-bounded, "
+        "and inside the original absolute deadline",
+    )
+
+    mutated_owner_probe_deadline = mutate_exactly_once(
+        fallback_member,
+        "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
+        "owner_probe_deadline = deadline",
+        "Owner probe hard deadline",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_deadline, require_app_view_owner_probe_contract,
+        "Owner probe hard deadline",
+        "app-view owner probe must have one hard cumulative deadline",
+    )
+    mutated_owner_probe_retries = mutate_exactly_once(
+        fallback_member,
+        "owner_result = bounded_adb_command(",
+        "owner_result = adb(",
+        "Owner probe hidden ADB retries",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_retries, require_app_view_owner_probe_contract,
+        "Owner probe hidden ADB retries",
+        "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
+    )
+
+    mutated_snapshot_progress_deadline = mutate_exactly_once(
+        fallback_member,
+        "        deadline - progress_started,",
+        "        deadline - time.monotonic() - 4.0,",
+        "Snapshot progress four-second reserve regression",
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_progress_deadline,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "Snapshot progress four-second reserve regression",
+        "app-view snapshot progress must derive its timeout from the original live operation deadline",
+    )
+    mutated_app_snapshot_progress_reader = mutate_exactly_once(
+        app_snapshot_progress_reader_member,
+        "        result = bounded_adb_command(",
+        "        result = adb(",
+        "Snapshot progress hidden ADB retries",
+    )
+    mutated_snapshot_progress_hidden_retries = fallback_member.replace(
+        app_snapshot_progress_reader_member,
+        mutated_app_snapshot_progress_reader,
+        1,
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_progress_hidden_retries,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "Snapshot progress hidden ADB retries",
+        "app-view progress reads must use one-shot bounded ADB without hidden transport retries",
+    )
+    mutated_visual_snapshot_result_reserve = mutate_exactly_once(
+        visual_fallback_member,
+        "result_read_reserve_seconds=progress_result_read_reserve_seconds,",
+        "result_read_reserve_seconds=0.0,",
+        "Visual snapshot result-read reserve",
+    )
+    require_mutation_rejected_by(
+        mutated_visual_snapshot_result_reserve,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=True),
+        "Visual snapshot result-read reserve",
+        "visual app-view progress must preserve the DOM/native result-read reserve",
+    )
+
+    mutated_visual_snapshot_reader_removed = mutate_exactly_once(
+        visual_fallback_member,
+        "        def read_visual_progress(_remaining):",
+        "        def read_visual_progress_removed(_remaining):",
+        "Visual snapshot reader removed",
+    )
+    require_mutation_rejected_by(
+        mutated_visual_snapshot_reader_removed,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=True),
+        "Visual snapshot reader removed",
+        "visual app-view progress reader must remain a unique local function",
+    )
+
+    mutated_visual_snapshot_reader_unbounded = mutate_exactly_once(
+        visual_fallback_member,
+        "            output = run_bounded(",
+        "            output = run_bounded_removed(",
+        "Visual snapshot reader unbounded transport",
+    )
+    require_mutation_rejected_by(
+        mutated_visual_snapshot_reader_unbounded,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=True),
+        "Visual snapshot reader unbounded transport",
+        "visual app-view progress read must remain one-shot bounded ADB",
+    )
+
+    mutated_app_snapshot_reader_removed = mutate_exactly_once(
+        fallback_member,
+        "    def read_app_owned_progress(_remaining):",
+        "    def read_app_owned_progress_removed(_remaining):",
+        "App snapshot reader removed",
+    )
+    require_mutation_rejected_by(
+        mutated_app_snapshot_reader_removed,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "App snapshot reader removed",
+        "app-view progress reader must be a unique local function",
+    )
+
+    mutated_app_snapshot_result_reserve = mutate_exactly_once(
+        fallback_member,
+        "result_read_reserve_seconds=progress_result_read_reserve_seconds,",
+        "result_read_reserve_seconds=0.0,",
+        "App snapshot result-read reserve",
+    )
+    require_mutation_rejected_by(
+        mutated_app_snapshot_result_reserve,
+        lambda actual: require_app_view_snapshot_progress_contract(actual, visual=False),
+        "App snapshot result-read reserve",
+        "app-view snapshot progress must pass its measured result-read reserve to the shared policy",
+    )
+
+    mutated_snapshot_progress_maximum = mutate_exactly_once(
+        snapshot_progress_policy,
+        "return min(APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS, progress_budget)",
+        "return progress_budget",
+        "Snapshot progress maximum cap",
+    )
+    require_mutation_rejected_by(
+        mutated_snapshot_progress_maximum,
+        require_app_view_snapshot_progress_policy,
+        "Snapshot progress maximum cap",
+        "snapshot progress policy must retain its 16.0s maximum cap",
+    )
+
     expected_harness_mutations = {
         "Menu scroll trusts stale row signature",
         "Menu scroll viewport overlaps fixed dock",
@@ -9543,6 +10258,20 @@ def _test_ui_observation_budget_1071():
         "Modal focus owner",
         "WebView focus",
         "Empty hierarchy",
+        "Owner probe hard deadline",
+        "Owner probe hidden ADB retries",
+        "Snapshot progress four-second reserve regression",
+        "Snapshot progress hidden ADB retries",
+        "Visual snapshot result-read reserve",
+        "Visual snapshot reader removed",
+        "Visual snapshot reader unbounded transport",
+        "App snapshot reader removed",
+        "App snapshot result-read reserve",
+        "Snapshot progress maximum cap",
+        "Menu window-lift pending layout guard",
+        "Menu window-lift fixed dock guard",
+        "Menu window-lift strict deadline guard",
+        "Menu window-lift bounded recheck scheduling",
     }
     expected_harness_mutations.update({
         "Launcher stable sample count",
@@ -9552,9 +10281,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 36 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 50 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 36 unique live-source mutations: "
+            "Harness mutation matrix must reject all 50 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -9568,7 +10297,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=36; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=50; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
@@ -12860,10 +13589,22 @@ def visual_application_ui_tree_snapshot(timeout=12.0, require_web_dom=False):
                 "visual-ui-snapshot-dispatch-failed: " + last_error
             )
 
-        progress_deadline = min(
-            operation_deadline,
-            time.monotonic() + min(14.0, max(0.15, operation_deadline - time.monotonic() - 3.5)),
+        progress_started = time.monotonic()
+        # Keep the visual gallery's original 3.5s native/DOM/metadata read window.
+        progress_result_read_reserve_seconds = 3.5
+        progress_timeout = app_view_snapshot_progress_timeout(
+            operation_deadline - progress_started,
+            result_read_reserve_seconds=progress_result_read_reserve_seconds,
         )
+        if progress_timeout is None:
+            raise RuntimeError(
+                "visual-ui-tree-progress-budget-unavailable: "
+                f"remaining={max(0.0, operation_deadline - progress_started):.3f}s "
+                f"requiredProgress={APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS:.3f}s "
+                f"resultReadReserve={progress_result_read_reserve_seconds:.3f}s "
+                f"require_web_dom={require_web_dom}"
+            )
+        progress_deadline = progress_started + min(14.0, progress_timeout)
 
         def read_visual_progress(_remaining):
             remaining = progress_deadline - time.monotonic()
@@ -13223,7 +13964,7 @@ def _capture_ui_tree_recovery_diagnostics(phase, source_trace):
     return {"file": json_name, "screenshot": screenshot_name, "provider": provider}
 
 
-def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None):
+def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web_dom=False, app_owned_timeout=None, observation_chain_item=None, observation_deadline=None):
     global visual_uiautomator_fallback_used
     if active_section in ("gemini-light-visual-evidence", "gemini-dark-visual-evidence"):
         phase = active_section
@@ -13358,12 +14099,51 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
     observation_operation = "ui-tree:" + str(active_section or "unsectioned")
     if observation_chain_item is not None:
         observation_operation += ":chain-target:" + str(observation_chain_item)
-    observation_route = reserve_ui_observation_budget(observation_operation)
+    # Keep the section allocator lazy: menu transitions must not consume section grace.
+    observation_route = reserve_ui_observation_budget(observation_operation) if observation_deadline is None else "app-view"
+    transition_remaining = None
+    if observation_deadline is not None:
+        # A menu transition owns a stricter deadline than its enclosing acceptance
+        # section. Never let a 90s section-level UIA budget consume the menu's
+        # independently reserved owner/marker app-view window.
+        if not math.isfinite(float(observation_deadline)):
+            raise ValueError("UI observation deadline must be a finite monotonic timestamp")
+        phase_remaining = check_acceptance_deadline("ui-tree-menu-transition-budget")
+        transition_remaining = min(
+            phase_remaining,
+            max(0.0, float(observation_deadline) - time.monotonic()),
+        )
+        observation_route = ui_observation_plan(transition_remaining, grace_available=False)
+        if observation_route[0] == "unavailable":
+            raise UiObservationUnavailableError(
+                "TIMEOUT_UI_OBSERVATION: menu transition deadline cannot fund a complete "
+                "owner/marker observation; "
+                f"remaining={transition_remaining:.3f}s "
+                f"required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+            )
+        observation_route = observation_route[0]
     if observation_route == "uiautomator":
         try:
+            operation_timeout = (
+                min(
+                    90.0,
+                    max(
+                        0.0,
+                        transition_remaining - APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS,
+                    ),
+                )
+                if transition_remaining is not None else 90.0
+            )
+            operation_attempts = 1 if transition_remaining is not None else attempts
+            operation_command_timeout = (
+                min(command_timeout, operation_timeout)
+                if transition_remaining is not None else command_timeout
+            )
             return uiautomator_snapshot(
-                "nqv-window", attempts=attempts, command_timeout=command_timeout,
-                total_timeout=90.0,
+                "nqv-window",
+                attempts=operation_attempts,
+                command_timeout=operation_command_timeout,
+                total_timeout=operation_timeout,
                 minimum_attempt_seconds=UI_SNAPSHOT_MIN_ATTEMPT_SECONDS,
                 reserved_after_seconds=(
                     APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS
@@ -13378,6 +14158,8 @@ def ui_tree(attempts=10, command_timeout=14.0, collect_failure=True, require_web
         )
     try:
         fallback_remaining = check_acceptance_deadline("ui-tree-app-view-fallback")
+        if observation_deadline is not None:
+            fallback_remaining = min(fallback_remaining, max(0.0, float(observation_deadline) - time.monotonic()))
         if not app_view_fallback_budget_ready(fallback_remaining):
             raise UiObservationUnavailableError(
                 "app-view fallback not started: owner/marker reserve unavailable; "
@@ -14215,6 +14997,259 @@ def _test_menu_state_observation_hierarchy_fixtures():
             "Removing tracked Dialog roots from the app-owned snapshot escaped its mutation"
         )
 
+    harness_path = Path(".github/scripts/verify-emulator-ui.sh")
+    harness_source = harness_path.read_text(encoding="utf-8")
+    embedded_match = re.search(
+        r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$",
+        harness_source,
+    )
+    if not embedded_match:
+        raise AssertionError("Menu transition fixture could not locate the live acceptance Python runtime")
+    embedded_source = embedded_match.group(1)
+
+    def menu_transition_contract_violations(candidate):
+        try:
+            candidate_tree = ast.parse(candidate)
+        except SyntaxError as error:
+            return ("embedded-runtime-syntax:" + str(error),)
+        definitions = {
+            node.name: node for node in candidate_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        wait_node = definitions.get("wait_for_menu_state")
+        tree_node = definitions.get("ui_tree")
+        if wait_node is None or tree_node is None:
+            return ("menu-transition-functions-missing",)
+        wait_source = ast.get_source_segment(candidate, wait_node) or ""
+        tree_source = ast.get_source_segment(candidate, tree_node) or ""
+        ui_tree_calls = [
+            node for node in ast.walk(wait_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ui_tree"
+        ]
+        if (
+            len(ui_tree_calls) != 1
+            or len([
+                keyword for keyword in ui_tree_calls[0].keywords
+                if keyword.arg == "observation_deadline"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "deadline"
+            ]) != 1
+        ):
+            return ("menu-deadline-not-forwarded-to-ui-tree",)
+        plan_calls = [
+            node for node in ast.walk(tree_node)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ui_observation_plan"
+        ]
+        if (
+            len(plan_calls) != 1
+            or len([
+                keyword for keyword in plan_calls[0].keywords
+                if keyword.arg == "grace_available"
+                and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value is False
+            ]) != 1
+        ):
+            return ("menu-transition-must-not-grant-a-deadline-extension",)
+
+        # Retain #1071's top-level source anchor while keeping the section
+        # allocator lazy: it must never run for a menu-local transition.
+        route_assignments = [
+            node for node in tree_node.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "observation_route"
+                    for target in node.targets)
+        ]
+        lazy_route = route_assignments[0].value if len(route_assignments) == 1 else None
+        lazy_condition = ast.parse(
+            "observation_deadline is None", mode="eval"
+        ).body
+        if (
+            not isinstance(lazy_route, ast.IfExp)
+            or ast.dump(lazy_route.test, include_attributes=False)
+                != ast.dump(lazy_condition, include_attributes=False)
+            or not isinstance(lazy_route.body, ast.Call)
+            or not isinstance(lazy_route.body.func, ast.Name)
+            or lazy_route.body.func.id != "reserve_ui_observation_budget"
+            or not isinstance(lazy_route.orelse, ast.Constant)
+            or lazy_route.orelse.value != "app-view"
+        ):
+            return ("menu-transition-bypasses-section-grace-allocator",)
+        required_tree_tokens = (
+            "transition_remaining - " + "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+            "reserved_after_seconds=(\n"
+            "                    APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
+            "                )",
+            "fallback_remaining = min(fallback_remaining,",
+            "float(observation_deadline) - time.monotonic()",
+        )
+        missing_tree_tokens = tuple(token for token in required_tree_tokens if token not in tree_source)
+        if missing_tree_tokens:
+            return ("menu-transition-budget-reserve-missing:" + repr(missing_tree_tokens),)
+        if (
+            "app_owned_verified = (" not in wait_source
+            or 'last_root.attrib.get("source") == "app-native-view-plus-webview-dom"' not in wait_source
+            or "app_owned_verified=app_owned_verified" not in wait_source
+        ):
+            return ("verified-app-owned-menu-state-source-not-preserved",)
+        return ()
+
+    if menu_transition_contract_violations(embedded_source):
+        raise AssertionError(
+            "Menu transition observation must honor its own deadline and preserve the complete "
+            "app-owned fallback reserve: " + repr(menu_transition_contract_violations(embedded_source))
+        )
+
+    # The local transition planner has no grace path: UIA is allowed only when
+    # one full attempt plus app-owned fallback/cushion fit; otherwise use app-view
+    # directly, and fail closed below its complete owner/marker budget.
+    if ui_observation_plan(8.75, grace_available=False) != ("uiautomator", 0.0):
+        raise AssertionError("8.75s menu transition must fund one UIAutomator attempt and fallback")
+    if ui_observation_plan(8.749, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("8.749s menu transition must select app-owned observation directly")
+    if ui_observation_plan(5.5, grace_available=False) != ("app-view", 0.0):
+        raise AssertionError("5.50s menu transition must retain the full owner/marker route")
+    for remaining in (5.499, 2.096, 0.0):
+        if ui_observation_plan(remaining, grace_available=False) != ("unavailable", 0.0):
+            raise AssertionError(
+                "Menu transition below the owner/marker floor must remain fail-closed: "
+                + str(remaining)
+            )
+
+    menu_mutations = (
+        (
+            "remove-menu-deadline-forwarding",
+            "last_root = ui_tree(" + "observation_deadline=deadline)",
+            "last_root = ui_tree()",
+            "menu-deadline-not-forwarded-to-ui-tree",
+        ),
+        (
+            "grant-menu-transition-grace",
+            "ui_observation_plan(transition_remaining, " + "grace_available=False)",
+            "ui_observation_plan(transition_remaining, grace_available=True)",
+            "menu-transition-must-not-grant-a-deadline-extension",
+        ),
+        (
+            "consume-menu-fallback-reserve",
+            "transition_remaining - " + "APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+            "transition_remaining",
+            "menu-transition-budget-reserve-missing:",
+        ),
+        (
+            "ignore-menu-deadline-in-fallback",
+            "fallback_remaining = min(fallback_remaining, " + "max(0.0, float(observation_deadline) - time.monotonic()))",
+            "fallback_remaining = fallback_remaining",
+            "menu-transition-budget-reserve-missing:",
+        ),
+        (
+            "run-section-grace-allocator-on-menu-path",
+            'observation_route = reserve_ui_observation_budget(' + 'observation_operation) if observation_deadline is None else "app-view"',
+            "observation_route = reserve_ui_observation_budget(observation_operation)",
+            "menu-transition-bypasses-section-grace-allocator",
+        ),
+        (
+            "discard-owned-hierarchy-source",
+            "app_owned_verified = " + "(" + '\n            last_root.attrib.get("source") == "app-native-view-plus-webview-dom"' + "\n        )",
+            "app_owned_verified = False",
+            "verified-app-owned-menu-state-source-not-preserved",
+        ),
+    )
+    for label, before, after, expected_reason in menu_mutations:
+        if embedded_source.count(before) != 1:
+            raise AssertionError(
+                "Menu transition mutation anchor must be unique: " + label
+            )
+        mutated_source = embedded_source.replace(before, after, 1)
+        reasons = menu_transition_contract_violations(mutated_source)
+        if not any(reason.startswith(expected_reason) for reason in reasons):
+            raise AssertionError(
+                "Menu transition mutation escaped its contract: "
+                + label + "; violations=" + repr(reasons)
+            )
+    print(
+        "[acceptance][menu-transition-observation-contract] PASS local-deadline-forwarding; "
+        "8.75s UIA+fallback; 8.749s direct app-owned; 5.50s full owner/marker; "
+        "2.096s fail-closed; six deadline/source mutations rejected",
+        flush=True,
+    )
+
+
+def _test_glass_backdrop_renderer_policy():
+    main_path = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
+    policy_path = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/NqvGlassBackdropPolicy.kt")
+    main_source = main_path.read_text(encoding="utf-8")
+    policy_source = policy_path.read_text(encoding="utf-8")
+
+    def violations(candidate_main, candidate_policy):
+        problems = []
+        if candidate_main.count(
+            "val videoToolsBackdropFilterCss =\n            NqvGlassBackdropPolicy.cssFilter(supportsNativeBackdropBlur())"
+        ) != 1:
+            problems.append("video-toolbar-renderer-capability-binding")
+        if candidate_main.count(
+            "val pageBackdropFilterCss =\n            NqvGlassBackdropPolicy.cssFilter(supportsNativeBackdropBlur())"
+        ) != 1:
+            problems.append("start-page-renderer-capability-binding")
+        if candidate_main.count(
+            "'backdrop-filter:$videoToolsBackdropFilterCss;-webkit-backdrop-filter:$videoToolsBackdropFilterCss;'"
+        ) != 1:
+            problems.append("video-toolbar-css-does-not-use-capability-policy")
+        if candidate_main.count(
+            "backdrop-filter:$pageBackdropFilterCss;-webkit-backdrop-filter:$pageBackdropFilterCss"
+        ) != 2:
+            problems.append("start-page-css-does-not-use-capability-policy")
+        if (
+            "backdrop-filter:blur(40px)" in candidate_main
+            or "-webkit-backdrop-filter:blur(40px)" in candidate_main
+        ):
+            problems.append("unconditional-webview-backdrop-blur")
+        if 'const val NATIVE_BACKDROP_FILTER = "blur(40px) saturate(1.8)"' not in candidate_policy:
+            problems.append("native-glass-filter-value-changed")
+        if 'const val FALLBACK_BACKDROP_FILTER = "none"' not in candidate_policy:
+            problems.append("software-renderer-fallback-missing")
+        if "if (nativeBackdropSupported) NATIVE_BACKDROP_FILTER else FALLBACK_BACKDROP_FILTER" not in candidate_policy:
+            problems.append("renderer-capability-branch-missing")
+        return tuple(problems)
+
+    current = violations(main_source, policy_source)
+    if current:
+        raise AssertionError(
+            "WebView glass backdrop CSS must follow native compositor capability: " + repr(current)
+        )
+
+    # Mutate the start page binding to an unconditional 40px blur. This must fail
+    # before the emulator is launched, without touching native-device blur.
+    always_blurred_main = main_source.replace(
+        "val pageBackdropFilterCss =\n            NqvGlassBackdropPolicy.cssFilter(supportsNativeBackdropBlur())",
+        'val pageBackdropFilterCss = "blur(40px) saturate(1.8)"',
+        1,
+    )
+    reasons = violations(always_blurred_main, policy_source)
+    if "start-page-renderer-capability-binding" not in reasons:
+        raise AssertionError("Restoring unconditional start-page CSS blur escaped its mutation")
+
+    # Mutate the policy branch so a software renderer also takes the native path.
+    unconditional_policy = policy_source.replace(
+        "if (nativeBackdropSupported) NATIVE_BACKDROP_FILTER else FALLBACK_BACKDROP_FILTER",
+        "NATIVE_BACKDROP_FILTER",
+        1,
+    )
+    reasons = violations(main_source, unconditional_policy)
+    if "renderer-capability-branch-missing" not in reasons:
+        raise AssertionError("Removing the software-renderer CSS fallback escaped its mutation")
+
+    print(
+        "[acceptance][glass-backdrop-renderer-policy] PASS native 40px blur retained; "
+        "software renderer CSS blur disabled; two renderer-policy mutations rejected",
+        flush=True,
+    )
+
+
+_test_glass_backdrop_renderer_policy()
+
 
 _test_menu_state_observation_hierarchy_fixtures()
 
@@ -14299,9 +15334,37 @@ def wait_for_menu_state(expected_open, timeout=8.0):
     last_state = "unknown"
     last_source = "none"
     while time.monotonic() < deadline:
-        last_root = ui_tree()
-        last_state = menu_state_observation(last_root)
-        last_source = "uiautomator"
+        try:
+            last_root = ui_tree(observation_deadline=deadline)
+        except UiObservationUnavailableError as error:
+            remaining = max(0.0, deadline - time.monotonic())
+            evidence_path = out / "menu-state-observation-unavailable.txt"
+            evidence_path.write_text(
+                "menu-transition-deadline-reserve-unavailable\n"
+                + f"expected={expected_state} remaining={remaining:.3f}s\n"
+                + "appOwnedFallbackError=" + repr(error) + "\n"
+                + "classification=TIMEOUT_UI_OBSERVATION\n"
+                + "uiautomatorTree=" + (
+                    ET.tostring(last_root, encoding="unicode")
+                    if last_root is not None else "<not-observed>"
+                ),
+                encoding="utf-8",
+            )
+            raise UiObservationUnavailableError(
+                "menu-state-transition-deadline-reserve-unavailable: "
+                + f"expected={expected_state}; remaining={remaining:.3f}s; "
+                + repr(error) + "; evidence=screenshots/" + evidence_path.name
+            ) from error
+        app_owned_verified = (
+            last_root.attrib.get("source") == "app-native-view-plus-webview-dom"
+        )
+        last_state = menu_state_observation(
+            last_root,
+            app_owned_verified=app_owned_verified,
+        )
+        last_source = (
+            "app-owned-nonce-owner-receipt" if app_owned_verified else "uiautomator"
+        )
         if last_state == "unknown":
             remaining = max(0.0, deadline - time.monotonic())
             observation_reason = (

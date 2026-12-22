@@ -352,10 +352,10 @@ def main() -> None:
         scheduler_index < completion_helper_index < completion_layout_index
         < completion_schedule_index < completion_helper_end
     )
-    completion_order_anchor = "scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)"
+    completion_order_anchor = "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)"
     mutated_completion_order = menu_method.replace(
         completion_order_anchor,
-        "scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+        "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
         1,
     )
     mutated_completion_start = mutated_completion_order.find(

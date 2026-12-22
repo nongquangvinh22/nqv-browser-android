@@ -46,6 +46,16 @@ MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4
 MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500
 
 
+def menu_initial_geometry_settle_should_restart(
+    animation_finished: bool,
+    settle_runnable_pending: bool,
+) -> bool:
+    """Mirror the app's terminal-animation settle-priority decision."""
+    if type(animation_finished) is not bool or type(settle_runnable_pending) is not bool:
+        raise TypeError("initial geometry settle state must use booleans")
+    return animation_finished and settle_runnable_pending
+
+
 def menu_scroll_contract_reason(key: str) -> str:
     """Return one dedicated reason; unknown keys never fall back to a generic message."""
     if not isinstance(key, str) or key not in MENU_SCROLL_CONTRACT_REASONS:
@@ -813,6 +823,32 @@ def menu_window_layout_was_applied(
     return after_scroll_bottom_px < before_scroll_bottom_px and after_dock_top_px == before_dock_top_px
 
 
+def menu_window_layout_observation_pending(
+    before_scroll_bottom_px: int,
+    after_scroll_bottom_px: int,
+    before_dock_top_px: int,
+    after_dock_top_px: int,
+    now_uptime_ms: int,
+    deadline_uptime_ms: int,
+) -> bool:
+    """Only a fixed-dock, unchanged ScrollView frame may be re-observed before the original deadline."""
+    coordinates = (
+        before_scroll_bottom_px,
+        after_scroll_bottom_px,
+        before_dock_top_px,
+        after_dock_top_px,
+    )
+    return (
+        all(type(value) is int and value > 0 for value in coordinates)
+        and type(now_uptime_ms) is int
+        and now_uptime_ms >= 0
+        and type(deadline_uptime_ms) is int
+        and deadline_uptime_ms > now_uptime_ms
+        and after_scroll_bottom_px == before_scroll_bottom_px
+        and after_dock_top_px == before_dock_top_px
+    )
+
+
 def menu_scroll_center_x(bounds: tuple[int, int, int, int]) -> int:
     """Choose the center of the measured ScrollView, never its edge/scrollbar strip."""
     left, top, right, bottom = _bounds(bounds, "menu ScrollView")
@@ -1127,6 +1163,16 @@ def run_fixtures() -> None:
     assert menu_window_layout_was_applied(2129, 2070, 2114, 2114)
     assert not menu_window_layout_was_applied(2129, 2129, 2114, 2114)
     assert not menu_window_layout_was_applied(2129, 2070, 2114, 2113)
+    # A first global-layout callback may precede WindowManager applying LayoutParams.
+    # Re-observe only identical ScrollView/dock coordinates, within the original deadline.
+    assert menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1000, 1500)
+    assert menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1499, 1500)
+    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1500, 1500)
+    assert not menu_window_layout_observation_pending(2129, 2070, 2114, 2114, 1000, 1500)
+    assert not menu_window_layout_observation_pending(2129, 2130, 2114, 2114, 1000, 1500)
+    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2113, 1000, 1500)
+    assert not menu_window_layout_observation_pending(0, 0, 2114, 2114, 1000, 1500)
+    assert not menu_window_layout_observation_pending(2129, 2129, 2114, 2114, -1, 1500)
     assert menu_scroll_window_lift_px(2129, 2180, 44) == 0
     assert menu_scroll_viewport_clears_dock((38, 466, 1042, 2129), 2180, 44)
 

@@ -86,6 +86,20 @@ class MenuScrollLayoutPolicyTest {
     }
 
     @Test
+    fun menuWindowLiftReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline() {
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_000L, 1_500L))
+        assertTrue(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_499L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, 1_500L, 1_500L))
+        // Actual movement is handled only by acceptsAppliedWindowLift.
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2070, 2114, 2114, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2130, 2114, 2114, 1_000L, 1_500L))
+        // A moving dock or invalid coordinate is never a pending WindowManager update.
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2113, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(0, 0, 2114, 2114, 1_000L, 1_500L))
+        assertFalse(MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(2129, 2129, 2114, 2114, -1L, 1_500L))
+    }
+
+    @Test
     fun menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation() {
         assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = false, animationStarted = true, animationFinished = true))
         assertFalse(MenuScrollLayoutPolicy.canMeasureInitialGeometry(layoutReady = true, animationStarted = false, animationFinished = true))
@@ -107,6 +121,19 @@ class MenuScrollLayoutPolicyTest {
         assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_500, 1_500, false))
         assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_501, 1_500, false))
         assertFalse(MenuScrollLayoutPolicy.shouldRetryInitialGeometrySettle(1_499, 1_500, true))
+    }
+
+    @Test
+    fun animationCompletionPrioritizesPendingSettleOnlyWhenPending() {
+        assertFalse(MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(
+            animationFinished = false, settleRunnablePending = true
+        ))
+        assertFalse(MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(
+            animationFinished = true, settleRunnablePending = false
+        ))
+        assertTrue(MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(
+            animationFinished = true, settleRunnablePending = true
+        ))
     }
 
     @Test

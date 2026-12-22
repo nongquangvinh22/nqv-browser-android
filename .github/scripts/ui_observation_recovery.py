@@ -35,6 +35,12 @@ UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS
 APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0
 APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75
 APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
+# Preserve the app-declared 2.20s Main-Looper start watchdog, a 250ms poll
+# tail, and a bounded result-read window inside the original fallback deadline.
+APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS = 2.20
+APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS = 0.25
+APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS = 1.25
+APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS = 16.0
 UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5
 UI_OBSERVATION_GRACE_MAX_SECONDS = (
     UI_SNAPSHOT_MIN_ATTEMPT_SECONDS
@@ -184,7 +190,7 @@ def ui_observation_plan(remaining_seconds: float, grace_available: bool = True) 
 
 
 def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
-    """Cap foreground-owner inspection while preserving a separate marker-read window."""
+    """Cap one foreground-owner read while preserving a separate marker-read window."""
     remaining = float(remaining_seconds)
     if not math.isfinite(remaining):
         raise ValueError("app-view fallback budgets must be finite")
@@ -192,6 +198,44 @@ def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     if owner_budget <= 0.05:
         return None
     return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
+
+
+def app_view_owner_probe_deadline(started_at: float, fallback_deadline: float) -> float:
+    """Bound the entire owner-discovery phase before the independent marker reads."""
+    started = float(started_at)
+    deadline = float(fallback_deadline)
+    if not math.isfinite(started) or not math.isfinite(deadline):
+        raise ValueError("app-view owner probe deadlines must be finite")
+    if started < 0 or deadline < 0:
+        raise ValueError("app-view owner probe timestamps cannot be negative")
+    return max(
+        started,
+        min(
+            started + APP_VIEW_OWNER_PROBE_MAX_SECONDS,
+            deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+        ),
+    )
+
+
+def app_view_snapshot_progress_timeout(
+    remaining_seconds: float,
+    result_read_reserve_seconds: float = APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
+) -> float | None:
+    """Reserve the app's full Main-Looper start watchdog and a bounded result-read tail."""
+    remaining = float(remaining_seconds)
+    result_reserve = float(result_read_reserve_seconds)
+    if not math.isfinite(remaining) or not math.isfinite(result_reserve):
+        raise ValueError("app-view snapshot progress budgets must be finite")
+    if remaining < 0 or result_reserve < 0:
+        raise ValueError("app-view snapshot progress budgets cannot be negative")
+    progress_budget = remaining - result_reserve
+    required_progress = (
+        APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+        + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
+    )
+    if progress_budget + 0.000001 < required_progress:
+        return None
+    return min(APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS, progress_budget)
 
 
 def app_view_marker_budget_ready(marker_remaining_seconds: float) -> bool:
@@ -3521,6 +3565,70 @@ def run_fixtures() -> int:
         marker_reason,
     )
 
+    mutated_owner_probe_cap = policy_mutation(
+        "started + APP_VIEW_OWNER_PROBE_MAX_SECONDS",
+        "started + APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "owner-probe-cumulative-cap",
+    )
+    owner_probe_cap_reason = "owner probe must remain capped at two cumulative seconds"
+    expect_policy_rejection(
+        "owner-probe-cumulative-cap",
+        mutated_owner_probe_cap,
+        lambda policy: require_policy(
+            abs(policy["app_view_owner_probe_deadline"](100.0, 106.0) - 102.0) < 0.001,
+            owner_probe_cap_reason,
+        ),
+        owner_probe_cap_reason,
+    )
+
+    mutated_owner_probe_marker = policy_mutation(
+        "deadline - APP_VIEW_MARKER_READ_MINIMUM_SECONDS",
+        "deadline",
+        "owner-probe-marker-reserve",
+    )
+    owner_probe_marker_reason = "owner probe must preserve the independent 2.75s marker window"
+    expect_policy_rejection(
+        "owner-probe-marker-reserve",
+        mutated_owner_probe_marker,
+        lambda policy: require_policy(
+            abs(policy["app_view_owner_probe_deadline"](100.0, 104.0) - 101.25) < 0.001,
+            owner_probe_marker_reason,
+        ),
+        owner_probe_marker_reason,
+    )
+
+    mutated_snapshot_result_reserve = policy_mutation(
+        "APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS = 1.25",
+        "APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS = 0.75",
+        "snapshot-progress-result-read-reserve",
+    )
+    snapshot_reserve_reason = "app-view snapshot progress must preserve the full 1.25s result-read reserve"
+    expect_policy_rejection(
+        "snapshot-progress-result-read-reserve",
+        mutated_snapshot_result_reserve,
+        lambda policy: require_policy(
+            abs(policy["app_view_snapshot_progress_timeout"](3.70) - 2.45) < 0.001,
+            snapshot_reserve_reason,
+        ),
+        snapshot_reserve_reason,
+    )
+
+    mutated_snapshot_start_window = policy_mutation(
+        "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS = 2.20",
+        "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS = 2.00",
+        "snapshot-progress-main-looper-window",
+    )
+    snapshot_start_reason = "app-view snapshot progress must preserve the 2.20s app Main-Looper watchdog plus poll tail"
+    expect_policy_rejection(
+        "snapshot-progress-main-looper-window",
+        mutated_snapshot_start_window,
+        lambda policy: require_policy(
+            policy["app_view_snapshot_progress_timeout"](3.699) is None,
+            snapshot_start_reason,
+        ),
+        snapshot_start_reason,
+    )
+
     mutated_progress_evidence = policy_mutation(
         "progress_count > progress_count_at_last_grant",
         "progress_count >= progress_count_at_last_grant",
@@ -3691,8 +3799,10 @@ def run_fixtures() -> int:
         "progress-evidence", "progress-grant-cap", "app-view-empty-progress",
         "app-view-required-dom", "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
         "launcher-ps-process-match", "launcher-pidof-conflict",
+        "owner-probe-cumulative-cap", "owner-probe-marker-reserve",
+        "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 15:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 19:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -3844,6 +3954,64 @@ def run_fixtures() -> int:
     assert classify_postmortem("device", True, "", False) == "app-process-not-running"
     assert classify_postmortem("device", False, "", False) == "unknown-pid-probe-failed"
 
+    owner_started = 100.0
+    if abs(app_view_owner_probe_deadline(owner_started, 106.0) - 102.0) > 0.001:
+        raise AssertionError("owner discovery must be capped at two cumulative seconds")
+    if abs(app_view_owner_probe_deadline(owner_started, 104.0) - 101.25) > 0.001:
+        raise AssertionError("owner discovery must stop before the independent 2.75s marker window")
+    if abs(app_view_owner_probe_deadline(owner_started, 102.0) - owner_started) > 0.001:
+        raise AssertionError("owner discovery must not start when the marker window cannot fit")
+    if abs(app_view_snapshot_progress_timeout(3.78) - 2.53) > 0.001:
+        raise AssertionError("3.78s remaining must preserve 2.20s start + 250ms poll tail + 1.25s result read")
+    if abs(app_view_snapshot_progress_timeout(3.70) - 2.45) > 0.001:
+        raise AssertionError("exact snapshot progress boundary must retain 2.45s for progress")
+    if app_view_snapshot_progress_timeout(3.699) is not None:
+        raise AssertionError("insufficient snapshot progress/read budget must fail closed")
+    if abs(app_view_snapshot_progress_timeout(20.0) - 16.0) > 0.001:
+        raise AssertionError("snapshot progress timeout must keep its 16s cap")
+    if abs(app_view_snapshot_progress_timeout(5.95, 3.5) - 2.45) > 0.001:
+        raise AssertionError("visual DOM path must preserve its separate 3.5s result reserve")
+    if app_view_snapshot_progress_timeout(5.949, 3.5) is not None:
+        raise AssertionError("visual DOM path must fail closed below its complete progress window")
+    for invalid_remaining, invalid_reserve in (
+        (float("nan"), 1.25), (3.78, float("inf")), (-1.0, 1.25), (3.78, -1.0),
+    ):
+        try:
+            app_view_snapshot_progress_timeout(invalid_remaining, invalid_reserve)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("snapshot progress budgets must reject non-finite or negative values")
+
+    for invalid_started, invalid_deadline in (
+        (float("nan"), 106.0),
+        (100.0, float("inf")),
+        (-1.0, 106.0),
+        (100.0, -1.0),
+    ):
+        try:
+            app_view_owner_probe_deadline(invalid_started, invalid_deadline)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("owner probe deadlines must reject non-finite or negative timestamps")
+
+    def unbounded_owner_probe_mutation(started_at, fallback_deadline):
+        return max(
+            float(started_at),
+            float(fallback_deadline) - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+        )
+
+    if unbounded_owner_probe_mutation(owner_started, 106.0) <= (
+        owner_started + APP_VIEW_OWNER_PROBE_MAX_SECONDS
+    ):
+        raise AssertionError("unbounded owner-probe mutation did not exceed its two-second cap")
+    print(
+        "[ui-observation-policy] PASS cumulative owner probe <=2.00s; "
+        "marker reserve preserved; unbounded owner-probe mutation rejected",
+        flush=True,
+    )
+
     validate_launcher_readiness_contract()
 
     print(
@@ -3855,7 +4023,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=15/15 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=19/19 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

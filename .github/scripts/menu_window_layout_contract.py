@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from menu_scroll_policy import menu_initial_geometry_settle_should_restart
+
 ROOT = Path(__file__).resolve().parents[2]
 MAIN = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
 POLICY = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MenuScrollLayoutPolicy.kt")
@@ -26,7 +28,8 @@ REASONS = {
     ),
     "window_layout_initial_observation": (
         "Dialog-open, decor-layout and animation-end must converge on one idempotent deadline-bounded settle gate; "
-        "animation-end requests a fresh ScrollView layout, and geometry is measured only after the laid-out sheet settles"
+        "animation-end reprioritizes the pending post-animation settle sample without resetting the original deadline; "
+        "two identical screen-space samples, the laid-out sheet and the fixed deadline remain mandatory"
     ),
 }
 
@@ -85,6 +88,13 @@ def _classify_initial_menu_observation(method: str) -> str | None:
         return "window_layout_initial_observation"
     completion_end = method.find("\n        if (menuDialogDecor == null)", completion)
     completion_block = method[completion:completion_end] if completion_end > completion else ""
+    begin_block = method[begin:measure] if measure > begin else ""
+    if (
+        begin_block.count("if (menuGeometryStartedAtUptimeMs != 0L) return") != 1
+        or begin_block.count("menuGeometryDeadlineUptimeMs = now + MenuScrollLayoutPolicy.WINDOW_LAYOUT_DEADLINE_MS") != 1
+        or "uiHandler.postAtTime(deadline, menuGeometryDeadlineUptimeMs)" not in begin_block
+    ):
+        return "window_layout_initial_observation"
     completion_tokens = (
         "if (!menuGeometryComplete && dialog.isShowing && !menuGeometryAnimationFinished)",
         "sheet.alpha = 1f",
@@ -98,6 +108,20 @@ def _classify_initial_menu_observation(method: str) -> str | None:
     completion_layout_index = completion_block.find("scroll.requestLayout()")
     completion_schedule_index = completion_block.find("scheduleMenuGeometryMeasurement(source)")
     if completion_layout_index < 0 or completion_schedule_index <= completion_layout_index:
+        return "window_layout_initial_observation"
+    priority_tokens = (
+        "val pendingSettle = menuGeometrySettleRunnable",
+        "MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(",
+        "animationFinished = menuGeometryAnimationFinished",
+        "settleRunnablePending = pendingSettle != null",
+        "uiHandler.removeCallbacks(pendingSettle!!)",
+        "menuGeometrySettleRunnable = null",
+        "scheduleMenuGeometryMeasurement(source)",
+    )
+    priority_positions = tuple(completion_block.find(token) for token in priority_tokens)
+    if min(priority_positions) < 0 or not all(
+        left < right for left, right in zip(priority_positions, priority_positions[1:])
+    ):
         return "window_layout_initial_observation"
     listener_block = method[animator_listener:listener_finish] if listener_finish > animator_listener else ""
     listener_tokens = (
@@ -283,6 +307,8 @@ def classify(
         or "previousSignature == currentSignature && stableSamples >= 1" not in policy_source
         or "shouldRetryInitialGeometrySettle(" not in policy_source
         or "!measurementReady && nowUptimeMs < deadlineUptimeMs" not in policy_source
+        or "fun shouldPrioritizeInitialGeometrySettle(" not in policy_source
+        or "animationFinished && settleRunnablePending" not in policy_source
         or "menuInitialGeometryRequiresLaidOutViewsAndCompletedAnimation" not in test_source
         or "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples" not in test_source
         or "initialGeometrySettleStopsAtDeadline" not in test_source
@@ -309,9 +335,29 @@ def classify(
         method.find(window_anchor),
     )
     request_layout = method.find("dialogDecor.requestLayout()", positions[4])
-    callback = method.find("override fun onGlobalLayout()")
+    callback = method.find("override fun onGlobalLayout()", positions[1])
+    pending_scheduler_start = method.find("menuGeometryWindowLiftRecheckScheduler = fun(")
+    pending_scheduler_end = method.find(
+        "fun scheduleMenuGeometryMeasurement(source: String)", pending_scheduler_start
+    )
+    callback_block = (
+        method[callback:pending_scheduler_start]
+        if callback >= 0 and pending_scheduler_start > callback else ""
+    )
+    pending_scheduler_block = (
+        method[pending_scheduler_start:pending_scheduler_end]
+        if pending_scheduler_start >= 0 and pending_scheduler_end > pending_scheduler_start else ""
+    )
+    callback_remove = method.find("removeMenuGeometryLayoutListener()", callback)
     stale = method.find("MenuScrollLayoutPolicy.acceptsAppliedWindowLift(", callback)
     remeasure = method.find("measureMenuGeometry()", stale)
+    pending_observation = method.find(
+        "MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(", remeasure
+    )
+    pending_scheduler = method.find("retryScheduler.invoke(", pending_observation)
+    terminal_failure = method.find(
+        'failMenuGeometryObservation("window-layout-stale-or-dock-moved"', pending_scheduler
+    )
     if counts[0] != 1:
         return "window_layout_bounded_retry"
     if (
@@ -322,6 +368,10 @@ def classify(
         or callback < 0
         or stale <= callback
         or remeasure <= stale
+        or pending_observation <= remeasure
+        or pending_scheduler <= pending_observation
+        or terminal_failure <= pending_scheduler
+        or pending_scheduler_start <= terminal_failure
         or "menuGeometryLayoutObserver = observer" not in method
         or "menuGeometryLayoutListener = layoutListener" not in method
         or "observer.removeOnGlobalLayoutListener(listener)" not in method
@@ -330,13 +380,28 @@ def classify(
     ):
         return "window_layout_sync"
 
-    callback_remove = method.find("removeMenuGeometryLayoutListener()", callback)
     if (
-        "if (!MenuScrollLayoutPolicy.acceptsAppliedWindowLift(" not in method[callback:]
-        or "window-layout-stale-or-dock-moved" not in method[callback:]
+        "if (MenuScrollLayoutPolicy.acceptsAppliedWindowLift(" not in callback_block
+        or "MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(" not in callback_block
+        or "if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return" not in callback_block
+        or "window-layout-stale-or-dock-moved" not in callback_block
         or remeasure <= stale
     ):
         return "window_layout_sync"
+    pending_scheduler_tokens = (
+        "val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)",
+        "if (nextCheckUptimeMs <= nowUptimeMs) return",
+        "menuGeometryWindowLiftRunnable = windowLiftRecheck",
+        "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
+        "if (!uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs))",
+        "menuGeometryWindowLiftRunnable = null",
+    )
+    if (
+        pending_scheduler_start < 0
+        or pending_scheduler_end <= pending_scheduler_start
+        or any(token not in pending_scheduler_block for token in pending_scheduler_tokens)
+    ):
+        return "window_layout_bounded_retry"
 
     policy_tokens = (
         "const val MAX_WINDOW_LIFT_ATTEMPTS = 4",
@@ -347,6 +412,7 @@ def classify(
         "fun acceptsAppliedWindowLift(",
         "afterScrollBottomPx < beforeScrollBottomPx",
         "afterDockTopPx == beforeDockTopPx",
+        "fun shouldRetryAppliedWindowLiftObservation(",
         "fun acceptsMenuDockClearance(",
         "minimumClearancePx > 0",
         "navigationInsetBottomPx >= 0",
@@ -359,6 +425,34 @@ def classify(
             "afterDockTopPx == beforeDockTopPx",
         )
         return "window_layout_sync" if any(t not in policy_source for t in stale_tokens) else "window_layout_bounded_retry"
+
+    pending_policy_start = policy_source.find(
+        "    fun shouldRetryAppliedWindowLiftObservation("
+    )
+    pending_policy_end = policy_source.find(
+        "\n\n    const val DIAGNOSTIC_STATE_MARKER =", pending_policy_start
+    )
+    pending_policy_member_source = (
+        policy_source[pending_policy_start:pending_policy_end]
+        if pending_policy_start >= 0 and pending_policy_end > pending_policy_start else ""
+    )
+    pending_policy_tokens = (
+        "beforeScrollBottomPx > 0",
+        "afterScrollBottomPx == beforeScrollBottomPx",
+        "beforeDockTopPx > 0",
+        "afterDockTopPx == beforeDockTopPx",
+        "nowUptimeMs >= 0L",
+        "deadlineUptimeMs > nowUptimeMs",
+    )
+    missing_pending_policy = [
+        token for token in pending_policy_tokens if token not in pending_policy_member_source
+    ]
+    if missing_pending_policy:
+        return (
+            "window_layout_bounded_retry"
+            if "deadlineUptimeMs > nowUptimeMs" in missing_pending_policy
+            else "window_layout_sync"
+        )
 
     fail_start = method.find("fun failMenuGeometryObservation(")
     fail_end = method.find("dialog.requestWindowFeature", fail_start)
@@ -380,6 +474,7 @@ def classify(
         "fun disposeMenuGeometryObservation()",
         "fun removeMenuGeometryLayoutListener()",
         "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }",
+        "menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }",
         "menuGeometryAnimatorHandle?.setListener(null)",
         "menuGeometryAnimatorHandle?.cancel()",
         "menuGeometryAnimatorHandle = null",
@@ -418,12 +513,16 @@ def classify(
         "menuDockScreenCoordinatesRemainAuthoritativeWithZeroOrNonzeroNavigationInsets",
         "menuInitialGeometryRequiresTwoIdenticalPostAnimationLayoutSamples",
         "initialGeometrySettleStopsAtDeadline",
+        "animationCompletionPrioritizesPendingSettleOnlyWhenPending",
+        "shouldPrioritizeInitialGeometrySettle(",
         "menuRejectsFifteenPixelDockOverlapAndComputesExactLift",
         "hasStableInitialGeometry(\"bounds-A\", \"bounds-A\", 1)",
         "shouldRetryInitialGeometrySettle(1_500, 1_500, false)",
         "requiredWindowLiftPx(menuBottomPx, dockTopPx, requiredClearancePx)",
         "beforeScrollBottomPx, 2070, dockTopPx, dockTopPx",
         "beforeScrollBottomPx, beforeScrollBottomPx, dockTopPx, dockTopPx",
+        "menuWindowLiftReobservationOnlyWaitsForSameDockPendingLayoutInsideDeadline",
+        "2129, 2130, 2114, 2114",
         "canAttemptWindowLift(3, 1_499)",
         "canAttemptWindowLift(4, 0)",
         "requiredWindowLiftPx(scrollBottomPx, gestureInsetDockTopPx, 44)",
@@ -432,6 +531,12 @@ def classify(
     if any(token not in test_source for token in test_tokens):
         return "window_layout_bounded_retry"
 
+    if (
+        "def menu_initial_geometry_settle_should_restart(" not in python_policy_source
+        or "return animation_finished and settle_runnable_pending" not in python_policy_source
+    ):
+        return "window_layout_initial_observation"
+
     python_tokens = (
         "MENU_WINDOW_MAX_LIFT_ATTEMPTS = 4",
         "MENU_WINDOW_LAYOUT_DEADLINE_MS = 1500",
@@ -439,10 +544,23 @@ def classify(
         "menu_scroll_window_lift_px(2129, 2114, 44) == 59",
         "menu_window_layout_retry_allowed(4, 0)",
         "menu_window_layout_was_applied(2129, 2129, 2114, 2114)",
+        "def menu_window_layout_observation_pending(",
+        "def menu_initial_geometry_settle_should_restart(",
+        "return animation_finished and settle_runnable_pending",
+        "after_scroll_bottom_px == before_scroll_bottom_px",
+        "after_dock_top_px == before_dock_top_px",
+        "deadline_uptime_ms > now_uptime_ms",
+        "menu_window_layout_observation_pending(2129, 2129, 2114, 2114, 1000, 1500)",
+        "menu_window_layout_observation_pending(2129, 2130, 2114, 2114, 1000, 1500)",
         "menu_scroll_window_lift_px(2129, 2180, 44) == 0",
     )
-    if any(token not in python_policy_source for token in python_tokens):
-        return "window_layout_bounded_retry"
+    missing_python_policy = [token for token in python_tokens if token not in python_policy_source]
+    if missing_python_policy:
+        return (
+            "window_layout_bounded_retry"
+            if "deadline_uptime_ms > now_uptime_ms" in missing_python_policy
+            else "window_layout_sync"
+        )
     return None
 
 
@@ -462,7 +580,37 @@ def run_fixtures() -> None:
     if misplaced:
         raise AssertionError("duplicate Kotlin package sources found at wrong paths: " + repr(misplaced))
 
+    menu_method_for_mutation = _extract_menu_method(main_source)
+    listener_object_start = menu_method_for_mutation.find(
+        "val layoutListener = object : android.view.ViewTreeObserver.OnGlobalLayoutListener"
+    )
+    correction_callback_start = menu_method_for_mutation.find(
+        "override fun onGlobalLayout()", listener_object_start
+    )
+    correction_scheduler_start = menu_method_for_mutation.find(
+        "menuGeometryWindowLiftRecheckScheduler = fun(", correction_callback_start
+    )
+    if (
+        listener_object_start < 0 or correction_callback_start < 0
+        or correction_scheduler_start <= correction_callback_start
+    ):
+        raise AssertionError("menu correction callback must be isolated before its recheck scheduler")
+    correction_callback_source = menu_method_for_mutation[
+        correction_callback_start:correction_scheduler_start
+    ]
+
+    pending_policy_start = policy_source.find("    fun shouldRetryAppliedWindowLiftObservation(")
+    pending_policy_end = policy_source.find(
+        "    const val DIAGNOSTIC_STATE_MARKER =", pending_policy_start
+    )
+    if pending_policy_start < 0 or pending_policy_end <= pending_policy_start:
+        raise AssertionError("menu pending-layout policy function cannot be isolated")
+    pending_policy_member = policy_source[pending_policy_start:pending_policy_end]
+
     _test_video_master_off_then_open_menu(main_source)
+    assert menu_initial_geometry_settle_should_restart(False, True) is False
+    assert menu_initial_geometry_settle_should_restart(True, False) is False
+    assert menu_initial_geometry_settle_should_restart(True, True) is True
     result = classify(main_source, policy_source, test_source, python_policy_source)
     if result is not None:
         raise AssertionError(REASONS[result])
@@ -478,12 +626,22 @@ def run_fixtures() -> None:
         ("remove-dialog-global-layout-trigger", main_source,
          'scheduleMenuGeometryMeasurement("dialog-global-layout")',
          "Unit", "window_layout_initial_observation"),
+        ("remove-animation-end-settle-priority", main_source,
+         "                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n", "                ", "window_layout_initial_observation"),
+        ("weaken-animation-end-settle-priority", policy_source,
+         "animationFinished && settleRunnablePending",
+         "animationFinished || settleRunnablePending", "window_layout_initial_observation"),
+        ("restart-original-deadline-at-animation-end", main_source,
+         "if (menuGeometryStartedAtUptimeMs != 0L) return", "Unit", "window_layout_initial_observation"),
+        ("weaken-python-animation-end-settle-priority", python_policy_source,
+         "return animation_finished and settle_runnable_pending",
+         "return animation_finished or settle_runnable_pending", "window_layout_initial_observation"),
         ("remove-animation-terminal-route", main_source,
          'completeMenuGeometryAnimation("animation-end")',
          "Unit", "window_layout_initial_observation"),
         ("remove-terminal-completion-layout-request", main_source,
-         "menuGeometryAnimationFinished = true\n                scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)",
-         "menuGeometryAnimationFinished = true\n                Unit\n                scheduleMenuGeometryMeasurement(source)",
+         "menuGeometryAnimationFinished = true\n                scroll.requestLayout()",
+         "menuGeometryAnimationFinished = true\n                Unit",
          "window_layout_initial_observation"),
         ("remove-animation-cancel-callback", main_source,
          "override fun onAnimationCancel(animation: android.animation.Animator)",
@@ -492,8 +650,8 @@ def run_fixtures() -> None:
          "override fun onAnimationEnd(animation: android.animation.Animator)",
          "Unit", "window_layout_initial_observation"),
         ("reverse-terminal-completion-request-layout-order", main_source,
-         "scroll.requestLayout()\n                scheduleMenuGeometryMeasurement(source)",
-         "scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
+         "scroll.requestLayout()\n                val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)",
+         "val pendingSettle = menuGeometrySettleRunnable\n                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(\n                        animationFinished = menuGeometryAnimationFinished,\n                        settleRunnablePending = pendingSettle != null\n                    )\n                ) {\n                    uiHandler.removeCallbacks(pendingSettle!!)\n                    menuGeometrySettleRunnable = null\n                }\n                scheduleMenuGeometryMeasurement(source)\n                scroll.requestLayout()",
          "window_layout_initial_observation"),
         ("replace-terminal-listener-with-legacy-end-action", main_source,
          ".setListener(object : android.animation.AnimatorListenerAdapter() {",
@@ -505,8 +663,8 @@ def run_fixtures() -> None:
          "animationStarted = menuGeometryAnimationStarted",
          "animationStarted = true", "window_layout_initial_observation"),
         ("drop-animation-finished-gate", main_source,
-         "animationFinished = menuGeometryAnimationFinished",
-         "animationFinished = true", "window_layout_initial_observation"),
+         "animationStarted = menuGeometryAnimationStarted,\n                        animationFinished = menuGeometryAnimationFinished",
+         "animationStarted = menuGeometryAnimationStarted,\n                        animationFinished = true", "window_layout_initial_observation"),
         ("remove-two-identical-sample-predicate", policy_source,
          "previousSignature == currentSignature && stableSamples >= 1",
          "previousSignature == currentSignature && stableSamples >= 0", "window_layout_initial_observation"),
@@ -531,9 +689,27 @@ def run_fixtures() -> None:
         ("duplicate-listener-callsite", main_source,
          LISTENER_CALLSITE, LISTENER_CALLSITE + "\n                " + LISTENER_CALLSITE,
          "window_layout_sync"),
-        ("remove-stale-frame-proof", main_source,
+        ("remove-stale-frame-proof", correction_callback_source,
          "MenuScrollLayoutPolicy.acceptsAppliedWindowLift(",
          "MenuScrollLayoutPolicy.canAttemptWindowLift(", "window_layout_sync"),
+        ("weaken-pending-scroll-coordinate-proof", pending_policy_member,
+         "afterScrollBottomPx == beforeScrollBottomPx",
+         "afterScrollBottomPx >= beforeScrollBottomPx", "window_layout_sync"),
+        ("weaken-pending-fixed-dock-proof", pending_policy_member,
+         "afterDockTopPx == beforeDockTopPx",
+         "afterDockTopPx != beforeDockTopPx", "window_layout_sync"),
+        ("allow-pending-at-original-deadline", pending_policy_member,
+         "deadlineUptimeMs > nowUptimeMs",
+         "deadlineUptimeMs >= nowUptimeMs", "window_layout_bounded_retry"),
+        ("remove-bounded-window-recheck", main_source,
+         "uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)",
+         "uiHandler.post(windowLiftRecheck)", "window_layout_bounded_retry"),
+        ("weaken-python-pending-scroll-proof", python_policy_source,
+         "after_scroll_bottom_px == before_scroll_bottom_px",
+         "after_scroll_bottom_px >= before_scroll_bottom_px", "window_layout_sync"),
+        ("allow-python-pending-at-deadline", python_policy_source,
+         "deadline_uptime_ms > now_uptime_ms",
+         "deadline_uptime_ms >= now_uptime_ms", "window_layout_bounded_retry"),
         ("remove-callback-listener-cleanup", main_source,
          "override fun onGlobalLayout() {\n                        removeMenuGeometryLayoutListener()",
          "override fun onGlobalLayout() {\n                        Unit",
@@ -550,6 +726,9 @@ def run_fixtures() -> None:
         ("remove-deadline-callback-cleanup", main_source,
          "menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }",
          "Unit", "window_layout_bounded_retry"),
+        ("remove-window-lift-recheck-runnable-cleanup", main_source,
+         "menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }",
+         "Unit", "window_layout_bounded_retry"),
         ("remove-error-cleanup", main_source,
          "fun failMenuGeometryObservation(reason: String, details: String) {\n            if (menuGeometryComplete) return\n            menuGeometryComplete = true\n            disposeMenuGeometryObservation()",
          "fun failMenuGeometryObservation(reason: String, details: String) {\n            if (menuGeometryComplete) return\n            menuGeometryComplete = true\n            Unit",
@@ -565,9 +744,17 @@ def run_fixtures() -> None:
     )
     for name, source, before, after, expected in mutations:
         changed = _replace_once(source, before, after, name)
-        changed_main = changed if source is main_source else main_source
-        changed_policy = changed if source is policy_source else policy_source
-        actual = classify(changed_main, changed_policy, test_source, python_policy_source)
+        if source is correction_callback_source:
+            changed_method = menu_method_for_mutation.replace(correction_callback_source, changed, 1)
+            changed_main = main_source.replace(menu_method_for_mutation, changed_method, 1)
+        else:
+            changed_main = changed if source is main_source else main_source
+        if source is pending_policy_member:
+            changed_policy = policy_source.replace(pending_policy_member, changed, 1)
+        else:
+            changed_policy = changed if source is policy_source else policy_source
+        changed_python_policy = changed if source is python_policy_source else python_policy_source
+        actual = classify(changed_main, changed_policy, test_source, changed_python_policy)
         if actual != expected:
             raise AssertionError(
                 name + " mutation rejected for wrong reason: expected=" + repr(expected)
@@ -575,7 +762,8 @@ def run_fixtures() -> None:
             )
     print(
         "PASS: one dynamic per-correction listener callsite/order; stale-frame proof; "
-        "4 attempts/1,500ms; closed deadline diagnostic; exact layout/animation-start/animation-end gate bindings; requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
+        "4 attempts/1,500ms; animation-end settle priority without deadline reset; closed deadline diagnostic; "
+        "exact layout/animation-start/animation-end gate bindings; requestLayout-before-settle order; completion/error/dismiss cleanup; master-OFF Dialog initial-layout fallback; "
         + str(len(mutations)) + " exact-reason mutations",
         flush=True,
     )

@@ -7633,6 +7633,10 @@ open class MainActivity : android.app.Activity() {
             videoToolsAcceptanceMode && currentUri.getQueryParameter("nqv_video_tools_autohide") == "1"
         val videoToolsAutoHideDelayMs =
             if (videoToolsAcceptanceMode && !videoToolsAutoHideTestMode) 30_000 else 4_200
+        // Keep the toolbar's CSS blur aligned with native renderer capability.
+        // Software emulators retain translucent fills, borders and touch highlights.
+        val videoToolsBackdropFilterCss =
+            NqvGlassBackdropPolicy.cssFilter(supportsNativeBackdropBlur())
         // Native state is authoritative across WebView reloads. Scope it to both
         // the browser tab and the web origin so one site cannot affect another.
         if (ownerTab != null && nativePreferenceKey != null) {
@@ -7683,7 +7687,7 @@ open class MainActivity : android.app.Activity() {
                     'background:rgba(25,34,52,.48);border:1px solid rgba(255,255,255,.34);' +
                     'border-top-color:rgba(255,255,255,.80);' +
                     'box-shadow:0 20px 40px -10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.30);' +
-                    'backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8);' +
+                    'backdrop-filter:$videoToolsBackdropFilterCss;-webkit-backdrop-filter:$videoToolsBackdropFilterCss;' +
                     'max-width:calc(100vw - 12px);pointer-events:auto;}' +
                     '#__nqv_video_tools button{position:relative;overflow:hidden;isolation:isolate;' +
                     'border:1px solid rgba(255,255,255,.18);border-radius:18px;background:rgba(255,255,255,.16);' +
@@ -8709,6 +8713,10 @@ open class MainActivity : android.app.Activity() {
         val initialTrackerCount = trackerBlockedCount(tab)
         val initialShieldState = if (prefs.getBoolean("adblock_enabled", true)) "Khiên đang bật" else "Khiên đang tắt"
         val themeName = if (darkGlassEnabled) "dark" else "light"
+        // Keep full liquid-glass blur on capable physical devices. The emulator
+        // retains translucent surfaces, mesh, rims and shadows without CSS blur passes.
+        val pageBackdropFilterCss =
+            NqvGlassBackdropPolicy.cssFilter(supportsNativeBackdropBlur())
 
         val htmlTemplate = """
             <!doctype html><html lang="vi" data-theme="__DARK_THEME__"><head><meta charset="utf-8">
@@ -8729,7 +8737,7 @@ open class MainActivity : android.app.Activity() {
             .glass{position:relative;isolation:isolate;overflow:hidden;background:var(--glass);
               border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
               border-radius:30px;box-shadow:var(--shadow);
-              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
+              backdrop-filter:$pageBackdropFilterCss;-webkit-backdrop-filter:$pageBackdropFilterCss}
             .hero{padding:17px 18px 20px;min-height:202px}
             .hero:before,.glass:after{content:"";position:absolute;pointer-events:none;inset:0;border-radius:inherit}
             .glass:after{border:1px solid rgba(255,255,255,.30);border-top-color:rgba(255,255,255,.80);
@@ -8822,7 +8830,7 @@ open class MainActivity : android.app.Activity() {
             html[data-theme="dark"] .glass{background:rgba(28,28,35,.60);border-color:rgba(255,255,255,.30);
               border-top-color:rgba(255,255,255,.80);
               box-shadow:0 20px 40px -10px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 3px rgba(0,0,0,.22);
-              backdrop-filter:blur(40px) saturate(1.8);-webkit-backdrop-filter:blur(40px) saturate(1.8)}
+              backdrop-filter:$pageBackdropFilterCss;-webkit-backdrop-filter:$pageBackdropFilterCss}
             html[data-theme="dark"] .hero-copy h1,html[data-theme="dark"] .hero-copy h2,
             html[data-theme="dark"] .hero-brand,html[data-theme="dark"] .section-head strong,
             html[data-theme="dark"] .shortcut,html[data-theme="dark"] .recent .title,
@@ -11209,6 +11217,8 @@ open class MainActivity : android.app.Activity() {
         var menuGeometryDeadlineUptimeMs = 0L
         var menuGeometryCorrectionCount = 0
         var menuGeometryDeadlineRunnable: Runnable? = null
+        var menuGeometryWindowLiftRunnable: Runnable? = null
+        var menuGeometryWindowLiftRecheckScheduler: ((Int, Int, Int) -> Unit)? = null
         var menuGeometryLayoutObserver: android.view.ViewTreeObserver? = null
         var menuGeometryLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
         var menuGeometrySettleRunnable: Runnable? = null
@@ -11231,6 +11241,8 @@ open class MainActivity : android.app.Activity() {
             removeMenuGeometryLayoutListener()
             menuGeometryDeadlineRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometryDeadlineRunnable = null
+            menuGeometryWindowLiftRunnable?.let { uiHandler.removeCallbacks(it) }
+            menuGeometryWindowLiftRunnable = null
             menuGeometrySettleRunnable?.let { uiHandler.removeCallbacks(it) }
             menuGeometrySettleRunnable = null
             // Clear the listener before cancellation so a disposed Dialog cannot re-enter settlement.
@@ -11606,18 +11618,38 @@ open class MainActivity : android.app.Activity() {
                         val afterScrollLocation = IntArray(2)
                         scroll.getLocationOnScreen(afterScrollLocation)
                         val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
-                        if (!MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
+                        if (MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
                                 beforeScrollBottomPx, afterScrollBottomPx,
                                 beforeDockTopPx, afterDockTopPx
                             )
                         ) {
-                            failMenuGeometryObservation("window-layout-stale-or-dock-moved",
-                                "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
-                                    "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
-                                    "requestedLiftPx=$windowLiftPx")
+                            measureMenuGeometry()
                             return
                         }
-                        measureMenuGeometry()
+                        val observedAtUptimeMs = android.os.SystemClock.uptimeMillis()
+                        if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return
+                        if (MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(
+                                beforeScrollBottomPx, afterScrollBottomPx,
+                                beforeDockTopPx, afterDockTopPx,
+                                observedAtUptimeMs, menuGeometryDeadlineUptimeMs
+                            )
+                        ) {
+                            val retryScheduler = menuGeometryWindowLiftRecheckScheduler
+                            if (retryScheduler == null) {
+                                failMenuGeometryObservation(
+                                    "window-layout-observer-unavailable",
+                                    "window-lift recheck scheduler was not installed"
+                                )
+                                return
+                            }
+                            retryScheduler.invoke(beforeScrollBottomPx, beforeDockTopPx, windowLiftPx)
+                            return
+                        }
+                        failMenuGeometryObservation("window-layout-stale-or-dock-moved",
+                            "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
+                                "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
+                                "requestedLiftPx=$windowLiftPx;observedAtUptimeMs=$observedAtUptimeMs")
+                        return
                     }
                 }
                 menuGeometryLayoutObserver = observer
@@ -11706,6 +11738,70 @@ open class MainActivity : android.app.Activity() {
                         "|dockClearancePx=" + dockClearancePx + "|dockClearanceRequiredPx=" + dockClearanceRequiredPx +
                         "|navigationInsetBottomPx=" + navigationInsetBottomPx
                 )
+            }
+        }
+
+        // WindowManager may apply Dialog attributes after the first global-layout callback.
+        // Re-observe the same screen-space geometry on the next UI frame, without extending
+        // the one absolute deadline or accepting any movement of the fixed dock.
+        menuGeometryWindowLiftRecheckScheduler = fun(
+            beforeScrollBottomPx: Int,
+            beforeDockTopPx: Int,
+            requestedLiftPx: Int
+        ) {
+            if (menuGeometryComplete || !dialog.isShowing || menuGeometryWindowLiftRunnable != null) return
+            val nowUptimeMs = android.os.SystemClock.uptimeMillis()
+            val nextCheckUptimeMs = minOf(nowUptimeMs + 16L, menuGeometryDeadlineUptimeMs - 1L)
+            if (nextCheckUptimeMs <= nowUptimeMs) return
+
+            val windowLiftRecheck = object : Runnable {
+                override fun run() {
+                    if (menuGeometryWindowLiftRunnable !== this) return
+                    menuGeometryWindowLiftRunnable = null
+                    if (menuGeometryComplete || !dialog.isShowing || isFinishing || isDestroyed) return
+
+                    val afterDockLocation = IntArray(2)
+                    toolbarRoot.getLocationOnScreen(afterDockLocation)
+                    val afterDockTopPx = afterDockLocation[1]
+                    val afterScrollLocation = IntArray(2)
+                    scroll.getLocationOnScreen(afterScrollLocation)
+                    val afterScrollBottomPx = afterScrollLocation[1] + scroll.height
+
+                    if (MenuScrollLayoutPolicy.acceptsAppliedWindowLift(
+                            beforeScrollBottomPx, afterScrollBottomPx,
+                            beforeDockTopPx, afterDockTopPx
+                        )
+                    ) {
+                        measureMenuGeometry()
+                        return
+                    }
+
+                    val observedAtUptimeMs = android.os.SystemClock.uptimeMillis()
+                    if (observedAtUptimeMs >= menuGeometryDeadlineUptimeMs) return
+                    if (MenuScrollLayoutPolicy.shouldRetryAppliedWindowLiftObservation(
+                            beforeScrollBottomPx, afterScrollBottomPx,
+                            beforeDockTopPx, afterDockTopPx,
+                            observedAtUptimeMs, menuGeometryDeadlineUptimeMs
+                        )
+                    ) {
+                        menuGeometryWindowLiftRecheckScheduler?.invoke(
+                            beforeScrollBottomPx, beforeDockTopPx, requestedLiftPx
+                        )
+                        return
+                    }
+
+                    // The existing absolute deadline callback owns terminal timeout.
+                    failMenuGeometryObservation(
+                        "window-layout-stale-or-dock-moved",
+                        "beforeScrollBottomPx=$beforeScrollBottomPx;afterScrollBottomPx=$afterScrollBottomPx;" +
+                            "beforeDockTopPx=$beforeDockTopPx;afterDockTopPx=$afterDockTopPx;" +
+                            "requestedLiftPx=$requestedLiftPx;observedAtUptimeMs=$observedAtUptimeMs"
+                    )
+                }
+            }
+            menuGeometryWindowLiftRunnable = windowLiftRecheck
+            if (!uiHandler.postAtTime(windowLiftRecheck, nextCheckUptimeMs)) {
+                menuGeometryWindowLiftRunnable = null
             }
         }
 
@@ -11821,6 +11917,15 @@ open class MainActivity : android.app.Activity() {
                 sheet.translationY = 0f
                 menuGeometryAnimationFinished = true
                 scroll.requestLayout()
+                val pendingSettle = menuGeometrySettleRunnable
+                if (MenuScrollLayoutPolicy.shouldPrioritizeInitialGeometrySettle(
+                        animationFinished = menuGeometryAnimationFinished,
+                        settleRunnablePending = pendingSettle != null
+                    )
+                ) {
+                    uiHandler.removeCallbacks(pendingSettle!!)
+                    menuGeometrySettleRunnable = null
+                }
                 scheduleMenuGeometryMeasurement(source)
             }
         }

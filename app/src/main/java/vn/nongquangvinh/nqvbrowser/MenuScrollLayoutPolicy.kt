@@ -41,6 +41,12 @@ internal object MenuScrollLayoutPolicy {
         measurementReady: Boolean
     ): Boolean = !measurementReady && nowUptimeMs < deadlineUptimeMs
 
+    /** Move the pending sampler to the front when the entrance Animator reaches its terminal callback. */
+    fun shouldPrioritizeInitialGeometrySettle(
+        animationFinished: Boolean,
+        settleRunnablePending: Boolean
+    ): Boolean = animationFinished && settleRunnablePending
+
     /** Accept only a completed decor layout that moves the Dialog while the dock stays fixed. */
     fun acceptsAppliedWindowLift(
         beforeScrollBottomPx: Int,
@@ -52,6 +58,26 @@ internal object MenuScrollLayoutPolicy {
             beforeDockTopPx > 0 && afterDockTopPx > 0 &&
             afterScrollBottomPx < beforeScrollBottomPx &&
             afterDockTopPx == beforeDockTopPx
+
+    /**
+     * A global-layout callback can precede WindowManager applying the new Dialog y.
+     * Retry only the exact pending state: unchanged positive ScrollView bottom, unchanged
+     * positive dock top, and the original absolute deadline still strictly in the future.
+     */
+    fun shouldRetryAppliedWindowLiftObservation(
+        beforeScrollBottomPx: Int,
+        afterScrollBottomPx: Int,
+        beforeDockTopPx: Int,
+        afterDockTopPx: Int,
+        nowUptimeMs: Long,
+        deadlineUptimeMs: Long
+    ): Boolean =
+        beforeScrollBottomPx > 0 &&
+            afterScrollBottomPx == beforeScrollBottomPx &&
+            beforeDockTopPx > 0 &&
+            afterDockTopPx == beforeDockTopPx &&
+            nowUptimeMs >= 0L &&
+            deadlineUptimeMs > nowUptimeMs
 
     const val DIAGNOSTIC_STATE_MARKER = "MENU_SCROLL_STATE"
     const val DIAGNOSTIC_OFFSET_MARKER = "MENU_SCROLL_OFFSET"
