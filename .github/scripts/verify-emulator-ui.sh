@@ -304,6 +304,13 @@ import traceback as traceback_module
 import xml.etree.ElementTree as ET
 from pathlib import Path
 sys.path.insert(0, str(Path(".github/scripts").resolve()))
+from startup_foreground_policy import (
+    STARTUP_FOREGROUND_STABLE_SAMPLES,
+    StartupForegroundTracker,
+    classify_startup_foreground_sample,
+    startup_foreground_deadline_outcome,
+    run_startup_foreground_fixtures,
+)
 from menu_state_contract_preflight import (
     contract as menu_transition_contract_violations,
     run_embedded_mutation_fixtures,
@@ -407,6 +414,8 @@ from menu_state_observation_policy import (
     run_fixtures as run_menu_state_observation_fixtures,
 )
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+run_startup_foreground_fixtures()
 
 def _validate_menu_window_layout_acceptance_bindings() -> None:
     """Keep the emulator harness bound to the live Dialog correction reasons and limits."""
@@ -6134,7 +6143,17 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             f"receipt={receipt!r}; owner={owner_line!r}"
         )
 
-    root = ET.Element("hierarchy", {"source": "app-native-view-plus-webview-dom"})
+    root = ET.Element("hierarchy", {
+        "source": "app-native-view-plus-webview-dom",
+        "snapshot-request-id": request_id,
+        "activity": str(metadata["activity"]),
+        "activity-instance-id": str(metadata["activityInstanceId"]),
+        "process-id": str(metadata["processId"]),
+        "process-name": str(metadata["processName"]),
+        "process-instance-id": str(metadata["processInstanceId"]),
+        "activity-resumed": str(metadata["activityResumed"]).lower(),
+        "activity-foreground": str(metadata["activityForeground"]).lower(),
+    })
     for item in records:
         if not isinstance(item, dict):
             continue
@@ -16673,6 +16692,337 @@ def start_page_is_active(root=None):
         ) == "closed"
     )
 
+
+def startup_page_marker_details(root):
+    visible = ui_text(root)
+    menu_state = menu_state_observation(
+        root,
+        app_owned_verified=(root.attrib.get("source") == "app-native-view-plus-webview-dom"),
+    )
+    search_nodes = []
+    for node in root.iter("node"):
+        label = node.attrib.get("content-desc", "").strip() or node.attrib.get("text", "").strip()
+        if node.attrib.get("visible-to-user", "true").lower() != "false" and (
+            node.attrib.get("class") == "android.widget.EditText"
+            or label.casefold() == HOME_SEARCH_ACCESSIBILITY_LABEL.casefold()
+        ):
+            search_nodes.append((
+                node.attrib.get("class", ""),
+                node.attrib.get("resource-id", ""),
+                node.attrib.get("bounds", ""),
+                node.attrib.get("view-instance-id", ""),
+                node.attrib.get("window-root-instance-id", ""),
+            ))
+    markers = {
+        "home_logo": "Logo NQV Browser trang chủ" in visible,
+        "app_title": "NQV Browser" in visible,
+        "search_control": has_home_search_control(root),
+        "no_tabs": "Tab đã mở" not in visible,
+        "menu_closed": menu_state == "closed",
+    }
+    page_signature = (
+        tuple(sorted(markers.items())),
+        tuple(search_nodes),
+        tuple(
+            (
+                node.attrib.get("resource-id", ""),
+                node.attrib.get("view-instance-id", ""),
+                node.attrib.get("window-root-instance-id", ""),
+                node.attrib.get("bounds", ""),
+            )
+            for node in root.iter("node")
+            if node.attrib.get("text", "").strip() == "Logo NQV Browser trang chủ"
+            or node.attrib.get("content-desc", "").strip() == "Logo NQV Browser trang chủ"
+        ),
+    )
+    return markers, page_signature
+
+
+def read_startup_foreground_window_state(deadline):
+    """Read PID, resumed Activity and focused window in one bounded guest probe."""
+    remaining = min(
+        float(deadline) - time.monotonic(),
+        check_acceptance_deadline("startup-foreground-window-probe"),
+    )
+    if remaining <= 0.05:
+        raise BoundedAdbCommandTimeout("startup foreground window probe has no remaining deadline")
+    probe_script = (
+        "pid_output=$(pidof -s vn.nongquangvinh.nqvbrowser 2>&1); pid_rc=$?; "
+        "printf '\\n__NQV_PID_BEGIN__\\n%s\\n__NQV_PID_RC__%s\\n' \"$pid_output\" \"$pid_rc\"; "
+        "activity_dump=$(dumpsys activity activities 2>&1); activity_rc=$?; "
+        "activity_fields=$(printf '%s\\n' \"$activity_dump\" | "
+        "grep -E '^[[:space:]]*(topResumedActivity|mResumedActivity)[[:space:]]*[:=]' || true); "
+        "printf '\\n__NQV_ACTIVITY_BEGIN__\\n%s\\n__NQV_ACTIVITY_RC__%s\\n' \"$activity_fields\" \"$activity_rc\"; "
+        "window_dump=$(dumpsys window displays 2>&1); window_rc=$?; "
+        "window_fields=$(printf '%s\\n' \"$window_dump\" | "
+        "grep -Ei '^[[:space:]]*(mCurrentFocus|mFocusedApp|mFocusedWindow|FocusedWindow)[[:space:]]*[:=]' || true); "
+        "printf '\\n__NQV_WINDOW_BEGIN__\\n%s\\n__NQV_WINDOW_RC__%s\\n' \"$window_fields\" \"$window_rc\""
+    )
+    result = bounded_adb_command(
+        ["shell", "sh", "-c", probe_script],
+        timeout=min(1.20, remaining),
+        check=False,
+        return_result=True,
+    )
+    output = result.stdout if isinstance(result.stdout, str) else ""
+    pid_output, pid_rc = _launcher_probe_section(output, "PID")
+    activity_output, activity_rc = _launcher_probe_section(output, "ACTIVITY")
+    window_output, window_rc = _launcher_probe_section(output, "WINDOW")
+    return {
+        "pid_output": pid_output,
+        "pid_returncode": pid_rc if pid_rc is not None else result.returncode,
+        "activity_output": activity_output,
+        "activity_returncode": activity_rc if activity_rc is not None else result.returncode,
+        "window_output": window_output,
+        "window_returncode": window_rc if window_rc is not None else result.returncode,
+    }
+
+
+def wait_for_start_page_until_ready(deadline):
+    """Wait for two identical nonce-bound app-owned home snapshots and live PID/Activity/focus proof."""
+    tracker = StartupForegroundTracker()
+    last_root = None
+    last_sample = None
+    last_progress = {"state": "not-observed", "stable_samples": 0, "ready": False}
+    last_error = ""
+    sample_count = 0
+    while time.monotonic() < deadline:
+        remaining = min(
+            float(deadline) - time.monotonic(),
+            check_acceptance_deadline("startup-foreground-original-deadline"),
+        )
+        if remaining < APP_VIEW_FALLBACK_MINIMUM_SECONDS:
+            break
+        try:
+            # UIAutomator is diagnostic only; it cannot establish app ownership or page readiness.
+            last_root = application_ui_tree_snapshot(
+                reason="startup-cold-launch-home-readiness",
+                timeout=min(12.0, remaining),
+                require_web_dom=True,
+            )
+            probe = read_startup_foreground_window_state(deadline)
+            page_markers, page_signature = startup_page_marker_details(last_root)
+            last_sample = classify_startup_foreground_sample(
+                root_attributes=last_root.attrib,
+                pid_output=probe["pid_output"],
+                pid_returncode=probe["pid_returncode"],
+                activity_output=probe["activity_output"],
+                activity_returncode=probe["activity_returncode"],
+                window_output=probe["window_output"],
+                window_returncode=probe["window_returncode"],
+                page_markers=page_markers,
+                page_signature=page_signature,
+            )
+            sample_count += 1
+            last_progress = tracker.observe(last_sample)
+            details = last_sample["details"]
+            print(
+                "[acceptance][startup-foreground] "
+                + "sample=" + str(sample_count)
+                + " state=" + last_sample["state"]
+                + " stable=" + str(last_progress["stable_samples"])
+                + "/" + str(STARTUP_FOREGROUND_STABLE_SAMPLES)
+                + " pid=" + str(details.get("observedPid", details.get("processId", "")))
+                + " activity=" + str(details.get("activity", ""))
+                + " resumed=" + str(details.get("resumedActivity", "<not-resumed>"))
+                + " currentFocus=" + str(details.get("currentFocus", "<unavailable>"))
+                + " focusedApp=" + str(details.get("focusedApp", "<unavailable>"))
+                + " missingMarkers=" + repr(details.get("missingHomeMarkers", [])),
+                flush=True,
+            )
+            if last_progress["ready"]:
+                print(
+                    "[acceptance][startup-foreground] PASS "
+                    "two identical app-owned PID/Activity/window-focus/home-page samples",
+                    flush=True,
+                )
+                return last_root
+        except (UiObservationUnavailableError, BoundedAdbCommandTimeout, RuntimeError, subprocess.TimeoutExpired) as error:
+            last_error = repr(error)
+            last_progress = tracker.observe({"state": "snapshot-unavailable", "signature": None})
+            print(
+                "[acceptance][startup-foreground] state=app-owned-snapshot-pending "
+                + "remainingMs=" + str(max(0, int((deadline - time.monotonic()) * 1000)))
+                + " cause=" + last_error[-1400:],
+                flush=True,
+            )
+
+    classification, reason = startup_foreground_deadline_outcome(
+        last_sample.get("state") if isinstance(last_sample, dict) else last_progress["state"],
+        tracker,
+    )
+    details = last_sample.get("details", {}) if isinstance(last_sample, dict) else {}
+    startup_diagnostics = (
+        "classification=" + classification + "\\n"
+        + "reason=" + reason + "\\n"
+        + "samples=" + str(sample_count) + "\\n"
+        + "readyStableSamples=" + str(tracker.ready_stable_samples) + "\\n"
+        + "persistentWrongStateSamples=" + str(tracker.wrong_state_stable_samples) + "\\n"
+        + "lastError=" + last_error + "\\n"
+        + "lastDetails=" + json.dumps(details, ensure_ascii=False, default=str) + "\\n"
+        + "lastUiText=" + (ui_text(last_root)[-8000:] if last_root is not None else "<no-app-owned-tree>") + "\\n"
+        + "lastXml=" + (
+            ET.tostring(last_root, encoding="unicode")[-16000:]
+            if last_root is not None else "<no-app-owned-tree>"
+        )
+    )
+    (out / "startup-foreground-diagnostics.txt").write_text(startup_diagnostics, encoding="utf-8")
+    print("[acceptance][startup-foreground-final] " + startup_diagnostics[:7000], flush=True)
+    capture("00-startup-foreground-failed.png")
+    if classification == "FAIL_ASSERT":
+        raise AssertionError(
+            "NQV MainActivity remained resumed/focused but did not expose its required start-page markers. "
+            "See startup-foreground-diagnostics.txt"
+        )
+    raise UiObservationUnavailableError(
+        "TIMEOUT_UI_OBSERVATION: NQV start-page readiness was not established by two identical "
+        "app-owned foreground observations; " + reason
+        + "; evidence=screenshots/startup-foreground-diagnostics.txt"
+    )
+
+
+
+def _startup_wait_contract(source):
+    tree = ast.parse(source, filename="verify-emulator-ui.sh::startup-runtime")
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    wait = functions.get("wait_for_start_page_until_ready")
+    if wait is None:
+        return ("startup-readiness-wait-function-missing",)
+    calls = [node for node in ast.walk(wait) if isinstance(node, ast.Call)]
+    app_view_calls = [
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "application_ui_tree_snapshot"
+    ]
+    if len(app_view_calls) != 1:
+        return ("startup-requires-app-owned-snapshot",)
+    dom = [
+        keyword for keyword in app_view_calls[0].keywords
+        if keyword.arg == "require_web_dom"
+        and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
+    ]
+    if len(dom) != 1:
+        return ("startup-requires-complete-web-dom",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "read_startup_foreground_window_state"
+    ]) != 1:
+        return ("startup-live-activity-focus-probe-missing",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "classify_startup_foreground_sample"
+    ]) != 1:
+        return ("startup-owner-focus-classifier-missing",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "StartupForegroundTracker"
+    ]) != 1:
+        return ("startup-stable-owner-tracker-missing",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "observe"
+        and isinstance(node.func.value, ast.Name) and node.func.value.id == "tracker"
+    ]) != 1:
+        return ("startup-stable-owner-signature-missing",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "startup_foreground_deadline_outcome"
+    ]) != 1:
+        return ("startup-deadline-fail-closed-outcome-missing",)
+    if len([
+        node for node in calls
+        if isinstance(node.func, ast.Name) and node.func.id == "startup_page_marker_details"
+    ]) != 1:
+        return ("startup-home-page-marker-contract-missing",)
+    loops = [
+        node for node in ast.walk(wait)
+        if isinstance(node, ast.While)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Call)
+        and isinstance(node.test.left.func, ast.Attribute)
+        and node.test.left.func.attr == "monotonic"
+        and isinstance(node.test.left.func.value, ast.Name)
+        and node.test.left.func.value.id == "time"
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Lt)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Name)
+        and node.test.comparators[0].id == "deadline"
+    ]
+    if len(loops) != 1:
+        return ("startup-original-absolute-deadline-not-preserved",)
+    if any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "sleep" and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "time"
+        for node in calls
+    ):
+        return ("startup-fixed-sleep-is-not-state-wait",)
+    return ()
+
+
+def _test_startup_foreground_acceptance_contract():
+    run_startup_foreground_fixtures()
+    harness_source = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
+    match = re.search(
+        r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$",
+        harness_source,
+    )
+    if not match:
+        raise AssertionError("Startup foreground contract could not locate the live acceptance runtime")
+    embedded = match.group(1)
+    violations = _startup_wait_contract(embedded)
+    if violations:
+        raise AssertionError("Startup foreground runtime contract is incomplete: " + repr(violations))
+    mutation_cases = (
+        ("replace-app-owned-source-with-uia", "application_ui_tree_snapshot", "uiautomator_snapshot",
+         "startup-requires-app-owned-snapshot"),
+        ("bypass-owner-focus-classifier", "classify_startup_foreground_sample", "classify_startup_foreground_sample_removed",
+         "startup-owner-focus-classifier-missing"),
+        ("remove-stable-owner-sample-tracker", "observe", "observe_without_stability",
+         "startup-stable-owner-signature-missing"),
+        ("bypass-deadline-fail-closed", "startup_foreground_deadline_outcome", "startup_foreground_deadline_outcome_removed",
+         "startup-deadline-fail-closed-outcome-missing"),
+    )
+    for label, old_name, new_name, expected in mutation_cases:
+        tree = ast.parse(embedded)
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "wait_for_start_page_until_ready"
+        ]
+        if len(functions) != 1:
+            raise AssertionError(label + " mutation could not find the unique startup wait")
+        matches = []
+        for node in ast.walk(functions[0]):
+            if not isinstance(node, ast.Call):
+                continue
+            if old_name == "observe":
+                if isinstance(node.func, ast.Attribute) and node.func.attr == old_name:
+                    matches.append(node)
+            elif isinstance(node.func, ast.Name) and node.func.id == old_name:
+                matches.append(node)
+        if len(matches) != 1:
+            raise AssertionError(label + " expected one live call, found " + str(len(matches)))
+        if old_name == "observe":
+            matches[0].func.attr = new_name
+        else:
+            matches[0].func.id = new_name
+        observed = _startup_wait_contract(ast.unparse(tree))
+        if not any(item.startswith(expected) for item in observed):
+            raise AssertionError(
+                label + " escaped startup contract; expected=" + expected
+                + "; observed=" + repr(observed)
+            )
+    print(
+        "[acceptance][startup-foreground-contract] PASS app-owned home source; "
+        "live PID/resumed Activity/window focus; two-sample stability; "
+        "absolute-deadline diagnostics; mutations=4/4",
+        flush=True,
+    )
+
+
 def destination_is_active(label, root=None):
     root = root if root is not None else ui_tree()
     visible = ui_text(root)
@@ -22747,24 +23097,13 @@ dismiss_system_anr(max_attempts=8)
 # Do not mistake a launcher snapshot for a successfully launched browser. Wait
 # for the app-owned logo and the unique labelled search control, then preserve
 # process/window/crash evidence if the Activity leaves the foreground.
-startup_deadline = time.monotonic() + 25.0
-startup_root = ui_tree()
-while not start_page_is_active(startup_root) and time.monotonic() < startup_deadline:
-    time.sleep(0.5)
-    dismiss_system_anr(max_attempts=2)
-    startup_root = ui_tree()
-if not start_page_is_active(startup_root):
-    startup_diagnostics = (
-        "visible_text=" + ui_text(startup_root) + "\\n\\n" +
-        "pidof=" + adb("shell", "pidof", "vn.nongquangvinh.nqvbrowser", check=False) + "\\n\\n" +
-        "activity_dump=" + adb("shell", "dumpsys", "activity", "activities", check=False)[-12000:] + "\\n\\n" +
-        "crash_buffer=" + adb("logcat", "-d", "-b", "crash", check=False)[-12000:] + "\\n\\n" +
-        "runtime_and_browser_logs=" + adb("logcat", "-d", "-s", "AndroidRuntime:E", "NQV-LiquidTouch:I", "NQV-MediaPlayback:I", check=False)[-12000:]
-    )
-    (out / "startup-foreground-diagnostics.txt").write_text(startup_diagnostics, encoding="utf-8")
-    capture("00-startup-foreground-failed.png")
-    raise AssertionError("NQV Browser did not remain on its own start page after cold launch. See startup-foreground-diagnostics.txt")
-time.sleep(0.5)
+startup_deadline = min(
+    time.monotonic() + 25.0,
+    active_section_deadline if active_section_deadline is not None else float("inf"),
+    suite_deadline,
+)
+_test_startup_foreground_acceptance_contract()
+startup_root = wait_for_start_page_until_ready(startup_deadline)
 dock_order_runtime_marker = "DOCK_SLOT_ORDER|slots=back,forward,shield,address,reload,tabs,menu"
 dock_order_runtime_log = wait_log(dock_order_runtime_marker, timeout=6.0, tag="NQV-Dock:I")
 if dock_order_runtime_marker not in dock_order_runtime_log:

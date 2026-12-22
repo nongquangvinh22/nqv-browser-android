@@ -61,10 +61,15 @@ jobs:
             .github/scripts/animation_scale_restore.py \
             .github/scripts/acceptance_readiness_marker_preflight.py \
             .github/scripts/menu_state_observation_policy.py \
-            .github/scripts/menu_state_contract_preflight.py
+            .github/scripts/menu_state_contract_preflight.py \\
+            .github/scripts/startup_foreground_policy.py \\
+            .github/scripts/startup_foreground_preflight.py
 
       - name: Test menu state classifier and AST mutations before build
         run: python3 .github/scripts/menu_state_contract_preflight.py
+
+      - name: Test startup foreground owner/focus and home readiness before build
+        run: python3 .github/scripts/startup_foreground_preflight.py
 
       - name: Execute embedded readiness-marker AtomicFile preflight
         run: python3 .github/scripts/acceptance_readiness_marker_preflight.py
@@ -1267,6 +1272,14 @@ jobs:
               "from menu_state_contract_preflight import (",
               "run_embedded_mutation_fixtures(embedded_source)",
               "AST-mutations=9/9 (title-only, owner, poller, deadline/route)",
+              "from startup_foreground_policy import (",
+              "run_startup_foreground_fixtures()",
+              "def wait_for_start_page_until_ready(deadline):",
+              "application_ui_tree_snapshot(",
+              "read_startup_foreground_window_state(",
+              "classify_startup_foreground_sample(",
+              "startup_foreground_deadline_outcome(",
+              "[acceptance][startup-foreground-contract] PASS",
               "menu_scroll_vertical_gesture(",
               "menu_scroll_reset_progress_for_direction(",
               "menu_action_target_center(",
