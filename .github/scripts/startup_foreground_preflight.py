@@ -57,9 +57,14 @@ def policy_contract_violations(source):
     ):
         return ("startup-foreground-fixture-preserves-receipt-nonce-missing",)
 
+    resumed_parser_source = ast.get_source_segment(source, functions["parse_startup_foreground_resumed_activity"]) or ""
+    if "mTopResumedActivity" not in resumed_parser_source:
+        return ("startup-foreground-api37-resumed-parser-missing",)
+    process_parser_source = ast.get_source_segment(source, functions["parse_startup_foreground_process_pids"]) or ""
+    if "ProcessRecord" not in process_parser_source:
+        return ("startup-foreground-activity-process-parser-missing",)
+
     for token, reason in (
-        ("mTopResumedActivity", "startup-foreground-api37-resumed-parser-missing"),
-        ("ProcessRecord", "startup-foreground-activity-process-parser-missing"),
         ("receiver-snapshot-pid-mismatch", "startup-foreground-receiver-pid-binding-missing"),
         ("receiver-snapshot-process-instance-mismatch", "startup-foreground-process-generation-binding-missing"),
         ("receiver-snapshot-activity-instance-mismatch", "startup-foreground-activity-instance-binding-missing"),
@@ -221,6 +226,8 @@ def run_policy_mutation_fixtures(source):
          "    process_evidence = parse_startup_foreground_process_pids_removed(", "startup-foreground-classifier-call-missing:parse_startup_foreground_process_pids"),
         ("remove-API37-resumed-parser", "mTopResumedActivity", "API37_RESUMED_LABEL_REMOVED",
          "startup-foreground-api37-resumed-parser-missing"),
+        ("remove-ProcessRecord-process-parser", '"ProcessRecord" not in line',
+         '"ProcessRecord_REMOVED" not in line', "startup-foreground-activity-process-parser-missing"),
         ("remove-receiver-owner-binding", "startup_foreground_owner_evidence_matches(attributes,",
          "startup_foreground_owner_evidence_matches_removed(attributes,", "startup-foreground-classifier-call-missing:startup_foreground_owner_evidence_matches"),
         ("remove-owner-identity-guard", "identity_matches = startup_foreground_owner_identity_matches(previous_signature, signature)",
@@ -265,7 +272,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=7/7 runtime mutations=5/5",
+        "policy mutations=8/8 runtime mutations=5/5",
         flush=True,
     )
 

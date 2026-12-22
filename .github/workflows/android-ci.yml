@@ -1565,6 +1565,7 @@ jobs:
           startup_preflight_contract = (
               "def policy_contract_violations(source):",
               "startup-foreground-api37-resumed-parser-missing",
+              "startup-foreground-activity-process-parser-missing",
               "startup-foreground-receiver-pid-binding-missing",
               "startup-foreground-snapshot-nonce-freshness-missing",
               "startup-foreground-nonce-priority-guard-missing",
@@ -1575,12 +1576,13 @@ jobs:
               "startup-stable-owner-snapshot-reset-call-missing",
               "remove-process-pid-parser",
               "remove-API37-resumed-parser",
+              "remove-ProcessRecord-process-parser",
               "remove-receiver-owner-binding",
               "remove-owner-identity-guard",
               "remove-two-sample-guard",
               "remove-nonce-priority-guard",
               "overwrite-stale-receipt-fixture",
-              "policy mutations=7/7 runtime mutations=5/5",
+              "policy mutations=8/8 runtime mutations=5/5",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )
