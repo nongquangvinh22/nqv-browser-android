@@ -1573,6 +1573,7 @@ jobs:
               "start-page-ready-receiver-correlated",
               "process_evidence_mode",
               "windowOutputPreview",
+              "home_copyright",
           )
           startup_preflight_contract = (
               "def policy_contract_violations(source):",
@@ -1617,6 +1618,8 @@ jobs:
               "replace-live-pidof-with-receiver-cache",
               "force-live-pidof-success",
               "policy mutations=15/15 runtime mutations=8/8",
+              "home_hero_branding_violations",
+              "startup-home-copyright-extractor-missing",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )
@@ -1642,12 +1645,15 @@ jobs:
           menu_state_policy = Path(".github/scripts/menu_state_observation_policy.py").read_text(encoding="utf-8")
           menu_state_policy_contract = (
               "MENU_CLOSED_STABLE_SAMPLES = 2",
+              "MENU_UNKNOWN_STAGNANT_SAMPLES = 3",
+              "menu_unknown_stagnation_outcome",
               "class MenuStateObservationTracker:",
               "title-only-menu-is-unknown",
               "stable-closed-observations=2",
               "partial-menu-deadline-fail-closed",
               "menu_transition_deadline_outcome",
-              "menu-state-mutations=3/3",
+              "identical-unknown-stagnation=3",
+              "menu-state-mutations=4/4",
           )
           missing_menu_state_policy = [
               item for item in menu_state_policy_contract if item not in menu_state_policy

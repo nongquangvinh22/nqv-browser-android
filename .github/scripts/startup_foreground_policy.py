@@ -6,7 +6,7 @@ import re
 EXPECTED_PACKAGE = "vn.nongquangvinh.nqvbrowser"
 EXPECTED_ACTIVITY = "MainActivity"
 STARTUP_FOREGROUND_STABLE_SAMPLES = 2
-_REQUIRED_HOME_MARKERS = ("home_logo", "app_title", "search_control", "no_tabs", "menu_closed")
+_REQUIRED_HOME_MARKERS = ("home_logo", "home_copyright", "app_title", "search_control", "no_tabs", "menu_closed")
 
 
 def _positive_int(value):
@@ -572,7 +572,7 @@ def run_startup_foreground_fixtures():
         + "\n4817 sh -c pidof " + package
     )
     markers = {
-        "home_logo": True, "app_title": True, "search_control": True,
+        "home_logo": True, "home_copyright": True, "app_title": True, "search_control": True,
         "no_tabs": True, "menu_closed": True,
     }
     base = {
@@ -755,6 +755,8 @@ def run_startup_foreground_fixtures():
     assert classify(nonce=123459, activity="mResumedActivity: " )["state"] == "activity-not-resumed"
     incomplete = dict(markers); incomplete["home_logo"] = False
     assert classify(nonce=123460, page=incomplete)["state"] == "home-page-markers-incomplete"
+    incomplete_copyright = dict(markers); incomplete_copyright["home_copyright"] = False
+    assert classify(nonce=123476, page=incomplete_copyright)["state"] == "home-page-markers-incomplete"
 
     changed_activity_attrs = dict(base)
     changed_activity_attrs["activity-instance-id"] = "74460627"

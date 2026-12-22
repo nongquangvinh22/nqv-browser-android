@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 MENU_CLOSED_STABLE_SAMPLES = 2
+MENU_UNKNOWN_STAGNANT_SAMPLES = 3
 
 
 def classify_menu_state_observation(
@@ -42,6 +43,8 @@ class MenuStateObservationTracker:
     def __init__(self) -> None:
         self._closed_signature = None
         self._closed_count = 0
+        self._unknown_signature = None
+        self.unknown_stagnant_samples = 0
 
     def observe(self, state: str, evidence_signature=None) -> str:
         if state not in ("open", "closed", "unknown"):
@@ -49,8 +52,24 @@ class MenuStateObservationTracker:
         if state == "open":
             self._closed_signature = None
             self._closed_count = 0
+            self._unknown_signature = None
+            self.unknown_stagnant_samples = 0
             return "open"
-        if state == "unknown" or evidence_signature is None:
+        if state == "unknown":
+            self._closed_signature = None
+            self._closed_count = 0
+            if evidence_signature is None:
+                self._unknown_signature = None
+                self.unknown_stagnant_samples = 0
+            elif evidence_signature == self._unknown_signature:
+                self.unknown_stagnant_samples += 1
+            else:
+                self._unknown_signature = evidence_signature
+                self.unknown_stagnant_samples = 1
+            return "unknown"
+        self._unknown_signature = None
+        self.unknown_stagnant_samples = 0
+        if evidence_signature is None:
             self._closed_signature = None
             self._closed_count = 0
             return "unknown"
@@ -78,6 +97,15 @@ def menu_transition_deadline_outcome(last_state: str, stable_state: str) -> tupl
     if stable_state == "unknown":
         return ("TIMEOUT_UI_OBSERVATION", "menu-closed-evidence-not-stable-deadline-exhausted")
     return ("FAIL_ASSERT", "menu-transition-opposite-state-at-deadline")
+
+
+def menu_unknown_stagnation_outcome(stagnant_samples: int):
+    """Return a timeout after repeated identical UNKNOWN menu snapshots."""
+    if type(stagnant_samples) is not int or stagnant_samples < 0:
+        raise ValueError("menu unknown stagnation sample count must be a non-negative integer")
+    if stagnant_samples >= MENU_UNKNOWN_STAGNANT_SAMPLES:
+        return ("TIMEOUT_UI_OBSERVATION", "menu-unknown-snapshot-stalled-without-structural-progress")
+    return None
 
 
 def _violations(
@@ -113,6 +141,20 @@ def run_fixtures() -> None:
     tracker = MenuStateObservationTracker()
     assert tracker.observe("unknown") == "unknown"
     assert tracker.observe("open") == "open"
+    stagnant = MenuStateObservationTracker()
+    same_partial_tree = ("title-only-menu", "Menu NQV Browser", "clickable=false")
+    assert stagnant.observe("unknown", same_partial_tree) == "unknown"
+    assert menu_unknown_stagnation_outcome(stagnant.unknown_stagnant_samples) is None
+    assert stagnant.observe("unknown", same_partial_tree) == "unknown"
+    assert menu_unknown_stagnation_outcome(stagnant.unknown_stagnant_samples) is None
+    assert stagnant.observe("unknown", same_partial_tree) == "unknown"
+    assert menu_unknown_stagnation_outcome(stagnant.unknown_stagnant_samples) == (
+        "TIMEOUT_UI_OBSERVATION", "menu-unknown-snapshot-stalled-without-structural-progress"
+    )
+    assert stagnant.observe("unknown", ("title-only-menu", "changed-tree")) == "unknown"
+    assert stagnant.unknown_stagnant_samples == 1
+    assert stagnant.observe("open") == "open"
+    assert stagnant.unknown_stagnant_samples == 0
 
     # One apparently closed sample is pending; identical positive evidence twice closes.
     tracker = MenuStateObservationTracker()
@@ -187,9 +229,13 @@ def run_fixtures() -> None:
     if mutated_result == expected_transition_result_state:
         raise AssertionError("Skipping the title-only transition escaped mutation")
 
+    never_stagnant_mutation = lambda stagnant_samples: None
+    if never_stagnant_mutation(MENU_UNKNOWN_STAGNANT_SAMPLES) == menu_unknown_stagnation_outcome(MENU_UNKNOWN_STAGNANT_SAMPLES):
+        raise AssertionError("An infinite UNKNOWN retry escaped the stagnation mutation")
+
     print(
         "[menu-state-policy] PASS title-only-menu-transition-poll; "
         "stable-closed-observations=2; partial-menu-deadline-fail-closed; "
-        "menu-state-mutations=3/3",
+        "identical-unknown-stagnation=3; menu-state-mutations=4/4",
         flush=True,
     )

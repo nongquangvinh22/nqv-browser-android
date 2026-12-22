@@ -16125,6 +16125,16 @@ def menu_state_observation(root, app_owned_verified=False):
     )
 
 
+def menu_unknown_observation_signature(root):
+    """Fingerprint stable visible structure while a menu observation is still unknown."""
+    keys = ("class", "text", "content-desc", "visible-to-user", "clickable", "bounds", "scrollable")
+    nodes = tuple(
+        (node.tag, tuple((key, node.attrib.get(key, "")) for key in keys))
+        for node in root.iter("node")
+    )
+    return ("unknown-menu-tree", nodes) if nodes else None
+
+
 def menu_closed_evidence_signature(root, app_owned_verified=False):
     """Return a stable fingerprint only for positively observed closed evidence."""
     if menu_title_only_transition(root):
@@ -16213,13 +16223,12 @@ def wait_for_menu_observation_until_decisive(
                 app_owned_verified=app_owned_verified,
             )
             signature = (
-                menu_closed_evidence_signature(
-                    root,
-                    app_owned_verified=app_owned_verified,
-                )
-                if last_state == "closed" else None
+                menu_closed_evidence_signature(root, app_owned_verified=app_owned_verified)
+                if last_state == "closed" else
+                menu_unknown_observation_signature(root) if last_state == "unknown" else None
             )
             stable_state = tracker.observe(last_state, signature)
+            unknown_stagnation = menu_unknown_stagnation_outcome(tracker.unknown_stagnant_samples)
             last_xml = ET.tostring(root, encoding="unicode")
             last_ui = ui_text(root)
             sample = {
@@ -16242,6 +16251,33 @@ def wait_for_menu_observation_until_decisive(
                 + f"sample={len(samples)} xmlBytes={sample['xmlBytes']}",
                 flush=True,
             )
+            if unknown_stagnation is not None:
+                classification, reason = unknown_stagnation
+                evidence = {
+                    "classification": classification,
+                    "reason": reason,
+                    "target": target,
+                    "expectedState": expected_state,
+                    "lastRawState": last_state,
+                    "lastStableState": stable_state,
+                    "unknownStagnantSamples": tracker.unknown_stagnant_samples,
+                    "sampleCount": len(samples),
+                    "samples": samples[-12:],
+                    "lastObservationError": last_error,
+                    "lastUiText": last_ui,
+                    "lastXml": last_xml,
+                }
+                evidence_path = out / "menu-state-transition-stalled.json"
+                evidence_path.write_text(
+                    json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                raise UiObservationUnavailableError(
+                    "TIMEOUT_UI_OBSERVATION: " + reason
+                    + f"; target={target!r}; samples={len(samples)}; "
+                    + f"identicalUnknownSamples={tracker.unknown_stagnant_samples}; "
+                    + f"evidence=screenshots/{evidence_path.name}"
+                )
             if stable_state == "open":
                 if expected_state in (None, "open"):
                     return stable_state, root, samples
@@ -16700,6 +16736,7 @@ def start_page_is_active(root=None):
     return (
         "Logo NQV Browser trang chủ" in visible
         and "NQV Browser" in visible
+        and "© Nông Quang Vinh" in visible
         and has_home_search_control(root)
         and "Tab đã mở" not in visible
         and menu_state_observation(
@@ -16731,6 +16768,7 @@ def startup_page_marker_details(root):
             ))
     markers = {
         "home_logo": "Logo NQV Browser trang chủ" in visible,
+        "home_copyright": "© Nông Quang Vinh" in visible,
         "app_title": "NQV Browser" in visible,
         "search_control": has_home_search_control(root),
         "no_tabs": "Tab đã mở" not in visible,
@@ -17052,8 +17090,8 @@ def wait_for_menu_state(expected_open, timeout=8.0):
 
 def ensure_menu_open():
     """Open the menu only after two stable closed observations prove it is closed."""
-    menu_deadline = _menu_state_absolute_deadline()
-    root = ui_tree()
+    menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+    root = ui_tree(observation_deadline=menu_deadline)
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target="ensure-menu-open-initial",
@@ -17065,7 +17103,8 @@ def ensure_menu_open():
         return root
 
     x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
-    root = ui_tree()
+    menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+    root = ui_tree(observation_deadline=menu_deadline)
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
         initial_root=root,
         target="ensure-menu-open-after-toolbar",
@@ -17078,7 +17117,8 @@ def ensure_menu_open():
     point = visible_accessibility_center(root, "Menu NQV Browser")
     if point is None:
         x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
-        root = ui_tree()
+        menu_deadline = _menu_state_absolute_deadline(time.monotonic() + 8.0)
+        root = ui_tree(observation_deadline=menu_deadline)
         menu_state, root, _ = wait_for_menu_observation_until_decisive(
             initial_root=root,
             target="ensure-menu-open-before-toggle",

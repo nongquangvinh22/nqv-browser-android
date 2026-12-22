@@ -6,6 +6,7 @@ from pathlib import Path
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/startup_foreground_policy.py")
+MAIN_ACTIVITY = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
 EMBEDDED_RE = re.compile(
     r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$"
 )
@@ -42,6 +43,8 @@ def policy_contract_violations(source):
     missing = [name for name in required if name not in functions]
     if missing:
         return ("startup-foreground-policy-functions-missing:" + ",".join(missing),)
+    if "home_copyright" not in source:
+        return ("startup-home-copyright-policy-marker-missing",)
     owner_evidence_source = ast.get_source_segment(source, functions["startup_foreground_owner_evidence_matches"]) or ""
     nonce_priority_return = 'return ("snapshot-receipt-nonce-mismatch",)'
     first_owner_problem = owner_evidence_source.find("problems.append(")
@@ -133,6 +136,14 @@ def contract_violations(source):
     functions = {
         node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
+    marker_details = functions.get("startup_page_marker_details")
+    marker_source = ast.get_source_segment(source, marker_details) if marker_details else ""
+    if not marker_source or '"home_copyright"' not in marker_source or "© Nông Quang Vinh" not in marker_source:
+        return ("startup-home-copyright-extractor-missing",)
+    active_home = functions.get("start_page_is_active")
+    active_home_source = ast.get_source_segment(source, active_home) if active_home else ""
+    if "© Nông Quang Vinh" not in active_home_source:
+        return ("startup-home-copyright-active-page-gate-missing",)
     wait = functions.get("wait_for_start_page_until_ready")
     if wait is None:
         return ("startup-readiness-wait-function-missing",)
@@ -460,9 +471,57 @@ def run_policy_mutation_fixtures(source):
             )
 
 
+def home_hero_branding_violations(source):
+    hero_start = source.find('<section class="hero glass">')
+    hero_end = source.find("</section>", hero_start + 1) if hero_start >= 0 else -1
+    if hero_start < 0 or hero_end < 0:
+        return ("startup-home-hero-html-missing",)
+    hero = source[hero_start:hero_end]
+    failures = []
+    if 'id="hero-copyright"' not in hero or "© Nông Quang Vinh" not in hero:
+        failures.append("startup-home-hero-copyright-html-missing")
+    if ".hero-copy .hero-copyright" not in source:
+        failures.append("startup-home-hero-copyright-style-missing")
+    if 'html[data-theme="dark"] .hero-copy .hero-copyright' not in source:
+        failures.append("startup-home-hero-copyright-dark-style-missing")
+    return tuple(failures)
+
+
+def run_home_hero_branding_mutations(source, harness_source):
+    marker = '<p id="hero-copyright" class="hero-copyright" aria-label="© Nông Quang Vinh">© Nông Quang Vinh</p>'
+    if source.count(marker) != 1:
+        raise AssertionError("home hero copyright mutation expected one exact live HTML paragraph")
+    missing_html = source.replace(marker, '<p id="hero-copyright" class="hero-copyright">Owned by NQV</p>', 1)
+    observed = home_hero_branding_violations(missing_html)
+    if "startup-home-hero-copyright-html-missing" not in observed:
+        raise AssertionError("Removing the visible hero copyright escaped its branding mutation")
+    dark_style = '            html[data-theme="dark"] .hero-copy .hero-copyright{color:#c6d4ec}\n'
+    missing_dark = source.replace(dark_style, "", 1)
+    observed_dark = home_hero_branding_violations(missing_dark)
+    if "startup-home-hero-copyright-dark-style-missing" not in observed_dark:
+        raise AssertionError("Removing dark hero copyright contrast escaped its branding mutation")
+    match = EMBEDDED_RE.search(harness_source)
+    if not match:
+        raise AssertionError("Could not locate the live harness copyright extractor")
+    embedded = match.group(1)
+    expected = '"home_copyright": "© Nông Quang Vinh" in visible,'
+    mutant = embedded.replace(expected, '"home_copyright": "NQV Browser" in visible,', 1)
+    if mutant == embedded:
+        raise AssertionError("Copyright extractor mutation did not change the live marker")
+    observed_extractor = contract_violations(mutant)
+    if not any(item.startswith("startup-home-copyright-extractor-missing") for item in observed_extractor):
+        raise AssertionError("Removing the copyright extractor marker escaped its AST contract mutation")
+
+
 def main():
-    if not HARNESS.is_file() or not POLICY.is_file():
-        raise SystemExit("startup foreground harness or shared policy source is missing")
+    if not HARNESS.is_file() or not POLICY.is_file() or not MAIN_ACTIVITY.is_file():
+        raise SystemExit("startup foreground harness, policy, or MainActivity source is missing")
+    main_activity_source = MAIN_ACTIVITY.read_text(encoding="utf-8")
+    harness_source = HARNESS.read_text(encoding="utf-8")
+    hero_issues = home_hero_branding_violations(main_activity_source)
+    if hero_issues:
+        raise SystemExit("NQV start-page hero branding contract is incomplete: " + repr(hero_issues))
+    run_home_hero_branding_mutations(main_activity_source, harness_source)
     policy_source = POLICY.read_text(encoding="utf-8")
     policy_issues = policy_contract_violations(policy_source)
     if policy_issues:
@@ -480,7 +539,7 @@ def main():
     run_policy_mutation_fixtures(policy_source)
     run_mutation_fixtures(embedded)
     print(
-        "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
+        "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; visible hero copyright/extractor HTML/CSS mutations; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
         "policy mutations=15/15 runtime mutations=8/8",
         flush=True,

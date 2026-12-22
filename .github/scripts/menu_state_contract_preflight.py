@@ -12,6 +12,7 @@ from menu_state_observation_policy import (
     _violations,
     classify_menu_state_observation,
     menu_transition_deadline_outcome,
+    menu_unknown_stagnation_outcome,
     run_fixtures,
 )
 
@@ -78,7 +79,7 @@ def contract(source: str) -> tuple[str, ...]:
         return binding_violations
     required = (
         "ui_tree", "menu_title_only_transition", "menu_state_observation",
-        "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
+        "menu_unknown_observation_signature", "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
         "wait_for_menu_state", "ensure_menu_open", "scroll_menu_until_visible",
     )
     missing = [name for name in required if name not in defs]
@@ -118,6 +119,8 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if "menu_transition_deadline_outcome" not in helper_imports:
         return ("menu-deadline-outcome-helper-not-imported",)
+    if "menu_unknown_stagnation_outcome" not in helper_imports:
+        return ("menu-unknown-stagnation-helper-not-imported",)
     wait_source = ast.get_source_segment(source, wait) or ""
     observer_source = ast.get_source_segment(source, observer) or ""
     scroll_source = ast.get_source_segment(source, scroll) or ""
@@ -252,11 +255,32 @@ def contract(source: str) -> tuple[str, ...]:
         or "wait_for_menu_observation_until_decisive(" not in wait_source
         or "expected_state=expected_state" not in wait_source
         or "menu_closed_evidence_signature(" not in observer_source
+        or "menu_unknown_observation_signature(root)" not in observer_source
+        or "menu_unknown_stagnation_outcome(tracker.unknown_stagnant_samples)" not in observer_source
+        or "raise UiObservationUnavailableError(" not in observer_source
         or "tracker.observe(last_state, signature)" not in observer_source
         or "menu_transition_deadline_outcome(last_state, stable_state)" not in observer_source
         or "while time.monotonic() < deadline" not in observer_source
     ):
         return ("menu-closed-evidence-not-stabilized-or-partial-deadline-not-honored",)
+    ensure = defs["ensure_menu_open"]
+    bounded_menu_windows = [
+        node for node in ast.walk(ensure)
+        if isinstance(node, ast.Call) and named(node.func, "_menu_state_absolute_deadline")
+        and len(node.args) == 1
+        and ast.dump(node.args[0], include_attributes=False)
+            == ast.dump(ast.parse("time.monotonic() + 8.0", mode="eval").body, include_attributes=False)
+    ]
+    if len(bounded_menu_windows) < 3:
+        return ("menu-ensure-open-unbounded-section-deadline",)
+    bounded_root_reads = [
+        node for node in ast.walk(ensure)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        and any(keyword.arg == "observation_deadline" and named(keyword.value, "menu_deadline")
+                for keyword in node.keywords)
+    ]
+    if len(bounded_root_reads) != 3:
+        return ("menu-ensure-open-initial-snapshot-deadline-not-forwarded",)
     return ()
 
 
@@ -377,6 +401,13 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("progress-signature-target mutation expected the live progress signature")
         progress_function.args.args.insert(3, ast.arg(arg="target"))
 
+    elif kind == "stagnation":
+        calls = [node for node in ast.walk(function)
+                 if isinstance(node, ast.Call) and named(node.func, "menu_unknown_stagnation_outcome")]
+        if len(calls) != 1:
+            raise AssertionError("stagnation AST mutation expected one live no-progress guard")
+        calls[0].func = ast.Name(id="menu_unknown_stagnation_outcome_removed", ctx=ast.Load())
+
     elif kind == "signature-target-order":
         wait_function = _function(tree, "wait_for_menu_observation_until_decisive")
         if (
@@ -473,6 +504,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
         ("scroll_menu_until_visible", "duplicate-target",
          "menu-call-duplicate-parameter-binding:wait_for_menu_observation_until_decisive:target"),
+        ("wait_for_menu_observation_until_decisive", "stagnation",
+         "menu-unknown-stagnation-guard-missing"),
         ("wait_for_menu_observation_until_decisive", "signature-target-order",
          "menu-wait-observation-signature-mismatch"),
         ("_scroll_progress_update", "progress-signature-target",

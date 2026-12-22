@@ -8754,6 +8754,7 @@ open class MainActivity : android.app.Activity() {
             .hero-copy h1{font-size:28px;line-height:1.08;margin:7px 0 3px;font-weight:700;letter-spacing:-.6px;color:#253c5c}
             .hero-copy h2{font-size:15px;line-height:1.3;margin:0;font-weight:700;color:#39658a}
             .hero-copy p{font-size:12px;line-height:1.55;color:#627890;margin:8px 0 0;max-width:460px}
+            .hero-copy .hero-copyright{font-size:10px;line-height:1.35;font-weight:700;letter-spacing:.15px;color:#58738f;margin:8px 0 0}
             .search{display:flex;align-items:center;gap:7px;padding:6px 7px 6px 12px;min-height:54px}
             .search-field{display:flex;align-items:center;gap:8px;flex:1;min-width:0;min-height:40px;text-decoration:none;cursor:text}
             .search-icon{display:flex;align-items:center;justify-content:center;width:28px;height:28px;flex:0 0 auto;
@@ -8836,6 +8837,7 @@ open class MainActivity : android.app.Activity() {
             html[data-theme="dark"] .shortcut,html[data-theme="dark"] .recent .title,
             html[data-theme="dark"] .news-item,html[data-theme="dark"] .privacy-stat span{color:#eef3ff}
             html[data-theme="dark"] .hero-copy p,html[data-theme="dark"] .date,
+            html[data-theme="dark"] .hero-copy .hero-copyright{color:#c6d4ec}
             html[data-theme="dark"] .section-head span,html[data-theme="dark"] .recent .url,
             html[data-theme="dark"] .news-item span,html[data-theme="dark"] .privacy-foot{color:#aebbd3}
             html[data-theme="dark"] input{color:#f7f9ff}
@@ -8864,6 +8866,7 @@ open class MainActivity : android.app.Activity() {
                 <h1>Xin chào, Nông Quang Vinh</h1>
                 <h2>Khám phá ngay</h2>
                 <p>Một không gian duyệt web trong trẻo, gọn gàng và được bảo vệ bởi Khiên NQV.</p>
+                <p id="hero-copyright" class="hero-copyright" aria-label="© Nông Quang Vinh">© Nông Quang Vinh</p>
               </div>
             </section>
 
