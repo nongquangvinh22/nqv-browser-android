@@ -1571,6 +1571,7 @@ jobs:
               "startup-foreground-nonce-priority-guard-missing",
               "startup-foreground-fixture-preserves-receipt-nonce-missing",
               "startup-live-system-process-evidence-missing",
+              "startup-live-pidof-probe-not-consumed",
               "startup-stable-owner-identity-guard-missing",
               "startup-stable-owner-two-sample-call-missing",
               "startup-stable-owner-snapshot-reset-call-missing",
@@ -1582,7 +1583,9 @@ jobs:
               "remove-two-sample-guard",
               "remove-nonce-priority-guard",
               "overwrite-stale-receipt-fixture",
-              "policy mutations=8/8 runtime mutations=5/5",
+              "replace-live-pidof-with-receiver-cache",
+              "force-live-pidof-success",
+              "policy mutations=8/8 runtime mutations=7/7",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )

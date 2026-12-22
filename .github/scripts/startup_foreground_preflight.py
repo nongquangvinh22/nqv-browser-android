@@ -61,7 +61,7 @@ def policy_contract_violations(source):
     if "mTopResumedActivity" not in resumed_parser_source:
         return ("startup-foreground-api37-resumed-parser-missing",)
     process_parser_source = ast.get_source_segment(source, functions["parse_startup_foreground_process_pids"]) or ""
-    if "ProcessRecord" not in process_parser_source:
+    if 'if "ProcessRecord" not in line' not in process_parser_source:
         return ("startup-foreground-activity-process-parser-missing",)
 
     for token, reason in (
@@ -125,6 +125,15 @@ def contract_violations(source):
     keywords = {item.arg for item in classify.keywords}
     if not {"process_output", "process_returncode", "ps_output", "ps_returncode"} <= keywords:
         return ("startup-live-system-process-evidence-missing",)
+    keyword_values = {item.arg: item.value for item in classify.keywords}
+    for argument, field in (("pid_output", "pid_output"), ("pid_returncode", "pid_returncode")):
+        value = keyword_values.get(argument)
+        if not (
+            isinstance(value, ast.Subscript)
+            and isinstance(value.value, ast.Name) and value.value.id == "probe"
+            and isinstance(value.slice, ast.Constant) and value.slice.value == field
+        ):
+            return ("startup-live-pidof-probe-not-consumed",)
     observes = [
         node for node in ast.walk(wait)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -193,6 +202,12 @@ def _mutate_call(source, function_name, predicate, mutate):
 
 
 def run_mutation_fixtures(source):
+    def replace_keyword_value(call, keyword_name, expression):
+        matches = [item for item in call.keywords if item.arg == keyword_name]
+        if len(matches) != 1:
+            raise AssertionError("startup PID mutation expected one " + keyword_name + " keyword")
+        matches[0].value = ast.parse(expression, mode="eval").body
+
     cases = (
         ("replace-app-owned-source-with-uia",
          lambda node: isinstance(node.func, ast.Name) and node.func.id == "application_ui_tree_snapshot",
@@ -212,6 +227,14 @@ def run_mutation_fixtures(source):
          lambda node: node.keywords.__setitem__(slice(None), [k for k in node.keywords if k.arg not in
              ("process_output", "process_returncode", "ps_output", "ps_returncode")]),
          "startup-live-system-process-evidence-missing"),
+        ("replace-live-pidof-with-receiver-cache",
+         lambda node: isinstance(node.func, ast.Name) and node.func.id == "classify_startup_foreground_sample",
+         lambda node: replace_keyword_value(node, "pid_output", 'str(last_root.attrib.get("receiver-pid", ""))'),
+         "startup-live-pidof-probe-not-consumed"),
+        ("force-live-pidof-success",
+         lambda node: isinstance(node.func, ast.Name) and node.func.id == "classify_startup_foreground_sample",
+         lambda node: replace_keyword_value(node, "pid_returncode", "0"),
+         "startup-live-pidof-probe-not-consumed"),
     )
     for label, predicate, mutate, expected in cases:
         mutant = _mutate_call(source, "wait_for_start_page_until_ready", predicate, mutate)
@@ -272,7 +295,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=8/8 runtime mutations=5/5",
+        "policy mutations=8/8 runtime mutations=7/7",
         flush=True,
     )
 

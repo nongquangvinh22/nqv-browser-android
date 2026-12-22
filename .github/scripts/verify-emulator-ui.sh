@@ -16829,8 +16829,8 @@ def wait_for_start_page_until_ready(deadline):
             page_markers, page_signature = startup_page_marker_details(last_root)
             last_sample = classify_startup_foreground_sample(
                 root_attributes=last_root.attrib,
-                pid_output=str(last_root.attrib.get("receiver-pid", "")),
-                pid_returncode=0,
+                pid_output=probe["pid_output"],
+                pid_returncode=probe["pid_returncode"],
                 activity_output=probe["activity_output"],
                 activity_returncode=probe["activity_returncode"],
                 window_output=probe["window_output"],

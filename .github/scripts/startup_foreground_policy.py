@@ -493,12 +493,13 @@ def run_startup_foreground_fixtures():
     }
 
     def classify(nonce=123456, attrs=None, activity=activity_line, window=current_focus + "\n" + focused_app,
-                 processes=process_dump, ps=ps_dump, page=None):
+                 processes=process_dump, ps=ps_dump, page=None,
+                 live_pid="4370", live_pid_returncode=0):
         candidate = dict(base if attrs is None else attrs)
         candidate.setdefault("snapshot-request-id", "nqv-view-" + str(nonce))
         candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])
         return classify_startup_foreground_sample(
-            candidate, "4370", 0, activity, 0, window, 0,
+            candidate, live_pid, live_pid_returncode, activity, 0, window, 0,
             markers if page is None else page,
             ("logo-view-1", "search-view-2", "window-root-7"),
             process_output=processes, process_returncode=0,
@@ -523,6 +524,10 @@ def run_startup_foreground_fixtures():
 
     changed_pid = dict(base); changed_pid["receiver-pid"] = "4371"
     assert classify(attrs=changed_pid)["state"] == "receiver-owner-evidence-invalid"
+    mismatched_live_pid = classify(nonce=123462, live_pid="4371")
+    assert mismatched_live_pid["state"] == "process-not-live-or-changing", (
+        "live pidof PID must match receiver/snapshot PID: " + repr(mismatched_live_pid)
+    )
     changed_activity = dict(base); changed_activity["receiver-activity-instance-id"] = "74460627"
     assert classify(attrs=changed_activity)["state"] == "receiver-owner-evidence-invalid"
     changed_process = dict(base); changed_process["receiver-process-instance-id"] = "stale-generation"
