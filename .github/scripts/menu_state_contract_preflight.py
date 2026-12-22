@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from menu_state_observation_policy import (
@@ -16,6 +17,7 @@ from menu_state_observation_policy import (
 
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/menu_state_observation_policy.py")
+MENU_SCROLL_POLICY = Path(".github/scripts/menu_scroll_policy.py")
 EMBEDDED_RE = re.compile(
     r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$"
 )
@@ -70,6 +72,10 @@ def contract(source: str) -> tuple[str, ...]:
     except SyntaxError as error:
         return ("embedded-runtime-syntax:" + str(error),)
     defs = definitions(source)
+    menu_scroll_tree = ast.parse(MENU_SCROLL_POLICY.read_text(encoding="utf-8"))
+    binding_violations = direct_call_binding_violations(tree, menu_scroll_tree)
+    if binding_violations:
+        return binding_violations
     required = (
         "ui_tree", "menu_title_only_transition", "menu_state_observation",
         "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
@@ -83,6 +89,28 @@ def contract(source: str) -> tuple[str, ...]:
         defs["wait_for_menu_observation_until_decisive"],
         defs["scroll_menu_until_visible"], defs["menu_state_observation"],
     )
+    wait_signature = [
+        argument.arg for argument in list(observer.args.posonlyargs) + list(observer.args.args)
+    ]
+    if wait_signature[:3] != ["initial_root", "target", "absolute_deadline"]:
+        return ("menu-wait-observation-signature-mismatch",)
+    scroll_progress = defs.get("_scroll_progress_update")
+    if scroll_progress is None or [
+        argument.arg for argument in list(scroll_progress.args.posonlyargs) + list(scroll_progress.args.args)
+    ] != ["previous_signature", "current_signature", "stagnant_count", "threshold"]:
+        return ("menu-scroll-progress-signature-mismatch",)
+    wait_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+    ]
+    required_wait_keywords = {"initial_root", "target", "absolute_deadline"}
+    if not wait_calls or any(
+        call.args or not required_wait_keywords.issubset(
+            {keyword.arg for keyword in call.keywords if keyword.arg is not None}
+        )
+        for call in wait_calls
+    ):
+        return ("menu-wait-observation-callsite-keyword-only-missing",)
     helper_imports = [
         alias.name for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "menu_state_observation_policy"
@@ -232,6 +260,70 @@ def contract(source: str) -> tuple[str, ...]:
     return ()
 
 
+def direct_call_binding_violations(
+    tree: ast.Module,
+    external_tree: ast.Module | None = None,
+) -> tuple[str, ...]:
+    """Find duplicate positional/keyword binding across local and imported menu helper calls."""
+    functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if external_tree is not None:
+        for node in external_tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                functions.setdefault(node.name, node)
+    violations = []
+    for caller in functions.values():
+        for call in ast.walk(caller):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                continue
+            callee_name = call.func.id
+            callee = functions.get(callee_name)
+            if callee is None:
+                continue
+            positional_parameters = list(callee.args.posonlyargs) + list(callee.args.args)
+            has_starred = any(isinstance(argument, ast.Starred) for argument in call.args)
+            positionally_bound = set()
+            for index, argument in enumerate(call.args):
+                if isinstance(argument, ast.Starred):
+                    break
+                if index < len(positional_parameters):
+                    positionally_bound.add(positional_parameters[index].arg)
+            if callee.args.vararg is None and not has_starred and len(call.args) > len(positional_parameters):
+                violations.append(
+                    "menu-call-too-many-positional-arguments:"
+                    + callee_name + ";caller=" + caller.name + ";line=" + str(call.lineno)
+                )
+            allowed_keywords = {
+                argument.arg for argument in callee.args.args[len(callee.args.posonlyargs):]
+            } | {argument.arg for argument in callee.args.kwonlyargs}
+            seen_keywords = set()
+            for keyword in call.keywords:
+                if keyword.arg is None:
+                    continue
+                if keyword.arg in positionally_bound:
+                    violations.append(
+                        "menu-call-duplicate-parameter-binding:"
+                        + callee_name + ":" + keyword.arg
+                        + ";caller=" + caller.name + ";line=" + str(call.lineno)
+                    )
+                elif keyword.arg in seen_keywords:
+                    violations.append(
+                        "menu-call-duplicate-keyword-binding:"
+                        + callee_name + ":" + keyword.arg
+                        + ";caller=" + caller.name + ";line=" + str(call.lineno)
+                    )
+                elif keyword.arg not in allowed_keywords and callee.args.kwarg is None:
+                    violations.append(
+                        "menu-call-unexpected-keyword:"
+                        + callee_name + ":" + keyword.arg
+                        + ";caller=" + caller.name + ";line=" + str(call.lineno)
+                    )
+                seen_keywords.add(keyword.arg)
+    return tuple(violations)
+
+
 def mutate_embedded(source: str, function_name: str, kind: str) -> str:
     tree = ast.parse(source)
     function = _function(tree, function_name)
@@ -256,6 +348,46 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
             raise AssertionError("poller AST mutation expected two live calls; found " + str(len(calls)))
         for call in calls:
             call.func = ast.Name(id="menu_transition_observation_plan", ctx=ast.Load())
+
+    elif kind == "duplicate-target":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+            and any(keyword.arg == "target" and named(keyword.value, "needle") for keyword in node.keywords)
+        ]
+        if len(calls) != 1:
+            raise AssertionError("duplicate-target AST mutation expected one live menu scroll poll call")
+        call = calls[0]
+        call.args = [
+            ast.Name(id="root", ctx=ast.Load()),
+            ast.Name(id="needle", ctx=ast.Load()),
+            ast.Name(id="menu_deadline", ctx=ast.Load()),
+        ]
+        call.keywords = [
+            keyword for keyword in call.keywords
+            if keyword.arg not in ("initial_root", "absolute_deadline")
+        ]
+
+    elif kind == "progress-signature-target":
+        progress_function = _function(tree, "_scroll_progress_update")
+        parameters = list(progress_function.args.args)
+        if [item.arg for item in parameters] != [
+            "previous_signature", "current_signature", "stagnant_count", "threshold"
+        ]:
+            raise AssertionError("progress-signature-target mutation expected the live progress signature")
+        progress_function.args.args.insert(3, ast.arg(arg="target"))
+
+    elif kind == "signature-target-order":
+        wait_function = _function(tree, "wait_for_menu_observation_until_decisive")
+        if (
+            len(wait_function.args.args) < 3
+            or [item.arg for item in wait_function.args.args[:3]]
+                != ["initial_root", "target", "absolute_deadline"]
+        ):
+            raise AssertionError("signature-target-order mutation expected the canonical parameter prefix")
+        wait_function.args.args[1].arg, wait_function.args.args[2].arg = (
+            wait_function.args.args[2].arg, wait_function.args.args[1].arg
+        )
 
     elif kind == "deadline-forwarding":
         calls = [node for node in ast.walk(function) if isinstance(node, ast.Call) and named(node.func, "ui_tree")]
@@ -338,9 +470,103 @@ def run_embedded_mutation_fixtures(source: str) -> None:
         ("ui_tree", "planner-route", "menu-transition-ui-automator-not-allowed"),
         ("ui_tree", "fallback-deadline", "menu-transition-budget-reserve-missing:fallback-deadline-clamp"),
         ("ui_tree", "section-grace", "menu-transition-bypasses-section-grace-allocator"),
+        ("scroll_menu_until_visible", "duplicate-target",
+         "menu-call-duplicate-parameter-binding:wait_for_menu_observation_until_decisive:target"),
+        ("wait_for_menu_observation_until_decisive", "signature-target-order",
+         "menu-wait-observation-signature-mismatch"),
+        ("_scroll_progress_update", "progress-signature-target",
+         "menu-scroll-progress-signature-mismatch"),
     )
     for function_name, kind, expected_reason in mutations:
         expect_rejected(source, function_name, kind, expected_reason)
+
+
+def run_live_scroll_menu_target_fixture(source: str) -> None:
+    """Execute the real scroll_menu_until_visible function with a measured, visible target."""
+    tree = ast.parse(source)
+    function = _function(tree, "scroll_menu_until_visible")
+    root = ET.fromstring("<hierarchy><node text='Cài đặt' /></hierarchy>")
+
+    class FakeScrollView:
+        attrib = {"bounds": "[40,100][1040,2120]"}
+
+    class FakeOutput:
+        def __truediv__(self, name):
+            self.name = name
+            return self
+
+        def write_text(self, *args, **kwargs):
+            self.payload = args[0] if args else ""
+
+    class FakeTracker:
+        pass
+
+    scroll_view = FakeScrollView()
+    output = FakeOutput()
+    wait_calls = []
+    progress_calls = []
+
+    def wait_stub(
+        initial_root,
+        target,
+        absolute_deadline,
+        tracker=None,
+        observation_deadline=None,
+        expected_state=None,
+        initial_error=None,
+    ):
+        wait_calls.append({
+            "initial_root": initial_root,
+            "target": target,
+            "absolute_deadline": absolute_deadline,
+            "expected_state": expected_state,
+        })
+        return "open", initial_root, []
+
+    namespace = {
+        "re": re,
+        "MenuStateObservationTracker": FakeTracker,
+        "_menu_state_absolute_deadline": lambda: 123.0,
+        "ui_tree": lambda observation_chain_item=None: root,
+        "wait_for_menu_observation_until_decisive": wait_stub,
+        "_menu_scroll_view": lambda observed_root, target: scroll_view,
+        "parse_wm_size": lambda value: (1080, 2400),
+        "adb": lambda *args: "",
+        "_accessibility_safe_edge_px": lambda: 24,
+        "_menu_action_center_in_viewport": lambda *args: (500, 900),
+        "ui_text": lambda observed_root: "Cài đặt",
+        "record_ui_observation_progress": progress_calls.append,
+        "out": output,
+    }
+    module = ast.Module(body=[function], type_ignores=[])
+    ast.fix_missing_locations(module)
+    exec(compile(module, "<live-scroll-menu-target-fixture>", "exec"), namespace, namespace)
+    actual = namespace["scroll_menu_until_visible"](
+        "Cài đặt", max_swipes=2, exact_only=True, return_observation=True
+    )
+    expected = ((500, 900), root)
+    if actual != expected or len(wait_calls) != 1:
+        raise AssertionError(
+            "live scroll menu target fixture mismatch; actual=" + repr(actual)
+            + "; expected=(fresh exact Cài đặt target, original root)"
+            + "; waitCalls=" + repr(wait_calls)
+        )
+    if (
+        wait_calls[0]["initial_root"] is not root
+        or wait_calls[0]["target"] != "Cài đặt"
+        or wait_calls[0]["absolute_deadline"] != 123.0
+        or wait_calls[0]["expected_state"] != "open"
+        or progress_calls != ["menu-target-visible:Cài đặt"]
+    ):
+        raise AssertionError(
+            "live scroll menu target binding changed; actual=" + repr(wait_calls)
+            + "; progress=" + repr(progress_calls)
+        )
+    print(
+        "[preflight][menu-scroll-live-call-fixture] actual=one fresh Cài đặt target binding "
+        "expected=one fresh Cài đặt target binding result=PASS",
+        flush=True,
+    )
 
 
 def mutate_production_classifier() -> None:
@@ -370,8 +596,8 @@ def mutate_production_classifier() -> None:
 
 
 def main() -> None:
-    if not HARNESS.is_file() or not POLICY.is_file():
-        raise SystemExit("menu-state preflight sources are missing")
+    if not HARNESS.is_file() or not POLICY.is_file() or not MENU_SCROLL_POLICY.is_file():
+        raise SystemExit("menu-state or menu-scroll preflight sources are missing")
     match = EMBEDDED_RE.search(HARNESS.read_text(encoding="utf-8"))
     if not match:
         raise SystemExit("could not locate live embedded acceptance Python")
@@ -390,6 +616,20 @@ def main() -> None:
     if reasons:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
     run_embedded_mutation_fixtures(embedded)
+    run_live_scroll_menu_target_fixture(embedded)
+
+    menu_scroll_binding_violations = direct_call_binding_violations(menu_scroll_tree)
+    if menu_scroll_binding_violations:
+        raise AssertionError(
+            "menu scroll policy call binding contract is incomplete: "
+            + repr(menu_scroll_binding_violations)
+        )
+    menu_signature = _function(menu_scroll_tree, "menu_scroll_signature_changed")
+    menu_signature_parameters = [
+        argument.arg for argument in menu_signature.args.posonlyargs + menu_signature.args.args
+    ]
+    if menu_signature_parameters != ["previous_signature", "current_signature"]:
+        raise AssertionError("menu scroll signature API changed unexpectedly: " + repr(menu_signature_parameters))
 
     tracker = MenuStateObservationTracker()
     assert tracker.observe("closed", ("visible-menu-button", "bounds-1")) == "unknown"
@@ -397,7 +637,8 @@ def main() -> None:
     print(
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
-        "partial-deadline=TIMEOUT_UI_OBSERVATION; AST-mutations=9/9",
+        "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
+        "AST-mutations=12/12; live-scroll-menu-target-call=PASS",
         flush=True,
     )
 

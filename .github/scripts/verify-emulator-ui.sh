@@ -17021,9 +17021,9 @@ def wait_for_menu_state(expected_open, timeout=8.0):
         flush=True,
     )
     settled_state, last_root, samples = wait_for_menu_observation_until_decisive(
-        last_root,
-        "menu-state:" + expected_state,
-        deadline,
+        initial_root=last_root,
+        target="menu-state:" + expected_state,
+        absolute_deadline=deadline,
         tracker=MenuStateObservationTracker(),
         observation_deadline=deadline,
         expected_state=expected_state,
@@ -17055,9 +17055,9 @@ def ensure_menu_open():
     menu_deadline = _menu_state_absolute_deadline()
     root = ui_tree()
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
-        root,
-        "ensure-menu-open-initial",
-        menu_deadline,
+        initial_root=root,
+        target="ensure-menu-open-initial",
+        absolute_deadline=menu_deadline,
         tracker=MenuStateObservationTracker(),
     )
     if menu_state == "open":
@@ -17067,9 +17067,9 @@ def ensure_menu_open():
     x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
     root = ui_tree()
     menu_state, root, _ = wait_for_menu_observation_until_decisive(
-        root,
-        "ensure-menu-open-after-toolbar",
-        menu_deadline,
+        initial_root=root,
+        target="ensure-menu-open-after-toolbar",
+        absolute_deadline=menu_deadline,
         tracker=MenuStateObservationTracker(),
     )
     if menu_state == "open":
@@ -17080,9 +17080,9 @@ def ensure_menu_open():
         x, y = ensure_native_toolbar_visible("Menu NQV Browser", attempts=20)
         root = ui_tree()
         menu_state, root, _ = wait_for_menu_observation_until_decisive(
-            root,
-            "ensure-menu-open-before-toggle",
-            menu_deadline,
+            initial_root=root,
+            target="ensure-menu-open-before-toggle",
+            absolute_deadline=menu_deadline,
             tracker=MenuStateObservationTracker(),
         )
         if menu_state == "open":
@@ -18162,7 +18162,10 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
     for attempt in range(max_swipes + 1):
         root = ui_tree(observation_chain_item=needle)
         menu_state, root, menu_samples = wait_for_menu_observation_until_decisive(
-            root, needle, menu_deadline, tracker=menu_tracker, target=needle,
+            initial_root=root,
+            target=needle,
+            absolute_deadline=menu_deadline,
+            tracker=menu_tracker,
             expected_state="open",
         )
         if menu_state != "open":
@@ -18315,7 +18318,10 @@ def scroll_menu_until_visible(needle, max_swipes=16, exact_only=True, return_obs
 
     root = ui_tree(observation_chain_item=needle)
     final_menu_state, root, final_menu_samples = wait_for_menu_observation_until_decisive(
-        root, needle, menu_deadline, tracker=menu_tracker, target=needle + ":final",
+        initial_root=root,
+        target=needle + ":final",
+        absolute_deadline=menu_deadline,
+        tracker=menu_tracker,
         expected_state="open",
     )
     if final_menu_state != "open":
