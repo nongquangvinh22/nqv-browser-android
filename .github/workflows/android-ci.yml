@@ -1091,8 +1091,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 56 unique live-source mutations",
-              "len(harness_mutations_rejected) != 56",
+              "all 59 unique live-source mutations",
+              "len(harness_mutations_rejected) != 59",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1134,6 +1134,15 @@ jobs:
               "owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)",
               "Owner probe hard deadline",
               "Owner probe hidden ADB retries",
+              "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
+              "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS",
+              "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS",
+              "app_view_owner_probe_attempt_timeout",
+              "require_app_view_owner_probe_attempt_policy",
+              "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+              "Owner probe attempt count exceeded",
+              "Owner probe attempt budget bypassed",
+              "Owner probe retry backoff unbounded",
               "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
               "app-view owner probe must have one hard cumulative deadline",
               "APP_VIEW_OWNER_PROBE_MAX_SECONDS",

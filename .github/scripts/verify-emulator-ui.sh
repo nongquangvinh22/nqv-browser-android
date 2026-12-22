@@ -312,6 +312,9 @@ from ui_observation_recovery import (
     APP_VIEW_FALLBACK_MINIMUM_SECONDS,
     APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
     APP_VIEW_OWNER_PROBE_MAX_SECONDS,
+    APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS,
+    APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS,
+    APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS,
     APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS,
     APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS,
     APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
@@ -335,6 +338,7 @@ from ui_observation_recovery import (
     app_view_fallback_budget_ready,
     app_view_marker_budget_ready,
     app_view_owner_probe_timeout,
+    app_view_owner_probe_attempt_timeout,
     app_view_owner_probe_deadline,
     app_view_snapshot_progress_timeout,
     classify_launcher_hierarchy,
@@ -5638,14 +5642,22 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     owner_observations = []
     owner_probe_started = time.monotonic()
     owner_probe_deadline = app_view_owner_probe_deadline(owner_probe_started, deadline)
-    while time.monotonic() < owner_probe_deadline:
+    owner_probe_attempts = 0
+    while (
+        owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS
+        and time.monotonic() < owner_probe_deadline
+    ):
         owner_remaining = min(
             owner_probe_deadline - time.monotonic(),
             deadline - time.monotonic() - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
         )
-        owner_timeout = min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_remaining)
-        if owner_timeout <= 0.05:
+        owner_timeout = app_view_owner_probe_attempt_timeout(
+            owner_remaining,
+            APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts,
+        )
+        if owner_timeout is None or owner_timeout <= 0.05:
             break
+        owner_probe_attempts += 1
         try:
             owner_result = bounded_adb_command(
                 ["shell", "dumpsys", "activity", "activities"],
@@ -5669,8 +5681,8 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
             break
         owner_observations.append(owner_line or "no-resumed-Activity")
         owner_sleep_budget = owner_probe_deadline - time.monotonic()
-        if owner_sleep_budget > 0:
-            time.sleep(min(0.12, owner_sleep_budget))
+        if owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS and owner_sleep_budget > 0:
+            time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))
     if owner_kind is None:
         raise UiObservationUnavailableError(
             "uiautomator-app-snapshot-foreground-owner-unavailable: "
@@ -8680,8 +8692,11 @@ def _test_ui_observation_budget_1071():
                 != ast.dump(expected_deadline, include_attributes=False)
         ):
             raise AssertionError("app-view owner probe must have one hard cumulative deadline")
+        attempt_contract_reason = "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline"
         expected_loop = ast.parse(
-            "time.monotonic() < owner_probe_deadline", mode="eval"
+            "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
+            "and time.monotonic() < owner_probe_deadline",
+            mode="eval",
         ).body
         owner_loops = [
             node for node in owner_nodes
@@ -8690,7 +8705,80 @@ def _test_ui_observation_budget_1071():
                 == ast.dump(expected_loop, include_attributes=False)
         ]
         if len(owner_loops) != 1:
-            raise AssertionError("owner retry loop must stop at its cumulative probe deadline")
+            raise AssertionError(attempt_contract_reason)
+        initializers = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "owner_probe_attempts"
+            and isinstance(node.value, ast.Constant)
+            and node.value.value == 0
+        ]
+        increments = [
+            node for node in owner_nodes
+            if isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "owner_probe_attempts"
+            and isinstance(node.op, ast.Add)
+            and isinstance(node.value, ast.Constant)
+            and node.value.value == 1
+        ]
+        if len(initializers) != 1 or len(increments) != 1:
+            raise AssertionError(attempt_contract_reason)
+        attempt_timeout_assignments = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "owner_timeout"
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "app_view_owner_probe_attempt_timeout"
+        ]
+        expected_attempt_timeout = ast.parse(
+            "app_view_owner_probe_attempt_timeout("
+            "owner_remaining, APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_probe_attempts"
+            ")",
+            mode="eval",
+        ).body
+        bounded_reads = [
+            node for node in owner_nodes
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "bounded_adb_command"
+        ]
+        if (
+            len(attempt_timeout_assignments) != 1
+            or ast.dump(attempt_timeout_assignments[0].value, include_attributes=False)
+                != ast.dump(expected_attempt_timeout, include_attributes=False)
+            or len(bounded_reads) != 1
+            or increments[0].lineno >= bounded_reads[0].lineno
+        ):
+            raise AssertionError(attempt_contract_reason)
+        retry_sleep = ast.parse(
+            "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
+            mode="eval",
+        ).body
+        retry_guard_test = ast.parse(
+            "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS "
+            "and owner_sleep_budget > 0",
+            mode="eval",
+        ).body
+        retry_guards = [
+            node for node in owner_nodes
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(retry_guard_test, include_attributes=False)
+            and any(
+                isinstance(child, ast.Call)
+                and ast.dump(child, include_attributes=False)
+                    == ast.dump(retry_sleep, include_attributes=False)
+                for statement in node.body for child in ast.walk(statement)
+            )
+        ]
+        if len(retry_guards) != 1:
+            raise AssertionError(attempt_contract_reason)
         one_shot_reads = [
             node for node in owner_nodes
             if isinstance(node, ast.Call)
@@ -8712,6 +8800,8 @@ def _test_ui_observation_budget_1071():
             "owner_probe_deadline - time.monotonic()",
             "timeout=owner_timeout",
             "owner_sleep_budget = owner_probe_deadline - time.monotonic()",
+            "owner_probe_attempts = 0",
+            "owner_probe_attempts += 1",
             "owner_result.stdout",
         )
         missing = [token for token in required_tokens if token not in owner_block]
@@ -8762,6 +8852,36 @@ def _test_ui_observation_budget_1071():
         if missing:
             raise AssertionError(
                 "owner-probe deadline policy must reject invalid monotonic endpoints: " + repr(missing)
+            )
+
+    def require_app_view_owner_probe_attempt_policy(actual):
+        tree = ast.parse(actual, filename="<app-view-owner-probe-attempt-policy>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "app_view_owner_probe_attempt_timeout"
+        ]
+        if len(functions) != 1:
+            raise AssertionError("owner-probe attempt timeout policy must have one live definition")
+        function = functions[0]
+        if [argument.arg for argument in function.args.args] != [
+            "remaining_seconds", "attempts_remaining",
+        ]:
+            raise AssertionError("owner-probe attempt timeout must bind remaining budget and attempt count")
+        required = (
+            "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2",
+            "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 0.90",
+            "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.10",
+            "type(attempts_remaining) is not int",
+            "attempts_remaining < 0 or attempts_remaining > APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
+            "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS if attempts_remaining > 1 else 0.0",
+            "return min(APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS, attempt_budget)",
+        )
+        missing = [token for token in required if token not in actual]
+        if missing:
+            raise AssertionError(
+                "owner-probe attempt policy must preserve its two 0.90s reads and 0.10s retry reserve: "
+                + repr(missing)
             )
 
     def require_app_view_snapshot_progress_contract(actual, visual=False):
@@ -9648,6 +9768,7 @@ def _test_ui_observation_budget_1071():
     )
     owner_probe_member = require_app_view_owner_probe_contract(fallback_member)
     require_app_view_owner_probe_deadline_policy(owner_probe_deadline_policy)
+    require_app_view_owner_probe_attempt_policy(policy_source)
     require_app_view_snapshot_progress_policy(snapshot_progress_policy)
     require_app_view_snapshot_progress_contract(fallback_member, visual=False)
     require_app_view_snapshot_progress_contract(visual_fallback_member, visual=True)
@@ -10413,6 +10534,42 @@ def _test_ui_observation_budget_1071():
         "foreground-owner read must use one-shot bounded ADB, not hidden transport retries",
     )
 
+    mutated_owner_probe_attempt_count = mutate_exactly_once(
+        fallback_member,
+        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS",
+        "owner_probe_attempts < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS + 1",
+        "Owner probe attempt count exceeded",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_attempt_count, require_app_view_owner_probe_contract,
+        "Owner probe attempt count exceeded",
+        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+    )
+
+    mutated_owner_probe_attempt_budget = mutate_exactly_once(
+        fallback_member,
+        "owner_timeout = app_view_owner_probe_attempt_timeout(",
+        "owner_timeout = app_view_owner_probe_timeout(",
+        "Owner probe attempt budget bypassed",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_attempt_budget, require_app_view_owner_probe_contract,
+        "Owner probe attempt budget bypassed",
+        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+    )
+
+    mutated_owner_probe_retry_backoff = mutate_exactly_once(
+        fallback_member,
+        "time.sleep(min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_sleep_budget))",
+        "time.sleep(owner_sleep_budget)",
+        "Owner probe retry backoff unbounded",
+    )
+    require_mutation_rejected_by(
+        mutated_owner_probe_retry_backoff, require_app_view_owner_probe_contract,
+        "Owner probe retry backoff unbounded",
+        "app-view owner probe must use two one-shot attempts with a reserved retry backoff inside the existing cumulative deadline",
+    )
+
     mutated_snapshot_progress_deadline = mutate_exactly_once(
         fallback_member,
         "        deadline - progress_started,",
@@ -10636,6 +10793,9 @@ def _test_ui_observation_budget_1071():
         "Empty hierarchy",
         "Owner probe hard deadline",
         "Owner probe hidden ADB retries",
+        "Owner probe attempt count exceeded",
+        "Owner probe attempt budget bypassed",
+        "Owner probe retry backoff unbounded",
         "Primary dispatch readiness cross-check removed",
         "Retry dispatch readiness cross-check removed",
         "Retry dispatch readiness identity changed",
@@ -10663,9 +10823,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 56 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 59 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 56 unique live-source mutations: "
+            "Harness mutation matrix must reject all 59 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -10679,7 +10839,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=56; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=59; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "

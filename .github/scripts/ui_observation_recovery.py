@@ -33,6 +33,9 @@ UI_SNAPSHOT_MIN_ATTEMPT_SECONDS = LAUNCHER_MIN_ATTEMPT_SECONDS
 # The fallback has a 2s foreground-owner probe and at least 2.75s for
 # pidof + receiver marker + resumed-Activity marker, plus a small command margin.
 APP_VIEW_OWNER_PROBE_MAX_SECONDS = 2.0
+APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2
+APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 0.90
+APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.10
 APP_VIEW_MARKER_READ_MINIMUM_SECONDS = 2.75
 APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
 # Preserve the app-declared 2.20s Main-Looper start watchdog, a 250ms poll
@@ -200,6 +203,28 @@ def app_view_owner_probe_timeout(remaining_seconds: float) -> float | None:
     if owner_budget <= 0.05:
         return None
     return min(APP_VIEW_OWNER_PROBE_MAX_SECONDS, owner_budget)
+
+
+def app_view_owner_probe_attempt_timeout(
+    remaining_seconds: float, attempts_remaining: int
+) -> float | None:
+    """Bound one owner read while reserving the retry backoff inside the same 2s phase."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining):
+        raise ValueError("app-view owner probe budgets must be finite")
+    if type(attempts_remaining) is not int:
+        raise TypeError("owner probe attempts remaining must be an integer")
+    if attempts_remaining < 0 or attempts_remaining > APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
+        raise ValueError("owner probe attempts remaining is outside the two-attempt policy")
+    if attempts_remaining == 0 or remaining <= 0.05:
+        return None
+    retry_reserve = (
+        APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS if attempts_remaining > 1 else 0.0
+    )
+    attempt_budget = remaining - retry_reserve
+    if attempt_budget <= 0.05:
+        return None
+    return min(APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS, attempt_budget)
 
 
 def app_view_owner_probe_deadline(started_at: float, fallback_deadline: float) -> float:
@@ -3339,6 +3364,43 @@ def run_fixtures() -> int:
     assert ui_observation_grace_seconds(0.223, grace_available=False) is None
     assert ui_observation_grace_seconds(0.036, grace_available=False) is None
     assert app_view_owner_probe_timeout(2.74) is None
+    assert APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS == 2
+    assert abs(APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS - 0.90) < 0.001
+    assert abs(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS - 0.10) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(2.0, 2) - 0.90) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(0.95, 2) - 0.85) < 0.001
+    assert abs(app_view_owner_probe_attempt_timeout(0.90, 1) - 0.90) < 0.001
+    assert app_view_owner_probe_attempt_timeout(0.15, 2) is None
+    assert app_view_owner_probe_attempt_timeout(1.0, 0) is None
+
+    # Simulate one timed-out owner read followed by a successful independent read.
+    # Both attempts and their backoff fit inside the original 2s owner phase.
+    owner_probe_fallback_deadline = 104.75
+    owner_probe_deadline_fixture = app_view_owner_probe_deadline(100.0, owner_probe_fallback_deadline)
+    assert abs(owner_probe_deadline_fixture - 102.0) < 0.001
+    owner_probe_now = 100.0
+    owner_probe_timeouts = []
+    owner_probe_outcomes = ("timeout", "resumed-owner")
+    owner_probe_observed = []
+    for owner_attempt in range(APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS):
+        owner_remaining = min(
+            owner_probe_deadline_fixture - owner_probe_now,
+            owner_probe_fallback_deadline - owner_probe_now - APP_VIEW_MARKER_READ_MINIMUM_SECONDS,
+        )
+        attempts_left = APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS - owner_attempt
+        attempt_timeout = app_view_owner_probe_attempt_timeout(owner_remaining, attempts_left)
+        assert attempt_timeout is not None
+        owner_probe_timeouts.append(attempt_timeout)
+        owner_probe_now += attempt_timeout
+        owner_probe_observed.append(owner_probe_outcomes[owner_attempt])
+        if owner_probe_outcomes[owner_attempt] == "resumed-owner":
+            break
+        if owner_attempt + 1 < APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS:
+            owner_probe_now += min(APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS, owner_probe_deadline_fixture - owner_probe_now)
+    assert owner_probe_observed == ["timeout", "resumed-owner"]
+    assert owner_probe_timeouts == [0.90, 0.90]
+    assert owner_probe_now <= owner_probe_deadline_fixture + 0.000001
+    assert owner_probe_fallback_deadline - owner_probe_now >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
 
     # Exact Emulator #1086 budget: the first observation was seen at 7.318s;
     # the following observation arrived at 6.797s after the old one-shot grace
@@ -3668,6 +3730,51 @@ def run_fixtures() -> int:
             owner_probe_marker_reason,
         ),
         owner_probe_marker_reason,
+    )
+
+    mutated_owner_probe_attempt_cap = policy_mutation(
+        "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 0.90",
+        "APP_VIEW_OWNER_PROBE_ATTEMPT_MAX_SECONDS = 1.90",
+        "owner-probe-attempt-cap",
+    )
+    owner_probe_attempt_cap_reason = "each foreground-owner ADB attempt must be capped at 0.90s"
+    expect_policy_rejection(
+        "owner-probe-attempt-cap", mutated_owner_probe_attempt_cap,
+        lambda policy: require_policy(
+            abs(policy["app_view_owner_probe_attempt_timeout"](2.0, 2) - 0.90) < 0.001,
+            owner_probe_attempt_cap_reason,
+        ),
+        owner_probe_attempt_cap_reason,
+    )
+
+    mutated_owner_probe_attempt_count = policy_mutation(
+        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 2",
+        "APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS = 3",
+        "owner-probe-attempt-count",
+    )
+    owner_probe_attempt_count_reason = "foreground-owner probing must stay limited to two attempts"
+    expect_policy_rejection(
+        "owner-probe-attempt-count", mutated_owner_probe_attempt_count,
+        lambda policy: require_policy(
+            policy["APP_VIEW_OWNER_PROBE_MAX_ATTEMPTS"] == 2,
+            owner_probe_attempt_count_reason,
+        ),
+        owner_probe_attempt_count_reason,
+    )
+
+    mutated_owner_probe_retry_backoff = policy_mutation(
+        "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.10",
+        "APP_VIEW_OWNER_PROBE_RETRY_BACKOFF_SECONDS = 0.0",
+        "owner-probe-retry-backoff",
+    )
+    owner_probe_retry_backoff_reason = "foreground-owner retry must reserve the fixed 0.10s backoff"
+    expect_policy_rejection(
+        "owner-probe-retry-backoff", mutated_owner_probe_retry_backoff,
+        lambda policy: require_policy(
+            abs(policy["app_view_owner_probe_attempt_timeout"](0.95, 2) - 0.85) < 0.001,
+            owner_probe_retry_backoff_reason,
+        ),
+        owner_probe_retry_backoff_reason,
     )
 
     mutated_snapshot_result_reserve = policy_mutation(
@@ -4020,10 +4127,11 @@ def run_fixtures() -> int:
         "app-view-required-dom", "launcher-recovery-reserve", "launcher-input-focus", "launcher-hierarchy-owner",
         "launcher-ps-process-match", "launcher-pidof-conflict",
         "owner-probe-cumulative-cap", "owner-probe-marker-reserve",
+        "owner-probe-attempt-cap", "owner-probe-attempt-count", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 22:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 25:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
