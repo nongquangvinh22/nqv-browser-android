@@ -8707,13 +8707,24 @@ def _test_ui_observation_budget_1071():
 
     def require_menu_action_route_contract(actual):
         tree = parse_live_member(actual, "measured menu action route")
+        tap_functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "tap_menu_action"
+        ]
+        if len(tap_functions) != 1:
+            raise AssertionError("measured menu action route must bind one tap_menu_action definition")
+        tap_function_body = tap_functions[0].body
+        tap_function_nodes = [
+            node for statement in tap_function_body for node in ast.walk(statement)
+        ]
         calls = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "scroll_menu_until_visible"
         ]
         legacy = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id in {"locate_menu_action", "exact_visible_center"}
         ]
@@ -8728,7 +8739,7 @@ def _test_ui_observation_budget_1071():
         ):
             raise AssertionError(menu_scroll_contract_reason("tap_exact_fresh_observation"))
         route_assignments = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Tuple)
             and [item.id for item in node.targets[0].elts if isinstance(item, ast.Name)]
@@ -8736,7 +8747,7 @@ def _test_ui_observation_budget_1071():
             and node.value is calls[0]
         ]
         point_assignments = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Tuple)
             and [item.id for item in node.targets[0].elts if isinstance(item, ast.Name)]
@@ -8744,25 +8755,26 @@ def _test_ui_observation_budget_1071():
             and isinstance(node.value, ast.Name) and node.value.id == "point"
         ]
         tap_calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "adb" and len(node.args) == 5
+            statement.value for statement in tap_function_body
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Name)
+            and statement.value.func.id == "adb" and len(statement.value.args) == 5
             and all(
                 isinstance(argument, ast.Constant) and argument.value == expected
-                for argument, expected in zip(node.args[:3], ("shell", "input", "tap"))
+                for argument, expected in zip(statement.value.args[:3], ("shell", "input", "tap"))
             )
             and all(
-                isinstance(node.args[index], ast.Call)
-                and isinstance(node.args[index].func, ast.Name)
-                and node.args[index].func.id == "str"
-                and len(node.args[index].args) == 1
-                and isinstance(node.args[index].args[0], ast.Name)
-                and node.args[index].args[0].id == expected
+                isinstance(statement.value.args[index], ast.Call)
+                and isinstance(statement.value.args[index].func, ast.Name)
+                and statement.value.args[index].func.id == "str"
+                and len(statement.value.args[index].args) == 1
+                and isinstance(statement.value.args[index].args[0], ast.Name)
+                and statement.value.args[index].args[0].id == expected
                 for index, expected in ((3, "x"), (4, "y"))
             )
         ]
         close_calls = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "wait_for_menu_state"
             and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
@@ -8773,24 +8785,24 @@ def _test_ui_observation_budget_1071():
                     and keyword.value.id == "menu_close_deadline" for keyword in node.keywords)
         ]
         destination_calls = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_nodes
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "wait_for_menu_destination"
         ]
         direct_destination_calls = [
-            statement.value for statement in tree.body
+            statement.value for statement in tap_function_body
             if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
             and isinstance(statement.value.func, ast.Name)
             and statement.value.func.id == "wait_for_menu_destination"
         ]
         destination_deadlines = [
-            node for node in tree.body
+            node for node in tap_function_body
             if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == "destination_deadline"
                     for target in node.targets)
         ]
         baseline_assignments = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_body
             if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "baseline_dispatch_id"
@@ -8807,13 +8819,13 @@ def _test_ui_observation_budget_1071():
             "_menu_state_absolute_deadline(time.monotonic() + 25.0)", mode="eval"
         ).body
         action_kind_assignments = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_body
             if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == "action_kind"
                     for target in node.targets)
         ]
         close_guards = [
-            node for node in ast.walk(tree)
+            node for node in tap_function_body
             if isinstance(node, ast.If)
             and isinstance(node.test, ast.Compare)
             and isinstance(node.test.left, ast.Name) and node.test.left.id == "action_kind"
@@ -10448,6 +10460,29 @@ def _test_ui_observation_budget_1071():
         menu_scroll_contract_reason("tap_measured_viewport_route"),
     )
 
+    mutated_menu_destination_conditional = mutate_exactly_once(
+        tap_menu_member,
+        "    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "    if label:\n        wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)\n",
+        "Menu destination dispatch must be unconditional",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_destination_conditional, require_menu_action_route_contract,
+        "Menu destination dispatch must be unconditional",
+        menu_scroll_contract_reason("tap_single_point_and_dismiss"),
+    )
+    mutated_menu_deadline_nested = mutate_exactly_once(
+        tap_menu_member,
+        "    destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)\n",
+        "    if label:\n        destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)\n",
+        "Menu destination deadline must stay function-scoped",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_deadline_nested, require_menu_action_route_contract,
+        "Menu destination deadline must stay function-scoped",
+        menu_scroll_contract_reason("tap_single_point_and_dismiss"),
+    )
+
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
     # checks. Each mutation must change exactly one code block and preserve its error tag.
     mutated_stale_owner = mutate_exactly_once(
@@ -11064,6 +11099,8 @@ def _test_ui_observation_budget_1071():
         "Menu gesture outside safe viewport",
         "Menu edge proof reset after reverse movement",
         "Menu tap bypasses measured viewport",
+        "Menu destination dispatch must be unconditional",
+        "Menu destination deadline must stay function-scoped",
         "Stale process owner",
         "Activity instance",
         "Stale active tab",
@@ -11105,9 +11142,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 61 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 63 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 61 unique live-source mutations: "
+            "Harness mutation matrix must reject all 63 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -11121,7 +11158,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=61; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=63; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
