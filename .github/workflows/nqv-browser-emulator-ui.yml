@@ -1236,8 +1236,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 50 unique live-source mutations",
-              "len(harness_mutations_rejected) != 50",
+              "all 53 unique live-source mutations",
+              "len(harness_mutations_rejected) != 53",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1245,6 +1245,15 @@ jobs:
               "uiautomator-app-snapshot-progress-budget-unavailable",
               "visual-ui-tree-progress-budget-unavailable",
               "Snapshot progress four-second reserve regression",
+              "Snapshot retry escapes original deadline",
+              "app-view snapshot retry progress must derive its timeout from the remaining original operation deadline",
+              "Snapshot retry progress deadline bypasses bounded timeout",
+              "app-view snapshot retry deadline must derive from its bounded retry timeout",
+              "Snapshot retry result-read reserve removed",
+              "app-view snapshot retry must preserve its dedicated result-read reserve",
+              "APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS",
+              "deadline - retry_progress_started",
+              "progress_deadline = retry_progress_started + retry_progress_timeout",
               "Snapshot progress hidden ADB retries",
               "Visual snapshot result-read reserve",
               "App snapshot result-read reserve",
