@@ -427,6 +427,17 @@ def contract(source: str) -> tuple[str, ...]:
                 if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")]) != 1
         or "MENU_ACTION_DISPATCH_COMPLETE|label=" not in ast.unparse(dispatch_waiter)
         or "MENU_ACTION_ENQUEUED" not in ast.unparse(dispatch_waiter)
+        or "MENU_ACTION_DISPATCH_FAILED|label=" not in ast.unparse(dispatch_waiter)
+        or "MENU_ACTION_DISPATCH_REJECTED|label=" not in ast.unparse(dispatch_waiter)
+        or len([
+            node for node in ast.walk(dispatch_waiter)
+            if isinstance(node, ast.Call) and named(node.func, "quote")
+            and len(node.args) == 1 and named(node.args[0], "dispatch_label")
+            and len(node.keywords) == 1 and node.keywords[0].arg == "safe"
+            and isinstance(node.keywords[0].value, ast.Constant)
+            and node.keywords[0].value.value == ""
+        ]) != 1
+        or "re.escape(encoded_label)" not in ast.unparse(dispatch_waiter)
     ):
         return ("menu-post-dismiss-dispatch-wait-contract-incomplete",)
 
@@ -1384,6 +1395,96 @@ def run_destination_dispatch_contract_mutations(source: str) -> None:
         or "menu-action-dispatch-baseline-not-forwarded-to-destination-wait" not in contract(removed_baseline)
     ):
         raise AssertionError("Removing per-tap dispatch baseline escaped mutation")
+
+    helper_start = source.find("def wait_for_menu_action_dispatch(label, baseline_dispatch_id, absolute_deadline):")
+    helper_end = source.find("\n\ndef wait_for_menu_destination(", helper_start)
+    if helper_start < 0 or helper_end <= helper_start:
+        raise AssertionError("Dispatch waiter mutation could not isolate its unique live helper")
+    helper = source[helper_start:helper_end]
+
+    unencoded_label_helper = helper.replace(
+        'encoded_label = quote(dispatch_label, safe="")',
+        "encoded_label = dispatch_label",
+        1,
+    )
+    unencoded_label = source[:helper_start] + unencoded_label_helper + source[helper_end:]
+    if (
+        unencoded_label_helper == helper
+        or "menu-post-dismiss-dispatch-wait-contract-incomplete" not in contract(unencoded_label)
+    ):
+        raise AssertionError("Removing URI encoding from the typed dispatch label escaped mutation")
+
+    stale_dispatch_ids_helper = helper.replace(
+        "if menu_action_dispatch_id_is_new(int(match.group(1)), int(baseline_dispatch_id))",
+        "if True",
+        1,
+    )
+    stale_dispatch_ids = source[:helper_start] + stale_dispatch_ids_helper + source[helper_end:]
+    if (
+        stale_dispatch_ids_helper == helper
+        or "menu-post-dismiss-dispatch-wait-contract-incomplete" not in contract(stale_dispatch_ids)
+    ):
+        raise AssertionError("Accepting a stale callback dispatch id escaped mutation")
+
+    waiter_tree = ast.parse(helper)
+    waiter_functions = [
+        node for node in waiter_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "wait_for_menu_action_dispatch"
+    ]
+    if len(waiter_functions) != 1:
+        raise AssertionError("Dispatch failure-marker mutation expected one live waiter function")
+    failed_prefix_assignments = [
+        node for node in waiter_functions[0].body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "failed_prefixes") for target in node.targets)
+    ]
+    if (
+        len(failed_prefix_assignments) != 1
+        or not isinstance(failed_prefix_assignments[0].value, ast.Tuple)
+        or len(failed_prefix_assignments[0].value.elts) != 2
+    ):
+        raise AssertionError("Dispatch failure-marker mutation expected both typed terminal failure prefixes")
+
+    for missing_prefix, diagnostic in (
+        ("MENU_ACTION_DISPATCH_FAILED|label=", "failed"),
+        ("MENU_ACTION_DISPATCH_REJECTED|label=", "rejected"),
+    ):
+        mutated_waiter_tree = ast.parse(ast.unparse(waiter_tree))
+        mutated_functions = [
+            node for node in mutated_waiter_tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "wait_for_menu_action_dispatch"
+        ]
+        mutated_assignments = [
+            node for node in mutated_functions[0].body
+            if isinstance(node, ast.Assign)
+            and any(named(target, "failed_prefixes") for target in node.targets)
+        ]
+        original_prefixes = mutated_assignments[0].value.elts
+        retained = [
+            value for value in original_prefixes
+            if not (
+                isinstance(value, ast.BinOp)
+                and any(
+                    isinstance(part, ast.Constant)
+                    and isinstance(part.value, str)
+                    and missing_prefix in part.value
+                    for part in ast.walk(value)
+                )
+            )
+        ]
+        if len(retained) != 1:
+            raise AssertionError("Could not isolate exact " + diagnostic + " terminal prefix mutation")
+        mutated_assignments[0].value = ast.Tuple(elts=retained, ctx=ast.Load())
+        mutated_helper = ast.unparse(mutated_waiter_tree)
+        mutated_source = source[:helper_start] + mutated_helper + source[helper_end:]
+        expected_diagnostic = "menu-post-dismiss-dispatch-wait-contract-incomplete"
+        if expected_diagnostic not in contract(mutated_source):
+            raise AssertionError(
+                "Removing the exact " + diagnostic + " callback terminal marker escaped mutation"
+            )
+
 
 
 def main() -> None:
