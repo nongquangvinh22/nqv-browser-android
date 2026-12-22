@@ -92,15 +92,92 @@ MENU_DESTINATION_MARKER_GROUPS = {
     "giới thiệu": (("phiên bản 2.0.3",), ("logo nqv browser trong giới thiệu",)),
     "lịch sử duyệt web": (
         ("lịch sử duyệt web",),
-        ("nqv browser acceptance fixture", "chưa có lịch sử"),
+        ("nqv browser acceptance fixture", "chưa có trang web nào trong lịch sử",
+         "lịch sử không được lưu trong phiên riêng tư"),
     ),
     "dấu trang": (
         ("dấu trang",),
-        ("nqv browser acceptance fixture", "chưa có dấu trang"),
+        ("nqv browser acceptance fixture", "bạn chưa lưu dấu trang nào"),
     ),
-    "tải xuống": (("mở danh sách tải xuống", "nqv-browser-download-test"),),
-    "cửa hàng tiện ích": (("cửa hàng tiện ích nqv",),),
+    "tải xuống": (
+        ("tải xuống",),
+        ("mở danh sách tải xuống", "chưa có tệp tải xuống", "nqv-browser-download-test"),
+    ),
+    "cửa hàng tiện ích": (
+        ("cửa hàng tiện ích nqv",),
+        ("webview android không chạy tiện ích chrome web store",),
+    ),
+    "tìm trong trang": (("tìm trong trang",), ("tìm tiếp",)),
+    "trang chủ": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
+    "tab mới": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
+    "tạo tab mới": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
+    "tab ẩn danh mới": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
+    "mở tab ẩn danh mới": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
+    "mở cửa sổ ẩn danh": (("logo nqv browser trang chủ",), ("© nông quang vinh",)),
 }
+_BROWSER_DESTINATION_MARKERS = (
+    ("thanh địa chỉ và tìm kiếm",),
+    ("menu nqv browser",),
+)
+for _browser_action in (
+    "chuyển sang tab thường", "đóng phiên ẩn danh",
+    "quay lại", "tiến tới", "làm mới", "thêm dấu trang",
+    "chế độ đọc", "bật hoặc tắt chế độ đọc",
+    "tải lại trang", "tải lại trang hiện tại",
+    "dịch bằng google translate", "tắt dịch bằng google translate",
+    "yêu cầu trang web cho máy tính", "tắt trang web cho máy tính",
+    "chặn quảng cáo đang bật", "chặn quảng cáo đang tắt",
+    "chặn theo dõi đang bật", "chặn theo dõi đang tắt",
+    "cập nhật danh sách chặn",
+):
+    MENU_DESTINATION_MARKER_GROUPS[_browser_action] = _BROWSER_DESTINATION_MARKERS
+
+MENU_DESTINATION_ACTIONS = {
+    # (kind, required Activity, dock-page title, required modal kind)
+    "cài đặt": ("dock-page", None, "Cài đặt NQV Browser", None),
+    "cài đặt nqv": ("dock-page", None, "Cài đặt NQV Browser", None),
+    "giới thiệu": ("dock-page", None, "Giới thiệu NQV Browser", None),
+    "lịch sử duyệt web": ("modal", None, None, "history"),
+    "dấu trang": ("modal", None, None, "bookmarks"),
+    "tải xuống": ("modal", None, None, "downloads"),
+    "cửa hàng tiện ích": ("modal", None, None, "dialog"),
+    "tìm trong trang": ("modal", None, None, "dialog"),
+    "trang chủ": ("home", None, None, None),
+    "tab mới": ("home", None, None, None),
+    "tạo tab mới": ("home", None, None, None),
+    "tab ẩn danh mới": ("home", None, None, None),
+    "mở tab ẩn danh mới": ("home", None, None, None),
+    "mở cửa sổ ẩn danh": ("home", "PrivateActivity", None, None),
+    "chuyển sang tab thường": ("browser", "MainActivity", None, None),
+    "đóng phiên ẩn danh": ("browser", "MainActivity", None, None),
+    "quay lại": ("browser", None, None, None),
+    "tiến tới": ("browser", None, None, None),
+    "làm mới": ("browser", None, None, None),
+    "thêm dấu trang": ("browser", None, None, None),
+    "chế độ đọc": ("browser", None, None, None),
+    "bật hoặc tắt chế độ đọc": ("browser", None, None, None),
+    "chia sẻ liên kết": ("system-handoff", None, None, None),
+    "chia sẻ liên kết trang hiện tại": ("system-handoff", None, None, None),
+    "tải lại trang": ("browser", None, None, None),
+    "tải lại trang hiện tại": ("browser", None, None, None),
+    "dịch bằng google translate": ("browser", None, None, None),
+    "tắt dịch bằng google translate": ("browser", None, None, None),
+    "yêu cầu trang web cho máy tính": ("browser", None, None, None),
+    "tắt trang web cho máy tính": ("browser", None, None, None),
+    "thêm vào màn hình chính": ("system-handoff", None, None, None),
+    "chặn quảng cáo đang bật": ("browser", None, None, None),
+    "chặn quảng cáo đang tắt": ("browser", None, None, None),
+    "chặn theo dõi đang bật": ("browser", None, None, None),
+    "chặn theo dõi đang tắt": ("browser", None, None, None),
+    "cập nhật danh sách chặn": ("browser", None, None, None),
+}
+
+
+def menu_destination_action_policy(label: str):
+    """Return the explicit post-dismiss outcome contract for one live menu action."""
+    if not isinstance(label, str):
+        return None
+    return MENU_DESTINATION_ACTIONS.get(label.casefold().strip())
 
 
 def menu_destination_activity_process_owner_valid(activity: str, process_name: str) -> bool:
@@ -175,8 +252,10 @@ def menu_destination_focus_ready(
     process_id: str,
     process_instance_id: str,
     dock_page_title: str | None = None,
+    expected_focus_owner_kind: str = "browser",
+    expected_modal_kind: str | None = None,
 ) -> bool:
-    """Require the same ready Activity/process and an actual focused interaction owner."""
+    """Require the same foreground owner and actual dock/modal/WebView focus holder."""
     if not isinstance(snapshot, dict):
         return False
     if (
@@ -193,9 +272,10 @@ def menu_destination_focus_ready(
         or snapshot.get("focusOwnerHasWindowFocus") is not True
     ):
         return False
-    if dock_page_title is not None:
+    if dock_page_title is not None or expected_focus_owner_kind == "dock-page-content":
         return (
-            snapshot.get("dockPageVisible") is True
+            dock_page_title is not None
+            and snapshot.get("dockPageVisible") is True
             and snapshot.get("dockPageTitle") == dock_page_title
             and snapshot.get("focusOwnerKind") == "dock-page-content"
             and snapshot.get("dockPageFocusedDescendantHasFocus") is True
@@ -203,52 +283,37 @@ def menu_destination_focus_ready(
             and snapshot.get("dockPageHostClickable") is False
             and snapshot.get("dockPageHostFocusable") is False
         )
-    return True
-
-
-def menu_transition_deadline_outcome(last_state: str, stable_state: str) -> tuple[str, str]:
-    """Classify deadline exhaustion; partial or unstable samples never become assertions."""
-    if last_state not in ("open", "closed", "unknown"):
-        raise ValueError("last menu state must be open, closed, or unknown")
-    if stable_state not in ("open", "closed", "unknown"):
-        raise ValueError("stable menu state must be open, closed, or unknown")
-    if last_state == "unknown":
-        return ("TIMEOUT_UI_OBSERVATION", "menu-partial-snapshot-deadline-exhausted")
-    if stable_state == "unknown":
-        return ("TIMEOUT_UI_OBSERVATION", "menu-closed-evidence-not-stable-deadline-exhausted")
-    return ("FAIL_ASSERT", "menu-transition-opposite-state-at-deadline")
-
-
-def menu_unknown_stagnation_outcome(stagnant_samples: int):
-    """Return a timeout after repeated identical UNKNOWN menu snapshots."""
-    if type(stagnant_samples) is not int or stagnant_samples < 0:
-        raise ValueError("menu unknown stagnation sample count must be a non-negative integer")
-    if stagnant_samples >= MENU_UNKNOWN_STAGNANT_SAMPLES:
-        return ("TIMEOUT_UI_OBSERVATION", "menu-unknown-snapshot-stalled-without-structural-progress")
-    return None
-
-
-def _violations(
-    classifier: Callable[[bool, bool, bool, bool], str]
-) -> tuple[str, ...]:
-    cases = (
-        ("open-marker", True, False, False, False, "open"),
-        ("open-marker-precedence", True, True, False, True, "open"),
-        ("visible-menu-button", False, True, False, False, "closed"),
-        ("verified-app-owned-dialog-tree", False, False, True, False, "closed"),
-        ("unowned-sparse-hierarchy", False, False, False, False, "unknown"),
-        ("title-only-menu-is-unknown", False, True, False, True, "unknown"),
-    )
-    problems = []
-    for label, menu_open, button_visible, app_owned, title_only, expected in cases:
-        try:
-            actual = classifier(menu_open, button_visible, app_owned, title_only)
-        except Exception as error:
-            problems.append(label + ":raised:" + type(error).__name__)
-            continue
-        if actual != expected:
-            problems.append(label + ":expected=" + expected + ":actual=" + repr(actual))
-    return tuple(problems)
+    if expected_modal_kind is not None or expected_focus_owner_kind == "modal":
+        modal_kinds = snapshot.get("modalKinds")
+        return (
+            isinstance(modal_kinds, list)
+            and bool(modal_kinds)
+            and snapshot.get("modalCount") == len(modal_kinds)
+            and modal_kinds[-1] == expected_modal_kind
+            and snapshot.get("focusOwnerKind") == "modal"
+            and snapshot.get("focusOwnerModalKind") == expected_modal_kind
+        )
+    if expected_focus_owner_kind == "webview":
+        return (
+            snapshot.get("focusOwnerKind") == "webview"
+            and snapshot.get("webViewHasFocus") is True
+            and snapshot.get("webViewHasWindowFocus") is True
+        )
+    if expected_focus_owner_kind == "browser":
+        if snapshot.get("focusOwnerKind") == "webview":
+            return (
+                snapshot.get("webViewHasFocus") is True
+                and snapshot.get("webViewHasWindowFocus") is True
+            )
+        if snapshot.get("focusOwnerKind") == "dock-page-content":
+            return (
+                snapshot.get("dockPageVisible") is True
+                and snapshot.get("dockPageFocusedDescendantHasFocus") is True
+                and snapshot.get("dockPageHostParentIsRoot") is True
+                and snapshot.get("dockPageHostClickable") is False
+                and snapshot.get("dockPageHostFocusable") is False
+            )
+    return False
 
 
 def run_fixtures() -> None:
@@ -432,10 +497,84 @@ def run_fixtures() -> None:
             dock_page_title="Cài đặt NQV Browser",
         )
 
+
+    # Every action routed through tap_menu_action has one typed destination outcome.
+    required_menu_actions = {
+        "tab mới", "tạo tab mới", "tab ẩn danh mới", "mở tab ẩn danh mới",
+        "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
+        "lịch sử duyệt web", "dấu trang", "tải xuống", "thêm dấu trang",
+        "trang chủ", "chế độ đọc", "bật hoặc tắt chế độ đọc",
+        "chia sẻ liên kết", "chia sẻ liên kết trang hiện tại",
+        "tìm trong trang", "tải lại trang", "tải lại trang hiện tại",
+        "dịch bằng google translate", "tắt dịch bằng google translate",
+        "cửa hàng tiện ích", "yêu cầu trang web cho máy tính",
+        "tắt trang web cho máy tính", "thêm vào màn hình chính",
+        "cài đặt", "cài đặt nqv", "giới thiệu",
+        "chặn quảng cáo đang bật", "chặn quảng cáo đang tắt",
+        "chặn theo dõi đang bật", "chặn theo dõi đang tắt",
+        "cập nhật danh sách chặn", "quay lại", "tiến tới", "làm mới",
+    }
+    assert set(MENU_DESTINATION_ACTIONS) == required_menu_actions
+    for action, (kind, expected_activity, dock_title, modal_kind) in MENU_DESTINATION_ACTIONS.items():
+        assert kind in {"dock-page", "modal", "home", "browser", "system-handoff"}
+        assert menu_destination_action_policy(action) == (kind, expected_activity, dock_title, modal_kind)
+        if kind == "system-handoff":
+            assert action in MENU_EXTERNAL_HANDOFF_LOG_LABELS
+        else:
+            assert action in MENU_DESTINATION_MARKER_GROUPS
+        if expected_activity is not None:
+            assert expected_activity in {"MainActivity", "PrivateActivity"}
+
+    for action, visible in (
+        ("Lịch sử duyệt web", "Lịch sử duyệt web Chưa có trang web nào trong lịch sử."),
+        ("Dấu trang", "Dấu trang Bạn chưa lưu dấu trang nào."),
+        ("Tải xuống", "Tải xuống Chưa có tệp tải xuống."),
+        ("Cửa hàng tiện ích", "Cửa hàng tiện ích NQV WebView Android không chạy tiện ích Chrome Web Store."),
+        ("Tìm trong trang", "Tìm trong trang Tìm tiếp"),
+    ):
+        assert menu_destination_observation(action, visible, "closed", True)[0] == "ready"
+
+    modal_focus = {
+        "ready": True, "activity": "MainActivity", "activityInstanceId": 123,
+        "processId": 456, "processInstanceId": "process-generation",
+        "activityResumed": True, "activityForeground": True,
+        "focusOwnerKind": "modal", "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True, "focusOwnerModalKind": "bookmarks",
+        "modalKinds": ["bookmarks"], "modalCount": 1,
+    }
+    assert menu_destination_focus_ready(
+        modal_focus, "MainActivity", "123", "456", "process-generation",
+        expected_focus_owner_kind="modal", expected_modal_kind="bookmarks",
+    )
+    assert not menu_destination_focus_ready(
+        {**modal_focus, "modalKinds": ["history"], "focusOwnerModalKind": "history"},
+        "MainActivity", "123", "456", "process-generation",
+        expected_focus_owner_kind="modal", expected_modal_kind="bookmarks",
+    )
+
+    browser_focus = {
+        "ready": True, "activity": "MainActivity", "activityInstanceId": 123,
+        "processId": 456, "processInstanceId": "process-generation",
+        "activityResumed": True, "activityForeground": True,
+        "focusOwnerKind": "webview", "focusOwnerHasFocus": True,
+        "focusOwnerHasWindowFocus": True, "webViewHasFocus": True,
+        "webViewHasWindowFocus": True,
+    }
+    assert menu_destination_focus_ready(
+        browser_focus, "MainActivity", "123", "456", "process-generation",
+        expected_focus_owner_kind="browser",
+    )
+    assert not menu_destination_focus_ready(
+        {**browser_focus, "webViewHasFocus": False},
+        "MainActivity", "123", "456", "process-generation",
+        expected_focus_owner_kind="browser",
+    )
+
     print(
         "[menu-state-policy] PASS title-only-menu-transition-poll; "
         "stable-closed-observations=2; partial-menu-deadline-fail-closed; "
         "identical-unknown-stagnation=3; menu-state-mutations=4/4; "
-        "destination-title-only/slow/partial/never/focus-mutations=PASS",
+        "destination-title-only/slow/partial/never/focus-mutations=PASS; "
+        "all-menu-actions-outcome-map=PASS; modal/browser-focus-kinds=PASS",
         flush=True,
     )

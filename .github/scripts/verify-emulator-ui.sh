@@ -418,10 +418,13 @@ from browser_chrome_visibility_policy import (
 )
 from menu_state_observation_policy import (
     MENU_CLOSED_STABLE_SAMPLES,
+    MENU_DESTINATION_ACTIONS,
     MENU_DESTINATION_MARKER_GROUPS,
+    MENU_EXTERNAL_HANDOFF_LOG_LABELS,
     MenuDestinationObservationTracker,
     MenuStateObservationTracker,
     classify_menu_state_observation,
+    menu_destination_action_policy,
     menu_destination_activity_process_owner_valid,
     menu_destination_focus_ready,
     menu_destination_observation,
@@ -8703,14 +8706,12 @@ def _test_ui_observation_budget_1071():
         tree = parse_live_member(actual, "measured menu action route")
         calls = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "scroll_menu_until_visible"
         ]
         legacy = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id in {"locate_menu_action", "exact_visible_center"}
         ]
         if len(calls) != 1 or legacy:
@@ -8725,29 +8726,24 @@ def _test_ui_observation_budget_1071():
             raise AssertionError(menu_scroll_contract_reason("tap_exact_fresh_observation"))
         route_assignments = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Tuple)
-            and [item.id for item in node.targets[0].elts
-                 if isinstance(item, ast.Name)] == ["point", "latest_root"]
+            and [item.id for item in node.targets[0].elts if isinstance(item, ast.Name)]
+                == ["point", "latest_root"]
             and node.value is calls[0]
         ]
         point_assignments = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and len(node.targets) == 1
+            if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Tuple)
-            and [item.id for item in node.targets[0].elts
-                 if isinstance(item, ast.Name)] == ["x", "y"]
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "point"
+            and [item.id for item in node.targets[0].elts if isinstance(item, ast.Name)]
+                == ["x", "y"]
+            and isinstance(node.value, ast.Name) and node.value.id == "point"
         ]
         tap_calls = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "adb"
-            and len(node.args) == 5
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "adb" and len(node.args) == 5
             and all(
                 isinstance(argument, ast.Constant) and argument.value == expected
                 for argument, expected in zip(node.args[:3], ("shell", "input", "tap"))
@@ -8762,35 +8758,80 @@ def _test_ui_observation_budget_1071():
                 for index, expected in ((3, "x"), (4, "y"))
             )
         ]
-        menu_dismissals = [
+        close_calls = [
             node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
             and node.func.id == "wait_for_menu_state"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
+            and len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
             and node.args[0].value is False
+            and any(keyword.arg == "timeout" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value == 10.0 for keyword in node.keywords)
+            and any(keyword.arg == "absolute_deadline" and isinstance(keyword.value, ast.Name)
+                    and keyword.value.id == "menu_close_deadline" for keyword in node.keywords)
+        ]
+        destination_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "wait_for_menu_destination"
+        ]
+        direct_destination_calls = [
+            statement.value for statement in tree.body
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Name)
+            and statement.value.func.id == "wait_for_menu_destination"
+        ]
+        destination_deadlines = [
+            node for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "destination_deadline"
+                    for target in node.targets)
+        ]
+        expected_deadline = ast.parse(
+            "_menu_state_absolute_deadline(time.monotonic() + 25.0)", mode="eval"
+        ).body
+        action_kind_assignments = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "action_kind"
+                    for target in node.targets)
+        ]
+        close_guards = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name) and node.test.left.id == "action_kind"
+            and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.NotEq)
+            and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "system-handoff"
             and any(
-                keyword.arg == "timeout"
-                and isinstance(keyword.value, ast.Constant)
-                and keyword.value.value == 10.0
-                for keyword in node.keywords
+                isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                and child.func.id == "wait_for_menu_state"
+                for statement in node.body for child in ast.walk(statement)
             )
         ]
         if (
-            len(route_assignments) != 1
-            or len(point_assignments) != 1
-            or len(tap_calls) != 1
-            or len(menu_dismissals) != 1
+            len(route_assignments) != 1 or len(point_assignments) != 1
+            or len(tap_calls) != 1 or len(close_calls) != 1
+            or len(destination_calls) != 1 or len(direct_destination_calls) != 1
+            or len(destination_deadlines) != 1 or len(action_kind_assignments) != 1
+            or len(close_guards) != 1
+            or len(destination_calls[0].args) != 2
+            or not isinstance(destination_calls[0].args[0], ast.Name)
+            or destination_calls[0].args[0].id != "label"
+            or not isinstance(destination_calls[0].args[1], ast.Name)
+            or destination_calls[0].args[1].id != "destination_deadline"
+            or ast.dump(destination_deadlines[0].value, include_attributes=False)
+                != ast.dump(expected_deadline, include_attributes=False)
         ):
-            raise AssertionError(menu_scroll_contract_reason("tap_single_point_and_dismiss"))
+            raise AssertionError(menu_scroll_contract_reason("tap_single_point_dismiss_and_destination"))
         if not (
-            route_assignments[0].lineno
-            < point_assignments[0].lineno
-            < tap_calls[0].lineno
-            < menu_dismissals[0].lineno
+            route_assignments[0].lineno < point_assignments[0].lineno
+            < tap_calls[0].lineno < close_calls[0].lineno
+            < direct_destination_calls[0].lineno
         ):
             raise AssertionError(menu_scroll_contract_reason("tap_dispatch_order"))
+
 
     def require_progress_recorder_contract(actual):
         tree = parse_live_member(actual, "observation progress recorder")
@@ -16051,6 +16092,7 @@ MENU_ACTIONS = {
     # and their accessibility descriptions. Menu actions must use the bounded,
     # scroll-aware locator instead of the generic visible-node tap path.
     "tab mới", "tạo tab mới", "tab ẩn danh mới", "mở tab ẩn danh mới",
+    "quay lại", "tiến tới", "làm mới",
     "mở cửa sổ ẩn danh", "chuyển sang tab thường", "đóng phiên ẩn danh",
     "lịch sử duyệt web", "dấu trang", "tải xuống", "thêm dấu trang",
     "trang chủ", "chế độ đọc", "bật hoặc tắt chế độ đọc",
@@ -17007,7 +17049,10 @@ def destination_is_active(label, root=None):
     root = root if root is not None else ui_tree()
     app_owned_verified = root.attrib.get("source") == "app-native-view-plus-webview-dom"
     menu_state = menu_state_observation(root, app_owned_verified=app_owned_verified)
-    if label.casefold().strip() == "trang chủ":
+    action_contract = menu_destination_action_policy(label)
+    if action_contract is None or action_contract[0] == "system-handoff":
+        return False
+    if action_contract[0] == "home":
         return app_owned_verified and menu_state == "closed" and start_page_is_active(root)
     state, _, _ = menu_destination_observation(
         label, ui_text(root), menu_state, app_owned_verified
@@ -17015,12 +17060,24 @@ def destination_is_active(label, root=None):
     return state == "ready"
 
 
-def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
-    """Wait for complete app-owned destination markers and a matching focused nav owner."""
+def wait_for_menu_destination(label, absolute_deadline):
+    """Wait for every menu action's typed destination and matching owner/focus evidence."""
     deadline = _menu_state_absolute_deadline(absolute_deadline)
     key = label.casefold().strip()
-    if key != "trang chủ" and key not in MENU_DESTINATION_MARKER_GROUPS:
-        raise ValueError("menu destination has no registered readiness contract: " + repr(label))
+    action_contract = menu_destination_action_policy(key)
+    if action_contract is None:
+        raise ValueError("menu action has no registered destination outcome: " + repr(label))
+    action_kind, expected_activity, expected_dock_title, expected_modal_kind = action_contract
+    if action_kind == "system-handoff":
+        return wait_for_menu_external_handoff(label, deadline)
+    if key not in MENU_DESTINATION_MARKER_GROUPS:
+        raise ValueError("app-owned menu destination has no marker contract: " + repr(label))
+    expected_focus_owner_kind = {
+        "dock-page": "dock-page-content",
+        "modal": "modal",
+        "home": "webview",
+        "browser": "browser",
+    }[action_kind]
 
     tracker = MenuDestinationObservationTracker()
     seen_request_ids = set()
@@ -17045,7 +17102,7 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
             root = ui_tree(
                 observation_chain_item="menu-destination:" + label,
                 observation_deadline=deadline,
-                require_web_dom=require_web_dom,
+                require_web_dom=(action_kind == "home"),
             )
         except UiObservationUnavailableError as error:
             last_error = repr(error)
@@ -17079,6 +17136,7 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
                 root.attrib.get("activity", ""),
                 root.attrib.get("process-name", ""),
             )
+            and (expected_activity is None or root.attrib.get("activity") == expected_activity)
             and root.attrib.get("activity-resumed") == "true"
             and root.attrib.get("activity-foreground") == "true"
             and root.attrib.get("process-id") == root.attrib.get("receiver-pid")
@@ -17097,7 +17155,7 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
         else:
             last_owner = owner_values
             current_menu_state = menu_state_observation(root, app_owned_verified=True)
-            if key == "trang chủ":
+            if action_kind == "home":
                 home_ready = current_menu_state == "closed" and start_page_is_active(root)
                 last_state = "ready" if home_ready else "pending"
                 last_reason = "start-page-markers-complete" if home_ready else "start-page-markers-not-complete"
@@ -17126,10 +17184,6 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
                             timeout=nav_budget, bounded=True
                         )
                         last_navigation = navigation
-                        expected_dock_title = (
-                            "Cài đặt NQV Browser"
-                            if key in ("cài đặt", "cài đặt nqv") else None
-                        )
                         if menu_destination_focus_ready(
                             navigation,
                             root.attrib.get("activity", ""),
@@ -17137,10 +17191,12 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
                             root.attrib.get("process-id", ""),
                             root.attrib.get("process-instance-id", ""),
                             dock_page_title=expected_dock_title,
+                            expected_focus_owner_kind=expected_focus_owner_kind,
+                            expected_modal_kind=expected_modal_kind,
                         ):
                             print(
                                 "[acceptance][menu-destination-ready] "
-                                + f"label={label!r} samples=2 owner={last_owner!r} "
+                                + f"label={label!r} kind={action_kind} samples=2 owner={last_owner!r} "
                                 + f"focusOwner={navigation.get('focusOwnerKind')!r}",
                                 flush=True,
                             )
@@ -17224,6 +17280,143 @@ def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
         + "; reason=" + last_reason + "; evidence=screenshots/" + evidence_path.name
     )
 
+
+
+
+def wait_for_menu_external_handoff(label, absolute_deadline):
+    """Verify Sharesheet/shortcut handoff under the real system Activity/window owner."""
+    deadline = _menu_state_absolute_deadline(absolute_deadline)
+    key = label.casefold().strip()
+    expected_label = MENU_EXTERNAL_HANDOFF_LOG_LABELS.get(key)
+    if expected_label is None:
+        raise ValueError("external menu action has no exact dispatch label: " + repr(label))
+    dispatch_marker = "MENU_ACTION_DISPATCH_COMPLETE|label=" + quote(expected_label, safe="")
+    package = "vn.nongquangvinh.nqvbrowser"
+    previous_signature = None
+    stable_samples = 0
+    attempts = 0
+    last_dispatch_log = ""
+    last_activity_owner = ""
+    last_window_focus = ""
+    last_ui_text = ""
+    last_error = ""
+
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining < 1.50:
+            last_error = "external-handoff-observation-reserve-exhausted"
+            break
+        try:
+            last_dispatch_log = bounded_adb_command(
+                ["logcat", "-d", "-s", "NQV-Menu:I"],
+                timeout=min(0.70, remaining),
+                check=False,
+            )
+            if dispatch_marker in last_dispatch_log:
+                activity_dump = bounded_adb_command(
+                    ["shell", "dumpsys", "activity", "activities"],
+                    timeout=min(0.90, deadline - time.monotonic()),
+                    check=False,
+                )
+                last_activity_owner = next(
+                    (line.strip() for line in activity_dump.splitlines()
+                     if "topResumedActivity" in line),
+                    next((line.strip() for line in activity_dump.splitlines()
+                          if "mResumedActivity" in line), ""),
+                )
+                window_dump = bounded_adb_command(
+                    ["shell", "dumpsys", "window", "displays"],
+                    timeout=min(0.90, deadline - time.monotonic()),
+                    check=False,
+                )
+                last_window_focus = next(
+                    (line.strip() for line in window_dump.splitlines()
+                     if re.search(r"mCurrentFocus\s*=", line)),
+                    "",
+                )
+                external_owner = (
+                    bool(last_activity_owner)
+                    and bool(last_window_focus)
+                    and package not in last_activity_owner
+                    and package not in last_window_focus
+                )
+                remaining = deadline - time.monotonic()
+                if external_owner and remaining >= 1.50:
+                    root = uiautomator_snapshot(
+                        "nqv-menu-handoff",
+                        attempts=1,
+                        command_timeout=min(2.10, remaining),
+                        total_timeout=min(3.20, remaining),
+                        retry_transient_only=True,
+                    )
+                    last_ui_text = ui_text(root)
+                    if root.tag == "hierarchy" and len(root) > 0 and last_ui_text.strip():
+                        signature = (last_activity_owner, last_window_focus, last_ui_text)
+                        if signature == previous_signature:
+                            stable_samples += 1
+                        else:
+                            previous_signature = signature
+                            stable_samples = 1
+                        attempts += 1
+                        if stable_samples >= 2:
+                            print(
+                                "[acceptance][menu-destination-ready] "
+                                + f"label={label!r} kind=system-handoff samples=2 "
+                                + f"activity={last_activity_owner!r} focus={last_window_focus!r}",
+                                flush=True,
+                            )
+                            return root
+                        last_error = "system-owner-and-window-snapshot-stabilizing"
+                    else:
+                        previous_signature = None
+                        stable_samples = 0
+                        last_error = "external-window-hierarchy-empty-or-unreadable"
+                else:
+                    previous_signature = None
+                    stable_samples = 0
+                    last_error = (
+                        "system-owner-not-yet-focused;activity=" + repr(last_activity_owner)
+                        + ";window=" + repr(last_window_focus)
+                    )
+            else:
+                last_error = "post-dismiss-dispatch-complete-marker-not-published"
+        except (UiObservationUnavailableError, BoundedAdbCommandTimeout, RuntimeError,
+                subprocess.TimeoutExpired) as error:
+            previous_signature = None
+            stable_samples = 0
+            last_error = repr(error)
+
+        remaining = deadline - time.monotonic()
+        if remaining < 1.50:
+            break
+        backoff = min(0.06 * (2 ** min(attempts, 4)), remaining)
+        if backoff > 0:
+            time.sleep(backoff)
+
+    evidence = {
+        "classification": "TIMEOUT_UI_OBSERVATION",
+        "reason": "external-system-handoff-not-stably-focused",
+        "label": label,
+        "expectedDispatchMarker": dispatch_marker,
+        "attempts": attempts,
+        "stableSamples": stable_samples,
+        "activityOwner": last_activity_owner,
+        "windowFocus": last_window_focus,
+        "lastError": last_error,
+        "dispatchLog": last_dispatch_log[-4000:],
+        "uiText": last_ui_text,
+        "absoluteDeadlineMonotonic": deadline,
+    }
+    evidence_path = out / "menu-external-handoff-not-ready.json"
+    evidence_path.write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    raise UiObservationUnavailableError(
+        "TIMEOUT_UI_OBSERVATION: external system handoff did not publish the exact completed "
+        "dismiss callback and two stable system-owned focus observations; "
+        "evidence=screenshots/" + evidence_path.name
+    )
 
 
 def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
@@ -17430,24 +17623,24 @@ def tap_menu_action(label, attempts=8):
             f"Refusing to tap {label!r}: measured menu viewport or exact target was not verified."
         )
 
-    # Preserve one 25s pre-tap operation budget across dismissal and destination
-    # readiness (the former 10s close + 15s destination limits).
+    # One absolute 25s operation deadline covers the original 10s menu-close
+    # reserve and destination readiness; no menu action receives a reset deadline.
     destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)
     menu_close_deadline = _menu_state_absolute_deadline(
         min(destination_deadline, time.monotonic() + 10.0)
     )
+    action_contract = menu_destination_action_policy(label)
+    if action_contract is None:
+        raise RuntimeError("Refusing an unregistered menu action before tap: " + repr(label))
+    action_kind = action_contract[0]
     x, y = point
     print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
-    wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
-
-    key = label.casefold().strip()
-    if key == "trang chủ" or key in MENU_DESTINATION_MARKER_GROUPS:
-        wait_for_menu_destination(
-            label,
-            destination_deadline,
-            require_web_dom=(key == "trang chủ"),
-        )
+    # A system-owned chooser can take focus within the onDismiss callback itself.
+    # Its exact callback-complete marker is the dismissal proof for those actions.
+    if action_kind != "system-handoff":
+        wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
+    wait_for_menu_destination(label, destination_deadline)
 
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):

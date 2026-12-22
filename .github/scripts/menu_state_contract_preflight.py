@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from menu_state_observation_policy import (
+    MENU_DESTINATION_ACTIONS,
     MenuStateObservationTracker,
     _violations,
     classify_menu_state_observation,
@@ -22,6 +23,7 @@ from menu_state_observation_policy import (
 HARNESS = Path(".github/scripts/verify-emulator-ui.sh")
 POLICY = Path(".github/scripts/menu_state_observation_policy.py")
 MENU_SCROLL_POLICY = Path(".github/scripts/menu_scroll_policy.py")
+MAIN_ACTIVITY = Path("app/src/main/java/vn/nongquangvinh/nqvbrowser/MainActivity.kt")
 EMBEDDED_RE = re.compile(
     r"(?ms)^PYTHONUNBUFFERED=1 python3 -u - <<'PY'\r?\n(.*?)^[ \t]*PY[ \t]*$"
 )
@@ -330,6 +332,70 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(poll_calls) != 2 or not stable_closed_guards or naive_menu_checks:
         return ("menu-transition-partial-snapshot-not-polled",)
+    tap_action = defs["tap_menu_action"]
+    destination_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_destination")
+    ]
+    direct_destination_calls = [
+        statement.value for statement in tap_action.body
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+        and named(statement.value.func, "wait_for_menu_destination")
+    ]
+    if len(destination_calls) != 1 or len(direct_destination_calls) != 1:
+        return ("menu-action-destination-wait-not-unconditional",)
+    if (
+        len(destination_calls[0].args) != 2
+        or not named(destination_calls[0].args[0], "label")
+        or not named(destination_calls[0].args[1], "destination_deadline")
+    ):
+        return ("menu-action-destination-deadline-not-shared",)
+
+    tap_close_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_state")
+        and node.args and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value is False
+    ]
+    bounded_close_calls = [
+        node for node in tap_close_calls
+        if any(keyword.arg == "absolute_deadline" and named(keyword.value, "menu_close_deadline")
+               for keyword in node.keywords)
+        and any(keyword.arg == "timeout" and isinstance(keyword.value, ast.Constant)
+                and keyword.value.value == 10.0 for keyword in node.keywords)
+    ]
+    destination_deadline_assignments = [
+        node for node in tap_action.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "destination_deadline") for target in node.targets)
+    ]
+    expected_deadline = ast.parse(
+        "_menu_state_absolute_deadline(time.monotonic() + 25.0)", mode="eval"
+    ).body
+    if (
+        len(tap_close_calls) != 1 or len(bounded_close_calls) != 1
+        or len(destination_deadline_assignments) != 1
+        or ast.dump(destination_deadline_assignments[0].value, include_attributes=False)
+            != ast.dump(expected_deadline, include_attributes=False)
+        or bounded_close_calls[0].lineno >= direct_destination_calls[0].lineno
+    ):
+        return ("menu-action-single-absolute-deadline-not-preserved",)
+    external_close_guards = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and named(node.test.left, "action_kind")
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.NotEq)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == "system-handoff"
+        and any(
+            isinstance(child, ast.Call) and named(child.func, "wait_for_menu_state")
+            for statement in node.body for child in ast.walk(statement)
+        )
+    ]
+    if len(external_close_guards) != 1:
+        return ("menu-action-system-handoff-dismiss-proof-not-separated",)
     destination_wait = defs["wait_for_menu_destination"]
     destination_ui_calls = [
         node for node in ast.walk(destination_wait)
@@ -381,6 +447,16 @@ def contract(source: str) -> tuple[str, ...]:
         for node in ast.walk(destination_wait)
     ):
         return ("menu-destination-navigation-owner-snapshot-missing",)
+    if not any(
+        isinstance(node, ast.Call) and named(node.func, "menu_destination_action_policy")
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-action-kind-not-verified",)
+    if not any(
+        isinstance(node, ast.Call) and named(node.func, "wait_for_menu_external_handoff")
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-system-handoff-not-verified",)
     if any(
         isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         and named(node.func.value, "time") and node.func.attr == "sleep"
@@ -521,6 +597,15 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         if len(deadlines) != 1 or not named(deadlines[0].value, "menu_deadline"):
             raise AssertionError("ensure-deadline AST mutation expected one forwarded menu_deadline")
         calls[0].keywords.remove(deadlines[0])
+
+    elif kind == "destination-wait":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_destination")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("destination-wait mutation expected one common waiter call")
+        calls[0].func.id = "wait_for_menu_destination_removed"
 
     elif kind == "destination-deadline-forwarding":
         calls = [
@@ -890,6 +975,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
          "menu-unknown-stagnation-guard-missing"),
         ("wait_for_menu_observation_until_decisive", "signature-target-order",
          "menu-wait-observation-signature-mismatch"),
+        ("tap_menu_action", "destination-wait",
+         "menu-action-destination-wait-not-unconditional"),
         ("wait_for_menu_destination", "destination-deadline-forwarding",
          "menu-destination-poll-deadline-not-forwarded"),
         ("wait_for_menu_destination", "destination-stability",
@@ -904,8 +991,8 @@ def run_embedded_mutation_fixtures(source: str) -> None:
             source, function_name, kind, expected_reason,
             exact=kind in {
                 "poller", "ensure-deadline-forwarding",
-                "destination-deadline-forwarding", "destination-stability",
-                "destination-owner-pair",
+                "destination-wait", "destination-deadline-forwarding",
+                "destination-stability", "destination-owner-pair",
             },
         )
 
@@ -1031,15 +1118,107 @@ def mutate_production_classifier() -> None:
         raise AssertionError("mutating the production title_only branch escaped its regression fixture")
 
 
+
+def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
+    start = source.find("    private fun trackAcceptanceDialog(")
+    end = source.find("\n    private fun rectSnapshot(", start)
+    if start < 0 or end <= start:
+        return ("dismiss-dispatch-owner-method-boundary",)
+    member = source[start:end]
+    required = (
+        "dialog.setOnDismissListener {",
+        "val pending = actionAfterMenuDismiss",
+        "val dispatchPending = {",
+        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
+        "} else {\n                    android.util.Log.w(",
+        "uiHandler.post { dispatchPending() }",
+        "MENU_ACTION_DISPATCH_COMPLETE|label=",
+        "dialog.isShowing || stillTracked",
+    )
+    missing = [item for item in required if item not in member]
+    if missing:
+        return ("dismiss-dispatch-main-thread-order:" + repr(missing),)
+    if member.count("dialog.setOnDismissListener {") != 1:
+        return ("dismiss-dispatch-single-listener-owner",)
+    if member.count("val pending = actionAfterMenuDismiss") != 1:
+        return ("dismiss-dispatch-single-pending-action-capture",)
+    main_branch = member.find("if (Looper.myLooper() === Looper.getMainLooper()) {")
+    inline_call = member.find("dispatchPending()", main_branch)
+    else_branch = member.find("} else {", main_branch)
+    queued_call = member.find("uiHandler.post { dispatchPending() }", else_branch)
+    if not (0 <= main_branch < inline_call < else_branch < queued_call):
+        return ("dismiss-dispatch-main-looper-must-run-inline-before-off-main-queue",)
+    if member.count("pending()") != 1:
+        return ("dismiss-dispatch-single-action-invocation",)
+    return ()
+
+
+def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
+    problems = main_activity_dismiss_dispatch_violations(source)
+    if problems:
+        raise AssertionError("MainActivity dismiss/action dispatch contract failed: " + repr(problems))
+    inline_removed = source.replace(
+        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
+        "if (false) {\n                    dispatchPending()",
+        1,
+    )
+    if inline_removed == source or not main_activity_dismiss_dispatch_violations(inline_removed):
+        raise AssertionError("Removing inline Main-looper dispatch escaped mutation")
+    inline_queued = source.replace(
+        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
+        "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    uiHandler.post { dispatchPending() }",
+        1,
+    )
+    if inline_queued == source or not main_activity_dismiss_dispatch_violations(inline_queued):
+        raise AssertionError("Posting the onDismiss callback on Main escaped mutation")
+    print(
+        "[preflight][menu-dismiss-dispatch] PASS post-dismiss Main-looper-inline dispatch; "
+        "single listener/pending action; non-Main fallback only; mutations=2/2",
+        flush=True,
+    )
+
+
 def main() -> None:
-    if not HARNESS.is_file() or not POLICY.is_file() or not MENU_SCROLL_POLICY.is_file():
-        raise SystemExit("menu-state or menu-scroll preflight sources are missing")
+    if (not HARNESS.is_file() or not POLICY.is_file() or
+            not MENU_SCROLL_POLICY.is_file() or not MAIN_ACTIVITY.is_file()):
+        raise SystemExit("menu-state, menu-scroll, or MainActivity dispatch preflight source is missing")
     match = EMBEDDED_RE.search(HARNESS.read_text(encoding="utf-8"))
     if not match:
         raise SystemExit("could not locate live embedded acceptance Python")
     embedded = match.group(1)
 
     run_fixtures()
+    policy_tree = ast.parse(POLICY.read_text(encoding="utf-8"))
+    action_map_nodes = [
+        node.value for node in policy_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_DESTINATION_ACTIONS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
+    harness_tree = ast.parse(embedded)
+    action_set_nodes = [
+        node.value for node in harness_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_ACTIONS") for target in node.targets)
+        and isinstance(node.value, ast.Set)
+    ]
+    if len(action_map_nodes) != 1 or len(action_set_nodes) != 1:
+        raise AssertionError("all menu action destination-map and runtime allowlist assignments must be unique")
+    policy_action_keys = {
+        key.value for key in action_map_nodes[0].keys if isinstance(key, ast.Constant)
+    }
+    runtime_action_keys = {
+        key.value for key in action_set_nodes[0].elts if isinstance(key, ast.Constant)
+    }
+    if runtime_action_keys != policy_action_keys:
+        raise AssertionError(
+            "every live menu action requires exactly one destination outcome: "
+            + repr({"missing": sorted(runtime_action_keys - policy_action_keys),
+                    "unexpected": sorted(policy_action_keys - runtime_action_keys)})
+        )
+    run_main_activity_dismiss_dispatch_fixtures(
+        MAIN_ACTIVITY.read_text(encoding="utf-8")
+    )
     mutate_production_classifier()
     if classify_menu_state_observation(False, True, title_only=True) != "unknown":
         raise AssertionError("production classifier promotes title-only to closed")
@@ -1076,7 +1255,8 @@ def main() -> None:
         "[preflight][menu-state-contract] PASS live-classifier-title-only-mutation; "
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
-        f"AST-mutations=14/14; helper-import-mutations=2/2; live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
+        f"AST-mutations=18/18; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
+        "live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )
 
