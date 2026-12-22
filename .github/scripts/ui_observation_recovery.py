@@ -3430,6 +3430,13 @@ def run_fixtures() -> int:
     for menu_remaining in (10.0, 8.75, 5.50):
         assert menu_transition_observation_plan(menu_remaining) == ("app-view", 0.0)
     assert menu_transition_observation_plan(5.499) == ("unavailable", 0.0)
+    for invalid_menu_budget in (float("nan"), float("inf"), -0.001):
+        try:
+            menu_transition_observation_plan(invalid_menu_budget)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("menu transition observation budget must reject non-finite/negative values")
     # #1289 spent 4.5s on UIA, then 2.558s on owner/readiness, leaving 2.942s:
     # below the exact 3.70s progress + result-read window. Starting app-owned
     # immediately preserves 7.442s for that same progress phase.
@@ -3601,6 +3608,77 @@ def run_fixtures() -> int:
         exec(compile(changed_tree, "<" + label + ">", "exec"), namespace, namespace)
         return namespace
 
+    def policy_ast_mutation_if_test(
+        function_name, expected_expression, replacement_expression, label
+    ):
+        """Mutate one direct If test inside its named top-level policy function."""
+        tree = ast.parse(policy_source, filename="<live-observation-policy>")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(functions) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one live function " + function_name
+                + ", found " + str(len(functions))
+            )
+        function = functions[0]
+        expected_node = ast.parse(expected_expression, mode="eval").body
+        replacement_node = ast.parse(replacement_expression, mode="eval").body
+        matches = [
+            node for node in function.body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(expected_node, include_attributes=False)
+        ]
+        if len(matches) != 1:
+            raise AssertionError(
+                label + " AST mutation expected one direct If test in "
+                + function_name + ", found " + str(len(matches))
+            )
+        target = matches[0].test
+        lines = policy_source.splitlines(keepends=True)
+        target_line = lines[target.lineno - 1]
+        encoded_line = target_line.encode("utf-8")
+        try:
+            selected_source = encoded_line[target.col_offset:target.end_col_offset].decode("utf-8")
+            char_start = len(encoded_line[:target.col_offset].decode("utf-8"))
+            char_end = len(encoded_line[:target.end_col_offset].decode("utf-8"))
+        except UnicodeDecodeError as error:
+            raise AssertionError(label + " AST mutation source range split a UTF-8 character") from error
+        if selected_source != expected_expression:
+            raise AssertionError(
+                label + " AST mutation selected unexpected source: " + repr(selected_source)
+            )
+        lines[target.lineno - 1] = (
+            target_line[:char_start] + replacement_expression + target_line[char_end:]
+        )
+        changed = "".join(lines)
+        if changed == policy_source:
+            raise AssertionError(label + " AST mutation did not change production policy source")
+        changed_tree = ast.parse(changed, filename="<" + label + ">")
+        changed_functions = [
+            node for node in changed_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function_name
+        ]
+        if len(changed_functions) != 1:
+            raise AssertionError(label + " AST mutation changed function uniqueness")
+        changed_matches = [
+            node for node in changed_functions[0].body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(replacement_node, include_attributes=False)
+        ]
+        if len(changed_matches) != 1:
+            raise AssertionError(
+                label + " AST mutation did not replace exactly the selected If test"
+            )
+        namespace = {"__name__": "nqv_observation_mutation_" + label.replace(" ", "_")}
+        exec(compile(changed_tree, "<" + label + ">", "exec"), namespace, namespace)
+        return namespace
+
     def require_policy(condition, reason):
         if not condition:
             raise AssertionError(reason)
@@ -3633,9 +3711,10 @@ def run_fixtures() -> int:
         menu_transition_route_reason,
     )
 
-    mutated_direct = policy_mutation(
-        "if remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:",
-        "if False:",
+    mutated_direct = policy_ast_mutation_if_test(
+        "ui_observation_plan",
+        "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+        "False",
         "direct-route",
     )
     direct_route_reason = (
@@ -3649,6 +3728,25 @@ def run_fixtures() -> int:
             direct_route_reason,
         ),
         direct_route_reason,
+    )
+
+    mutated_menu_transition_floor = policy_ast_mutation_if_test(
+        "menu_transition_observation_plan",
+        "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS",
+        "remaining >= APP_VIEW_FALLBACK_MINIMUM_SECONDS",
+        "menu-transition-floor",
+    )
+    menu_transition_floor_reason = (
+        "menu transitions must retain the 5.50s owner/marker window plus 0.50s cushion"
+    )
+    expect_policy_rejection(
+        "menu-transition-floor",
+        mutated_menu_transition_floor,
+        lambda policy: require_policy(
+            policy["menu_transition_observation_plan"](5.25) == ("unavailable", 0.0),
+            menu_transition_floor_reason,
+        ),
+        menu_transition_floor_reason,
     )
 
     direct_budget = (
@@ -4171,9 +4269,9 @@ def run_fixtures() -> int:
         "owner-probe-attempt-cap", "owner-probe-attempt-count", "owner-probe-retry-backoff",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
         "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
-        "menu-transition-ui-automator-route",
+        "menu-transition-ui-automator-route", "menu-transition-floor",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 26:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 27:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4394,7 +4492,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=26/26 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=27/27 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )

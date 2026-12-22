@@ -7791,7 +7791,12 @@ def _test_ui_observation_budget_1071():
 
     allocator = member(source, "def reserve_ui_observation_budget(", "\ndef acceptance_excepthook(")
     ui_tree_member = member(source, "def ui_tree(attempts=10", "\ndef assert_expanded_video_host(")
-    planner_policy = member(policy_source, "def ui_observation_plan(", "\ndef app_view_owner_probe_timeout(")
+    planner_policy = member(policy_source, "def ui_observation_plan(", "\ndef menu_transition_observation_plan(")
+    menu_transition_policy = member(
+        policy_source,
+        "def menu_transition_observation_plan(",
+        "\ndef app_view_owner_probe_timeout(",
+    )
     owner_probe_deadline_policy = member(
         policy_source,
         "def app_view_owner_probe_deadline(",
@@ -8220,6 +8225,55 @@ def _test_ui_observation_budget_1071():
         if len(values) != 1:
             raise AssertionError(label + " must expose exactly one live " + function_name + "." + keyword_name)
         return values[0]
+
+    def require_menu_transition_policy(actual):
+        tree = parse_live_member(actual, "menu transition observation policy")
+        functions = [
+            node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "menu_transition_observation_plan"
+        ]
+        if len(functions) != 1:
+            raise AssertionError("menu transition policy must have one live definition")
+        function = functions[0]
+        if [argument.arg for argument in function.args.args] != ["remaining_seconds"]:
+            raise AssertionError("menu transition policy must accept exactly the remaining deadline")
+        direct_gate = ast.parse(
+            "remaining >= APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS", mode="eval"
+        ).body
+        matches = [
+            node for node in function.body
+            if isinstance(node, ast.If)
+            and ast.dump(node.test, include_attributes=False)
+                == ast.dump(direct_gate, include_attributes=False)
+        ]
+        app_return = ast.parse('("app-view", 0.0)', mode="eval").body
+        unavailable_return = ast.parse('("unavailable", 0.0)', mode="eval").body
+        if (
+            len(matches) != 1
+            or len(matches[0].body) != 1
+            or not isinstance(matches[0].body[0], ast.Return)
+            or ast.dump(matches[0].body[0].value, include_attributes=False)
+                != ast.dump(app_return, include_attributes=False)
+            or not isinstance(function.body[-1], ast.Return)
+            or ast.dump(function.body[-1].value, include_attributes=False)
+                != ast.dump(unavailable_return, include_attributes=False)
+        ):
+            raise AssertionError(
+                "menu transition policy must require the full 5.50s app-owned route and fail closed below it"
+            )
+        required_guards = (
+            "if not math.isfinite(remaining):",
+            'raise ValueError("menu transition observation budgets must be finite")',
+            "if remaining < 0:",
+            'raise ValueError("menu transition observation budget cannot be negative")',
+        )
+        missing = [token for token in required_guards if token not in actual]
+        if missing:
+            raise AssertionError(
+                "menu transition policy must reject non-finite and negative remaining budgets: "
+                + repr(missing)
+            )
 
     def require_ui_automator_reserve_contract(actual):
         value = unique_call_keyword(
@@ -9686,7 +9740,7 @@ def _test_ui_observation_budget_1071():
         node.name for node in ast.walk(policy_tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     for helper_name in (
-        "ui_observation_plan", "ui_observation_grace_seconds",
+        "ui_observation_plan", "menu_transition_observation_plan", "ui_observation_grace_seconds",
         "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
         "app_view_owner_probe_timeout", "app_view_owner_probe_deadline",
         "app_view_snapshot_progress_timeout", "app_view_snapshot_start_stall_retry_allowed",
@@ -9908,6 +9962,12 @@ def _test_ui_observation_budget_1071():
         "app-view fallback must preserve a full marker window after owner probing",
     )
     require_marker_minimum_contract(marker_policy)
+    require_menu_transition_policy(menu_transition_policy)
+    for menu_remaining in (10.0, 8.75, 5.50):
+        if menu_transition_observation_plan(menu_remaining) != ("app-view", 0.0):
+            raise AssertionError("Menu transition must select app-owned observation at/above 5.50s")
+    if menu_transition_observation_plan(5.499) != ("unavailable", 0.0):
+        raise AssertionError("Menu transition below 5.50s must remain fail-closed")
     require_allocator_progress_contract(allocator)
     require_scroll_progress_contract(scroll_member)
     require_menu_scroll_progress_contract(menu_scroll_member)
@@ -15663,8 +15723,6 @@ def _test_menu_state_observation_hierarchy_fixtures():
             "reserved_after_seconds=(\n"
             "                    APP_VIEW_FALLBACK_MINIMUM_SECONDS + UI_OBSERVATION_GRACE_CUSHION_SECONDS\n"
             "                )",
-            "fallback_remaining = min(fallback_remaining,",
-            "float(observation_deadline) - time.monotonic()",
         )
         missing_tree_tokens = tuple(token for token in required_tree_tokens if token not in tree_source)
         if missing_tree_tokens:

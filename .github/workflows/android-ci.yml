@@ -1152,6 +1152,9 @@ jobs:
               "require_app_view_owner_probe_contract",
               "menu_transition_observation_plan",
               "menu-transition-ui-automator-not-allowed",
+              "menu_transition_policy = member(policy_source,",
+              "def require_menu_transition_policy(actual):",
+              "require_menu_transition_policy(menu_transition_policy)",
               "mutate_unique_while_test",
               "shouldRetryAppliedWindowLiftObservation",
               "shouldPrioritizeInitialGeometrySettle",
@@ -1485,6 +1488,18 @@ jobs:
           missing_harness = [item for item in harness_contract if item not in harness]
           if missing_harness:
               raise SystemExit("Snapshot harness is missing live acceptance/diagnostic contracts: " + repr(missing_harness))
+          policy = Path(".github/scripts/ui_observation_recovery.py").read_text(encoding="utf-8")
+          policy_contract = (
+              "def menu_transition_observation_plan(",
+              "def policy_ast_mutation_if_test(",
+              "menu-transition-floor",
+              "len(policy_mutations_rejected) != 27",
+              "policy-mutations=27/27 exact-live-policy-match/correct-contract-rejection;",
+              "app_view_snapshot_progress_timeout(legacy_menu_progress_remaining) is None",
+          )
+          missing_policy_contract = [item for item in policy_contract if item not in policy]
+          if missing_policy_contract:
+              raise SystemExit("Menu observation policy/mutation contract is incomplete: " + repr(missing_policy_contract))
           import ast
           harness_lines = harness.splitlines()
           fixture_starts = [
