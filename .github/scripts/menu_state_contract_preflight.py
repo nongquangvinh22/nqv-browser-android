@@ -1148,7 +1148,7 @@ def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
         return ("dismiss-dispatch-listener-callback-order:" + repr(listener_missing),)
     callback_index = listener.find("runCatching { onDismiss?.invoke() }")
     generation_index = listener.find("val dismissedResumeGeneration =")
-    if not (listener_start < callback_index < generation_index):
+    if not (0 <= callback_index < generation_index):
         return ("dismiss-dispatch-callback-must-run-inside-dismiss-listener",)
     if track_member.count("dialog.setOnDismissListener {") != 1:
         return ("dismiss-dispatch-single-listener-owner",)
