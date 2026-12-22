@@ -202,15 +202,15 @@ def run_policy_mutation_fixtures(source):
     cases = (
         ("remove-process-pid-parser", "    process_evidence = parse_startup_foreground_process_pids(",
          "    process_evidence = parse_startup_foreground_process_pids_removed(", "startup-foreground-classifier-call-missing:parse_startup_foreground_process_pids"),
-        ("remove-API37-resumed-parser", "mTopResumedActivity", "mTopResumedActivity_REMOVED",
+        ("remove-API37-resumed-parser", "mTopResumedActivity", "API37_RESUMED_LABEL_REMOVED",
          "startup-foreground-api37-resumed-parser-missing"),
         ("remove-receiver-owner-binding", "startup_foreground_owner_evidence_matches(attributes,",
          "startup_foreground_owner_evidence_matches_removed(attributes,", "startup-foreground-classifier-call-missing:startup_foreground_owner_evidence_matches"),
-        ("remove-owner-identity-guard", "startup_foreground_owner_identity_matches(previous_signature, current_signature)",
-         "startup_foreground_owner_identity_matches_removed(previous_signature, current_signature)",
+        ("remove-owner-identity-guard", "identity_matches = startup_foreground_owner_identity_matches(previous_signature, signature)",
+         "identity_matches = startup_foreground_owner_identity_matches_removed(previous_signature, signature)",
          "startup-stable-owner-identity-guard-missing"),
-        ("remove-two-sample-guard", "startup_foreground_two_sample_guard(",
-         "startup_foreground_two_sample_guard_removed(", "startup-stable-owner-two-sample-call-missing"),
+        ("remove-two-sample-guard", "ready = startup_foreground_two_sample_guard(",
+         "ready = startup_foreground_two_sample_guard_removed(", "startup-stable-owner-two-sample-call-missing"),
     )
     for label, old, new, expected in cases:
         if old not in source:

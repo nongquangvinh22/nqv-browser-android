@@ -1562,21 +1562,20 @@ jobs:
           )
           startup_preflight_contract = (
               "def policy_contract_violations(source):",
-              "startup-stable-owner-signature-call-missing",
-              "startup-stable-owner-identity-guard-missing",
-              "startup-stable-owner-two-sample-call-missing",
-              "startup-stable-owner-snapshot-reset-call-missing",
-              "remove-stable-owner-signature-call",
-              "remove-stable-owner-identity-guard",
-              "remove-two-sample-guard-call",
-              "run_policy_mutation_fixtures(policy_source)",
               "startup-foreground-api37-resumed-parser-missing",
               "startup-foreground-receiver-pid-binding-missing",
               "startup-foreground-snapshot-nonce-freshness-missing",
+              "startup-live-system-process-evidence-missing",
+              "startup-stable-owner-identity-guard-missing",
+              "startup-stable-owner-two-sample-call-missing",
+              "startup-stable-owner-snapshot-reset-call-missing",
               "remove-process-pid-parser",
               "remove-API37-resumed-parser",
               "remove-receiver-owner-binding",
+              "remove-owner-identity-guard",
+              "remove-two-sample-guard",
               "policy mutations=5/5 runtime mutations=5/5",
+              "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )
           missing_startup_policy = [item for item in startup_policy_contract if item not in startup_foreground_policy]
