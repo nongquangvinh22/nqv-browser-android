@@ -40,6 +40,23 @@ def policy_contract_violations(source):
     missing = [name for name in required if name not in functions]
     if missing:
         return ("startup-foreground-policy-functions-missing:" + ",".join(missing),)
+    owner_evidence_source = ast.get_source_segment(source, functions["startup_foreground_owner_evidence_matches"]) or ""
+    nonce_priority_return = 'return ("snapshot-receipt-nonce-mismatch",)'
+    first_owner_problem = owner_evidence_source.find("problems.append(")
+    if (
+        nonce_priority_return not in owner_evidence_source
+        or first_owner_problem < 0
+        or owner_evidence_source.find(nonce_priority_return) >= first_owner_problem
+    ):
+        return ("startup-foreground-nonce-priority-guard-missing",)
+    fixture_source = ast.get_source_segment(source, functions["run_startup_foreground_fixtures"]) or ""
+    if (
+        'candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])' not in fixture_source
+        or "stale_nonce_actual" not in fixture_source
+        or "stale_nonce_expected" not in fixture_source
+    ):
+        return ("startup-foreground-fixture-preserves-receipt-nonce-missing",)
+
     for token, reason in (
         ("mTopResumedActivity", "startup-foreground-api37-resumed-parser-missing"),
         ("ProcessRecord", "startup-foreground-activity-process-parser-missing"),
@@ -211,6 +228,11 @@ def run_policy_mutation_fixtures(source):
          "startup-stable-owner-identity-guard-missing"),
         ("remove-two-sample-guard", "ready = startup_foreground_two_sample_guard(",
          "ready = startup_foreground_two_sample_guard_removed(", "startup-stable-owner-two-sample-call-missing"),
+        ("remove-nonce-priority-guard", '        return ("snapshot-receipt-nonce-mismatch",)',
+         "        pass", "startup-foreground-nonce-priority-guard-missing"),
+        ("overwrite-stale-receipt-fixture", 'candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])',
+         'candidate["snapshot-receipt-request-id"] = candidate["snapshot-request-id"]',
+         "startup-foreground-fixture-preserves-receipt-nonce-missing"),
     )
     for label, old, new, expected in cases:
         if old not in source:
@@ -243,7 +265,7 @@ def main():
     print(
         "[preflight][startup-foreground-contract] PASS receiver/snapshot owner identity+nonce; "
         "ProcessRecord+ps parser; API35/37 Activity+window focus; two fresh samples; "
-        "policy mutations=5/5 runtime mutations=5/5",
+        "policy mutations=7/7 runtime mutations=5/5",
         flush=True,
     )
 

@@ -17,6 +17,15 @@ def _positive_int(value):
     return number if number > 1 else None
 
 
+def _nonzero_int(value):
+    """Parse Android identityHashCode values; signed nonzero Ints are valid identities."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number != 0 else None
+
+
 def _elapsed(value):
     try:
         number = int(value)
@@ -135,17 +144,22 @@ def parse_startup_foreground_window_focus(window_dump):
 
 def startup_foreground_owner_evidence_matches(attributes, expected_package=EXPECTED_PACKAGE, expected_activity=EXPECTED_ACTIVITY):
     """Bind receiver, app snapshot and request receipt to one process/Activity generation."""
-    problems = []
     attributes = attributes if isinstance(attributes, dict) else {}
-    snapshot_pid = _positive_int(attributes.get("process-id"))
-    receiver_pid = _positive_int(attributes.get("receiver-pid"))
-    snapshot_activity = _positive_int(attributes.get("activity-instance-id"))
-    receiver_activity = _positive_int(attributes.get("receiver-activity-instance-id"))
-    receiver_instance = _positive_int(attributes.get("receiver-instance-id"))
-    process_instance = str(attributes.get("process-instance-id") or "").strip()
-    receiver_process_instance = str(attributes.get("receiver-process-instance-id") or "").strip()
     snapshot_nonce = str(attributes.get("snapshot-request-id") or "").strip()
     receipt_nonce = str(attributes.get("snapshot-receipt-request-id") or "").strip()
+    # The dispatch nonce binds the current snapshot to its accepted receiver receipt.
+    # Reject this first so stale metadata cannot be masked by any other owner defect.
+    if not re.fullmatch(r"nqv-view-[0-9]+", snapshot_nonce) or receipt_nonce != snapshot_nonce:
+        return ("snapshot-receipt-nonce-mismatch",)
+
+    problems = []
+    snapshot_pid = _positive_int(attributes.get("process-id"))
+    receiver_pid = _positive_int(attributes.get("receiver-pid"))
+    snapshot_activity = _nonzero_int(attributes.get("activity-instance-id"))
+    receiver_activity = _nonzero_int(attributes.get("receiver-activity-instance-id"))
+    receiver_instance = _nonzero_int(attributes.get("receiver-instance-id"))
+    process_instance = str(attributes.get("process-instance-id") or "").strip()
+    receiver_process_instance = str(attributes.get("receiver-process-instance-id") or "").strip()
 
     if str(attributes.get("source") or "") != "app-native-view-plus-webview-dom":
         problems.append("snapshot-source-unverified")
@@ -161,8 +175,6 @@ def startup_foreground_owner_evidence_matches(attributes, expected_package=EXPEC
         problems.append("receiver-snapshot-activity-instance-mismatch")
     if receiver_instance is None:
         problems.append("receiver-instance-invalid")
-    if not re.fullmatch(r"nqv-view-[0-9]+", snapshot_nonce) or receipt_nonce != snapshot_nonce:
-        problems.append("snapshot-receipt-nonce-mismatch")
 
     app_start = _elapsed(attributes.get("receiver-application-start-elapsed-realtime-ms"))
     receiver_ready = _elapsed(attributes.get("receiver-ready-elapsed-realtime-ms"))
@@ -185,8 +197,8 @@ def startup_foreground_stable_signature(
 ):
     """Build an immutable owner+page signature; incomplete identity never receives a signature."""
     pid = _positive_int(process_id)
-    activity_instance = _positive_int(activity_instance_id)
-    receiver_instance = _positive_int(receiver_instance_id)
+    activity_instance = _nonzero_int(activity_instance_id)
+    receiver_instance = _nonzero_int(receiver_instance_id)
     process_instance = str(process_instance_id or "").strip()
     app_start = _elapsed(application_start_elapsed_realtime_ms)
     resumed = _normalise_owner_line(resumed_activity)
@@ -329,7 +341,7 @@ def classify_startup_foreground_sample(
 
     missing_markers = [key for key in _REQUIRED_HOME_MARKERS if markers.get(key) is not True]
     details["missingHomeMarkers"] = missing_markers
-    receiver_instance = _positive_int(attributes.get("receiver-instance-id"))
+    receiver_instance = _nonzero_int(attributes.get("receiver-instance-id"))
     app_start = _elapsed(attributes.get("receiver-application-start-elapsed-realtime-ms"))
     signature = startup_foreground_stable_signature(
         process_id=pid,
@@ -483,8 +495,8 @@ def run_startup_foreground_fixtures():
     def classify(nonce=123456, attrs=None, activity=activity_line, window=current_focus + "\n" + focused_app,
                  processes=process_dump, ps=ps_dump, page=None):
         candidate = dict(base if attrs is None else attrs)
-        candidate["snapshot-request-id"] = "nqv-view-" + str(nonce)
-        candidate["snapshot-receipt-request-id"] = "nqv-view-" + str(nonce)
+        candidate.setdefault("snapshot-request-id", "nqv-view-" + str(nonce))
+        candidate.setdefault("snapshot-receipt-request-id", candidate["snapshot-request-id"])
         return classify_startup_foreground_sample(
             candidate, "4370", 0, activity, 0, window, 0,
             markers if page is None else page,
@@ -515,8 +527,44 @@ def run_startup_foreground_fixtures():
     assert classify(attrs=changed_activity)["state"] == "receiver-owner-evidence-invalid"
     changed_process = dict(base); changed_process["receiver-process-instance-id"] = "stale-generation"
     assert classify(attrs=changed_process)["state"] == "receiver-owner-evidence-invalid"
-    stale_nonce = dict(base); stale_nonce["snapshot-receipt-request-id"] = "nqv-view-older"
-    assert classify(attrs=stale_nonce)["state"] == "startup-snapshot-nonce-invalid"
+    stale_nonce = dict(base)
+    stale_nonce["snapshot-receipt-request-id"] = "nqv-view-older"
+    # Deliberately add other invalid owner evidence: nonce failure must take precedence.
+    stale_nonce["receiver-pid"] = "4371"
+    stale_nonce["activity-resumed"] = "false"
+    stale_nonce_result = classify(attrs=stale_nonce)
+    stale_nonce_actual = stale_nonce_result["state"]
+    stale_nonce_expected = "startup-snapshot-nonce-invalid"
+    print(
+        "[acceptance][startup-foreground-fixture] fixture=stale_nonce "
+        + "actual=" + stale_nonce_actual
+        + " expected=" + stale_nonce_expected
+        + " ownerProblems=" + repr(stale_nonce_result["details"].get("ownerProblems", ())),
+        flush=True,
+    )
+    assert stale_nonce_actual == stale_nonce_expected, (
+        "stale receipt nonce must be rejected before PID/resumed checks; "
+        + "actual=" + stale_nonce_actual + "; expected=" + stale_nonce_expected
+        + "; details=" + repr(stale_nonce_result["details"])
+    )
+
+    invalid_snapshot_nonce = dict(base)
+    invalid_snapshot_nonce["snapshot-request-id"] = "nqv-view-invalid"
+    invalid_snapshot_nonce["snapshot-receipt-request-id"] = "nqv-view-invalid"
+    invalid_snapshot_result = classify(attrs=invalid_snapshot_nonce)
+    assert invalid_snapshot_result["state"] == "startup-snapshot-nonce-invalid", (
+        "malformed snapshot request nonce accepted: " + repr(invalid_snapshot_result)
+    )
+
+    signed_instance = dict(base)
+    signed_instance["activity-instance-id"] = "-74460626"
+    signed_instance["receiver-activity-instance-id"] = "-74460626"
+    signed_instance["receiver-instance-id"] = "-106991218"
+    signed_instance_result = classify(nonce=123461, attrs=signed_instance)
+    assert signed_instance_result["state"] == "start-page-ready", (
+        "valid signed System.identityHashCode owner identity was rejected: "
+        + repr(signed_instance_result)
+    )
     stale_time = dict(base); stale_time["receiver-activity-lifecycle-elapsed-realtime-ms"] = "11000"
     assert classify(attrs=stale_time)["state"] == "receiver-generation-stale"
     wrong_process = "*APP* UID 10123 ProcessRecord{cafe 4371:" + package + "/u0a123}"

@@ -1557,6 +1557,8 @@ jobs:
               "def startup_foreground_owner_evidence_matches(",
               "receiver-snapshot-pid-mismatch",
               "snapshot-receipt-nonce-mismatch",
+              "startup-foreground-nonce-priority-guard-missing",
+              "startup-foreground-fixture-preserves-receipt-nonce-missing",
               "startup-snapshot-nonce-not-fresh",
               "ProcessRecord",
           )
@@ -1565,6 +1567,8 @@ jobs:
               "startup-foreground-api37-resumed-parser-missing",
               "startup-foreground-receiver-pid-binding-missing",
               "startup-foreground-snapshot-nonce-freshness-missing",
+              "startup-foreground-nonce-priority-guard-missing",
+              "startup-foreground-fixture-preserves-receipt-nonce-missing",
               "startup-live-system-process-evidence-missing",
               "startup-stable-owner-identity-guard-missing",
               "startup-stable-owner-two-sample-call-missing",
@@ -1574,7 +1578,9 @@ jobs:
               "remove-receiver-owner-binding",
               "remove-owner-identity-guard",
               "remove-two-sample-guard",
-              "policy mutations=5/5 runtime mutations=5/5",
+              "remove-nonce-priority-guard",
+              "overwrite-stale-receipt-fixture",
+              "policy mutations=7/7 runtime mutations=5/5",
               "run_policy_mutation_fixtures(policy_source)",
               "run_mutation_fixtures(embedded)",
           )
