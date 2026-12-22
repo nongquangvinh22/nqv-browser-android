@@ -61,8 +61,8 @@ jobs:
             .github/scripts/animation_scale_restore.py \
             .github/scripts/acceptance_readiness_marker_preflight.py \
             .github/scripts/menu_state_observation_policy.py \
-            .github/scripts/menu_state_contract_preflight.py \\
-            .github/scripts/startup_foreground_policy.py \\
+            .github/scripts/menu_state_contract_preflight.py \
+            .github/scripts/startup_foreground_policy.py \
             .github/scripts/startup_foreground_preflight.py
 
       - name: Test menu state classifier and AST mutations before build
