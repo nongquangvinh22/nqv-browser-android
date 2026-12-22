@@ -1102,8 +1102,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 61 unique live-source mutations",
-              "len(harness_mutations_rejected) != 61",
+              "all 65 unique live-source mutations",
+              "len(harness_mutations_rejected) != 65",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
