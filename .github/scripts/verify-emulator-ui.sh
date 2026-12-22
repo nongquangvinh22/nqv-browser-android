@@ -10505,6 +10505,24 @@ def _test_ui_observation_budget_1071():
         menu_scroll_contract_reason("tap_single_point_and_dismiss"),
     )
 
+    mutated_menu_point_binding_late = mutate_exactly_once(
+        tap_menu_member,
+        "    x, y = point\n",
+        "",
+        "Menu tap coordinates must be bound before deadline planning",
+    )
+    mutated_menu_point_binding_late = mutate_exactly_once(
+        mutated_menu_point_binding_late,
+        "    destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)\n",
+        "    destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)\n    x, y = point\n",
+        "Menu tap coordinates must be bound before deadline planning",
+    )
+    require_mutation_rejected_by(
+        mutated_menu_point_binding_late, require_menu_action_route_contract,
+        "Menu tap coordinates must be bound before deadline planning",
+        menu_scroll_contract_reason("tap_dispatch_order"),
+    )
+
     # Mutations 12-17: remove exact fail-closed owner/tab/modal/focus/hierarchy
     # checks. Each mutation must change exactly one code block and preserve its error tag.
     mutated_stale_owner = mutate_exactly_once(
@@ -11121,6 +11139,7 @@ def _test_ui_observation_budget_1071():
         "Menu gesture outside safe viewport",
         "Menu edge proof reset after reverse movement",
         "Menu tap bypasses measured viewport",
+        "Menu tap coordinates must be bound before deadline planning",
         "Menu destination dispatch must be unconditional",
         "Menu destination deadline must stay function-scoped",
         "Menu destination must forward the per-tap dispatch baseline",
@@ -11166,9 +11185,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 65 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 66 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 65 unique live-source mutations: "
+            "Harness mutation matrix must reject all 66 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -11182,7 +11201,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=65; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=66; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
@@ -17836,6 +17855,10 @@ def tap_menu_action(label, attempts=8):
             f"Refusing to tap {label!r}: measured menu viewport or exact target was not verified."
         )
 
+    # Coordinates are bound from the exact fresh viewport observation before
+    # creating the destination deadline or reading the dispatch baseline.
+    x, y = point
+
     # One absolute 25s operation deadline covers the original 10s menu-close
     # reserve and destination readiness; no menu action receives a reset deadline.
     destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)
@@ -17847,7 +17870,6 @@ def tap_menu_action(label, attempts=8):
         raise RuntimeError("Refusing an unregistered menu action before tap: " + repr(label))
     baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)
     action_kind = action_contract[0]
-    x, y = point
     print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
     # A system-owned chooser can take focus within the onDismiss callback itself.
