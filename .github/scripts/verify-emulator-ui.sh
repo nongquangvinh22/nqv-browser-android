@@ -17420,7 +17420,11 @@ def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
             signature = (last_markers, last_owner)
             if last_state == "ready" and tracker.observe("ready", signature):
                 nav_remaining = deadline - time.monotonic()
-                nav_budget = min(1.4, nav_remaining / 2.1)
+                nav_budget = min(
+                    _NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS
+                    + _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS,
+                    nav_remaining / 2.1,
+                )
                 if nav_budget <= 0.20:
                     last_state = "pending"
                     last_reason = "destination-ready-but-no-focus-verification-budget"

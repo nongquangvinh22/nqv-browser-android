@@ -546,6 +546,20 @@ def contract(source: str) -> tuple[str, ...]:
         for node in ast.walk(destination_wait)
     ):
         return ("menu-destination-navigation-owner-snapshot-missing",)
+    focus_budget_assignments = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "nav_budget") for target in node.targets)
+    ]
+    expected_focus_budget = ast.parse(
+        "min(_NAVIGATION_BROADCAST_COMMAND_TIMEOUT_SECONDS + _NAVIGATION_DISPATCH_OWNER_RESERVE_SECONDS, nav_remaining / 2.1)", mode="eval"
+    ).body
+    if (
+        len(focus_budget_assignments) != 1
+        or ast.dump(focus_budget_assignments[0].value, include_attributes=False)
+            != ast.dump(expected_focus_budget, include_attributes=False)
+    ):
+        return ("menu-destination-focus-budget-below-measured-broadcast-plus-owner-reserve",)
     if not any(
         isinstance(node, ast.Call) and named(node.func, "menu_destination_action_policy")
         for node in ast.walk(destination_wait)
@@ -1094,6 +1108,38 @@ def run_embedded_mutation_fixtures(source: str) -> None:
                 "destination-stability", "destination-owner-pair",
             },
         )
+
+    # The destination focus proof launches a new read-only broadcast after the
+    # UI snapshot. Its dispatch window must contain the measured broadcast cap
+    # plus the existing owner reserve; a 1.4s cap cannot satisfy that contract.
+    mutated_budget_tree = ast.parse(source)
+    destination_wait = _function(mutated_budget_tree, "wait_for_menu_destination")
+    budget_assignments = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "nav_budget") for target in node.targets)
+    ]
+    if len(budget_assignments) != 1:
+        raise AssertionError("destination focus-budget mutation expected one live nav_budget assignment")
+    budget_assignments[0].value = ast.parse(
+        "min(1.4, nav_remaining / 2.1)", mode="eval"
+    ).body
+    mutated_budget_source = ast.unparse(ast.fix_missing_locations(mutated_budget_tree))
+    budget_problems = contract(mutated_budget_source)
+    expected_budget_problem = (
+        "menu-destination-focus-budget-below-measured-broadcast-plus-owner-reserve"
+    )
+    if expected_budget_problem not in budget_problems:
+        raise AssertionError(
+            "1.4s destination focus-budget regression escaped AST mutation: "
+            + repr(budget_problems)
+        )
+    print(
+        "[preflight][menu-destination-focus-budget] PASS measured broadcast=1,800ms "
+        "+ owner reserve=550ms; nav_remaining/2.1 remains the outer cap; "
+        "1.4s regression rejected",
+        flush=True,
+    )
 
     for label, mode in (("remove-helper-import", "remove"), ("rename-helper-import-alias", "rename")):
         observed = contract(mutate_stagnation_import(source, mode))
