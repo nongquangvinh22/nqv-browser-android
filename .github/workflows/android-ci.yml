@@ -1091,8 +1091,8 @@ jobs:
 
           harness = Path(".github/scripts/verify-emulator-ui.sh").read_text(encoding="utf-8")
           harness_contract = (
-              "all 53 unique live-source mutations",
-              "len(harness_mutations_rejected) != 53",
+              "all 56 unique live-source mutations",
+              "len(harness_mutations_rejected) != 56",
               "app_view_snapshot_progress_timeout",
               "APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS",
               "APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS",
@@ -1244,6 +1244,13 @@ jobs:
               "navigation-dispatch-rejected",
               "_validate_acceptance_readiness",
               "_validate_dispatch_against_readiness",
+              "require_app_view_dispatch_readiness_contract",
+              "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+              "Primary dispatch readiness cross-check removed",
+              "Retry dispatch readiness cross-check removed",
+              "Retry dispatch readiness identity changed",
+              "receipt_validation, readiness",
+              "retry_receipt_validation, readiness",
               "_test_cold_start_receiver_readiness_fixtures",
               "_test_cold_start_navigation_main_looper_contract",
               "cold-start-navigation-main-looper-fixtures.txt",

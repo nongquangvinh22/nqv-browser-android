@@ -9066,6 +9066,76 @@ def _test_ui_observation_budget_1071():
         if count != expected_count:
             raise AssertionError(reason)
 
+    def require_app_view_dispatch_readiness_contract(actual):
+        tree = parse_live_member(actual, "app-view dispatch readiness")
+        expected = {
+            "receipt_validation": ("receipt_validation", "readiness"),
+            "retry_receipt_validation": ("retry_receipt_validation", "readiness"),
+        }
+        validation_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_validate_dispatch_against_readiness"
+        ]
+        assignments = {name: [] for name in expected}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            value = node.value
+            if (
+                isinstance(target, ast.Name)
+                and target.id in assignments
+                and isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "_validate_dispatch_against_readiness"
+            ):
+                assignments[target.id].append(node)
+        if len(validation_calls) != 2 or any(len(assignments[name]) != 1 for name in expected):
+            raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
+        validation_lines = {}
+        for result_name, expected_arguments in expected.items():
+            assignment = assignments[result_name][0]
+            call = assignment.value
+            actual_arguments = tuple(
+                argument.id if isinstance(argument, ast.Name) else None
+                for argument in call.args
+            )
+            if actual_arguments != expected_arguments:
+                raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
+            receipt_parses = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == result_name
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "_validate_dispatch_receipt"
+                and node.lineno < assignment.lineno
+            ]
+            if len(receipt_parses) != 1:
+                raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
+            expected_guard = ast.parse(
+                "not " + result_name + '["accepted"]', mode="eval"
+            ).body
+            guards = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.If)
+                and node.lineno > assignment.lineno
+                and ast.dump(node.test, include_attributes=False)
+                    == ast.dump(expected_guard, include_attributes=False)
+            ]
+            if len(guards) != 1:
+                raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
+            validation_lines[result_name] = assignment.lineno
+        if not (
+            validation_lines["receipt_validation"]
+            < validation_lines["retry_receipt_validation"]
+        ):
+            raise AssertionError("app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness")
+
     def require_if_with_problem(actual, condition, problem_tag, reason):
         tree = parse_live_member(actual, reason)
         expected = ast.parse(condition, mode="eval").body
@@ -9583,9 +9653,10 @@ def _test_ui_observation_budget_1071():
     require_app_view_snapshot_progress_contract(visual_fallback_member, visual=True)
 
     require_call_count(
-        fallback_member, "_validate_dispatch_against_readiness", 1,
-        "app-owned snapshot must cross-check dispatch against live receiver readiness",
+        fallback_member, "_validate_dispatch_against_readiness", 2,
+        "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
     )
+    require_app_view_dispatch_readiness_contract(fallback_member)
     require_call_count(
         fallback_member, "_validate_ui_tree_metadata", 1,
         "app-owned snapshot must validate nonce-bound process/Activity metadata",
@@ -10354,6 +10425,50 @@ def _test_ui_observation_budget_1071():
         "Snapshot progress four-second reserve regression",
         "app-view snapshot progress must derive its timeout from the original live operation deadline",
     )
+    mutated_primary_dispatch_readiness = mutate_exactly_once(
+        fallback_member,
+        "    receipt_validation = _validate_dispatch_against_readiness(receipt_validation, readiness)",
+        "    receipt_validation = receipt_validation",
+        "Primary dispatch readiness cross-check removed",
+    )
+    require_mutation_rejected_by(
+        mutated_primary_dispatch_readiness,
+        require_app_view_dispatch_readiness_contract,
+        "Primary dispatch readiness cross-check removed",
+        "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+    )
+
+    retry_readiness_call = (
+        "            retry_receipt_validation = _validate_dispatch_against_readiness(\n"
+        "                retry_receipt_validation, readiness\n"
+        "            )"
+    )
+    mutated_retry_dispatch_readiness = mutate_exactly_once(
+        fallback_member,
+        retry_readiness_call,
+        "            retry_receipt_validation = retry_receipt_validation",
+        "Retry dispatch readiness cross-check removed",
+    )
+    require_mutation_rejected_by(
+        mutated_retry_dispatch_readiness,
+        require_app_view_dispatch_readiness_contract,
+        "Retry dispatch readiness cross-check removed",
+        "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+    )
+
+    mutated_retry_readiness_identity = mutate_exactly_once(
+        fallback_member,
+        "                retry_receipt_validation, readiness",
+        "                retry_receipt_validation, first_progress_wait",
+        "Retry dispatch readiness identity changed",
+    )
+    require_mutation_rejected_by(
+        mutated_retry_readiness_identity,
+        require_app_view_dispatch_readiness_contract,
+        "Retry dispatch readiness identity changed",
+        "app-owned primary and retry dispatches must each cross-check receipt identity against the same live receiver readiness",
+    )
+
     mutated_snapshot_retry_budget = mutate_exactly_once(
         fallback_member,
         "                deadline - retry_progress_started,",
@@ -10521,6 +10636,9 @@ def _test_ui_observation_budget_1071():
         "Empty hierarchy",
         "Owner probe hard deadline",
         "Owner probe hidden ADB retries",
+        "Primary dispatch readiness cross-check removed",
+        "Retry dispatch readiness cross-check removed",
+        "Retry dispatch readiness identity changed",
         "Snapshot progress four-second reserve regression",
         "Snapshot retry escapes original deadline",
         "Snapshot retry progress deadline bypasses bounded timeout",
@@ -10545,9 +10663,9 @@ def _test_ui_observation_budget_1071():
         "Launcher PID change fail-closed",
         "Launcher owner/focus/input change fail-closed",
     })
-    if len(harness_mutations_rejected) != 53 or set(harness_mutations_rejected) != expected_harness_mutations:
+    if len(harness_mutations_rejected) != 56 or set(harness_mutations_rejected) != expected_harness_mutations:
         raise AssertionError(
-            "Harness mutation matrix must reject all 53 unique live-source mutations: "
+            "Harness mutation matrix must reject all 56 unique live-source mutations: "
             + repr(harness_mutations_rejected)
         )
 
@@ -10561,7 +10679,7 @@ def _test_ui_observation_budget_1071():
         raise AssertionError("below 5.50s must remain fail-closed without another grace")
 
     print(
-        "[acceptance][ui-observation-budget] PASS mutations=53; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
+        "[acceptance][ui-observation-budget] PASS mutations=56; #1086-7.318s/6.797s-direct-app-view-after-grace-used; "
         "UIAutomator-cycle=8.75s; direct-app-view=5.50s; attempt=3.25s fallback=5.00s cushion=0.50s; "
         "2.75s-marker-pass/2.749s-marker-fail; snapshot-poller+navigation+cold-relaunch-AST; "
         "process/tab/modal/focus; fallback-exception-scope; progress-backed-section-grace; "
