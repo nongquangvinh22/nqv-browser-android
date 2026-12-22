@@ -315,6 +315,8 @@ from ui_observation_recovery import (
     APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS,
     APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS,
     APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS,
+    APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
+    app_view_snapshot_start_stall_retry_allowed,
     LAUNCHER_COMMAND_TIMEOUT_SECONDS,
     LAUNCHER_PACKAGE,
     LAUNCHER_FINAL_RECHECK_RESERVE_SECONDS,
@@ -5696,6 +5698,7 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         label="uiautomator-app-snapshot", external_deadline=deadline,
     )
     request_id = "nqv-view-" + str(time.monotonic_ns())
+    superseded_request_id = None
     filename = "nqv-ui-tree-" + request_id + ".json"
     cache_path = "cache/" + filename
     receipt_path = "cache/nqv-ui-tree-dispatch-" + request_id + ".json"
@@ -5787,18 +5790,122 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
         timeout=max(0.0, progress_deadline - time.monotonic()),
         max_elapsed_ms=int(timeout * 1000),
     )
+    if not progress_wait["published"]:
+        first_progress_wait = progress_wait
+        retry_remaining = deadline - time.monotonic()
+        retry_allowed = app_view_snapshot_start_stall_retry_allowed(
+            first_progress_wait.get("progress"),
+            readiness,
+            expected_activity,
+            expected_process,
+            retry_remaining,
+            retry_count=0,
+        )
+        if retry_allowed:
+            superseded_request_id = request_id
+            retry_request_id = "nqv-view-" + str(time.monotonic_ns())
+            if retry_request_id == request_id:
+                raise RuntimeError("app-view retry nonce must differ from its terminal first request")
+            retry_broadcast_remaining = deadline - time.monotonic()
+            if retry_broadcast_remaining <= 0.05:
+                raise RuntimeError("app-view retry dispatch cannot start inside the original transition deadline")
+            retry_broadcast_output = adb(
+                "shell", "am", "broadcast", "-a", action, "-p", package,
+                "--es", "requestId", retry_request_id,
+                timeout=min(0.10, retry_broadcast_remaining), check=False,
+            )
+            retry_result_match = re.search(
+                r"Broadcast completed: result=(-?\d+)", retry_broadcast_output
+            )
+            retry_result_code = int(retry_result_match.group(1)) if retry_result_match else None
+            retry_receipt_path = "cache/nqv-ui-tree-dispatch-" + retry_request_id + ".json"
+            retry_receipt_remaining = deadline - time.monotonic()
+            if retry_receipt_remaining <= 0.05:
+                raise RuntimeError("app-view retry receipt cannot be checked inside the original transition deadline")
+            retry_receipt_output = adb(
+                "shell", "run-as", package, "cat", retry_receipt_path,
+                timeout=min(0.10, retry_receipt_remaining), check=False,
+            )
+            retry_receipt = None
+            try:
+                retry_candidate_receipt = json.loads(retry_receipt_output)
+                if isinstance(retry_candidate_receipt, dict):
+                    retry_receipt = retry_candidate_receipt
+            except Exception:
+                pass
+            retry_receipt_validation = _validate_dispatch_receipt(
+                retry_receipt, retry_result_code, retry_request_id, "ui-tree",
+                expected_activity, expected_process,
+            )
+            retry_receipt_validation = _validate_dispatch_against_readiness(
+                retry_receipt_validation, readiness
+            )
+            if not retry_receipt_validation["accepted"]:
+                raise RuntimeError(
+                    "app-view render-stall retry dispatch rejected; "
+                    f"firstProgress={first_progress_wait!r}; "
+                    f"retryReceipt={retry_receipt!r}; receiptRead={retry_receipt_output[-900:]!r}; "
+                    f"broadcast={retry_broadcast_output[-900:]!r}; "
+                    f"validation={retry_receipt_validation!r}; owner={owner_line!r}"
+                )
+            request_id = retry_request_id
+            filename = "nqv-ui-tree-" + request_id + ".json"
+            cache_path = "cache/" + filename
+            receipt_path = retry_receipt_path
+            receipt = retry_receipt
+            receipt_validation = retry_receipt_validation
+            broadcast_output = retry_broadcast_output
+            receipt_status = str(receipt.get("outcome", "")) if receipt else ""
+            receipt_detail = str(receipt.get("detail", "")) if receipt else ""
+            receipt_queued = receipt.get("queued") is True if receipt else False
+            progress_path = "cache/nqv-ui-tree-progress-" + request_id + ".json"
+            retry_progress_started = time.monotonic()
+            retry_progress_timeout = app_view_snapshot_progress_timeout(
+                deadline - retry_progress_started,
+                result_read_reserve_seconds=APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS,
+            )
+            if retry_progress_timeout is None:
+                raise RuntimeError(
+                    "app-view render-stall retry lost its bounded progress/result-read window; "
+                    f"remaining={max(0.0, deadline - retry_progress_started):.3f}s; "
+                    f"firstProgress={first_progress_wait!r}"
+                )
+            progress_deadline = retry_progress_started + retry_progress_timeout
+            retry_progress_wait = _wait_for_published_snapshot_progress(
+                read_app_owned_progress, request_id, "ui-tree",
+                expected_activity, expected_process, receipt_validation,
+                timeout=max(0.0, progress_deadline - time.monotonic()),
+                max_elapsed_ms=int(timeout * 1000),
+            )
+            if not retry_progress_wait["published"]:
+                raise RuntimeError(
+                    "uiautomator-ui-tree-render-stall-retry-" + retry_progress_wait["state"] + ": "
+                    f"firstProgress={first_progress_wait!r}; retryProgress={retry_progress_wait!r}; "
+                    f"retryReceipt={receipt!r}; owner={owner_line!r}"
+                )
+            progress_wait = retry_progress_wait
+            print(
+                "[acceptance][uiautomator-fallback-retry] exact=foreground-HWUI-start-timeout "
+                "attempt=2/2 freshNonce=true sameOwner=true originalDeadline=true "
+                f"request={request_id}",
+                flush=True,
+            )
+        else:
+            progress = first_progress_wait["progress"]
+            progress_output = first_progress_wait["progressOutput"]
+            progress_state = first_progress_wait["state"]
+            progress_problems = first_progress_wait["problems"]
+            raise RuntimeError(
+                "uiautomator-ui-tree-" + progress_state + ": "
+                f"request={request_id}; progressWaitElapsedMs={first_progress_wait['elapsedMs']}; "
+                f"progressReads={first_progress_wait['reads']}; progressTimedOut={first_progress_wait['timedOut']}; "
+                f"progressProblems={progress_problems!r}; progress={progress!r}; "
+                f"lastReadError={first_progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}"
+            )
     progress = progress_wait["progress"]
     progress_output = progress_wait["progressOutput"]
     progress_state = progress_wait["state"]
     progress_problems = progress_wait["problems"]
-    if not progress_wait["published"]:
-        raise RuntimeError(
-            "uiautomator-ui-tree-" + progress_state + ": "
-            f"request={request_id}; progressWaitElapsedMs={progress_wait['elapsedMs']}; "
-            f"progressReads={progress_wait['reads']}; progressTimedOut={progress_wait['timedOut']}; "
-            f"progressProblems={progress_problems!r}; progress={progress!r}; "
-            f"lastReadError={progress_wait['lastReadError']!r}; receipt={receipt!r}; owner={owner_line!r}"
-        )
 
     raw_json = ""
     records = None
@@ -6025,10 +6132,19 @@ def application_ui_tree_snapshot(reason="uiautomator-null-root", timeout=12.0, r
     cleanup_remaining = deadline - time.monotonic()
     if cleanup_remaining > 0.05:
         try:
+            cleanup_paths = [
+                cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
+                progress_path,
+            ]
+            if superseded_request_id:
+                cleanup_paths.extend([
+                    "cache/nqv-ui-tree-" + superseded_request_id + ".json",
+                    "cache/nqv-ui-tree-dispatch-" + superseded_request_id + ".json",
+                    "cache/nqv-ui-tree-meta-" + superseded_request_id + ".json",
+                    "cache/nqv-ui-tree-progress-" + superseded_request_id + ".json",
+                ])
             bounded_adb_command(
-                ["shell", "run-as", package, "rm", "-f",
-                 cache_path, receipt_path, "cache/nqv-ui-tree-meta-" + request_id + ".json",
-                 progress_path],
+                ["shell", "run-as", package, "rm", "-f", *cleanup_paths],
                 timeout=min(0.10, cleanup_remaining),
                 check=False,
             )
@@ -9248,6 +9364,20 @@ def _test_ui_observation_budget_1071():
 
     # Cross-check all three layers: receiver poll, snapshot-ready poll, and
     # the production callers that must execute them before navigation/cold relaunch.
+    retry_contract_tokens = (
+        "app_view_snapshot_start_stall_retry_allowed(",
+        "retry_count=0",
+        'retry_request_id = "nqv-view-" + str(time.monotonic_ns())',
+        "_validate_dispatch_against_readiness(",
+        "deadline - retry_progress_started",
+        "superseded_request_id",
+    )
+    missing_retry_contract = [token for token in retry_contract_tokens if token not in source]
+    if missing_retry_contract:
+        raise AssertionError(
+            "app-view render-stall retry must be fresh-nonce, owner-bound, single-shot and original-deadline bounded: "
+            + repr(missing_retry_contract)
+        )
     policy_tree = ast.parse(policy_source)
     policy_definitions = {
         node.name for node in ast.walk(policy_tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -9256,7 +9386,7 @@ def _test_ui_observation_budget_1071():
         "ui_observation_plan", "ui_observation_grace_seconds",
         "app_view_fallback_budget_ready", "app_view_marker_budget_ready",
         "app_view_owner_probe_timeout", "app_view_owner_probe_deadline",
-        "app_view_snapshot_progress_timeout",
+        "app_view_snapshot_progress_timeout", "app_view_snapshot_start_stall_retry_allowed",
         "launcher_attempt_timeout", "launcher_observation_readiness",
         "launcher_retry_recovery_decision", "classify_launcher_hierarchy_payload",
         "parse_launcher_ps_processes", "resolve_launcher_process_identity",

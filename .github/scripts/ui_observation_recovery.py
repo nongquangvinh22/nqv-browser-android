@@ -40,6 +40,8 @@ APP_VIEW_FALLBACK_MINIMUM_SECONDS = 5.0
 APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS = 2.20
 APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS = 0.25
 APP_VIEW_SNAPSHOT_RESULT_READ_RESERVE_SECONDS = 1.25
+APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS = 0.25
+APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS = 0.20
 APP_VIEW_SNAPSHOT_PROGRESS_MAX_SECONDS = 16.0
 UI_OBSERVATION_GRACE_CUSHION_SECONDS = 0.5
 UI_OBSERVATION_GRACE_MAX_SECONDS = (
@@ -257,6 +259,77 @@ def app_view_fallback_budget_ready(remaining_seconds: float) -> bool:
     if owner_timeout is None:
         return False
     return remaining - owner_timeout >= APP_VIEW_MARKER_READ_MINIMUM_SECONDS
+
+
+def app_view_snapshot_start_stall_retry_allowed(
+    progress: dict | None,
+    readiness: dict,
+    expected_activity: str,
+    expected_process: str,
+    remaining_seconds: float,
+    retry_count: int = 0,
+) -> bool:
+    """Allow one fresh-nonce retry only for the measured foreground HWUI start stall."""
+    remaining = float(remaining_seconds)
+    if not math.isfinite(remaining) or remaining < 0:
+        raise ValueError("app-view snapshot retry budget must be finite and non-negative")
+    if type(retry_count) is not int or retry_count < 0:
+        raise ValueError("app-view snapshot retry count must be a non-negative integer")
+    if retry_count != 0:
+        return False
+    if not isinstance(progress, dict) or not isinstance(readiness, dict):
+        return False
+    if readiness.get("accepted") is not True:
+        return False
+    if progress.get("kind") != "ui-tree" or progress.get("state") != "write-failed":
+        return False
+    request_id = str(progress.get("requestId") or "")
+    if not request_id.startswith("nqv-view-"):
+        return False
+    detail = str(progress.get("detail") or "")
+    if not detail.startswith("main-looper-start-deadline-exceeded;"):
+        return False
+    if "HardwareRenderer.nSyncAndDrawFrame" not in detail:
+        return False
+    if progress.get("callbackEvent") != "none" or progress.get("callbackStartedAtElapsedRealtimeMs") is not None:
+        return False
+    if progress.get("activity") != expected_activity:
+        return False
+    if progress.get("processName") != expected_process:
+        return False
+    if progress.get("activityResumed") is not True or progress.get("activityForeground") is not True:
+        return False
+    if progress.get("activityInBackground") is not False:
+        return False
+    if progress.get("activityFinishing") is not False or progress.get("activityDestroyed") is not False:
+        return False
+    try:
+        progress_pid = int(progress.get("processId"))
+        readiness_pid = int(readiness.get("pid"))
+        progress_activity = int(progress.get("activityInstanceId"))
+        readiness_activity = int(readiness.get("activityInstanceId"))
+        lifecycle_generation = int(progress.get("activityLifecycleGeneration"))
+        owner_sequence = int(progress.get("activityOwnerStateSequence"))
+        ui_revision = int(progress.get("uiStateRevision"))
+    except (TypeError, ValueError):
+        return False
+    if progress_pid <= 1 or progress_pid != readiness_pid:
+        return False
+    if progress_activity <= 0 or progress_activity != readiness_activity:
+        return False
+    if lifecycle_generation <= 0 or owner_sequence <= 0 or ui_revision <= 0:
+        return False
+    if not str(readiness.get("processInstanceId") or ""):
+        return False
+    if progress.get("processInstanceId") != readiness.get("processInstanceId"):
+        return False
+    required_retry_budget = (
+        APP_VIEW_SNAPSHOT_MAIN_LOOPER_START_SECONDS
+        + APP_VIEW_SNAPSHOT_PROGRESS_POLL_TAIL_SECONDS
+        + APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS
+        + APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS
+    )
+    return remaining + 0.000001 >= required_retry_budget
 
 
 def classify_ui_observation_outcome(
@@ -3629,6 +3702,97 @@ def run_fixtures() -> int:
         snapshot_start_reason,
     )
 
+    retry_progress_fixture = {
+        "requestId": "nqv-view-1647582715532",
+        "kind": "ui-tree",
+        "state": "write-failed",
+        "detail": (
+            "main-looper-start-deadline-exceeded; timeoutMs=2200; queuedForMs=2204; "
+            "activityResumed=true; mainThreadState=RUNNABLE; "
+            "mainThreadStack=android.graphics.HardwareRenderer.nSyncAndDrawFrame:-2"
+        ),
+        "callbackEvent": "none",
+        "callbackStartedAtElapsedRealtimeMs": None,
+        "activity": "PrivateActivity",
+        "activityInstanceId": 152512937,
+        "activityResumed": True,
+        "activityForeground": True,
+        "activityInBackground": False,
+        "activityFinishing": False,
+        "activityDestroyed": False,
+        "activityLifecycleGeneration": 1,
+        "activityOwnerStateSequence": 30,
+        "uiStateRevision": 22,
+        "processId": 18496,
+        "processName": "vn.nongquangvinh.nqvbrowser:private",
+        "processInstanceId": "359ef2e0-8fe4-4972-b7ee-5c1d8c2fdd04",
+    }
+    retry_readiness_fixture = {
+        "accepted": True,
+        "pid": 18496,
+        "activityInstanceId": 152512937,
+        "processInstanceId": "359ef2e0-8fe4-4972-b7ee-5c1d8c2fdd04",
+    }
+    retry_policy_args = (
+        retry_progress_fixture, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918,
+    )
+    assert APP_VIEW_SNAPSHOT_RETRY_RESULT_READ_RESERVE_SECONDS == 0.25
+    assert APP_VIEW_SNAPSHOT_RETRY_DISPATCH_RESERVE_SECONDS == 0.20
+    assert app_view_snapshot_start_stall_retry_allowed(*retry_policy_args)
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        *retry_policy_args[:4], 2.899
+    ), "retry must not borrow time from the original transition deadline"
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        *retry_policy_args, retry_count=1
+    ), "only one exact-cause retry is allowed"
+    wrong_retry_owner = dict(retry_progress_fixture, activity="MainActivity")
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        wrong_retry_owner, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    wrong_retry_process = dict(retry_progress_fixture, processName="vn.nongquangvinh.nqvbrowser")
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        wrong_retry_process, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    wrong_retry_pid = dict(retry_progress_fixture, processId=18495)
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        wrong_retry_pid, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    wrong_retry_activity_instance = dict(retry_progress_fixture, activityInstanceId=152512938)
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        wrong_retry_activity_instance, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    wrong_retry_generation = dict(retry_progress_fixture, processInstanceId="stale-generation")
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        wrong_retry_generation, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    no_longer_rendering = dict(
+        retry_progress_fixture,
+        detail="main-looper-start-deadline-exceeded; mainThreadStack=android.view.View.draw",
+    )
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        no_longer_rendering, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    callback_started = dict(
+        retry_progress_fixture, callbackEvent="started",
+        callbackStartedAtElapsedRealtimeMs=1647582714000,
+    )
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        callback_started, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+    background_retry = dict(retry_progress_fixture, activityForeground=False)
+    assert not app_view_snapshot_start_stall_retry_allowed(
+        background_retry, retry_readiness_fixture, "PrivateActivity",
+        "vn.nongquangvinh.nqvbrowser:private", 2.918
+    )
+
     mutated_progress_evidence = policy_mutation(
         "progress_count > progress_count_at_last_grant",
         "progress_count >= progress_count_at_last_grant",
@@ -3793,6 +3957,62 @@ def run_fixtures() -> int:
         ), pidof_conflict_reason,
     )
 
+    mutated_snapshot_retry_cap = policy_mutation(
+        "if retry_count != 0:",
+        "if False:",
+        "snapshot-retry-one-only",
+    )
+    snapshot_retry_cap_reason = "a second HWUI snapshot retry must be rejected"
+    expect_policy_rejection(
+        "snapshot-retry-one-only", mutated_snapshot_retry_cap,
+        lambda policy: require_policy(
+            not policy["app_view_snapshot_start_stall_retry_allowed"](
+                retry_progress_fixture, retry_readiness_fixture, "PrivateActivity",
+                "vn.nongquangvinh.nqvbrowser:private", 2.918, retry_count=1
+            ),
+            snapshot_retry_cap_reason,
+        ), snapshot_retry_cap_reason,
+    )
+
+    mutated_snapshot_retry_cause = policy_mutation(
+        'if "HardwareRenderer.nSyncAndDrawFrame" not in detail:',
+        "if False:",
+        "snapshot-retry-render-cause",
+    )
+    snapshot_retry_cause_reason = "a non-HWUI failure must not enter render-stall retry"
+    no_renderer_stack = dict(
+        retry_progress_fixture,
+        detail="main-looper-start-deadline-exceeded; mainThreadStack=android.view.View.draw",
+    )
+    expect_policy_rejection(
+        "snapshot-retry-render-cause", mutated_snapshot_retry_cause,
+        lambda policy: require_policy(
+            not policy["app_view_snapshot_start_stall_retry_allowed"](
+                no_renderer_stack, retry_readiness_fixture, "PrivateActivity",
+                "vn.nongquangvinh.nqvbrowser:private", 2.918
+            ),
+            snapshot_retry_cause_reason,
+        ), snapshot_retry_cause_reason,
+    )
+
+    mutated_snapshot_retry_owner = policy_mutation(
+        'if progress.get("processInstanceId") != readiness.get("processInstanceId"):',
+        "if False:",
+        "snapshot-retry-owner-generation",
+    )
+    snapshot_retry_owner_reason = "a retry must remain bound to the exact readiness process generation"
+    stale_generation = dict(retry_progress_fixture, processInstanceId="stale-generation")
+    expect_policy_rejection(
+        "snapshot-retry-owner-generation", mutated_snapshot_retry_owner,
+        lambda policy: require_policy(
+            not policy["app_view_snapshot_start_stall_retry_allowed"](
+                stale_generation, retry_readiness_fixture, "PrivateActivity",
+                "vn.nongquangvinh.nqvbrowser:private", 2.918
+            ),
+            snapshot_retry_owner_reason,
+        ), snapshot_retry_owner_reason,
+    )
+
     expected_mutations = {
         "direct-route", "direct-cushion", "attempt-minimum",
         "fallback-minimum", "cushion-minimum", "marker-minimum",
@@ -3801,8 +4021,9 @@ def run_fixtures() -> int:
         "launcher-ps-process-match", "launcher-pidof-conflict",
         "owner-probe-cumulative-cap", "owner-probe-marker-reserve",
         "snapshot-progress-result-read-reserve", "snapshot-progress-main-looper-window",
+        "snapshot-retry-one-only", "snapshot-retry-render-cause", "snapshot-retry-owner-generation",
     }
-    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 19:
+    if set(policy_mutations_rejected) != expected_mutations or len(policy_mutations_rejected) != 22:
         raise AssertionError(
             "policy mutation coverage incomplete: " + repr(policy_mutations_rejected)
         )
@@ -4023,7 +4244,7 @@ def run_fixtures() -> int:
         "launcher ANR/dialog/input/PID/worker/hierarchy fail-closed; "
         "launcher-observation=two-consecutive-identical-PID-owner-focus-input-samples; "
         "launcher/app-owned fallback and transport/ANR classifications remain strict; "
-        "policy-mutations=19/19 exact-live-policy-match/correct-contract-rejection; "
+        "policy-mutations=22/22 exact-live-policy-match/correct-contract-rejection; "
         "section-progress-grace=requires-new-scroll-proof/capped-at-20",
         flush=True,
     )
