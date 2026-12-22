@@ -146,7 +146,6 @@ def contract(source: str) -> tuple[str, ...]:
         return ("menu-unknown-stagnation-guard-missing",)
     wait_source = ast.get_source_segment(source, wait) or ""
     observer_source = ast.get_source_segment(source, observer) or ""
-    scroll_source = ast.get_source_segment(source, scroll) or ""
     ui_calls = [
         node for node in ast.walk(wait)
         if isinstance(node, ast.Call) and named(node.func, "ui_tree")
@@ -257,16 +256,6 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(classifier_calls) != 1 or len(title_gate) != 1:
         return ("menu-title-only-marker-not-forwarded",)
-    poll_calls = [
-        node for node in ast.walk(scroll)
-        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
-    ]
-    if (
-        len(poll_calls) != 2
-        or "if not menu_is_open(root)" in scroll_source
-        or 'menu_state != "open"' not in scroll_source
-    ):
-        return ("menu-transition-partial-snapshot-not-polled",)
     observer_calls = [
         node for node in ast.walk(observer)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -315,6 +304,30 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(ensure_wait_calls) != 3 or len(ensure_wait_deadline_calls) != 3:
         return ("menu-ensure-open-poll-deadline-not-forwarded",)
+
+    # Validate the partial-snapshot poll path structurally. ast.unparse() rewrites
+    # string quoting, so source-substring checks can misclassify unrelated mutations.
+    poll_calls = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_observation_until_decisive")
+    ]
+    stable_closed_guards = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and named(node.test.left, "menu_state")
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.NotEq)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == "open"
+    ]
+    naive_menu_checks = [
+        node for node in ast.walk(scroll)
+        if isinstance(node, ast.Call) and named(node.func, "menu_is_open")
+        and len(node.args) == 1 and named(node.args[0], "root")
+    ]
+    if len(poll_calls) != 2 or not stable_closed_guards or naive_menu_checks:
+        return ("menu-transition-partial-snapshot-not-polled",)
     return ()
 
 
@@ -721,11 +734,15 @@ def mutate_stagnation_import(source: str, mode: str) -> str:
     return ast.unparse(tree)
 
 
-def expect_rejected(source: str, function_name: str, kind: str, expected: str) -> None:
+def expect_rejected(
+    source: str, function_name: str, kind: str, expected: str, exact: bool = False
+) -> None:
     observed = contract(mutate_embedded(source, function_name, kind))
-    if not any(reason.startswith(expected) for reason in observed):
+    rejected = observed == (expected,) if exact else any(reason.startswith(expected) for reason in observed)
+    if not rejected:
+        expected_description = repr((expected,)) if exact else expected
         raise AssertionError(
-            kind + " AST mutation escaped live menu contract; expected=" + expected
+            kind + " AST mutation escaped live menu contract; expected=" + expected_description
             + "; observed=" + repr(observed)
         )
 
@@ -755,7 +772,10 @@ def run_embedded_mutation_fixtures(source: str) -> None:
          "menu-scroll-progress-signature-mismatch"),
     )
     for function_name, kind, expected_reason in mutations:
-        expect_rejected(source, function_name, kind, expected_reason)
+        expect_rejected(
+            source, function_name, kind, expected_reason,
+            exact=kind in {"poller", "ensure-deadline-forwarding"},
+        )
 
     for label, mode in (("remove-helper-import", "remove"), ("rename-helper-import-alias", "rename")):
         observed = contract(mutate_stagnation_import(source, mode))
