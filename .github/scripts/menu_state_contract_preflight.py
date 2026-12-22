@@ -84,6 +84,7 @@ def contract(source: str) -> tuple[str, ...]:
         "ui_tree", "menu_title_only_transition", "menu_state_observation",
         "menu_unknown_observation_signature", "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
         "wait_for_menu_state", "ensure_menu_open", "scroll_menu_until_visible",
+        "wait_for_menu_destination",
     )
     missing = [name for name in required if name not in defs]
     if missing:
@@ -329,6 +330,64 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(poll_calls) != 2 or not stable_closed_guards or naive_menu_checks:
         return ("menu-transition-partial-snapshot-not-polled",)
+    destination_wait = defs["wait_for_menu_destination"]
+    destination_ui_calls = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+    ]
+    if (
+        len(destination_ui_calls) != 1
+        or not any(
+            keyword.arg == "observation_deadline" and named(keyword.value, "deadline")
+            for keyword in destination_ui_calls[0].keywords
+        )
+    ):
+        return ("menu-destination-poll-deadline-not-forwarded",)
+    destination_tracker_constructors = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and named(node.func, "MenuDestinationObservationTracker")
+    ]
+    destination_tracker_observations = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "observe" and named(node.func.value, "tracker")
+    ]
+    stable_destination_gate = [
+        call for node in ast.walk(destination_wait)
+        if isinstance(node, ast.If)
+        for call in ast.walk(node.test)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "observe" and named(call.func.value, "tracker")
+    ]
+    if (
+        len(destination_tracker_constructors) != 1
+        or not destination_tracker_observations
+        or len(stable_destination_gate) != 1
+    ):
+        return ("menu-destination-two-positive-samples-not-required",)
+    owner_pair_calls = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and named(node.func, "menu_destination_activity_process_owner_valid")
+    ]
+    if len(owner_pair_calls) != 1:
+        return ("menu-destination-activity-process-owner-not-verified",)
+    if not any(
+        isinstance(node, ast.Call) and named(node.func, "menu_destination_focus_ready")
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-focus-owner-not-verified",)
+    if not any(
+        isinstance(node, ast.Call) and named(node.func, "request_app_navigation_snapshot")
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-navigation-owner-snapshot-missing",)
+    if any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and named(node.func.value, "time") and node.func.attr == "sleep"
+        and node.args and isinstance(node.args[0], ast.Constant)
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-fixed-sleep-forbidden",)
     return ()
 
 
@@ -462,6 +521,40 @@ def mutate_embedded(source: str, function_name: str, kind: str) -> str:
         if len(deadlines) != 1 or not named(deadlines[0].value, "menu_deadline"):
             raise AssertionError("ensure-deadline AST mutation expected one forwarded menu_deadline")
         calls[0].keywords.remove(deadlines[0])
+
+    elif kind == "destination-deadline-forwarding":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "ui_tree")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("destination deadline mutation expected one live ui_tree call")
+        deadlines = [keyword for keyword in calls[0].keywords
+                     if keyword.arg == "observation_deadline" and named(keyword.value, "deadline")]
+        if len(deadlines) != 1:
+            raise AssertionError("destination deadline mutation expected one absolute deadline keyword")
+        calls[0].keywords.remove(deadlines[0])
+
+
+    elif kind == "destination-owner-pair":
+        calls = [
+            node for node in ast.walk(function)
+            if isinstance(node, ast.Call) and named(node.func, "menu_destination_activity_process_owner_valid")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("destination owner-pair mutation expected one exact Activity/process check")
+        calls[0].func.id = "menu_destination_activity_process_owner_valid_removed"
+
+    elif kind == "destination-stability":
+        calls = [
+            call for node in ast.walk(function) if isinstance(node, ast.If)
+            for call in ast.walk(node.test)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "observe" and named(call.func.value, "tracker")
+        ]
+        if len(calls) != 1:
+            raise AssertionError("destination stability mutation expected one tracker.observe gate")
+        calls[0].func.attr = "observe_removed"
 
     elif kind == "stagnation":
         calls = [node for node in ast.walk(function)
@@ -797,13 +890,23 @@ def run_embedded_mutation_fixtures(source: str) -> None:
          "menu-unknown-stagnation-guard-missing"),
         ("wait_for_menu_observation_until_decisive", "signature-target-order",
          "menu-wait-observation-signature-mismatch"),
+        ("wait_for_menu_destination", "destination-deadline-forwarding",
+         "menu-destination-poll-deadline-not-forwarded"),
+        ("wait_for_menu_destination", "destination-stability",
+         "menu-destination-two-positive-samples-not-required"),
+        ("wait_for_menu_destination", "destination-owner-pair",
+         "menu-destination-activity-process-owner-not-verified"),
         ("_scroll_progress_update", "progress-signature-target",
          "menu-scroll-progress-signature-mismatch"),
     )
     for function_name, kind, expected_reason in mutations:
         expect_rejected(
             source, function_name, kind, expected_reason,
-            exact=kind in {"poller", "ensure-deadline-forwarding"},
+            exact=kind in {
+                "poller", "ensure-deadline-forwarding",
+                "destination-deadline-forwarding", "destination-stability",
+                "destination-owner-pair",
+            },
         )
 
     for label, mode in (("remove-helper-import", "remove"), ("rename-helper-import-alias", "rename")):

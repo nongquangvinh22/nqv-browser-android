@@ -418,8 +418,13 @@ from browser_chrome_visibility_policy import (
 )
 from menu_state_observation_policy import (
     MENU_CLOSED_STABLE_SAMPLES,
+    MENU_DESTINATION_MARKER_GROUPS,
+    MenuDestinationObservationTracker,
     MenuStateObservationTracker,
     classify_menu_state_observation,
+    menu_destination_activity_process_owner_valid,
+    menu_destination_focus_ready,
+    menu_destination_observation,
     menu_transition_deadline_outcome,
     run_fixtures as run_menu_state_observation_fixtures,
 )
@@ -17000,43 +17005,240 @@ def _test_startup_foreground_acceptance_contract():
 
 def destination_is_active(label, root=None):
     root = root if root is not None else ui_tree()
-    visible = ui_text(root)
-    folded = visible.casefold()
-    if menu_state_observation(
-        root,
-        app_owned_verified=(root.attrib.get("source") == "app-native-view-plus-webview-dom"),
-    ) != "closed":
-        return False
-    key = label.casefold()
-    if key == "trang chủ":
-        return start_page_is_active(root)
-    if key == "cài đặt":
-        return "cài đặt nqv browser" in folded and "công cụ tìm kiếm mặc định" in folded
-    if key == "giới thiệu":
-        return "phiên bản 2.0.3" in folded and "logo nqv browser trong giới thiệu" in folded
-    if key == "lịch sử duyệt web":
-        return "lịch sử duyệt web" in folded and (
-            "nqv browser acceptance fixture" in folded or "chưa có lịch sử" in folded
-        )
-    if key == "dấu trang":
-        return "dấu trang" in folded and (
-            "nqv browser acceptance fixture" in folded or "chưa có dấu trang" in folded
-        )
-    if key == "tải xuống":
-        return "mở danh sách tải xuống" in folded or "nqv-browser-download-test" in folded
-    if key == "cửa hàng tiện ích":
-        return "cửa hàng tiện ích nqv" in folded
-    if key == "mở trình quản lý tab":
-        return "tab đã mở" in folded and "tìm tab theo tên hoặc địa chỉ" in folded
-    return False
+    app_owned_verified = root.attrib.get("source") == "app-native-view-plus-webview-dom"
+    menu_state = menu_state_observation(root, app_owned_verified=app_owned_verified)
+    if label.casefold().strip() == "trang chủ":
+        return app_owned_verified and menu_state == "closed" and start_page_is_active(root)
+    state, _, _ = menu_destination_observation(
+        label, ui_text(root), menu_state, app_owned_verified
+    )
+    return state == "ready"
 
-def wait_for_menu_state(expected_open, timeout=8.0):
+
+def wait_for_menu_destination(label, absolute_deadline, require_web_dom=False):
+    """Wait for complete app-owned destination markers and a matching focused nav owner."""
+    deadline = _menu_state_absolute_deadline(absolute_deadline)
+    key = label.casefold().strip()
+    if key != "trang chủ" and key not in MENU_DESTINATION_MARKER_GROUPS:
+        raise ValueError("menu destination has no registered readiness contract: " + repr(label))
+
+    tracker = MenuDestinationObservationTracker()
+    seen_request_ids = set()
+    attempts = 0
+    last_root = None
+    last_state = "pending"
+    last_reason = "destination-not-observed"
+    last_markers = ()
+    last_error = ""
+    last_owner = None
+    last_navigation = None
+
+    while time.monotonic() < deadline:
+        remaining_before = deadline - time.monotonic()
+        if remaining_before < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+            last_error = (
+                "fresh app-owned destination reserve exhausted; remaining="
+                + f"{remaining_before:.3f}s; required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+            )
+            break
+        try:
+            root = ui_tree(
+                observation_chain_item="menu-destination:" + label,
+                observation_deadline=deadline,
+                require_web_dom=require_web_dom,
+            )
+        except UiObservationUnavailableError as error:
+            last_error = repr(error)
+            tracker.observe("unverified", None)
+            remaining_after = deadline - time.monotonic()
+            if remaining_after < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+                break
+            retry_delay = min(0.06 * (2 ** min(attempts, 4)), remaining_after)
+            attempts += 1
+            if retry_delay > 0:
+                time.sleep(retry_delay)
+            continue
+
+        attempts += 1
+        last_root = root
+        request_id = root.attrib.get("snapshot-request-id", "")
+        receipt_request_id = root.attrib.get("snapshot-receipt-request-id", "")
+        identity_fields = (
+            "activity", "activity-instance-id", "process-id", "process-instance-id",
+            "receiver-pid", "receiver-process-instance-id", "receiver-instance-id",
+            "receiver-activity-instance-id",
+        )
+        owner_values = tuple(root.attrib.get(field, "") for field in identity_fields)
+        owner_valid = (
+            root.attrib.get("source") == "app-native-view-plus-webview-dom"
+            and bool(request_id)
+            and request_id == receipt_request_id
+            and request_id not in seen_request_ids
+            and all(owner_values)
+            and menu_destination_activity_process_owner_valid(
+                root.attrib.get("activity", ""),
+                root.attrib.get("process-name", ""),
+            )
+            and root.attrib.get("activity-resumed") == "true"
+            and root.attrib.get("activity-foreground") == "true"
+            and root.attrib.get("process-id") == root.attrib.get("receiver-pid")
+            and root.attrib.get("process-instance-id") == root.attrib.get("receiver-process-instance-id")
+            and root.attrib.get("activity-instance-id") == root.attrib.get("receiver-activity-instance-id")
+        )
+        if request_id:
+            seen_request_ids.add(request_id)
+
+        if not owner_valid:
+            last_state = "unverified"
+            last_reason = "app-owned-snapshot-nonce-or-owner-mismatch"
+            last_markers = ()
+            last_owner = owner_values
+            tracker.observe(last_state, None)
+        else:
+            last_owner = owner_values
+            current_menu_state = menu_state_observation(root, app_owned_verified=True)
+            if key == "trang chủ":
+                home_ready = current_menu_state == "closed" and start_page_is_active(root)
+                last_state = "ready" if home_ready else "pending"
+                last_reason = "start-page-markers-complete" if home_ready else "start-page-markers-not-complete"
+                last_markers = (
+                    "Logo NQV Browser trang chủ",
+                    "NQV Browser",
+                    "© Nông Quang Vinh",
+                    HOME_SEARCH_ACCESSIBILITY_LABEL,
+                ) if home_ready else ()
+            else:
+                last_state, last_reason, last_markers = menu_destination_observation(
+                    label, ui_text(root), current_menu_state, True
+                )
+
+            signature = (last_markers, last_owner)
+            if last_state == "ready" and tracker.observe("ready", signature):
+                nav_remaining = deadline - time.monotonic()
+                nav_budget = min(1.4, nav_remaining / 2.1)
+                if nav_budget <= 0.20:
+                    last_state = "pending"
+                    last_reason = "destination-ready-but-no-focus-verification-budget"
+                    tracker.observe("pending", None)
+                else:
+                    try:
+                        navigation = request_app_navigation_snapshot(
+                            timeout=nav_budget, bounded=True
+                        )
+                        last_navigation = navigation
+                        expected_dock_title = (
+                            "Cài đặt NQV Browser"
+                            if key in ("cài đặt", "cài đặt nqv") else None
+                        )
+                        if menu_destination_focus_ready(
+                            navigation,
+                            root.attrib.get("activity", ""),
+                            root.attrib.get("activity-instance-id", ""),
+                            root.attrib.get("process-id", ""),
+                            root.attrib.get("process-instance-id", ""),
+                            dock_page_title=expected_dock_title,
+                        ):
+                            print(
+                                "[acceptance][menu-destination-ready] "
+                                + f"label={label!r} samples=2 owner={last_owner!r} "
+                                + f"focusOwner={navigation.get('focusOwnerKind')!r}",
+                                flush=True,
+                            )
+                            return root
+                        last_state = "pending"
+                        last_reason = "destination-markers-ready-but-navigation-owner-or-focus-not-ready"
+                        tracker.observe("pending", None)
+                    except RuntimeError as error:
+                        if (
+                            "navigation-snapshot-activity-not-ready" not in str(error)
+                            and "foreground-owner-unavailable" not in str(error)
+                        ):
+                            raise
+                        last_state = "pending"
+                        last_reason = "destination-markers-ready-but-focus-owner-not-ready"
+                        last_error = repr(error)
+                        tracker.observe("pending", None)
+            elif last_state == "ready":
+                print(
+                    "[acceptance][menu-destination-poll] "
+                    + f"label={label!r} state=ready-stabilizing attempt={attempts}",
+                    flush=True,
+                )
+            else:
+                tracker.observe(last_state, None)
+
+        print(
+            "[acceptance][menu-destination-poll] "
+            + f"label={label!r} state={last_state} reason={last_reason} "
+            + f"attempt={attempts} nodes={len(root)} nonce={request_id!r}",
+            flush=True,
+        )
+        remaining = deadline - time.monotonic()
+        if remaining < APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:
+            last_error = (
+                "fresh app-owned destination reserve exhausted; remaining="
+                + f"{remaining:.3f}s; required={APP_VIEW_DIRECT_FALLBACK_REQUIRED_SECONDS:.2f}s"
+            )
+            break
+        retry_delay = min(0.06 * (2 ** min(attempts - 1, 4)), remaining)
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+
+    evidence = {
+        "classification": "TIMEOUT_UI_OBSERVATION" if last_state == "unverified" else "FAIL_ASSERT",
+        "reason": last_reason,
+        "label": label,
+        "attempts": attempts,
+        "lastState": last_state,
+        "lastMarkers": last_markers,
+        "lastOwner": last_owner,
+        "lastError": last_error,
+        "lastNavigation": last_navigation,
+        "lastUiText": ui_text(last_root) if last_root is not None else "",
+        "lastXml": ET.tostring(last_root, encoding="unicode") if last_root is not None else "",
+        "absoluteDeadlineMonotonic": deadline,
+    }
+    evidence_path = out / "menu-destination-not-ready.json"
+    evidence_path.write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    (out / "menu-destination-not-ready.txt").write_text(
+        "Menu destination did not reach two complete app-owned samples and a matching focus owner.\n"
+        + json.dumps(evidence, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if last_state == "unverified":
+        raise UiObservationUnavailableError(
+            "TIMEOUT_UI_OBSERVATION: destination snapshot owner/nonce could not be verified; "
+            + "evidence=screenshots/" + evidence_path.name
+        )
+    if last_state == "partial":
+        raise RuntimeError(
+            "Destination remained partial at the original deadline; label=" + repr(label)
+            + "; markerGroups=" + repr(last_markers)
+            + "; evidence=screenshots/" + evidence_path.name
+        )
+    raise RuntimeError(
+        "Destination did not appear or become stably focused before the original deadline; "
+        + "label=" + repr(label) + "; state=" + last_state
+        + "; reason=" + last_reason + "; evidence=screenshots/" + evidence_path.name
+    )
+
+
+
+def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
     """Wait for the requested menu state with stable closure and one original deadline."""
     if type(expected_open) is not bool:
         raise TypeError("expected_open must be bool")
     if not math.isfinite(float(timeout)) or float(timeout) <= 0.0:
         raise ValueError("menu transition timeout must be finite and positive")
-    deadline = _menu_state_absolute_deadline(time.monotonic() + float(timeout))
+    deadline = (
+        _menu_state_absolute_deadline(time.monotonic() + float(timeout))
+        if absolute_deadline is None
+        else _menu_state_absolute_deadline(absolute_deadline)
+    )
+    if deadline <= time.monotonic():
+        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: original menu deadline already expired")
     expected_state = "open" if expected_open else "closed"
     last_root = None
     initial_error = None
@@ -17227,40 +17429,26 @@ def tap_menu_action(label, attempts=8):
         raise RuntimeError(
             f"Refusing to tap {label!r}: measured menu viewport or exact target was not verified."
         )
+
+    # Preserve one 25s pre-tap operation budget across dismissal and destination
+    # readiness (the former 10s close + 15s destination limits).
+    destination_deadline = _menu_state_absolute_deadline(time.monotonic() + 25.0)
+    menu_close_deadline = _menu_state_absolute_deadline(
+        min(destination_deadline, time.monotonic() + 10.0)
+    )
     x, y = point
     print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
     adb("shell", "input", "tap", str(x), str(y))
-    wait_for_menu_state(False, timeout=10.0)
-    if label.casefold() == "trang chủ":
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            root = ui_tree(require_web_dom=True)
-            if start_page_is_active(root):
-                print("[acceptance][state] new-tab start page confirmed", flush=True)
-                return
-            time.sleep(0.25)
-        capture("home-destination-not-ready.png")
-        (out / "home-destination-not-ready.txt").write_text(
-            ui_text(root) + "\n\n" + ET.tostring(root, encoding="unicode"),
-            encoding="utf-8"
+    wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
+
+    key = label.casefold().strip()
+    if key == "trang chủ" or key in MENU_DESTINATION_MARKER_GROUPS:
+        wait_for_menu_destination(
+            label,
+            destination_deadline,
+            require_web_dom=(key == "trang chủ"),
         )
-        raise RuntimeError("Trang chủ action closed the menu but the new-tab page did not become ready.")
-    if label.casefold() == "cài đặt":
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            root = ui_tree()
-            if destination_is_active(label, root):
-                print("[acceptance][state] Settings dialog confirmed after menu dismissal", flush=True)
-                return
-            time.sleep(0.25)
-        capture("settings-destination-not-ready.png")
-        (out / "settings-destination-not-ready.txt").write_text(
-            "Settings action did not open the expected dialog after menu closure.\\n" +
-            ui_text(root) + "\\n\\n" + ET.tostring(root, encoding="unicode"),
-            encoding="utf-8"
-        )
-        raise RuntimeError("Cài đặt action closed the menu but the Settings dialog did not become ready.")
-    time.sleep(0.5)
+
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):
     deadline = time.monotonic() + timeout

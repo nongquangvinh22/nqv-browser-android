@@ -11303,7 +11303,9 @@ open class MainActivity : android.app.Activity() {
         // slower devices: Settings then appears over the still-visible translucent
         // menu, causing text bleed and occasionally a null UiAutomation root.
         var actionAfterMenuDismiss: (() -> Unit)? = null
-        fun dismissThenRun(action: () -> Unit) {
+        var actionAfterMenuDismissLabel: String? = null
+        fun dismissThenRun(label: String, action: () -> Unit) {
+            actionAfterMenuDismissLabel = label
             actionAfterMenuDismiss = action
             dialog.dismiss()
         }
@@ -11312,7 +11314,7 @@ open class MainActivity : android.app.Activity() {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
                 isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
                 background = glassBackground(20f, false)
-                setOnClickListener { dismissThenRun(action) }
+                setOnClickListener { dismissThenRun("quick:" + label, action) }
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
@@ -11413,7 +11415,7 @@ open class MainActivity : android.app.Activity() {
                 minimumHeight = dp(52); setPadding(dp(14), 0, dp(12), 0); isClickable = true; isFocusable = true
                 contentDescription = desc; background = glassBackground(20f, false)
                 elevation = dp(1).toFloat()
-                setOnClickListener { dismissThenRun(run) }
+                setOnClickListener { dismissThenRun(desc, run) }
             }
             row.addView(ImageView(this).apply {
                 setImageResource(icon); imageTintList = android.content.res.ColorStateList.valueOf(textSecondary)
@@ -11481,19 +11483,70 @@ open class MainActivity : android.app.Activity() {
             // Compose with the single listener owned by trackAcceptanceDialog.
             // A second setOnDismissListener is overwritten and silently drops actions.
             val pending = actionAfterMenuDismiss
+            val pendingLabel = actionAfterMenuDismissLabel ?: "unlabelled"
             actionAfterMenuDismiss = null
+            actionAfterMenuDismissLabel = null
             android.util.Log.i(
                 "NQV-Menu",
                 MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
                     MenuScrollLayoutPolicy.DIAGNOSTIC_EVENT_DISMISSED + "|instance=" + System.identityHashCode(scroll)
             )
             if (pending != null) {
+                val encodedActionLabel = Uri.encode(pendingLabel)
+                val dispatchPending = {
+                    val stillTracked = shouldTrack && acceptanceModalDialogs.containsKey(dialog)
+                    if (dialog.isShowing || stillTracked) {
+                        android.util.Log.e(
+                            "NQV-Menu",
+                            "MENU_ACTION_DISPATCH_REJECTED|label=" + encodedActionLabel +
+                                "|dialogShowing=" + dialog.isShowing +
+                                "|stillTracked=" + stillTracked +
+                                "|instance=" + System.identityHashCode(dialog)
+                        )
+                    } else if (isFinishing || isDestroyed) {
+                        android.util.Log.e(
+                            "NQV-Menu",
+                            "MENU_ACTION_DISPATCH_REJECTED|label=" + encodedActionLabel +
+                                "|activityFinishing=" + isFinishing +
+                                "|activityDestroyed=" + isDestroyed
+                        )
+                    } else {
+                        android.util.Log.i(
+                            "NQV-Menu",
+                            "MENU_ACTION_DISPATCH|label=" + encodedActionLabel +
+                                "|dialogShowing=false|stillTracked=false|mainLooper=" +
+                                (Looper.myLooper() === Looper.getMainLooper())
+                        )
+                        runCatching { pending() }.onSuccess {
+                            android.util.Log.i(
+                                "NQV-Menu",
+                                "MENU_ACTION_DISPATCH_COMPLETE|label=" + encodedActionLabel +
+                                    "|dockPageVisible=" + dockPageIsVisible() +
+                                    "|dockPageTitle=" + Uri.encode(dockPageTitle.orEmpty()) +
+                                    "|modalCount=" + acceptanceModalDialogs.keys.count { it.isShowing }
+                            )
+                        }.onFailure { error ->
+                            android.util.Log.e(
+                                "NQV-Menu",
+                                "MENU_ACTION_DISPATCH_FAILED|label=" + encodedActionLabel,
+                                error
+                            )
+                        }
+                    }
+                }
                 android.util.Log.i(
                     "NQV-Menu",
                     MenuScrollLayoutPolicy.DIAGNOSTIC_DISPATCH_MARKER + "|instance=" + System.identityHashCode(scroll)
                 )
-                uiHandler.post {
-                    if (!isFinishing && !isDestroyed) pending()
+                if (Looper.myLooper() === Looper.getMainLooper()) {
+                    dispatchPending()
+                } else {
+                    android.util.Log.w(
+                        "NQV-Menu",
+                        "MENU_ACTION_DISPATCH_QUEUED|label=" + encodedActionLabel +
+                            "|reason=on-dismiss-not-on-main-looper"
+                    )
+                    uiHandler.post { dispatchPending() }
                 }
             }
         }
