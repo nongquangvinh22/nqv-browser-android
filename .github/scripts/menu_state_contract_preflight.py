@@ -12,6 +12,7 @@ from pathlib import Path
 
 from menu_state_observation_policy import (
     MENU_DESTINATION_ACTIONS,
+    MENU_DESTINATION_DISPATCH_LABELS,
     MenuStateObservationTracker,
     _violations,
     classify_menu_state_observation,
@@ -86,7 +87,8 @@ def contract(source: str) -> tuple[str, ...]:
         "ui_tree", "menu_title_only_transition", "menu_state_observation",
         "menu_unknown_observation_signature", "menu_closed_evidence_signature", "wait_for_menu_observation_until_decisive",
         "wait_for_menu_state", "ensure_menu_open", "scroll_menu_until_visible",
-        "wait_for_menu_destination",
+        "wait_for_menu_destination", "latest_menu_action_dispatch_id",
+        "wait_for_menu_action_dispatch",
     )
     missing = [name for name in required if name not in defs]
     if missing:
@@ -345,11 +347,13 @@ def contract(source: str) -> tuple[str, ...]:
     if len(destination_calls) != 1 or len(direct_destination_calls) != 1:
         return ("menu-action-destination-wait-not-unconditional",)
     if (
-        len(destination_calls[0].args) != 2
+        len(destination_calls[0].args) != 3
         or not named(destination_calls[0].args[0], "label")
         or not named(destination_calls[0].args[1], "destination_deadline")
     ):
         return ("menu-action-destination-deadline-not-shared",)
+    if not named(destination_calls[0].args[2], "baseline_dispatch_id"):
+        return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
 
     tap_close_calls = [
         node for node in ast.walk(tap_action)
@@ -396,7 +400,91 @@ def contract(source: str) -> tuple[str, ...]:
     ]
     if len(external_close_guards) != 1:
         return ("menu-action-system-handoff-dismiss-proof-not-separated",)
+    destination_predicate = defs["destination_is_active"]
+    skip_policy_calls = [
+        node for node in ast.walk(destination_predicate)
+        if isinstance(node, ast.Call) and named(node.func, "menu_destination_action_should_skip_if_active")
+    ]
+    if len(skip_policy_calls) != 1:
+        return ("menu-destination-idempotent-skip-policy-not-bound",)
+
+    baseline_reader = defs["latest_menu_action_dispatch_id"]
+    if (
+        len([node for node in ast.walk(baseline_reader)
+             if isinstance(node, ast.Call) and named(node.func, "menu_destination_dispatch_label")]) != 1
+        or len([node for node in ast.walk(baseline_reader)
+                if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")]) != 1
+    ):
+        return ("menu-action-dispatch-baseline-reader-incomplete",)
+
+    dispatch_waiter = defs["wait_for_menu_action_dispatch"]
+    if (
+        len([node for node in ast.walk(dispatch_waiter)
+             if isinstance(node, ast.Call) and named(node.func, "menu_destination_dispatch_label")]) != 1
+        or len([node for node in ast.walk(dispatch_waiter)
+                if isinstance(node, ast.Call) and named(node.func, "menu_action_dispatch_id_is_new")]) != 1
+        or len([node for node in ast.walk(dispatch_waiter)
+                if isinstance(node, ast.Call) and named(node.func, "bounded_adb_command")]) != 1
+        or "MENU_ACTION_DISPATCH_COMPLETE|label=" not in ast.unparse(dispatch_waiter)
+        or "MENU_ACTION_ENQUEUED" not in ast.unparse(dispatch_waiter)
+    ):
+        return ("menu-post-dismiss-dispatch-wait-contract-incomplete",)
+
+    tap_action = defs["tap_menu_action"]
+    baseline_assignments = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Assign)
+        and any(named(target, "baseline_dispatch_id") for target in node.targets)
+        and isinstance(node.value, ast.Call)
+        and named(node.value.func, "latest_menu_action_dispatch_id")
+    ]
+    forwarded_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_destination")
+        and len(node.args) == 3
+        and named(node.args[0], "label")
+        and named(node.args[1], "destination_deadline")
+        and named(node.args[2], "baseline_dispatch_id")
+    ]
+    tap_calls = [
+        node for node in ast.walk(tap_action)
+        if isinstance(node, ast.Call) and named(node.func, "adb")
+        and len(node.args) >= 4
+        and isinstance(node.args[0], ast.Constant) and node.args[0].value == "shell"
+        and isinstance(node.args[1], ast.Constant) and node.args[1].value == "input"
+        and isinstance(node.args[2], ast.Constant) and node.args[2].value == "tap"
+    ]
+    if (
+        len(baseline_assignments) != 1 or len(forwarded_calls) != 1
+        or len(tap_calls) != 1
+        or baseline_assignments[0].lineno >= tap_calls[0].lineno
+    ):
+        return ("menu-action-dispatch-baseline-not-forwarded-to-destination-wait",)
+
     destination_wait = defs["wait_for_menu_destination"]
+    dispatch_wait_calls = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.Call) and named(node.func, "wait_for_menu_action_dispatch")
+    ]
+    handoff_branches = [
+        node for node in ast.walk(destination_wait)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and named(node.test.left, "action_kind")
+        and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == "system-handoff"
+    ]
+    if len(dispatch_wait_calls) != 1 or len(handoff_branches) != 1:
+        return ("menu-destination-dispatch-wait-or-handoff-branch-missing",)
+    if dispatch_wait_calls[0].lineno <= handoff_branches[0].lineno:
+        return ("menu-destination-dispatch-wait-must-follow-system-handoff-branch",)
+    if not any(
+        isinstance(node, ast.Call) and named(node.func, "wait_for_menu_external_handoff")
+        for node in ast.walk(destination_wait)
+    ):
+        return ("menu-destination-system-handoff-callback-verification-missing",)
     destination_ui_calls = [
         node for node in ast.walk(destination_wait)
         if isinstance(node, ast.Call) and named(node.func, "ui_tree")
@@ -1150,6 +1238,10 @@ def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
     generation_index = listener.find("val dismissedResumeGeneration =")
     if not (0 <= callback_index < generation_index):
         return ("dismiss-dispatch-callback-must-run-inside-dismiss-listener",)
+    if "shouldTrack" in menu_member:
+        return ("dismiss-dispatch-menu-callback-references-out-of-scope-shouldTrack",)
+    if "dismissThenRun(label, action)" not in menu_member:
+        return ("dismiss-dispatch-quick-action-label-not-canonical",)
     if track_member.count("dialog.setOnDismissListener {") != 1:
         return ("dismiss-dispatch-single-listener-owner",)
     if listener.count("onDismiss?.invoke()") != 1:
@@ -1158,10 +1250,14 @@ def main_activity_dismiss_dispatch_violations(source: str) -> tuple[str, ...]:
     menu_required = (
         'trackAcceptanceDialog(dialog, "menu") {',
         "val pending = actionAfterMenuDismiss",
+        "val pendingDispatchId = actionAfterMenuDismissDispatchId ?: -1L",
+        "SystemClock.elapsedRealtimeNanos()",
+        "MENU_ACTION_ENQUEUED|label=",
         "val dispatchPending = {",
-        "val stillTracked = shouldTrack && acceptanceModalDialogs.containsKey(dialog)",
+        "val stillTracked = acceptanceModalDialogs.containsKey(dialog)",
         "if (dialog.isShowing || stillTracked)",
         "MENU_ACTION_DISPATCH_COMPLETE|label=",
+        "|dispatchId=",
         "if (Looper.myLooper() === Looper.getMainLooper()) {\n                    dispatchPending()",
         "} else {\n                    android.util.Log.w(",
         "uiHandler.post { dispatchPending() }",
@@ -1212,6 +1308,22 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
     if no_inline_dispatch == source or not main_activity_dismiss_dispatch_violations(no_inline_dispatch):
         raise AssertionError("Removing inline Main-looper dispatch escaped mutation")
 
+    no_dialog_owner_guard = source.replace(
+        "val stillTracked = acceptanceModalDialogs.containsKey(dialog)",
+        "val stillTracked = false",
+        1,
+    )
+    if no_dialog_owner_guard == source or not main_activity_dismiss_dispatch_violations(no_dialog_owner_guard):
+        raise AssertionError("Removing the actual Dialog owner guard escaped mutation")
+
+    missing_dispatch_id = source.replace(
+        "val pendingDispatchId = actionAfterMenuDismissDispatchId ?: -1L",
+        "val pendingDispatchId = -1L",
+        1,
+    )
+    if missing_dispatch_id == source or not main_activity_dismiss_dispatch_violations(missing_dispatch_id):
+        raise AssertionError("Removing the pending action identity escaped mutation")
+
     skipped_dismiss_callback = source.replace(
         "runCatching { onDismiss?.invoke() }",
         "runCatching { Unit }",
@@ -1222,9 +1334,56 @@ def run_main_activity_dismiss_dispatch_fixtures(source: str) -> None:
 
     print(
         "[preflight][menu-dismiss-dispatch] PASS Dialog onDismiss callback + "
-        "Main-looper-inline menu dispatch; non-Main Handler fallback only; mutations=3/3",
+        "Main-looper-inline menu dispatch; Dialog-owner guard and dispatch identity; "
+        "non-Main Handler fallback only; mutations=5/5",
         flush=True,
     )
+
+
+def run_destination_dispatch_contract_mutations(source: str) -> None:
+    removed_dispatch_wait = source.replace(
+        "dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)",
+        "dispatch_id = baseline_dispatch_id",
+        1,
+    )
+    if (
+        removed_dispatch_wait == source
+        or "menu-destination-dispatch-wait-or-handoff-branch-missing" not in contract(removed_dispatch_wait)
+    ):
+        raise AssertionError("Removing fresh post-dismiss completion gate escaped mutation")
+
+    removed_skip_policy = source.replace(
+        "if not menu_destination_action_should_skip_if_active(label):",
+        "if False:",
+        1,
+    )
+    if (
+        removed_skip_policy == source
+        or "menu-destination-idempotent-skip-policy-not-bound" not in contract(removed_skip_policy)
+    ):
+        raise AssertionError("Removing action-specific idempotent skip policy escaped mutation")
+
+    baseline_not_forwarded = source.replace(
+        "wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)",
+        "wait_for_menu_destination(label, destination_deadline, 0)",
+        1,
+    )
+    if (
+        baseline_not_forwarded == source
+        or "menu-action-dispatch-baseline-not-forwarded-to-destination-wait" not in contract(baseline_not_forwarded)
+    ):
+        raise AssertionError("Replacing the per-tap callback baseline with a constant escaped mutation")
+
+    removed_baseline = source.replace(
+        "baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)",
+        "baseline_dispatch_id = 0",
+        1,
+    )
+    if (
+        removed_baseline == source
+        or "menu-action-dispatch-baseline-not-forwarded-to-destination-wait" not in contract(removed_baseline)
+    ):
+        raise AssertionError("Removing per-tap dispatch baseline escaped mutation")
 
 
 def main() -> None:
@@ -1244,6 +1403,12 @@ def main() -> None:
         and any(named(target, "MENU_DESTINATION_ACTIONS") for target in node.targets)
         and isinstance(node.value, ast.Dict)
     ]
+    dispatch_map_nodes = [
+        node.value for node in policy_tree.body
+        if isinstance(node, ast.Assign)
+        and any(named(target, "MENU_DESTINATION_DISPATCH_LABELS") for target in node.targets)
+        and isinstance(node.value, ast.Dict)
+    ]
     harness_tree = ast.parse(embedded)
     action_set_nodes = [
         node.value for node in harness_tree.body
@@ -1251,8 +1416,8 @@ def main() -> None:
         and any(named(target, "MENU_ACTIONS") for target in node.targets)
         and isinstance(node.value, ast.Set)
     ]
-    if len(action_map_nodes) != 1 or len(action_set_nodes) != 1:
-        raise AssertionError("all menu action destination-map and runtime allowlist assignments must be unique")
+    if len(action_map_nodes) != 1 or len(dispatch_map_nodes) != 1 or len(action_set_nodes) != 1:
+        raise AssertionError("menu action map, dispatch label map, and runtime allowlist assignments must be unique")
     policy_action_keys = {
         key.value for key in action_map_nodes[0].keys if isinstance(key, ast.Constant)
     }
@@ -1264,6 +1429,15 @@ def main() -> None:
             "every live menu action requires exactly one destination outcome: "
             + repr({"missing": sorted(runtime_action_keys - policy_action_keys),
                     "unexpected": sorted(policy_action_keys - runtime_action_keys)})
+        )
+    dispatch_action_keys = {
+        key.value for key in dispatch_map_nodes[0].keys if isinstance(key, ast.Constant)
+    }
+    if dispatch_action_keys != policy_action_keys:
+        raise AssertionError(
+            "every menu action needs an exact dispatch label: "
+            + repr({"missing": sorted(policy_action_keys - dispatch_action_keys),
+                    "unexpected": sorted(dispatch_action_keys - policy_action_keys)})
         )
     run_main_activity_dismiss_dispatch_fixtures(
         MAIN_ACTIVITY.read_text(encoding="utf-8")
@@ -1279,6 +1453,7 @@ def main() -> None:
     reasons = contract(embedded)
     if reasons:
         raise AssertionError("live menu state contract is incomplete: " + repr(reasons))
+    run_destination_dispatch_contract_mutations(embedded)
     run_embedded_mutation_fixtures(embedded)
     run_live_scroll_menu_target_fixture(embedded)
     run_menu_snapshot_source_transition_fixture(embedded)
@@ -1305,6 +1480,7 @@ def main() -> None:
         "title-only-to-full-menu-transition; stable-closed=2; "
         "partial-deadline=TIMEOUT_UI_OBSERVATION; call-binding-audit=embedded+menu-scroll-policy; "
         f"AST-mutations=18/18; helper-import-mutations=2/2; all-menu-action-destination-map=PASS; "
+        "all-menu-action-dispatch-labels=PASS; fresh-dispatch-id=PASS; idempotent-skip-policy=PASS; "
         "live-scroll-menu-target-call=PASS; #1333-provider-fixture=PASS",
         flush=True,
     )

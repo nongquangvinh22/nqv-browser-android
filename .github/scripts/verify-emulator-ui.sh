@@ -419,13 +419,16 @@ from browser_chrome_visibility_policy import (
 from menu_state_observation_policy import (
     MENU_CLOSED_STABLE_SAMPLES,
     MENU_DESTINATION_ACTIONS,
+    MENU_DESTINATION_DISPATCH_LABELS,
     MENU_DESTINATION_MARKER_GROUPS,
-    MENU_EXTERNAL_HANDOFF_LOG_LABELS,
     MenuDestinationObservationTracker,
     MenuStateObservationTracker,
     classify_menu_state_observation,
+    menu_action_dispatch_id_is_new,
     menu_destination_action_policy,
+    menu_destination_action_should_skip_if_active,
     menu_destination_activity_process_owner_valid,
+    menu_destination_dispatch_label,
     menu_destination_focus_ready,
     menu_destination_observation,
     menu_transition_deadline_outcome,
@@ -17046,21 +17049,162 @@ def _test_startup_foreground_acceptance_contract():
 
 
 def destination_is_active(label, root=None):
+    # Generic toolbar/Home markers cannot prove a browser action or tab-creation tap.
+    if not menu_destination_action_should_skip_if_active(label):
+        return False
     root = root if root is not None else ui_tree()
     app_owned_verified = root.attrib.get("source") == "app-native-view-plus-webview-dom"
     menu_state = menu_state_observation(root, app_owned_verified=app_owned_verified)
-    action_contract = menu_destination_action_policy(label)
-    if action_contract is None or action_contract[0] == "system-handoff":
-        return False
-    if action_contract[0] == "home":
-        return app_owned_verified and menu_state == "closed" and start_page_is_active(root)
     state, _, _ = menu_destination_observation(
         label, ui_text(root), menu_state, app_owned_verified
     )
     return state == "ready"
 
 
-def wait_for_menu_destination(label, absolute_deadline):
+
+def latest_menu_action_dispatch_id(label, absolute_deadline):
+    """Read the previous matching enqueue ID before the current tap."""
+    deadline = _menu_state_absolute_deadline(absolute_deadline)
+    dispatch_label = menu_destination_dispatch_label(label)
+    if not dispatch_label:
+        raise ValueError("menu action has no exact dispatch label: " + repr(label))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        raise UiObservationUnavailableError("TIMEOUT_UI_OBSERVATION: no dispatch baseline budget")
+    log_output = bounded_adb_command(
+        ["logcat", "-d", "-s", "NQV-Menu:I"],
+        timeout=min(0.70, remaining),
+        check=False,
+    )
+    encoded_label = quote(dispatch_label, safe="")
+    pattern = re.compile(
+        r"MENU_ACTION_ENQUEUED\|label=" + re.escape(encoded_label)
+        + r"\|dispatchId=(\d+)"
+    )
+    values = [int(match.group(1)) for match in pattern.finditer(log_output)]
+    baseline = max(values, default=0)
+    print(
+        "[acceptance][menu-action-dispatch-baseline] "
+        + f"label={label!r} dispatchLabel={dispatch_label!r} baselineId={baseline}",
+        flush=True,
+    )
+    return baseline
+
+
+def wait_for_menu_action_dispatch(label, baseline_dispatch_id, absolute_deadline):
+    """Require a new row enqueue and its exact callback-complete record."""
+    deadline = _menu_state_absolute_deadline(absolute_deadline)
+    dispatch_label = menu_destination_dispatch_label(label)
+    if not dispatch_label:
+        raise ValueError("menu action has no exact dispatch label: " + repr(label))
+    encoded_label = quote(dispatch_label, safe="")
+    enqueue_pattern = re.compile(
+        r"MENU_ACTION_ENQUEUED\|label=" + re.escape(encoded_label)
+        + r"\|dispatchId=(\d+)"
+    )
+    complete_prefix = (
+        "MENU_ACTION_DISPATCH_COMPLETE|label=" + encoded_label + "|dispatchId="
+    )
+    failed_prefixes = (
+        "MENU_ACTION_DISPATCH_FAILED|label=" + encoded_label + "|dispatchId=",
+        "MENU_ACTION_DISPATCH_REJECTED|label=" + encoded_label + "|dispatchId=",
+    )
+    attempts = 0
+    last_log = ""
+    last_error = "fresh-action-enqueue-not-observed"
+    last_dispatch_id = None
+
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        try:
+            last_log = bounded_adb_command(
+                ["logcat", "-d", "-s", "NQV-Menu:I"],
+                timeout=min(0.70, remaining),
+                check=False,
+            )
+            candidate_ids = [
+                int(match.group(1))
+                for match in enqueue_pattern.finditer(last_log)
+                if menu_action_dispatch_id_is_new(int(match.group(1)), int(baseline_dispatch_id))
+            ]
+            if candidate_ids:
+                last_dispatch_id = max(candidate_ids)
+                failed_marker = next(
+                    (prefix + str(last_dispatch_id) for prefix in failed_prefixes
+                     if prefix + str(last_dispatch_id) in last_log),
+                    None,
+                )
+                if failed_marker is not None:
+                    evidence = {
+                        "classification": "FAIL_ASSERT",
+                        "reason": "post-dismiss-menu-action-callback-rejected-or-threw",
+                        "label": label,
+                        "dispatchLabel": dispatch_label,
+                        "baselineDispatchId": baseline_dispatch_id,
+                        "dispatchId": last_dispatch_id,
+                        "failedMarker": failed_marker,
+                        "lastLog": last_log[-5000:],
+                    }
+                    evidence_path = out / "menu-action-dispatch-failed.json"
+                    evidence_path.write_text(
+                        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                    raise RuntimeError(
+                        "FAIL_ASSERT: post-dismiss action callback was rejected or failed; "
+                        "evidence=screenshots/" + evidence_path.name
+                    )
+                if complete_prefix + str(last_dispatch_id) in last_log:
+                    print(
+                        "[acceptance][menu-action-dispatch-ready] "
+                        + f"label={label!r} dispatchId={last_dispatch_id} attempts={attempts}",
+                        flush=True,
+                    )
+                    return last_dispatch_id
+                last_error = "fresh-enqueue-observed-but-callback-not-complete"
+            else:
+                last_error = "fresh-action-enqueue-not-observed"
+        except (BoundedAdbCommandTimeout, RuntimeError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, RuntimeError) and str(error).startswith("FAIL_ASSERT:"):
+                raise
+            last_error = repr(error)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        backoff = min(0.06 * (2 ** min(attempts, 4)), remaining)
+        attempts += 1
+        if backoff > 0:
+            time.sleep(backoff)
+
+    evidence = {
+        "classification": "TIMEOUT_UI_OBSERVATION",
+        "reason": "post-dismiss-action-callback-not-confirmed",
+        "label": label,
+        "dispatchLabel": dispatch_label,
+        "baselineDispatchId": baseline_dispatch_id,
+        "lastDispatchId": last_dispatch_id,
+        "expectedCompletePrefix": complete_prefix,
+        "attempts": attempts,
+        "lastError": last_error,
+        "lastLog": last_log[-5000:],
+        "absoluteDeadlineMonotonic": deadline,
+    }
+    evidence_path = out / "menu-action-dispatch-not-ready.json"
+    evidence_path.write_text(
+        json.dumps(evidence, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    raise UiObservationUnavailableError(
+        "TIMEOUT_UI_OBSERVATION: fresh post-dismiss callback did not publish "
+        "its matching completion record before the original deadline; "
+        "evidence=screenshots/" + evidence_path.name
+    )
+
+
+def wait_for_menu_destination(label, absolute_deadline, baseline_dispatch_id):
     """Wait for every menu action's typed destination and matching owner/focus evidence."""
     deadline = _menu_state_absolute_deadline(absolute_deadline)
     key = label.casefold().strip()
@@ -17069,7 +17213,8 @@ def wait_for_menu_destination(label, absolute_deadline):
         raise ValueError("menu action has no registered destination outcome: " + repr(label))
     action_kind, expected_activity, expected_dock_title, expected_modal_kind = action_contract
     if action_kind == "system-handoff":
-        return wait_for_menu_external_handoff(label, deadline)
+        return wait_for_menu_external_handoff(label, deadline, baseline_dispatch_id)
+    dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)
     if key not in MENU_DESTINATION_MARKER_GROUPS:
         raise ValueError("app-owned menu destination has no marker contract: " + repr(label))
     expected_focus_owner_kind = {
@@ -17253,6 +17398,7 @@ def wait_for_menu_destination(label, absolute_deadline):
         "lastUiText": ui_text(last_root) if last_root is not None else "",
         "lastXml": ET.tostring(last_root, encoding="unicode") if last_root is not None else "",
         "absoluteDeadlineMonotonic": deadline,
+        "dispatchId": dispatch_id,
     }
     evidence_path = out / "menu-destination-not-ready.json"
     evidence_path.write_text(
@@ -17283,19 +17429,14 @@ def wait_for_menu_destination(label, absolute_deadline):
 
 
 
-def wait_for_menu_external_handoff(label, absolute_deadline):
-    """Verify Sharesheet/shortcut handoff under the real system Activity/window owner."""
+def wait_for_menu_external_handoff(label, absolute_deadline, baseline_dispatch_id):
+    """Require a fresh callback identity and two stable system-owned focus snapshots."""
     deadline = _menu_state_absolute_deadline(absolute_deadline)
-    key = label.casefold().strip()
-    expected_label = MENU_EXTERNAL_HANDOFF_LOG_LABELS.get(key)
-    if expected_label is None:
-        raise ValueError("external menu action has no exact dispatch label: " + repr(label))
-    dispatch_marker = "MENU_ACTION_DISPATCH_COMPLETE|label=" + quote(expected_label, safe="")
+    dispatch_id = wait_for_menu_action_dispatch(label, baseline_dispatch_id, deadline)
     package = "vn.nongquangvinh.nqvbrowser"
     previous_signature = None
     stable_samples = 0
     attempts = 0
-    last_dispatch_log = ""
     last_activity_owner = ""
     last_window_focus = ""
     last_ui_text = ""
@@ -17307,79 +17448,71 @@ def wait_for_menu_external_handoff(label, absolute_deadline):
             last_error = "external-handoff-observation-reserve-exhausted"
             break
         try:
-            last_dispatch_log = bounded_adb_command(
-                ["logcat", "-d", "-s", "NQV-Menu:I"],
-                timeout=min(0.70, remaining),
+            activity_dump = bounded_adb_command(
+                ["shell", "dumpsys", "activity", "activities"],
+                timeout=min(0.90, remaining),
                 check=False,
             )
-            if dispatch_marker in last_dispatch_log:
-                activity_dump = bounded_adb_command(
-                    ["shell", "dumpsys", "activity", "activities"],
-                    timeout=min(0.90, deadline - time.monotonic()),
-                    check=False,
+            last_activity_owner = next(
+                (line.strip() for line in activity_dump.splitlines()
+                 if "topResumedActivity" in line),
+                next((line.strip() for line in activity_dump.splitlines()
+                      if "mResumedActivity" in line), ""),
+            )
+            window_dump = bounded_adb_command(
+                ["shell", "dumpsys", "window", "displays"],
+                timeout=min(0.90, deadline - time.monotonic()),
+                check=False,
+            )
+            last_window_focus = next(
+                (line.strip() for line in window_dump.splitlines()
+                 if re.search(r"mCurrentFocus\s*=", line)),
+                "",
+            )
+            external_owner = (
+                bool(last_activity_owner)
+                and bool(last_window_focus)
+                and package not in last_activity_owner
+                and package not in last_window_focus
+            )
+            remaining = deadline - time.monotonic()
+            if external_owner and remaining >= 1.50:
+                root = uiautomator_snapshot(
+                    "nqv-menu-handoff",
+                    attempts=1,
+                    command_timeout=min(2.10, remaining),
+                    total_timeout=min(3.20, remaining),
+                    retry_transient_only=True,
                 )
-                last_activity_owner = next(
-                    (line.strip() for line in activity_dump.splitlines()
-                     if "topResumedActivity" in line),
-                    next((line.strip() for line in activity_dump.splitlines()
-                          if "mResumedActivity" in line), ""),
-                )
-                window_dump = bounded_adb_command(
-                    ["shell", "dumpsys", "window", "displays"],
-                    timeout=min(0.90, deadline - time.monotonic()),
-                    check=False,
-                )
-                last_window_focus = next(
-                    (line.strip() for line in window_dump.splitlines()
-                     if re.search(r"mCurrentFocus\s*=", line)),
-                    "",
-                )
-                external_owner = (
-                    bool(last_activity_owner)
-                    and bool(last_window_focus)
-                    and package not in last_activity_owner
-                    and package not in last_window_focus
-                )
-                remaining = deadline - time.monotonic()
-                if external_owner and remaining >= 1.50:
-                    root = uiautomator_snapshot(
-                        "nqv-menu-handoff",
-                        attempts=1,
-                        command_timeout=min(2.10, remaining),
-                        total_timeout=min(3.20, remaining),
-                        retry_transient_only=True,
-                    )
-                    last_ui_text = ui_text(root)
-                    if root.tag == "hierarchy" and len(root) > 0 and last_ui_text.strip():
-                        signature = (last_activity_owner, last_window_focus, last_ui_text)
-                        if signature == previous_signature:
-                            stable_samples += 1
-                        else:
-                            previous_signature = signature
-                            stable_samples = 1
-                        attempts += 1
-                        if stable_samples >= 2:
-                            print(
-                                "[acceptance][menu-destination-ready] "
-                                + f"label={label!r} kind=system-handoff samples=2 "
-                                + f"activity={last_activity_owner!r} focus={last_window_focus!r}",
-                                flush=True,
-                            )
-                            return root
-                        last_error = "system-owner-and-window-snapshot-stabilizing"
+                last_ui_text = ui_text(root)
+                if root.tag == "hierarchy" and len(root) > 0 and last_ui_text.strip():
+                    signature = (last_activity_owner, last_window_focus, last_ui_text, dispatch_id)
+                    if signature == previous_signature:
+                        stable_samples += 1
                     else:
-                        previous_signature = None
-                        stable_samples = 0
-                        last_error = "external-window-hierarchy-empty-or-unreadable"
+                        previous_signature = signature
+                        stable_samples = 1
+                    attempts += 1
+                    if stable_samples >= 2:
+                        print(
+                            "[acceptance][menu-destination-ready] "
+                            + f"label={label!r} kind=system-handoff dispatchId={dispatch_id} "
+                            + f"samples=2 activity={last_activity_owner!r} focus={last_window_focus!r}",
+                            flush=True,
+                        )
+                        return root
+                    last_error = "system-owner-and-window-snapshot-stabilizing"
                 else:
                     previous_signature = None
                     stable_samples = 0
-                    last_error = (
-                        "system-owner-not-yet-focused;activity=" + repr(last_activity_owner)
-                        + ";window=" + repr(last_window_focus)
-                    )
+                    last_error = "external-window-hierarchy-empty-or-unreadable"
             else:
-                last_error = "post-dismiss-dispatch-complete-marker-not-published"
+                previous_signature = None
+                stable_samples = 0
+                last_error = (
+                    "system-owner-not-yet-focused;activity=" + repr(last_activity_owner)
+                    + ";window=" + repr(last_window_focus)
+                )
         except (UiObservationUnavailableError, BoundedAdbCommandTimeout, RuntimeError,
                 subprocess.TimeoutExpired) as error:
             previous_signature = None
@@ -17390,6 +17523,7 @@ def wait_for_menu_external_handoff(label, absolute_deadline):
         if remaining < 1.50:
             break
         backoff = min(0.06 * (2 ** min(attempts, 4)), remaining)
+        attempts += 1
         if backoff > 0:
             time.sleep(backoff)
 
@@ -17397,13 +17531,12 @@ def wait_for_menu_external_handoff(label, absolute_deadline):
         "classification": "TIMEOUT_UI_OBSERVATION",
         "reason": "external-system-handoff-not-stably-focused",
         "label": label,
-        "expectedDispatchMarker": dispatch_marker,
+        "dispatchId": dispatch_id,
         "attempts": attempts,
         "stableSamples": stable_samples,
         "activityOwner": last_activity_owner,
         "windowFocus": last_window_focus,
         "lastError": last_error,
-        "dispatchLog": last_dispatch_log[-4000:],
         "uiText": last_ui_text,
         "absoluteDeadlineMonotonic": deadline,
     }
@@ -17413,10 +17546,11 @@ def wait_for_menu_external_handoff(label, absolute_deadline):
         encoding="utf-8",
     )
     raise UiObservationUnavailableError(
-        "TIMEOUT_UI_OBSERVATION: external system handoff did not publish the exact completed "
-        "dismiss callback and two stable system-owned focus observations; "
+        "TIMEOUT_UI_OBSERVATION: external handoff lacked a fresh callback identity "
+        "or two stable system-owned focus observations; "
         "evidence=screenshots/" + evidence_path.name
     )
+
 
 
 def wait_for_menu_state(expected_open, timeout=8.0, absolute_deadline=None):
@@ -17632,6 +17766,7 @@ def tap_menu_action(label, attempts=8):
     action_contract = menu_destination_action_policy(label)
     if action_contract is None:
         raise RuntimeError("Refusing an unregistered menu action before tap: " + repr(label))
+    baseline_dispatch_id = latest_menu_action_dispatch_id(label, destination_deadline)
     action_kind = action_contract[0]
     x, y = point
     print(f"[acceptance][menu-tap] {label!r} at fresh bounds ({x},{y})", flush=True)
@@ -17640,7 +17775,7 @@ def tap_menu_action(label, attempts=8):
     # Its exact callback-complete marker is the dismissal proof for those actions.
     if action_kind != "system-handoff":
         wait_for_menu_state(False, timeout=10.0, absolute_deadline=menu_close_deadline)
-    wait_for_menu_destination(label, destination_deadline)
+    wait_for_menu_destination(label, destination_deadline, baseline_dispatch_id)
 
 
 def wait_log(marker, timeout=8.0, interval=0.25, tag="NQV-WebConsole:I"):

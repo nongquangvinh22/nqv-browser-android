@@ -11304,9 +11304,16 @@ open class MainActivity : android.app.Activity() {
         // menu, causing text bleed and occasionally a null UiAutomation root.
         var actionAfterMenuDismiss: (() -> Unit)? = null
         var actionAfterMenuDismissLabel: String? = null
+        var actionAfterMenuDismissDispatchId: Long? = null
         fun dismissThenRun(label: String, action: () -> Unit) {
+            val dispatchId = android.os.SystemClock.elapsedRealtimeNanos()
             actionAfterMenuDismissLabel = label
             actionAfterMenuDismiss = action
+            actionAfterMenuDismissDispatchId = dispatchId
+            android.util.Log.i(
+                "NQV-Menu",
+                "MENU_ACTION_ENQUEUED|label=" + Uri.encode(label) + "|dispatchId=" + dispatchId
+            )
             dialog.dismiss()
         }
         fun quickAction(icon: Int, label: String, action: () -> Unit) {
@@ -11314,7 +11321,7 @@ open class MainActivity : android.app.Activity() {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; minimumHeight = dp(76)
                 isClickable = true; isFocusable = true; contentDescription = "Menu nhanh: $label"
                 background = glassBackground(20f, false)
-                setOnClickListener { dismissThenRun("quick:" + label, action) }
+                setOnClickListener { dismissThenRun(label, action) }
             }
             val circle = FrameLayout(this).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
@@ -11484,8 +11491,10 @@ open class MainActivity : android.app.Activity() {
             // A second setOnDismissListener is overwritten and silently drops actions.
             val pending = actionAfterMenuDismiss
             val pendingLabel = actionAfterMenuDismissLabel ?: "unlabelled"
+            val pendingDispatchId = actionAfterMenuDismissDispatchId ?: -1L
             actionAfterMenuDismiss = null
             actionAfterMenuDismissLabel = null
+            actionAfterMenuDismissDispatchId = null
             android.util.Log.i(
                 "NQV-Menu",
                 MenuScrollLayoutPolicy.DIAGNOSTIC_STATE_MARKER + "|event=" +
@@ -11494,11 +11503,18 @@ open class MainActivity : android.app.Activity() {
             if (pending != null) {
                 val encodedActionLabel = Uri.encode(pendingLabel)
                 val dispatchPending = {
-                    val stillTracked = shouldTrack && acceptanceModalDialogs.containsKey(dialog)
-                    if (dialog.isShowing || stillTracked) {
+                    val stillTracked = acceptanceModalDialogs.containsKey(dialog)
+                    if (pendingDispatchId <= 0L) {
                         android.util.Log.e(
                             "NQV-Menu",
                             "MENU_ACTION_DISPATCH_REJECTED|label=" + encodedActionLabel +
+                                "|dispatchId=" + pendingDispatchId + "|reason=dispatch-id-missing"
+                        )
+                    } else if (dialog.isShowing || stillTracked) {
+                        android.util.Log.e(
+                            "NQV-Menu",
+                            "MENU_ACTION_DISPATCH_REJECTED|label=" + encodedActionLabel +
+                                "|dispatchId=" + pendingDispatchId +
                                 "|dialogShowing=" + dialog.isShowing +
                                 "|stillTracked=" + stillTracked +
                                 "|instance=" + System.identityHashCode(dialog)
@@ -11507,6 +11523,7 @@ open class MainActivity : android.app.Activity() {
                         android.util.Log.e(
                             "NQV-Menu",
                             "MENU_ACTION_DISPATCH_REJECTED|label=" + encodedActionLabel +
+                                "|dispatchId=" + pendingDispatchId +
                                 "|activityFinishing=" + isFinishing +
                                 "|activityDestroyed=" + isDestroyed
                         )
@@ -11514,6 +11531,7 @@ open class MainActivity : android.app.Activity() {
                         android.util.Log.i(
                             "NQV-Menu",
                             "MENU_ACTION_DISPATCH|label=" + encodedActionLabel +
+                                "|dispatchId=" + pendingDispatchId +
                                 "|dialogShowing=false|stillTracked=false|mainLooper=" +
                                 (Looper.myLooper() === Looper.getMainLooper())
                         )
@@ -11521,6 +11539,7 @@ open class MainActivity : android.app.Activity() {
                             android.util.Log.i(
                                 "NQV-Menu",
                                 "MENU_ACTION_DISPATCH_COMPLETE|label=" + encodedActionLabel +
+                                    "|dispatchId=" + pendingDispatchId +
                                     "|dockPageVisible=" + dockPageIsVisible() +
                                     "|dockPageTitle=" + Uri.encode(dockPageTitle.orEmpty()) +
                                     "|modalCount=" + acceptanceModalDialogs.keys.count { it.isShowing }
@@ -11528,7 +11547,8 @@ open class MainActivity : android.app.Activity() {
                         }.onFailure { error ->
                             android.util.Log.e(
                                 "NQV-Menu",
-                                "MENU_ACTION_DISPATCH_FAILED|label=" + encodedActionLabel,
+                                "MENU_ACTION_DISPATCH_FAILED|label=" + encodedActionLabel +
+                                    "|dispatchId=" + pendingDispatchId,
                                 error
                             )
                         }
@@ -11544,6 +11564,7 @@ open class MainActivity : android.app.Activity() {
                     android.util.Log.w(
                         "NQV-Menu",
                         "MENU_ACTION_DISPATCH_QUEUED|label=" + encodedActionLabel +
+                            "|dispatchId=" + pendingDispatchId +
                             "|reason=on-dismiss-not-on-main-looper"
                     )
                     uiHandler.post { dispatchPending() }

@@ -173,10 +173,43 @@ MENU_DESTINATION_ACTIONS = {
 }
 
 
-MENU_EXTERNAL_HANDOFF_LOG_LABELS = {
+MENU_DESTINATION_DISPATCH_LABELS = {
+    "cài đặt": "Cài đặt",
+    "cài đặt nqv": "Cài đặt",
+    "giới thiệu": "Giới thiệu",
+    "lịch sử duyệt web": "Lịch sử duyệt web",
+    "dấu trang": "Dấu trang",
+    "tải xuống": "Tải xuống",
+    "cửa hàng tiện ích": "Cửa hàng tiện ích",
+    "tìm trong trang": "Tìm trong trang",
+    "trang chủ": "Trang chủ",
+    "tab mới": "Tạo tab mới",
+    "tạo tab mới": "Tạo tab mới",
+    "tab ẩn danh mới": "Mở tab ẩn danh mới",
+    "mở tab ẩn danh mới": "Mở tab ẩn danh mới",
+    "mở cửa sổ ẩn danh": "Mở cửa sổ ẩn danh",
+    "chuyển sang tab thường": "Chuyển sang tab thường",
+    "đóng phiên ẩn danh": "Đóng phiên ẩn danh",
+    "quay lại": "Quay lại",
+    "tiến tới": "Tiến tới",
+    "làm mới": "Làm mới",
+    "thêm dấu trang": "Thêm dấu trang. Thêm hoặc bỏ dấu trang cho trang hiện tại",
+    "chế độ đọc": "Bật hoặc tắt chế độ đọc",
+    "bật hoặc tắt chế độ đọc": "Bật hoặc tắt chế độ đọc",
     "chia sẻ liên kết": "Chia sẻ liên kết trang hiện tại",
     "chia sẻ liên kết trang hiện tại": "Chia sẻ liên kết trang hiện tại",
+    "tải lại trang": "Tải lại trang hiện tại",
+    "tải lại trang hiện tại": "Tải lại trang hiện tại",
+    "dịch bằng google translate": "Dịch bằng Google Translate",
+    "tắt dịch bằng google translate": "Tắt dịch bằng Google Translate",
+    "yêu cầu trang web cho máy tính": "Yêu cầu trang web cho máy tính",
+    "tắt trang web cho máy tính": "Yêu cầu trang web cho máy tính",
     "thêm vào màn hình chính": "Thêm vào màn hình chính",
+    "chặn quảng cáo đang bật": "Chặn quảng cáo Đang bật",
+    "chặn quảng cáo đang tắt": "Chặn quảng cáo Đang tắt",
+    "chặn theo dõi đang bật": "Chặn theo dõi Đang bật",
+    "chặn theo dõi đang tắt": "Chặn theo dõi Đang tắt",
+    "cập nhật danh sách chặn": "Cập nhật danh sách chặn",
 }
 
 
@@ -185,6 +218,24 @@ def menu_destination_action_policy(label: str):
     if not isinstance(label, str):
         return None
     return MENU_DESTINATION_ACTIONS.get(label.casefold().strip())
+
+
+def menu_destination_dispatch_label(label: str):
+    """Return the exact label encoded by MainActivity for the clicked action."""
+    if not isinstance(label, str):
+        return None
+    return MENU_DESTINATION_DISPATCH_LABELS.get(label.casefold().strip())
+
+
+def menu_destination_action_should_skip_if_active(label: str) -> bool:
+    """Only page-open operations (dock page or modal) may be skipped if already active."""
+    action = menu_destination_action_policy(label)
+    return action is not None and action[0] in ("dock-page", "modal")
+
+
+def menu_action_dispatch_id_is_new(candidate_id: int, baseline_id: int) -> bool:
+    """Reject completion records from a previous invocation of the same action."""
+    return type(candidate_id) is int and type(baseline_id) is int and candidate_id > baseline_id
 
 
 def menu_destination_activity_process_owner_valid(activity: str, process_name: str) -> bool:
@@ -550,6 +601,25 @@ def run_fixtures() -> None:
         )
 
 
+    assert set(MENU_DESTINATION_DISPATCH_LABELS) == set(MENU_DESTINATION_ACTIONS)
+    for action_label, action in MENU_DESTINATION_ACTIONS.items():
+        assert isinstance(menu_destination_dispatch_label(action_label), str)
+        assert menu_destination_action_should_skip_if_active(action_label) is (
+            action[0] in ("dock-page", "modal")
+        )
+    assert not menu_destination_action_should_skip_if_active("Tab mới")
+    assert not menu_destination_action_should_skip_if_active("Trang chủ")
+    assert not menu_destination_action_should_skip_if_active("Chặn quảng cáo Đang bật")
+    assert not menu_destination_action_should_skip_if_active("Làm mới")
+    assert not menu_destination_action_should_skip_if_active("Chia sẻ liên kết")
+    assert menu_destination_action_should_skip_if_active("Cài đặt")
+    assert menu_destination_action_should_skip_if_active("Dấu trang")
+    assert menu_action_dispatch_id_is_new(101, 100)
+    assert not menu_action_dispatch_id_is_new(100, 100)
+    assert not menu_action_dispatch_id_is_new(99, 100)
+    assert not menu_action_dispatch_id_is_new(True, 100)
+    assert not menu_action_dispatch_id_is_new(101, "100")
+
     # Every action routed through tap_menu_action has one typed destination outcome.
     required_menu_actions = {
         "tab mới", "tạo tab mới", "tab ẩn danh mới", "mở tab ẩn danh mới",
@@ -571,7 +641,7 @@ def run_fixtures() -> None:
         assert kind in {"dock-page", "modal", "home", "browser", "system-handoff"}
         assert menu_destination_action_policy(action) == (kind, expected_activity, dock_title, modal_kind)
         if kind == "system-handoff":
-            assert action in MENU_EXTERNAL_HANDOFF_LOG_LABELS
+            assert action in MENU_DESTINATION_DISPATCH_LABELS
         else:
             assert action in MENU_DESTINATION_MARKER_GROUPS
         if expected_activity is not None:
